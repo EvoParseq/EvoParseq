@@ -12,6 +12,9 @@ pub enum Kind {
     Identity,
     Fullscreen,
     Copy,
+    Sun,
+    Moon,
+    Hide,
 }
 pub struct Icon {
     kind: Kind,
@@ -19,6 +22,38 @@ pub struct Icon {
 }
 fn segments(kind: Kind) -> Vec<([f32; 2], [f32; 2])> {
     match kind {
+        Kind::Sun => (0..8)
+            .map(|i| {
+                let a = i as f32 * std::f32::consts::TAU / 8.;
+                (
+                    [12. + 8. * a.cos(), 12. + 8. * a.sin()],
+                    [12. + 10. * a.cos(), 12. + 10. * a.sin()],
+                )
+            })
+            .collect(),
+        Kind::Moon => vec![
+            ([15., 3.], [19., 6.]),
+            ([19., 6.], [21., 11.]),
+            ([21., 11.], [19., 17.]),
+            ([19., 17.], [14., 21.]),
+            ([14., 21.], [8., 20.]),
+            ([8., 20.], [4., 16.]),
+            ([4., 16.], [3., 10.]),
+            ([3., 10.], [6., 5.]),
+            ([6., 5.], [6., 10.]),
+            ([6., 10.], [9., 14.]),
+            ([9., 14.], [14., 14.]),
+            ([14., 14.], [17., 10.]),
+            ([17., 10.], [15., 3.]),
+        ],
+        Kind::Hide => vec![
+            ([3., 9.], [8., 14.]),
+            ([8., 14.], [16., 14.]),
+            ([16., 14.], [21., 9.]),
+            ([5., 12.], [3., 16.]),
+            ([12., 14.], [12., 19.]),
+            ([19., 12.], [21., 16.]),
+        ],
         Kind::Computer => vec![
             ([3., 4.], [21., 4.]),
             ([21., 4.], [21., 16.]),
@@ -88,13 +123,40 @@ impl<M> canvas::Program<M> for Icon {
             .with_color(self.color)
             .with_width(1.6)
             .with_line_cap(LineCap::Round);
-        for (a, b) in segments(self.kind) {
+        for (a, b) in if matches!(self.kind, Kind::Moon) {
+            Vec::new()
+        } else {
+            segments(self.kind)
+        } {
             frame.stroke(
                 &Path::line(Point::new(a[0], a[1]), Point::new(b[0], b[1])),
                 stroke,
             );
         }
         match self.kind {
+            Kind::Moon => {
+                let path = Path::new(|b| {
+                    b.move_to(Point::new(16., 3.));
+                    b.bezier_curve_to(
+                        Point::new(5., 0.),
+                        Point::new(-1., 12.),
+                        Point::new(6., 19.),
+                    );
+                    b.bezier_curve_to(
+                        Point::new(12., 25.),
+                        Point::new(23., 20.),
+                        Point::new(21., 11.),
+                    );
+                    b.bezier_curve_to(
+                        Point::new(15., 18.),
+                        Point::new(5., 8.),
+                        Point::new(16., 3.),
+                    );
+                    b.close();
+                });
+                frame.stroke(&path, stroke);
+            }
+            Kind::Sun => frame.stroke(&Path::circle(Point::new(12., 12.), 4.5), stroke),
             Kind::Settings => {
                 frame.stroke(&Path::circle(Point::new(12., 12.), 6.5), stroke);
                 frame.stroke(&Path::circle(Point::new(12., 12.), 2.5), stroke);
@@ -117,6 +179,9 @@ mod tests {
             Kind::Identity,
             Kind::Fullscreen,
             Kind::Copy,
+            Kind::Sun,
+            Kind::Moon,
+            Kind::Hide,
         ] {
             let paths = segments(kind);
             assert!(!paths.is_empty());

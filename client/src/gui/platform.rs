@@ -54,9 +54,275 @@ pub fn material(raw: RawWindowHandle, dark: bool, overlay: bool) {
                 cyBottomHeight: -1,
             };
             let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+            if overlay {
+                // DX12 HWND surfaces may be opaque. Clip the unused outer area
+                // and use documented whole-window alpha, without reading pixels.
+                SetWindowLongPtrW(
+                    hwnd,
+                    GWL_EXSTYLE,
+                    GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | WS_EX_LAYERED as isize,
+                );
+                if SetLayeredWindowAttributes(hwnd, 0, 245, LWA_ALPHA) == 0 {
+                    log::warn!("overlay_opacity=unavailable");
+                }
+                windows_sys::Win32::UI::Shell::SetWindowSubclass(hwnd, Some(overlay_proc), 2, 0);
+                shape(hwnd);
+            } else if windows_sys::Win32::UI::Shell::SetWindowSubclass(
+                hwnd,
+                Some(resize_proc),
+                1,
+                0,
+            ) == 0
+            {
+                log::warn!("window_resize_adapter=unavailable");
+            }
         }
     }
 }
+// Runs only on the owning Iced window thread. No application pointers are stored.
+unsafe extern "system" fn resize_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    if msg == WM_NCDESTROY {
+        RemoveWindowSubclass(hwnd, Some(resize_proc), 1);
+    }
+    if msg == WM_NCLBUTTONDBLCLK && wp == HTCAPTION as usize {
+        ShowWindow(
+            hwnd,
+            if IsZoomed(hwnd) != 0 {
+                SW_RESTORE
+            } else {
+                SW_MAXIMIZE
+            },
+        );
+        return 0;
+    }
+    if msg == WM_SETCURSOR && (HTLEFT..=HTBOTTOMRIGHT).contains(&(lp as u32 & 0xffff)) {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+    if msg == WM_NCHITTEST {
+        let mut r = RECT::default();
+        if GetWindowRect(hwnd, &mut r) != 0 {
+            let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32 / 96.;
+            let point = (
+                (i32::from(lp as i16) - r.left) as f32 / dpi,
+                (i32::from((lp >> 16) as i16) - r.top) as f32 / dpi,
+            );
+            let edge = crate::desktop::resize_edge(
+                (
+                    (r.right - r.left) as f32 / dpi,
+                    (r.bottom - r.top) as f32 / dpi,
+                ),
+                point,
+                IsZoomed(hwnd) != 0,
+            );
+            if edge.is_none() && crate::desktop::caption_hit((r.right - r.left) as f32 / dpi, point)
+            {
+                return HTCAPTION as LRESULT;
+            }
+            if let Some(edge) = edge {
+                return match edge {
+                    (-1, -1) => HTTOPLEFT,
+                    (1, -1) => HTTOPRIGHT,
+                    (-1, 1) => HTBOTTOMLEFT,
+                    (1, 1) => HTBOTTOMRIGHT,
+                    (-1, 0) => HTLEFT,
+                    (1, 0) => HTRIGHT,
+                    (0, -1) => HTTOP,
+                    _ => HTBOTTOM,
+                } as LRESULT;
+            }
+        }
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
+}
+unsafe extern "system" fn overlay_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    if msg == WM_NCDESTROY {
+        RemoveWindowSubclass(hwnd, Some(overlay_proc), 2);
+    }
+    let result = DefSubclassProc(hwnd, msg, wp, lp);
+    if msg == WM_SIZE || msg == WM_DPICHANGED {
+        shape(hwnd);
+    }
+    result
+}
+unsafe fn shape(hwnd: HWND) {
+    let mut r = RECT::default();
+    if GetWindowRect(hwnd, &mut r) == 0 {
+        return;
+    }
+    let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32 / 96.;
+    let inset = (8. * dpi).round() as i32;
+    let radius = (48. * dpi).round() as i32;
+    let region = CreateRoundRectRgn(
+        inset,
+        inset,
+        r.right - r.left - inset + 1,
+        r.bottom - r.top - inset + 1,
+        radius,
+        radius,
+    );
+    if !region.is_null() && SetWindowRgn(hwnd, region, 1) == 0 {
+        DeleteObject(region);
+    }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tracking {
+    pub bar: Option<usize>,
+    pub flyout: Option<usize>,
+    pub offset: (i32, i32),
+    pub target: Option<Anchor>,
+    pending: bool,
+}
+pub fn track(window: &Arc<Window>, bar: Option<usize>, flyout: Option<usize>, offset: (i32, i32)) {
+    if let Some(bar) = bar {
+        // This installer runs on the Iced HWND owner thread. A subclass owns
+        // exactly one Arc until NCDESTROY; native video threads never dereference
+        // another UI thread's HWND data or synchronously wait for that thread.
+        unsafe {
+            use windows_sys::Win32::UI::Shell::{RemoveWindowSubclass, SetWindowSubclass};
+            let hwnd = bar as HWND;
+            if IsWindow(hwnd) != 0
+                && GetWindowThreadProcessId(hwnd, std::ptr::null_mut())
+                    == windows_sys::Win32::System::Threading::GetCurrentThreadId()
+                && GetPropW(hwnd, binding_key()).is_null()
+            {
+                let ptr = Arc::into_raw(window.clone());
+                let installed = SetWindowSubclass(hwnd, Some(follow_proc), 3, ptr as usize) != 0;
+                if !installed || SetPropW(hwnd, binding_key(), ptr as HANDLE) == 0 {
+                    if installed {
+                        RemoveWindowSubclass(hwnd, Some(follow_proc), 3);
+                    }
+                    drop(Arc::from_raw(ptr));
+                    log::warn!("overlay_follow_adapter=unavailable");
+                }
+            }
+        }
+    }
+    let mut tracking = window.overlay_tracking.lock().unwrap();
+    let changed = (tracking.bar, tracking.flyout, tracking.offset) != (bar, flyout, offset);
+    if tracking.bar != bar {
+        tracking.pending = false;
+    }
+    tracking.bar = bar;
+    tracking.flyout = flyout;
+    tracking.offset = offset;
+    drop(tracking);
+    if changed {
+        window.refresh_overlay();
+    }
+}
+/// Native movement events use this directly, independently of telemetry polling.
+/// Release the mutex before calling Win32 so cross-thread dispatch cannot hold it.
+pub fn follow(window: &Window) {
+    let state = *window.overlay_tracking.lock().unwrap();
+    let Some(bar) = state.bar else { return };
+    let Some(base) = anchor(window, false, state.bar, state.flyout) else {
+        return;
+    };
+    let target = Anchor {
+        x: base.x + state.offset.0,
+        y: base.y + state.offset.1,
+        ..base
+    };
+    {
+        let mut current = window.overlay_tracking.lock().unwrap();
+        if (current.bar, current.flyout, current.offset) != (state.bar, state.flyout, state.offset)
+        {
+            return;
+        }
+        current.target = Some(target);
+        if current.pending {
+            return;
+        }
+        current.pending = true;
+    }
+    unsafe {
+        let hwnd = bar as HWND;
+        let msg = follow_message();
+        if msg == 0 {
+            window.overlay_tracking.lock().unwrap().pending = false;
+            return;
+        }
+        if GetWindowThreadProcessId(hwnd, std::ptr::null_mut())
+            == windows_sys::Win32::System::Threading::GetCurrentThreadId()
+        {
+            SendMessageW(hwnd, msg, 0, 0);
+        } else if PostMessageW(hwnd, msg, 0, 0) == 0 {
+            window.overlay_tracking.lock().unwrap().pending = false;
+        }
+    }
+}
+fn binding_key() -> *const u16 {
+    static KEY: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        "EvoParseq.OverlayBinding"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect()
+    })
+    .as_ptr()
+}
+fn follow_message() -> u32 {
+    static MESSAGE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MESSAGE.get_or_init(|| unsafe {
+        let name: Vec<u16> = "EvoParseq.ApplyOverlay.v1"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        RegisterWindowMessageW(name.as_ptr())
+    })
+}
+unsafe extern "system" fn follow_proc(
+    hwnd: HWND,
+    msg: u32,
+    wp: WPARAM,
+    lp: LPARAM,
+    _id: usize,
+    data: usize,
+) -> LRESULT {
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    let window = &*(data as *const Window);
+    if msg == follow_message() {
+        let state = {
+            let mut state = window.overlay_tracking.lock().unwrap();
+            state.pending = false;
+            *state
+        };
+        if state.bar == Some(hwnd as usize) {
+            if let Some(target) = state.target {
+                position_hwnd(hwnd, target);
+                if let Some(panel) = state.flyout {
+                    position_hwnd(panel as HWND, flyout_anchor(target));
+                }
+            }
+        }
+        return 0;
+    }
+    if msg == WM_NCDESTROY {
+        RemovePropW(hwnd, binding_key());
+        RemoveWindowSubclass(hwnd, Some(follow_proc), 3);
+        let result = DefSubclassProc(hwnd, msg, wp, lp);
+        drop(Arc::from_raw(data as *const Window));
+        return result;
+    }
+    DefSubclassProc(hwnd, msg, wp, lp)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Anchor {
     pub x: i32,
@@ -68,8 +334,8 @@ pub struct Anchor {
 pub fn anchor(
     window: &Window,
     expanded: bool,
-    overlay: Option<usize>,
-    flyout: Option<usize>,
+    _overlay: Option<usize>,
+    _flyout: Option<usize>,
 ) -> Option<Anchor> {
     unsafe {
         let hwnd = window.handle();
@@ -88,7 +354,6 @@ pub fn anchor(
         let (width, height) = crate::desktop::overlay_size(expanded);
         let w = (width * dpi).round() as i32;
         let h = (height * dpi).round() as i32;
-        let foreground = GetForegroundWindow() as usize;
         Some(Anchor {
             x: p.x + (r.right - w) / 2,
             y: p.y + (18. * dpi) as i32,
@@ -96,9 +361,9 @@ pub fn anchor(
             height: h,
             visible: IsWindowVisible(hwnd) != 0
                 && IsIconic(hwnd) == 0
-                && (foreground == hwnd as usize
-                    || overlay == Some(foreground)
-                    || flyout == Some(foreground)),
+                && !window
+                    .overlay_hidden
+                    .load(std::sync::atomic::Ordering::Acquire),
         })
     }
 }
@@ -133,24 +398,27 @@ pub fn bounds(raw: RawWindowHandle) -> Option<Anchor> {
         })
     }
 }
-pub fn position(raw: RawWindowHandle, anchor: Anchor) {
-    if let RawWindowHandle::Win32(raw) = raw {
-        unsafe {
-            SetWindowPos(
-                raw.hwnd.get() as HWND,
-                HWND_TOPMOST,
-                anchor.x,
-                anchor.y,
-                anchor.width,
-                anchor.height,
-                SWP_NOACTIVATE
-                    | if anchor.visible {
-                        SWP_SHOWWINDOW
-                    } else {
-                        SWP_HIDEWINDOW
-                    },
-            );
+fn position_hwnd(hwnd: HWND, anchor: Anchor) {
+    unsafe {
+        if IsWindow(hwnd) == 0 {
+            return;
         }
+        SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            anchor.x,
+            anchor.y,
+            anchor.width,
+            anchor.height,
+            SWP_NOACTIVATE
+                | if anchor.visible {
+                    SWP_SHOWWINDOW
+                } else {
+                    SWP_HIDEWINDOW
+                },
+        );
+        // Shape updates belong to the owning window thread via material/DPI
+        // changes; normal follow movement does not allocate graphics objects.
     }
 }
 pub struct Session {
@@ -259,6 +527,130 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn native_resize_clip_opacity_follow_and_hidden_state_have_real_effects() {
+        use raw_window_handle::Win32WindowHandle;
+        use std::{
+            num::NonZeroIsize,
+            ptr::{null, null_mut},
+        };
+        let video = Window::create_native().unwrap();
+        unsafe {
+            let class: Vec<u16> = "STATIC".encode_utf16().chain(Some(0)).collect();
+            let bar = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                WS_POPUP | WS_VISIBLE,
+                100,
+                100,
+                760,
+                66,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            let panel = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                WS_POPUP | WS_VISIBLE,
+                100,
+                166,
+                420,
+                370,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!bar.is_null() && !panel.is_null());
+            let raw = |h: HWND| {
+                RawWindowHandle::Win32(Win32WindowHandle::new(
+                    NonZeroIsize::new(h as isize).unwrap(),
+                ))
+            };
+            material(raw(bar), false, true);
+            material(raw(panel), true, true);
+            let mut color = 0;
+            let mut alpha = 0;
+            let mut flags = 0;
+            assert_ne!(
+                GetLayeredWindowAttributes(bar, &mut color, &mut alpha, &mut flags),
+                0
+            );
+            assert_eq!(alpha, 245);
+            assert_eq!(flags & LWA_ALPHA, LWA_ALPHA);
+            let region = CreateRectRgn(0, 0, 0, 0);
+            assert_ne!(GetWindowRgn(bar, region), 0);
+            assert_eq!(PtInRegion(region, 0, 0), 0);
+            assert_ne!(PtInRegion(region, 380, 33), 0);
+            DeleteObject(region);
+            material(raw(video.handle()), true, false);
+            let mut r = RECT::default();
+            GetWindowRect(video.handle(), &mut r);
+            let packed = |x: i32, y: i32| ((y as u16 as usize) << 16 | x as u16 as usize) as isize;
+            assert_eq!(
+                SendMessageW(
+                    video.handle(),
+                    WM_NCHITTEST,
+                    0,
+                    packed(r.left + 2, r.top + 200)
+                ),
+                HTLEFT as isize
+            );
+            SendMessageW(video.handle(), WM_NCLBUTTONDBLCLK, HTCAPTION as usize, 0);
+            assert_ne!(IsZoomed(video.handle()), 0);
+            SendMessageW(video.handle(), WM_NCLBUTTONDBLCLK, HTCAPTION as usize, 0);
+            assert_eq!(IsZoomed(video.handle()), 0);
+            let references = Arc::strong_count(&video);
+            track(&video, Some(bar as usize), Some(panel as usize), (20, 30));
+            assert_eq!(Arc::strong_count(&video), references + 1);
+            track(&video, Some(bar as usize), Some(panel as usize), (20, 30));
+            assert_eq!(Arc::strong_count(&video), references + 1);
+            follow(&video);
+            let target = video.overlay_tracking.lock().unwrap().target.unwrap();
+            let mut actual = RECT::default();
+            GetWindowRect(bar, &mut actual);
+            assert_eq!((actual.left, actual.top), (target.x, target.y));
+            SetWindowPos(
+                video.handle(),
+                null_mut(),
+                200,
+                250,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let target = video.overlay_tracking.lock().unwrap().target.unwrap();
+            GetWindowRect(bar, &mut actual);
+            assert_eq!((actual.left, actual.top), (target.x, target.y));
+            assert_ne!(IsWindowVisible(bar), 0);
+            SetForegroundWindow(panel);
+            follow(&video);
+            assert_ne!(IsWindowVisible(bar), 0);
+            video.toggle_overlay();
+            follow(&video);
+            assert_eq!(IsWindowVisible(bar), 0);
+            assert_eq!(IsWindowVisible(panel), 0);
+            video.toggle_overlay();
+            follow(&video);
+            assert_ne!(IsWindowVisible(bar), 0);
+            ShowWindow(video.handle(), SW_MINIMIZE);
+            follow(&video);
+            assert_eq!(IsWindowVisible(bar), 0);
+            ShowWindow(video.handle(), SW_RESTORE);
+            follow(&video);
+            assert_ne!(IsWindowVisible(bar), 0);
+            track(&video, None, None, (0, 0));
+            follow(&video);
+            DestroyWindow(panel);
+            DestroyWindow(bar);
+            assert_eq!(Arc::strong_count(&video), references);
+        }
+        video.close();
+    }
     #[test]
     fn flyout_tracks_toolbar_edge_at_physical_dpi_and_preserves_visibility() {
         for scale in [1., 1.5, 2.] {

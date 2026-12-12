@@ -289,7 +289,6 @@ mod tests {
                 Page::Hosts,
                 Page::Settings,
                 Page::Identity,
-                Page::Diagnostics,
                 Page::Add,
                 Page::Details,
             ] {
@@ -325,6 +324,16 @@ mod tests {
                 let _ = palette.pick(status);
             }
             let _ = palette.menu();
+            let scroll = palette.scroll(
+                &Theme::Dark,
+                iced::widget::scrollable::Status::Active {
+                    is_horizontal_scrollbar_disabled: true,
+                    is_vertical_scrollbar_disabled: false,
+                },
+            );
+            assert_eq!(scroll.vertical_rail.scroller.border.radius.top_left, 8.);
+            assert!(palette.line.a >= 0.3 || theme == Appearance::Dark);
+            assert!(palette.line != iced::Color::WHITE);
             for status in [
                 iced::widget::button::Status::Active,
                 iced::widget::button::Status::Hovered,
@@ -355,8 +364,7 @@ mod tests {
             Book::load(&app.path_for_test()).unwrap().appearance,
             Appearance::Light
         );
-        let _ = app.update(Message::Width("1280".into()));
-        let _ = app.update(Message::Height("720".into()));
+        let _ = app.update(Message::Resolution("1280 × 720".into()));
         let _ = app.update(Message::Fps("30".into()));
         let _ = app.update(Message::Bitrate("10".into()));
         let _ = app.update(Message::Save);

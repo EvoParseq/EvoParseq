@@ -11,7 +11,7 @@ pub const HEIGHT: f32 = 520.0;
 pub const SIDEBAR: f32 = 240.0;
 pub const BODY: f32 = 15.0;
 pub const HEADING: f32 = 34.0;
-pub const OVERLAY_WIDTH: f32 = 700.0;
+pub const OVERLAY_WIDTH: f32 = 760.0;
 pub const OVERLAY_COLLAPSED: f32 = 66.0;
 pub const OVERLAY_EXPANDED: f32 = 370.0;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,24 +37,54 @@ pub enum Page {
     #[default]
     Hosts,
     Settings,
-    Diagnostics,
     Identity,
     Add,
     Details,
 }
-pub const NAVIGATION: [(Page, &str); 3] = [
-    (Page::Hosts, "Hosts"),
-    (Page::Settings, "Settings"),
-    (Page::Diagnostics, "Diagnostics"),
-];
-pub const INPUTS: [&str; 4] = [
-    "Off",
-    "Windows absolute",
-    "Alluno VHID relative",
-    "Windows relative",
-];
+pub const NAVIGATION: [(Page, &str); 2] = [(Page::Hosts, "Hosts"), (Page::Settings, "Settings")];
+pub const INPUTS: [&str; 3] = ["Off", "Windows absolute", "Alluno VHID relative"];
 pub const DISPLAYS: [&str; 3] = ["Physical", "Virtual 720p", "Virtual stream size"];
 pub const ROUTES: [&str; 4] = network::Route::LABELS;
+pub const RESOLUTIONS: [&str; 5] = [
+    "1280 × 720",
+    "1920 × 1080",
+    "2560 × 1440",
+    "3440 × 1440",
+    "3840 × 2160",
+];
+pub const FRAME_RATES: [&str; 8] = ["24", "30", "60", "90", "120", "144", "165", "240"];
+pub const BITRATES: [&str; 10] = ["5", "10", "15", "20", "30", "40", "50", "75", "100", "200"];
+/// Insets reserve the scrollbar lane outside all form controls.
+pub const SCROLL_GUTTER: f32 = 22.;
+/// Native border hit testing consumes logical desktop coordinates.
+pub fn caption_hit(width: f32, point: (f32, f32)) -> bool {
+    (120. ..width - 80.).contains(&point.0) && (7. ..70.).contains(&point.1)
+}
+pub fn resize_edge(size: (f32, f32), point: (f32, f32), maximized: bool) -> Option<(i8, i8)> {
+    let (w, h) = size;
+    let (x, y) = point;
+    if maximized || x < 0. || y < 0. || x >= w || y >= h {
+        return None;
+    }
+    let axis = |v, limit| {
+        if v < 7. {
+            -1
+        } else if v >= limit - 7. {
+            1
+        } else {
+            0
+        }
+    };
+    let edge = (axis(x, w), axis(y, h));
+    (edge != (0, 0)).then_some(edge)
+}
+pub fn choices(presets: &[&str], current: &str) -> Vec<String> {
+    let mut list: Vec<_> = presets.iter().map(|s| s.to_string()).collect();
+    if !list.iter().any(|s| s == current) {
+        list.push(current.to_string());
+    }
+    list
+}
 #[derive(Clone)]
 pub struct VideoDraft {
     pub width: String,
@@ -70,6 +100,16 @@ impl VideoDraft {
             fps: book.video.fps.to_string(),
             bitrate: (book.video.bitrate / 1_000_000).to_string(),
         }
+    }
+    pub fn resolution(&self) -> String {
+        format!("{} × {}", self.width, self.height)
+    }
+    pub fn select_resolution(&mut self, value: &str) -> Result<()> {
+        ensure!(RESOLUTIONS.contains(&value), "Unknown resolution");
+        let (width, height) = value.split_once(" × ").context("Invalid resolution")?;
+        self.width = width.into();
+        self.height = height.into();
+        Ok(())
     }
     pub fn video(&self) -> Result<evoparseq_host::config::Video> {
         evoparseq_host::config::Video {
@@ -205,11 +245,57 @@ mod tests {
             );
             assert!(!t.to_string().is_empty());
         }
-        assert_eq!(overlay_size(false), (700., 66.));
+        assert_eq!(overlay_size(false), (760., 66.));
         assert_eq!(overlay_size(true), (420., 370.));
         assert_eq!(short_key("N/A"), "N/A");
         assert!(short_key(&"a".repeat(64)).contains('…'));
         assert!(NAVIGATION.iter().all(|(_, label)| !label.is_empty()));
+    }
+    #[test]
+    fn border_hit_testing_presets_and_form_scroll_lane_are_bounded() {
+        for (point, expected) in [
+            ((0., 0.), Some((-1, -1))),
+            ((500., 0.), Some((0, -1))),
+            ((999., 0.), Some((1, -1))),
+            ((0., 250.), Some((-1, 0))),
+            ((999., 250.), Some((1, 0))),
+            ((0., 499.), Some((-1, 1))),
+            ((500., 499.), Some((0, 1))),
+            ((999., 499.), Some((1, 1))),
+            ((500., 250.), None),
+            ((-1., 0.), None),
+            ((1000., 0.), None),
+            ((0., -1.), None),
+            ((0., 500.), None),
+        ] {
+            assert_eq!(resize_edge((1000., 500.), point, false), expected);
+            assert_eq!(resize_edge((1000., 500.), point, true), None);
+        }
+        assert!(caption_hit(1000., (250., 30.)));
+        for p in [(40., 30.), (950., 30.), (250., 100.)] {
+            assert!(!caption_hit(1000., p));
+        }
+        let book = Book::default();
+        let mut draft = VideoDraft::new(&book);
+        for size in RESOLUTIONS {
+            draft.select_resolution(size).unwrap();
+            assert_eq!(draft.resolution(), size);
+            for fps in FRAME_RATES {
+                draft.fps = fps.into();
+                draft.video().unwrap();
+            }
+            for bitrate in BITRATES {
+                draft.bitrate = bitrate.into();
+                draft.video().unwrap();
+            }
+        }
+        let old = draft.resolution();
+        assert!(draft.select_resolution("bad").is_err());
+        assert_eq!(draft.resolution(), old);
+        assert_eq!(choices(&FRAME_RATES, "60").len(), FRAME_RATES.len());
+        assert_eq!(choices(&FRAME_RATES, "75").last().unwrap(), "75");
+        assert_eq!(NAVIGATION.len(), 2);
+        assert!((0..INPUTS.len()).all(|i| crate::presentation::input_mode(i) != Some(1)));
     }
     #[test]
     fn edits_validate_and_do_not_mutate_saved_settings_on_failure() {

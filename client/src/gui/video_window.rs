@@ -24,10 +24,13 @@ use windows_sys::Win32::{
 const FULLSCREEN: u32 = WM_APP + 13;
 const READY: u32 = WM_APP + 10;
 const CURSOR_CHANGED: u32 = WM_APP + 12;
+const OVERLAY_CHANGED: u32 = WM_APP + 14;
 const DESTROY: u32 = WM_APP + 11;
 pub struct Window {
     pub panel: Arc<evoparseq_host::control::Panel>,
     pub local: Mutex<String>,
+    pub overlay_hidden: AtomicBool,
+    pub overlay_tracking: Mutex<super::platform::Tracking>,
     pointer_position: Mutex<Option<(i16, i16)>>,
     thread: u32,
     handle: AtomicUsize,
@@ -45,6 +48,8 @@ impl Window {
         let window = Arc::new(Self {
             panel: Default::default(),
             local: Default::default(),
+            overlay_hidden: AtomicBool::new(false),
+            overlay_tracking: Default::default(),
             pointer_position: Default::default(),
             thread: unsafe { GetCurrentThreadId() },
             handle: AtomicUsize::new(0),
@@ -116,6 +121,15 @@ impl Window {
             layout(&window);
         }
         Ok(window)
+    }
+    pub fn refresh_overlay(&self) {
+        unsafe {
+            PostMessageW(self.handle(), OVERLAY_CHANGED, 0, 0);
+        }
+    }
+    pub fn toggle_overlay(&self) {
+        self.overlay_hidden.fetch_xor(true, Ordering::AcqRel);
+        self.refresh_overlay();
     }
     pub fn refresh_cursor(&self) {
         unsafe {
@@ -373,7 +387,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 ShowWindow(hwnd, SW_HIDE);
                 return 0;
             }
-            WM_SIZE | WM_MOVE => layout(window),
+            WM_SIZE | WM_MOVE => {
+                layout(window);
+                super::platform::follow(window);
+            }
+            WM_SHOWWINDOW | WM_ACTIVATE | OVERLAY_CHANGED => {
+                super::platform::follow(window);
+            }
+            WM_KEYDOWN
+                if wp == 0x4f
+                    && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) < 0
+                    && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) < 0 =>
+            {
+                window.panel.release();
+                window.toggle_overlay();
+                return 0;
+            }
             FULLSCREEN => {
                 window.toggle_fullscreen();
                 return 0;
@@ -448,7 +477,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 if msg == WM_MOUSEWHEEL {
                     window.panel.wheel((wp >> 16) as i16);
-                } else if !absolute {
+                } else if state.input == 2 {
                     let point = (lp as i16, (lp >> 16) as i16);
                     let old = window.pointer_position.lock().unwrap().replace(point);
                     window.panel.change(|s| {

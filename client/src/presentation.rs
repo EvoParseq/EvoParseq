@@ -2,7 +2,7 @@
 pub const SESSION_METRICS: &str = "Decode N/A | Encode N/A | RTT N/A";
 pub const STATS: &str = "Network N/A\nVideo N/A\nAudio N/A";
 pub fn input_mode(index: usize) -> Option<u8> {
-    [0, evoparseq_host::control::ABSOLUTE, 2, 1]
+    [0, evoparseq_host::control::ABSOLUTE, 2]
         .get(index)
         .copied()
 }
@@ -46,7 +46,7 @@ pub fn host_metrics(stats: &evoparseq_host::control::Stats) -> String {
             |n| format!("{:.2} ms", n as f64 / 1000.0),
         )
     };
-    format!("Capture {} | Encode {}\r\nRTT {} | Jitter {}\r\n{:.1} Mbps | Retries {} | Parity {}\r\nInput {} | Audio {} | Display {}",ms(stats.capture_us),ms(stats.encode_us),ms(stats.rtt_us),ms(stats.jitter_us),stats.bitrate as f64/1e6,stats.retries,stats.parity,["off","Windows relative","HID","absolute"].get(stats.input as usize).unwrap_or(&"N/A"),if stats.audio{"on"}else{"off"},if stats.display==0{"physical"}else{"virtual"})
+    format!("Capture {} | Encode {}\r\nRTT {} | Jitter {}\r\n{:.1} Mbps | Retries {} | Parity {}\r\nInput {} | Audio {} | Display {}",ms(stats.capture_us),ms(stats.encode_us),ms(stats.rtt_us),ms(stats.jitter_us),stats.bitrate as f64/1e6,stats.retries,stats.parity,["off","N/A","HID","absolute"].get(stats.input as usize).unwrap_or(&"N/A"),if stats.audio{"on"}else{"off"},if stats.display==0{"physical"}else{"virtual"})
 }
 /// Use the same letterbox as the GPU. Zero is reserved for no pointer.
 pub fn absolute_pointer(
@@ -73,10 +73,10 @@ mod tests {
     fn desktop_choice_prioritizes_absolute_and_keeps_wire_values() {
         assert_eq!(input_mode(1), Some(evoparseq_host::control::ABSOLUTE));
         assert_eq!(
-            (0..4).map(input_mode).collect::<Vec<_>>(),
-            vec![Some(0), Some(3), Some(2), Some(1)]
+            (0..3).map(input_mode).collect::<Vec<_>>(),
+            vec![Some(0), Some(3), Some(2)]
         );
-        assert_eq!(input_mode(4), None);
+        assert_eq!(input_mode(3), None);
     }
     #[test]
     fn desktop_pointer_excludes_bars_and_clamps_drags() {

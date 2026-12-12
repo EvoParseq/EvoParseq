@@ -26,7 +26,6 @@ pub struct App {
     peer: Option<String>,
     overlay_handle: Option<usize>,
     flyout_handle: Option<usize>,
-    last_anchor: Option<platform::Anchor>,
     bar_offset: (i32, i32),
 }
 #[derive(Clone)]
@@ -67,8 +66,8 @@ pub enum Message {
     Ttl(String),
     Cache(bool),
     Forget(bool),
-    Width(String),
-    Height(String),
+    Resolution(String),
+    ToggleOverlay,
     Fps(String),
     Bitrate(String),
     OverlayHandle(window::Id, usize),
@@ -116,6 +115,7 @@ pub fn run() -> Result<()> {
         let (main, open) = window::open(window::Settings {
             size: iced::Size::new(desktop::WIDTH, desktop::HEIGHT),
             min_size: Some(iced::Size::new(1000., 460.)),
+            resizable: true,
             decorations: false,
             transparent: true,
             exit_on_close_request: false,
@@ -139,7 +139,6 @@ pub fn run() -> Result<()> {
             peer: None,
             overlay_handle: None,
             flyout_handle: None,
-            last_anchor: None,
             bar_offset: (0, 0),
         };
         (app, open.map(Message::Opened))
@@ -185,7 +184,6 @@ impl App {
             peer: None,
             overlay_handle: None,
             flyout_handle: None,
-            last_anchor: None,
             bar_offset: (0, 0),
         }
     }
@@ -220,7 +218,6 @@ impl App {
         .map(|_| Message::Ignore)
     }
     fn resize_overlay(&mut self) -> Task<Message> {
-        self.last_anchor = None;
         if self.expanded || self.stats {
             if self.flyout.is_none() {
                 let (w, h) = desktop::overlay_size(true);
@@ -238,6 +235,9 @@ impl App {
             }
         } else if let Some(id) = self.flyout.take() {
             self.flyout_handle = None;
+            if let Some(active) = &self.active {
+                platform::track(&active.window, self.overlay_handle, None, self.bar_offset);
+            }
             return window::close(id);
         }
         Task::none()
@@ -288,7 +288,6 @@ impl App {
             if let Some(result) = active.finished() {
                 self.active = None;
                 self.peer = None;
-                self.last_anchor = None;
                 self.bar_offset = (0, 0);
                 self.overlay_handle = None;
                 self.flyout_handle = None;
@@ -312,42 +311,12 @@ impl App {
             }
             return Task::none();
         };
-        let Some(id) = self.overlay else {
-            return Task::none();
-        };
-        if let Some(anchor) = platform::anchor(
+        platform::track(
             &active.window,
-            false,
             self.overlay_handle,
             self.flyout_handle,
-        ) {
-            if self.last_anchor != Some(anchor) {
-                self.last_anchor = Some(anchor);
-                let anchor = platform::Anchor {
-                    x: anchor.x + self.bar_offset.0,
-                    y: anchor.y + self.bar_offset.1,
-                    ..anchor
-                };
-                let mut tasks = vec![window::run(id, move |w| {
-                    if let Ok(h) = w.window_handle() {
-                        platform::position(h.as_raw(), anchor);
-                    }
-                })
-                .map(|_| Message::Ignore)];
-                if let Some(flyout) = self.flyout {
-                    let panel = platform::flyout_anchor(anchor);
-                    tasks.push(
-                        window::run(flyout, move |w| {
-                            if let Ok(h) = w.window_handle() {
-                                platform::position(h.as_raw(), panel);
-                            }
-                        })
-                        .map(|_| Message::Ignore),
-                    );
-                }
-                return Task::batch(tasks);
-            }
-        }
+            self.bar_offset,
+        );
         Task::none()
     }
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -379,7 +348,6 @@ impl App {
                 } else {
                     return Task::none();
                 }
-                self.last_anchor = None;
                 return self.tick();
             }
             Message::Close(id) => {
@@ -404,18 +372,27 @@ impl App {
             }
             Message::Moved(_) => {}
             Message::BarMoved(anchor) => {
-                if let Some(base) = self.last_anchor {
-                    self.bar_offset = (anchor.x - base.x, anchor.y - base.y);
+                if let Some(active) = &self.active {
+                    let target = active.window.overlay_tracking.lock().unwrap().target;
+                    if target.is_some_and(|t| t.x == anchor.x && t.y == anchor.y) {
+                        return Task::none();
+                    }
+                    if let Some(base) = platform::anchor(
+                        &active.window,
+                        false,
+                        self.overlay_handle,
+                        self.flyout_handle,
+                    ) {
+                        self.bar_offset = (anchor.x - base.x, anchor.y - base.y);
+                    }
+                    platform::track(
+                        &active.window,
+                        self.overlay_handle,
+                        self.flyout_handle,
+                        self.bar_offset,
+                    );
                 }
-                if let Some(id) = self.flyout {
-                    let panel = platform::flyout_anchor(anchor);
-                    return window::run(id, move |w| {
-                        if let Ok(h) = w.window_handle() {
-                            platform::position(h.as_raw(), panel);
-                        }
-                    })
-                    .map(|_| Message::Ignore);
-                }
+                return self.tick();
             }
             Message::Tick => return self.tick(),
             Message::Drag(id) => return window::drag(id),
@@ -644,14 +621,16 @@ impl App {
                     self.edit.network.forget = value
                 }
             }
-            Message::Width(value) => {
-                if !self.busy() {
-                    self.edit.video.width = value
+            Message::ToggleOverlay => {
+                if let Some(active) = &self.active {
+                    active.window.toggle_overlay();
                 }
             }
-            Message::Height(value) => {
+            Message::Resolution(value) => {
                 if !self.busy() {
-                    self.edit.video.height = value
+                    if let Err(e) = self.edit.video.select_resolution(&value) {
+                        self.error(e)
+                    }
                 }
             }
             Message::Fps(value) => {
@@ -782,20 +761,30 @@ mod tests {
         let _ = app.update(Message::Display("Virtual 720p".into()));
         assert_eq!(handle.panel.state().display, 1);
         let _ = app.update(Message::Display("bad".into()));
-        let bar = platform::Anchor {
-            x: 100,
-            y: 100,
-            width: 700,
-            height: 66,
-            visible: true,
-        };
-        app.last_anchor = Some(bar);
+        let bar = platform::anchor(&handle, false, None, None).unwrap();
         let _ = app.update(Message::BarMoved(platform::Anchor {
             x: 125,
             y: 110,
             ..bar
         }));
-        assert_eq!(app.bar_offset, (25, 10));
+        assert_eq!(app.bar_offset, (125 - bar.x, 110 - bar.y));
+        let saved = app.bar_offset;
+        let target = platform::Anchor {
+            x: 150,
+            y: 160,
+            ..bar
+        };
+        handle.overlay_tracking.lock().unwrap().target = Some(target);
+        let _ = app.update(Message::BarMoved(target));
+        assert_eq!(app.bar_offset, saved);
+        let _ = app.update(Message::ToggleOverlay);
+        assert!(handle
+            .overlay_hidden
+            .load(std::sync::atomic::Ordering::Acquire));
+        let _ = app.update(Message::ToggleOverlay);
+        assert!(!handle
+            .overlay_hidden
+            .load(std::sync::atomic::Ordering::Acquire));
         let overlay = app.overlay.unwrap();
         let flyout = window::Id::unique();
         app.flyout = Some(flyout);
@@ -808,8 +797,6 @@ mod tests {
                 let _ = super::super::view::view(&app, flyout);
                 let _ = super::super::view::overlay_preview(&app);
             }
-            app.edit.page = Page::Diagnostics;
-            let _ = super::super::view::view(&app, app.main);
         }
         app.edit.page = Page::Settings;
         let _ = super::super::view::view(&app, app.main);

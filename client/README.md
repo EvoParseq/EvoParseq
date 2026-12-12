@@ -54,7 +54,7 @@ shows effective host state, which may differ from the requested state.
   The host reports standard cursor identities, including resize, text, hand
   and busy shapes. Custom cursor bitmaps remain unsupported and use the local
   arrow. Visibility is reported separately from unknown shape.
-* Windows relative uses the Alluno user API. Alluno VHID relative requires
+* Alluno VHID relative requires
   a compatible signed bus driver. Relative motion uses window coordinates
   and stops at desktop edges. F11 and Escape stay local.
 * Stereo PCM relays the host default render endpoint via WASAPI loopback.
@@ -161,20 +161,37 @@ Real Cloudflare routes and image presentation still need live user validation;
 isolated regression tests exercise authenticated UDP/TCP/TLS relay traffic.
 ## Light, dark and glass
 
-Choose Light or Dark in Settings → Appearance or use the theme button in the
-title bar. Theme definitions, text sizes and controls live in shared Rust.\nThe light host view follows the full-width cards of the selected light concept,\nand the dark view includes its selected-host detail card.
+Choose Light or Dark in Settings → Appearance or use the sun/moon button in the
+title bar. Theme definitions, text sizes and controls live in shared Rust.
+The light host view follows the full-width cards of the selected light concept,
+and the dark view includes its selected-host detail card.
+The main window supports native edge/corner resize cursors and caption
+double-click maximize/restore. Stream resolution, FPS and Mbps use preset
+dropdowns; saved custom values remain visible. Diagnostics live in the session
+Stats panel. The form reserves a separate lane for its themed scrollbar.
 The saved choice lives in the public host book and contains no credentials.
 There is no account login. Existing host keys, client identity and encrypted
 Cloudflare configuration remain in their current files.
 
-The borderless Iced toolbar opens a separate, narrower Iced window for session\ncontrols or statistics. The panel follows the toolbar while dragging. The\nspace outside these two small windows remains available to the video. It follows
-the video window, hides when the video is minimized or another app is active,
-and is draggable by its left status area. Input controls remain gated by the
+The borderless Iced toolbar opens a separate, narrower Iced window for session
+controls or statistics. The panel follows the toolbar while dragging. The
+space outside these two small windows remains available to the video. It follows
+the video window from native move/size events and a coalesced native UI wakeup, hides when the video is minimized,
+and is draggable by its left status area. Switching to another application does
+not hide it. Its eye button hides it explicitly; Ctrl+Shift+O over the video, or
+Show session controls in the main window, restores it. Input controls remain gated by the
 host's explicit permissions. Desired and actual host states can differ.
 
-Iced renders the application and overlay with a transparent background. Windows
-11 may provide its documented DWM main-window and transient-window materials.
-If these attributes are unsupported, Iced's translucent fill and border remain.
+The overlay clips its unused outer pixels with a documented native rounded
+window region, preventing opaque DX12 surfaces from leaving a black rectangle.
+A documented layered-window alpha of 245/255 supplies slight whole-window
+translucency, including text; it is not per-pixel glass refraction. Windows 11 may
+add documented DWM backdrop materials. If opacity/backdrop APIs are unavailable,
+the shaped UI remains usable with its ordinary fill. Platform references:
+[window regions](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowrgn),
+[layered opacity](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setlayeredwindowattributes).
+Game camera capture beyond desktop edges remains future work; the current relative
+HID mode retains the documented desktop-coordinate limitation.
 The UI is inspired by the selected light and dark concepts. Backdrop effects
 depend on Windows/compositor support. No private composition API is required.
 

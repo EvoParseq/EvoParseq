@@ -103,7 +103,7 @@ impl Palette {
                 sidebar: Color::from_rgba8(229, 234, 244, 0.90),
                 fg: Color::from_rgb8(28, 36, 51),
                 muted: Color::from_rgb8(105, 119, 140),
-                line: Color::from_rgba8(255, 255, 255, 0.88),
+                line: Color::from_rgba8(100, 120, 151, 0.32),
                 accent: Color::from_rgb8(31, 107, 245),
             },
         }
@@ -187,6 +187,36 @@ impl Palette {
             };
             style
         }
+    }
+    pub fn scroll(
+        self,
+        theme: &Theme,
+        status: iced::widget::scrollable::Status,
+    ) -> iced::widget::scrollable::Style {
+        let mut s = iced::widget::scrollable::default(theme, status);
+        for rail in [&mut s.vertical_rail, &mut s.horizontal_rail] {
+            rail.background = Some(
+                Color {
+                    a: 0.08,
+                    ..self.muted
+                }
+                .into(),
+            );
+            rail.border = Border {
+                radius: 8.into(),
+                ..Default::default()
+            };
+            rail.scroller.background = Color {
+                a: 0.55,
+                ..self.muted
+            }
+            .into();
+            rail.scroller.border = Border {
+                radius: 8.into(),
+                ..Default::default()
+            };
+        }
+        s
     }
     pub fn sidebar(self) -> container::Style {
         container::Style {

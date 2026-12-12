@@ -49,6 +49,33 @@ fn field<'a>(
     .spacing(8)
     .into()
 }
+fn choice<'a>(
+    label: &'static str,
+    options: Vec<String>,
+    selected: String,
+    send: fn(String) -> Message,
+    enabled: bool,
+    p: Palette,
+) -> Element<'a, Message> {
+    let control: Element<'a, Message> = if enabled {
+        pick_list(options, Some(selected), send)
+            .padding(12)
+            .width(Length::Fill)
+            .style(|theme, status| Palette::for_theme(theme).pick(status))
+            .menu_style(|theme| Palette::for_theme(theme).menu())
+            .into()
+    } else {
+        container(text(selected).size(15).color(p.muted))
+            .padding(12)
+            .width(Length::Fill)
+            .style(move |_| p.well())
+            .into()
+    };
+    column![text(label).size(13), control]
+        .spacing(8)
+        .width(Length::Fill)
+        .into()
+}
 fn subtitle<'a>(value: impl Into<String>, p: Palette) -> iced::widget::Text<'a> {
     text(value.into()).size(13).color(p.muted)
 }
@@ -113,23 +140,27 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
         )
         .width(Length::Fill)
         .padding([12, 18]),
-    )
-    .on_press(Message::Drag(app.main));
+    );
     let caption = row![
         dots,
         drag,
-        action(
-            app.book.appearance.to_string(),
-            Some(Message::Appearance(
-                if app.book.appearance == Appearance::Dark {
-                    Appearance::Light
-                } else {
-                    Appearance::Dark
-                }
-            )),
-            p,
-            false
-        )
+        button(icon(
+            if app.book.appearance == Appearance::Dark {
+                Kind::Sun
+            } else {
+                Kind::Moon
+            },
+            p.fg
+        ))
+        .padding(10)
+        .style(p.neutral_button())
+        .on_press(Message::Appearance(
+            if app.book.appearance == Appearance::Dark {
+                Appearance::Light
+            } else {
+                Appearance::Dark
+            }
+        ))
     ]
     .align_y(Alignment::Center)
     .padding([10, 18])
@@ -139,7 +170,6 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
         let kind = match page {
             Page::Hosts => Kind::Computer,
             Page::Settings => Kind::Settings,
-            Page::Diagnostics => Kind::Stats,
             _ => Kind::Identity,
         };
         nav = nav.push(
@@ -203,9 +233,24 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
         Page::Identity => identity(app, p),
         Page::Details => host_details(app, p),
         Page::Settings => settings(app, p),
-        Page::Diagnostics => diagnostics(app, p),
     };
     let mut body = column![content].spacing(18).width(Length::Fill);
+    if let Some(session) = &app.active {
+        body = body.push(action(
+            if session
+                .window
+                .overlay_hidden
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                "Show session controls · Ctrl+Shift+O"
+            } else {
+                "Hide session controls · Ctrl+Shift+O"
+            },
+            Some(Message::ToggleOverlay),
+            p,
+            false,
+        ));
+    }
     if let Some(error) = &app.edit.error {
         body = body.push(
             container(
@@ -219,14 +264,25 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
     }
     let main = row![
         side,
-        container(scrollable(body).height(Length::Fill))
-            .padding(26)
-            .width(Length::Fill)
-            .style(move |_| container::Style {
-                background: Some(iced::Color { a: 0.94, ..p.bg }.into()),
-                text_color: Some(p.fg),
+        container(
+            scrollable(container(body).padding(iced::Padding {
+                right: desktop::SCROLL_GUTTER,
+                bottom: 8.,
                 ..Default::default()
-            })
+            }))
+            .style(|theme, status| Palette::for_theme(theme).scroll(theme, status))
+            .direction(scrollable::Direction::Vertical(
+                scrollable::Scrollbar::new().width(6).scroller_width(6)
+            ))
+            .height(Length::Fill)
+        )
+        .padding(26)
+        .width(Length::Fill)
+        .style(move |_| container::Style {
+            background: Some(iced::Color { a: 0.94, ..p.bg }.into()),
+            text_color: Some(p.fg),
+            ..Default::default()
+        })
     ];
     container(
         column![
@@ -551,34 +607,31 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
         .menu_style(|theme| Palette::for_theme(theme).menu())
     ]
     .align_y(Alignment::Center);
+    let resolution = app.edit.video.resolution();
     let stream = row![
-        field(
-            "Width",
-            &app.edit.video.width,
-            "1920",
-            Message::Width,
-            enabled
+        choice(
+            "Resolution",
+            desktop::choices(&desktop::RESOLUTIONS, &resolution),
+            resolution,
+            Message::Resolution,
+            enabled,
+            p
         ),
-        field(
-            "Height",
-            &app.edit.video.height,
-            "1080",
-            Message::Height,
-            enabled
-        ),
-        field(
-            "Frame rate",
-            &app.edit.video.fps,
-            "60",
+        choice(
+            "FPS",
+            desktop::choices(&desktop::FRAME_RATES, &app.edit.video.fps),
+            app.edit.video.fps.clone(),
             Message::Fps,
-            enabled
+            enabled,
+            p
         ),
-        field(
+        choice(
             "Bitrate · Mbps",
-            &app.edit.video.bitrate,
-            "20",
+            desktop::choices(&desktop::BITRATES, &app.edit.video.bitrate),
+            app.edit.video.bitrate.clone(),
             Message::Bitrate,
-            enabled
+            enabled,
+            p
         )
     ]
     .spacing(14);
@@ -652,30 +705,6 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
         card(network,p),row![Space::new().width(Length::Fill),action("Save settings",enabled.then_some(Message::Save),p,true)]
     ].spacing(22).into()
 }
-fn diagnostics(app: &App, p: Palette) -> Element<'_, Message> {
-    let metrics = if let Some(panel) = app.panel() {
-        let report = panel.stats.lock().unwrap();
-        let local = app
-            .active
-            .as_ref()
-            .unwrap()
-            .window
-            .local
-            .lock()
-            .unwrap()
-            .clone();
-        crate::presentation::connection_stats(panel, report.as_ref(), &local)
-    } else {
-        "Connect to a computer to see live diagnostics.\n\nNetwork N/A\nCapture N/A\nEncode N/A\nDecode N/A\nPresent N/A".into()
-    };
-    column![
-        title("Connection stats", desktop::HEADING),
-        subtitle("Live observations from the host and this client.", p),
-        card(text(metrics).size(15), p)
-    ]
-    .spacing(22)
-    .into()
-}
 fn device<'a>(
     label: &'static str,
     content: Element<'a, Message>,
@@ -725,6 +754,10 @@ fn overlay(app: &App, p: Palette) -> Element<'_, Message> {
     .on_press(Message::Drag(id));
     let pill = row![
         stream,
+        button(icon(Kind::Hide, p.fg))
+            .padding(8)
+            .style(p.button(false, false))
+            .on_press(Message::ToggleOverlay),
         Space::new().width(Length::Fill),
         separator(p),
         control(Kind::Settings, "Settings", Message::Expand, app.expanded),
@@ -744,11 +777,16 @@ fn overlay(app: &App, p: Palette) -> Element<'_, Message> {
     ]
     .spacing(6)
     .align_y(Alignment::Center);
-    container(container(pill).padding(6).style(move |_| p.glass()))
-        .padding(8)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+    container(
+        container(pill)
+            .padding(6)
+            .center_y(Length::Fill)
+            .style(move |_| p.glass()),
+    )
+    .padding(8)
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .into()
 }
 fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
     let mut body = column![];
@@ -812,6 +850,7 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
                 )
                 .padding(22)
                 .width(Length::Fill)
+                .height(Length::Fill)
                 .style(move |_| p.glass()),
             );
         }
@@ -829,15 +868,20 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
                 .clone();
             let metrics = crate::presentation::connection_stats(panel, stats.as_ref(), &local);
             body = body.push(
-                container(scrollable(text(metrics).size(13)).height(300))
-                    .padding(20)
-                    .width(Length::Fill)
-                    .style(move |_| p.glass()),
+                container(
+                    scrollable(text(metrics).size(13))
+                        .style(|theme, status| Palette::for_theme(theme).scroll(theme, status))
+                        .height(300),
+                )
+                .padding(20)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| p.glass()),
             );
         }
     }
 
-    container(body)
+    container(body.height(Length::Fill))
         .padding(8)
         .width(Length::Fill)
         .height(Length::Fill)
