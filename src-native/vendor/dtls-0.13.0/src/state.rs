@@ -110,6 +110,18 @@ impl Default for State {
 }
 
 impl State {
+    /// Evidence from the selected handshake, not requested configuration.
+    pub async fn classical_p384_aes256(&self) -> bool {
+        self.named_curve == NamedCurve::P384
+            && self.extended_master_secret
+            && self
+                .cipher_suite
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|s| s.id() == CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_256_Gcm_Sha384)
+    }
+
     pub(crate) async fn clone(&self) -> Self {
         let mut state = State::default();
 

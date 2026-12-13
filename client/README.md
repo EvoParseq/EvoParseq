@@ -4,19 +4,19 @@ This is the next EvoParseq client on `codex/experimental-windows-host`. It
 connects only to the independent EvoParseq host. Pairing uses public keys only.
 
 Run **EvoParseq.exe**, select **Add host**, and enter the host's public key
-(64-character hex or `npub`). The list is saved locally. **My client key** and
+(the complete `epq1:...` pairing bundle). The list is saved locally. **My client key** and
 **Copy client key** expose only this client's public key: put that key in the
 host configuration's existing `peer` setting and restart the host. Knowing the
 host key does not grant access without that host-side permission.
 
 The client creates its own CurrentUser-DPAPI identity at
-`%LOCALAPPDATA%\EvoParseq\client-identity.dpapi` only if no identity exists.
+`%LOCALAPPDATA%\EvoParseq\client-identity-p384.dpapi` only if no identity exists.
 It never replaces a key that cannot be decrypted. The public host book is
 `%LOCALAPPDATA%\EvoParseq\evoparseq-hosts.json`. Do not copy a protected identity
 from another machine/user. To reuse an identity already created **on this client**:
 
 ```powershell
-.\EvoParseq.exe --identity .\client-identity.dpapi
+.\EvoParseq.exe --identity .\client-identity-p384.dpapi
 ```
 
 Select a saved host and **Connect**. One automatic connection policy covers LAN,
@@ -228,3 +228,7 @@ cargo run --locked --manifest-path client/Cargo.toml --features ui-preview --exa
 ```
 Security/latency research and the isolated Rust cost probe are documented in
 [the investigation](../docs/evoparseq-security-and-latency.md). No PQ mode is enabled.
+The strong classical build requires a complete `epq1:...` host public bundle.
+It creates a separate `client-identity-p384.dpapi` and exposes the corresponding
+full client bundle for the host allowlist. Update both executables and pair again;
+see [security profile and migration](../docs/evoparseq-security-and-latency.md).

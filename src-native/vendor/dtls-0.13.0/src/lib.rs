@@ -55,3 +55,5 @@ pub(crate) fn find_matching_cipher_suite(
     }
     Err(())
 }
+#[cfg(test)]
+mod evoparseq_tests;

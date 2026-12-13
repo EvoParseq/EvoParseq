@@ -1,36 +1,72 @@
 # EvoParseq security and latency investigation
 
-Status: research and offline primitive measurements, not an enabled PQ protocol.
+Status: experimental strong classical profile implemented; PQ remains research.
 Application changes remain Rust. New cryptography must use a supported Rust
 implementation; no C/C++ bridge or external crypto helper is introduced.
 Documented OS/graphics APIs remain platform adapters.
 
 ## What the current implementation establishes
 
-- Nostr NIP-59 carries the paired signaling, with NIP-44 secp256k1 ECDH payload
-  encryption. Its signatures and key agreement are classical.
-- The selected ICE connection carries DTLS 1.2 from the pinned dtls 0.13 backend.
-  Both endpoints require the certificate fingerprint received through the
-  authenticated signaling. The mandatory callback remains enabled.
+- The epq1 pairing bundle pins independent Nostr and P-384 public keys. Nostr
+  is a discovery address, not the sole endpoint trust anchor. New DPAPI identities
+  contain independent OS-random Nostr, P-384 HPKE and P-384 signing secrets.
+  Signing and key agreement never reuse the same private key.
+- Every production application signaling message uses RFC 9180 HPKE Auth with DHKEM(P-384,
+  HKDF-SHA384), HKDF-SHA384 and AES-256-GCM, inside the standard NIP-59 envelope.
+  The context binds the EvoParseq profile, both ordered discovery addresses and
+  both signing public keys. NIP-65 relay advertisements remain public metadata.
+  Unsupported profiles, wrong pins and legacy plaintext are rejected.
+- The selected ICE connection carries DTLS 1.2 with the RFC 5289
+  TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384 suite, P-384 ephemeral agreement,
+  P-384 mutual authentication and required extended master secret. Both peers
+  require the HPKE-authenticated certificate fingerprint AND the paired P-384
+  certificate public key. Selection is checked against completed handshake state.
+- Public-key operations occur during signaling/connection setup. Video, audio,
+  input and controls share the existing DTLS bulk record layer. GCM adds the same
+  8-byte explicit nonce and 16-byte tag as the previous AES-128-GCM path, with no
+  additional media encryption layer, decoded-frame copies or CPU readback.
+- The deterministic GCM nonce is write-IV || epoch || sequence. The write path
+  fails closed before sequence 2^32; reconnecting creates fresh ECDHE/session keys.
+  In-session key update/renegotiation is not implemented. HPKE messages have fresh
+  sender encapsulations, but static receiver-key compromise can reveal recorded
+  signaling; this is not forward secrecy for stored Nostr messages.
 - Its available cipher list is not a TLS 1.3 provider. Enabling a rustls PQ
   provider for relay WSS or TURN/TLS would protect that server-facing TLS leg
   when negotiated, not replace end-to-end Nostr encryption or media DTLS.
-- Neither path is advertised as post-quantum secure. No existing credential,
-  route policy or negotiated cipher is changed by this investigation.
+- Neither path is post-quantum secure. The hpke 0.13 Rust implementation explicitly
+  warns that it has not been audited. This is a development profile requiring
+  independent cryptographic review before production security assurances.
 
 References: [NIP-44](https://github.com/nostr-protocol/nips/blob/master/44.md),
 [NIP-59](https://github.com/nostr-protocol/nips/blob/master/59.md),
 [DTLS 1.2](https://www.rfc-editor.org/rfc/rfc6347.html),
 [dtls 0.13 documentation](https://docs.rs/dtls/0.13.0/dtls/).
 
-The selected next implementation target is the strong classical profile below;
-PQ remains research rather than the next enabled mode.
+The custom pairing/envelope format is EvoParseq-specific; HPKE is an IRTF
+Informational RFC, not an Internet Standards Track protocol. The DTLS suite
+and EC certificate encodings follow their published RFCs.
+
+References: [HPKE](https://www.rfc-editor.org/rfc/rfc9180.html),
+[HPKE Rust API/audit status](https://docs.rs/hpke/0.13.0/hpke/),
+[RFC 5289](https://www.rfc-editor.org/rfc/rfc5289.html),
+[EC SubjectPublicKeyInfo](https://www.rfc-editor.org/rfc/rfc5480.html).
+
+## Development pairing change
+
+Update both host and client together. A legacy 64-hex Nostr key cannot authorize
+the strong profile. Generate a new host identity at a NEW filename with
+`evoparseq-host init host-identity-p384.dpapi`; put that filename in host settings.
+Copy its complete `epq1:...` public bundle to the client's host entry.
+The GUI creates `client-identity-p384.dpapi` and displays/copies its full bundle;
+put that complete value in the host's `peer` setting and restart the host.
+Never copy DPAPI files between computers or delete old identities as a migration
+side effect. Verify both public bundles through a trusted out-of-band channel.
 
 ## Candidate profiles
 
 A strong classical target is ephemeral P-384 key agreement and mutual pinned
 P-384 endpoint authentication, with AES-256-GCM bulk confidentiality and
-documented key updates. P-384 is approximately 192-bit classical strength;
+fresh keys per connection. P-384 is approximately 192-bit classical strength;
 AES key length alone does not establish that strength for every component.
 The AEAD tag is a separate authentication bound. A 256-bit classical
 key-agreement target would require a suitable P-521 implementation and backend
@@ -77,7 +113,7 @@ synthetic bytes, zeroizable ML-KEM key types and a synthetic AES key. It emits
 only public sizes and timing summaries. Tests cover a shared-secret roundtrip,
 AEAD roundtrip, modified-tag rejection and report aggregation. The dependency
 tree contains no ring, AWS-LC, OpenSSL, liboqs, cc or cmake build package.
-The existing application dependency graph is unchanged.
+The probe is separate from the newly enabled classical runtime dependencies.
 
 One local release run on AMD Ryzen 7 8845HS, Windows x64, Rust 1.98.1 gnullvm,
 256 samples, reported:

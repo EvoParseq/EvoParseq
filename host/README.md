@@ -49,7 +49,7 @@ windows, explicit frame generations and avoiding indefinite video retransmission
 See [the project's provenance record](../docs/NATIVE_REFERENCES.md).
 
 Video datagrams retain major version 1. Capability negotiation is now 1.2,
-with Trickle ICE required; encrypted signaling uses schema version 3. A matching
+with Trickle ICE required; encrypted signaling uses schema version 4. A matching
 new host and client are required. Initial candidates start ICE immediately;
 ordered cumulative updates and end-of-candidates travel over authenticated
 Nostr messages while gathering continues. Duplicate/reordered updates are
@@ -118,11 +118,14 @@ No claim of outperforming lowlat/BUD/Phaze is made. Until live validation and
 end-to-end latency/quality comparisons are complete,
 live validation are complete, keep this prototype to controlled test networks.
 
-ICE, STUN, TURN and DTLS use the existing reviewed standards implementations;
-no changes are made to those vendored engines. Nostr NIP-59/NIP-44 envelopes
+ICE, STUN and TURN use the existing standards implementations. The Rust DTLS
+backend adds an opt-in AES-256-GCM/SHA-384 suite and P-384 group/signing support
+without changing its legacy default suite list. Nostr NIP-59/NIP-44 envelopes
 carry only encrypted signaling between manually paired public keys. Both
 endpoints verify DTLS certificates against the authenticated signaling
-fingerprints and require Extended Master Secret. Nostr identity keys are stored
+fingerprints AND the separately paired P-384 signing public key, and require
+Extended Master Secret. Application signaling has an additional authenticated
+P-384/AES-256-GCM HPKE envelope. Identity keys are stored
 with CurrentUser DPAPI, never as plaintext configuration. Expiring session IDs,
 bounded messages and replay suppression are enforced locally: relay retention
 or NIP-40 deletion is not trusted as an authorization control. Nostr does not
@@ -157,7 +160,7 @@ the existing client releases.
 
 ```powershell
 # Run independently on both test endpoints; exchange only the printed PUBLIC key.
-evoparseq-host init identity.dpapi
+evoparseq-host init host-identity-p384.dpapi
 
 # Explicit local desktop recording; never overwrites an existing file.
 evoparseq-host capture diagnostic.h264 120
@@ -193,15 +196,15 @@ Settings (no secrets):
 
 ```json
 {
-  "identity": "identity.dpapi",
-  "peer": "REPLACE_WITH_PAIRED_PEER_HEX_PUBLIC_KEY",
+  "identity": "host-identity-p384.dpapi",
+  "peer": "REPLACE_WITH_COMPLETE_EPQ1_PAIRING_BUNDLE",
   "video": {"width": 1920, "height": 1080, "fps": 60, "bitrate": 20000000},
   "route": "automatic"
 }
 ```
 
 Omitting `relays` enables automatic public-relay discovery on both peers. Keep
-separate identities and pair their hex public keys as before. The automatic
+separate identities and pair their complete `epq1:...` public bundles. The automatic
 inbox targets ten relays: reachable shared bootstrap relays take priority, and
 the remaining slots use the lowest locally measured median of three WebSocket
 Ping/Pong round trips among at most 64 candidates. Ten is a target, not a
@@ -485,3 +488,10 @@ Supported interface references checked during implementation:
 - [NIP-44 limitations](https://github.com/nostr-protocol/nips/blob/master/44.md) and [NIP-59](https://github.com/nostr-protocol/nips/blob/master/59.md)
 - [Cloudflare TURN carriers](https://developers.cloudflare.com/realtime/turn/) and [temporary credentials](https://developers.cloudflare.com/realtime/turn/generate-credentials/)
 - [ICE RFC 8445](https://www.rfc-editor.org/rfc/rfc8445), [TURN RFC 8656](https://www.rfc-editor.org/rfc/rfc8656), [DTLS RFC 6347](https://www.rfc-editor.org/rfc/rfc6347)
+### Strong classical development pairing
+
+Both endpoints now require an independent P-384 public pin in an `epq1:...` bundle.
+Use `init` with a **new identity filename**, update `identity` and `peer` in the host
+configuration, and pair the full public bundles in both directions. The new GUI
+creates its own `client-identity-p384.dpapi`; never transfer DPAPI files between PCs.
+See [security profile and migration](../docs/evoparseq-security-and-latency.md).

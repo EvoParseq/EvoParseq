@@ -433,6 +433,9 @@ pub(crate) fn handle_server_key_exchange(
         state.identity_hint.clone_from(&h.identity_hint);
         state.pre_master_secret = prf_psk_pre_master_secret(&psk);
     } else {
+        if !cfg.local_curves.contains(&h.named_curve) {
+            return Err((None, Some(Error::ErrInvalidNamedCurve)));
+        }
         let local_keypair = match h.named_curve.generate_keypair() {
             Ok(local_keypair) => local_keypair,
             Err(err) => {
@@ -463,6 +466,7 @@ pub(crate) fn handle_server_key_exchange(
             }
         };
 
+        state.named_curve = h.named_curve;
         state.local_keypair = Some(local_keypair);
     }
 

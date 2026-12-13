@@ -26,7 +26,9 @@ fn sample(directory: PathBuf, main: window::Id) -> App {
         book.add(
             Host::new(
                 name,
-                &nostr::prelude::Keys::generate().public_key().to_hex(),
+                &evoparseq_host::secure::Identity::generate()
+                    .public
+                    .to_string(),
             )
             .unwrap(),
         )

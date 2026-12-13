@@ -84,15 +84,15 @@ pub fn run() -> Result<()> {
     std::fs::create_dir_all(&directory)?;
     let identity = options
         .identity
-        .unwrap_or_else(|| directory.join("client-identity.dpapi"));
-    let public = match std::fs::metadata(&identity) {
-        Ok(_) => evoparseq_host::identity::load(&identity)?.public_key(),
+        .unwrap_or_else(|| directory.join("client-identity-p384.dpapi"));
+    match std::fs::metadata(&identity) {
+        Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            evoparseq_host::identity::create(&identity)?
+            evoparseq_host::identity::create(&identity)?;
         }
         Err(e) => return Err(e.into()),
-    }
-    .to_hex();
+    };
+    let public = evoparseq_host::identity::public_pairing_key(&identity)?;
     let _guard = if let Some(log) = options.log {
         if let Ok(existing) = std::fs::canonicalize(&log) {
             anyhow::ensure!(
@@ -165,7 +165,9 @@ impl App {
         Self {
             edit: Editor::new(&book),
             book,
-            public: nostr::prelude::Keys::generate().public_key().to_hex(),
+            public: evoparseq_host::secure::Identity::generate()
+                .public
+                .to_string(),
             identity: directory.join("unused.dpapi"),
             path: directory.join("isolated-hosts.json"),
             main,

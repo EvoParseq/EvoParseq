@@ -47,6 +47,36 @@ pub(crate) enum Inbox {
     Automatic(Box<AutoMailbox>),
 }
 impl Inbox {
+    pub(crate) fn protection(&self) -> Option<&Arc<super::Protection>> {
+        match self {
+            Self::Manual(m) => m.protection.as_ref(),
+            Self::Automatic(m) => m.mailbox.protection.as_ref(),
+        }
+    }
+    pub(crate) async fn open_secure(
+        identity: crate::secure::Identity,
+        peer: crate::secure::Peer,
+        relays: Option<&[String]>,
+        cache: &Path,
+    ) -> Result<Self> {
+        let protection = Arc::new(super::Protection { identity, peer });
+        match relays {
+            Some(urls) => {
+                let mut m = Mailbox::connect(
+                    protection.identity.keys.clone(),
+                    protection.peer.nostr,
+                    urls,
+                )
+                .await?;
+                m.protection = Some(protection);
+                Ok(Self::Manual(Box::new(m)))
+            }
+            None => Ok(Self::Automatic(Box::new(
+                AutoMailbox::connect(protection, cache).await?,
+            ))),
+        }
+    }
+
     pub(crate) fn instance(&self) -> Result<&str> {
         let mailbox = match self {
             Self::Manual(mailbox) => mailbox,
@@ -105,21 +135,6 @@ impl Inbox {
                     )?)
                     .await
             }
-        }
-    }
-    pub(crate) async fn open(
-        keys: Keys,
-        peer: PublicKey,
-        relays: Option<&[String]>,
-        cache: &Path,
-    ) -> Result<Self> {
-        match relays {
-            Some(urls) => Ok(Self::Manual(Box::new(
-                Mailbox::connect(keys, peer, urls).await?,
-            ))),
-            None => Ok(Self::Automatic(Box::new(
-                AutoMailbox::connect(keys, peer, cache).await?,
-            ))),
         }
     }
     pub(crate) async fn offer(
@@ -540,10 +555,15 @@ pub(crate) struct AutoMailbox {
 }
 
 impl AutoMailbox {
-    async fn connect(keys: Keys, peer: PublicKey, path: &Path) -> Result<Self> {
-        Self::start(
-            keys,
-            peer,
+    async fn connect(protection: Arc<super::Protection>, path: &Path) -> Result<Self> {
+        let mut mailbox = Mailbox::empty(
+            protection.identity.keys.clone(),
+            protection.peer.nostr,
+            true,
+        );
+        mailbox.protection = Some(protection);
+        Self::start_mailbox(
+            mailbox,
             path,
             Network::default(),
             BOOTSTRAPS.iter().map(|s| s.to_string()).collect(),
@@ -551,6 +571,7 @@ impl AutoMailbox {
         )
         .await
     }
+    #[cfg(test)]
     async fn start(
         keys: Keys,
         peer: PublicKey,
@@ -559,9 +580,26 @@ impl AutoMailbox {
         anchors: Vec<String>,
         feeds: Vec<String>,
     ) -> Result<Self> {
+        Self::start_mailbox(
+            Mailbox::empty(keys, peer, true),
+            path,
+            network,
+            anchors,
+            feeds,
+        )
+        .await
+    }
+    async fn start_mailbox(
+        mailbox: Mailbox,
+        path: &Path,
+        network: Network,
+        anchors: Vec<String>,
+        feeds: Vec<String>,
+    ) -> Result<Self> {
+        let peer = mailbox.peer;
         let now = Instant::now();
         let mut this = Self {
-            mailbox: Mailbox::empty(keys, peer, true),
+            mailbox,
             urls: Vec::new(),
             anchors,
             feeds,
@@ -827,6 +865,7 @@ impl AutoMailbox {
             return Ok(());
         }
         let mut next = Mailbox::empty(self.mailbox.keys.clone(), self.mailbox.peer, true);
+        next.protection = self.mailbox.protection.clone();
         next.instance = self.mailbox.instance.clone();
         let network = &self.network;
         let inputs: Vec<_> = selected
@@ -1144,11 +1183,10 @@ impl AutoMailbox {
             log::warn!(target:crate::diagnostics::TARGET,"discovery_probe=deferred reason=publication_budget");
             return Ok(());
         }
-        let event = Arc::new(seal(
-            &self.mailbox.keys,
-            self.mailbox.peer,
-            &Signal::new(id.into(), Body::Discover)?,
-        )?);
+        let event = Arc::new(
+            self.mailbox
+                .seal_signal(&Signal::new(id.into(), Body::Discover)?)?,
+        );
         for url in urls {
             let network = self.network.clone();
             let event = Arc::clone(&event);
@@ -1164,7 +1202,7 @@ impl AutoMailbox {
         self.send_to(destinations, signal).await
     }
     async fn send_to(&mut self, destinations: Vec<String>, signal: &Signal) -> Result<()> {
-        let event = seal(&self.mailbox.keys, self.mailbox.peer, signal)?;
+        let event = self.mailbox.seal_signal(signal)?;
         self.publish_event(
             destinations.into_iter().map(|url| (url, true)).collect(),
             event,
@@ -1388,6 +1426,7 @@ impl AutoMailbox {
         }
         self.expire_relays(Instant::now());
         let mut mailbox = Mailbox::empty(self.mailbox.keys.clone(), self.mailbox.peer, true);
+        mailbox.protection = self.mailbox.protection.clone();
         mailbox.instance = self.mailbox.instance.clone();
         let mut work = Box::new(Self {
             mailbox,

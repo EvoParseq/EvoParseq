@@ -17,6 +17,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 getrandom = "0.3"
 sha2 = "0.10"
+hpke = { version = "=0.13.0", default-features = false, features = ["alloc", "p384"] }
+rand = "0.9"
+base64 = "0.22"
 tokio = { version = "1", features = ["rt", "macros", "net", "time", "sync", "signal", "fs", "io-util"] }
 futures-util = { version = "0.3", features = ["sink"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }

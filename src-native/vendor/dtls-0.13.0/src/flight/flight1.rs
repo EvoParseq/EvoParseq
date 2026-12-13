@@ -9,7 +9,7 @@ use crate::compression_methods::*;
 use crate::config::*;
 use crate::conn::*;
 use crate::content::*;
-use crate::curve::named_curve::*;
+
 use crate::error::Error;
 use crate::extension::extension_server_name::*;
 use crate::extension::extension_supported_elliptic_curves::*;
@@ -126,7 +126,13 @@ impl Flight for Flight1 {
         state.local_epoch.store(zero_epoch, Ordering::SeqCst);
         state.remote_epoch.store(zero_epoch, Ordering::SeqCst);
 
-        state.named_curve = DEFAULT_NAMED_CURVE;
+        state.named_curve = if cfg.local_curves.contains(&DEFAULT_NAMED_CURVE) {
+            DEFAULT_NAMED_CURVE
+        } else {
+            *cfg.local_curves
+                .first()
+                .ok_or((None, Some(Error::ErrInvalidNamedCurve)))?
+        };
         state.cookie = vec![];
         state.local_random.populate();
 
@@ -142,7 +148,7 @@ impl Flight for Flight1 {
         if cfg.local_psk_callback.is_none() {
             extensions.extend_from_slice(&[
                 Extension::SupportedEllipticCurves(ExtensionSupportedEllipticCurves {
-                    elliptic_curves: vec![NamedCurve::P256, NamedCurve::X25519, NamedCurve::P384],
+                    elliptic_curves: cfg.local_curves.clone(),
                 }),
                 Extension::SupportedPointFormats(ExtensionSupportedPointFormats {
                     point_formats: vec![ELLIPTIC_CURVE_POINT_FORMAT_UNCOMPRESSED],

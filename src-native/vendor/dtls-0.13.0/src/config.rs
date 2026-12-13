@@ -24,6 +24,8 @@ pub struct Config {
 
     /// signature_schemes contains the signature and hash schemes that the peer requests to verify.
     pub signature_schemes: Vec<SignatureScheme>,
+    /// Empty preserves the existing P256/X25519/P384 group policy.
+    pub elliptic_curves: Vec<crate::curve::named_curve::NamedCurve>,
 
     /// srtp_protection_profiles are the supported protection profiles
     /// Clients will send this via use_srtp and assert that the server properly responds
@@ -108,6 +110,7 @@ impl Default for Config {
             certificates: vec![],
             cipher_suites: vec![],
             signature_schemes: vec![],
+            elliptic_curves: vec![],
             srtp_protection_profiles: vec![],
             client_auth: ClientAuthType::default(),
             extended_master_secret: ExtendedMasterSecretType::default(),
@@ -175,7 +178,7 @@ pub(crate) fn validate_config(is_client: bool, config: &Config) -> Result<()> {
     for cert in &config.certificates {
         match cert.private_key.kind {
             CryptoPrivateKeyKind::Ed25519(_) => {}
-            CryptoPrivateKeyKind::Ecdsa256(_) => {}
+            CryptoPrivateKeyKind::Ecdsa256(_) | CryptoPrivateKeyKind::Ecdsa384(_) => {}
             _ => return Err(Error::ErrInvalidPrivateKey),
         }
     }

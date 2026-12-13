@@ -19,7 +19,7 @@ async fn main() -> Result<()> {
     };
     match args {
         [version] if version=="--version"=>println!("EvoParseq experimental host {}",env!("CARGO_PKG_VERSION")),
-        [command,path] if command=="init"=>println!("Pair this public key out of band: {}",identity::create(Path::new(path))?.to_hex()),
+        [command,path] if command=="init"=>println!("Pair this public key out of band: {}",{identity::create(Path::new(path))?;identity::public_pairing_key(Path::new(path))?}),
         [command,output,frames] if command=="capture"=>{
             let frames:u32=frames.parse()?;ensure!((1..=600).contains(&frames),"capture diagnostic supports 1..600 frames");
             let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(output)?;

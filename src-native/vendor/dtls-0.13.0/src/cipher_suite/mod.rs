@@ -1,6 +1,7 @@
 pub mod cipher_suite_aes_128_ccm;
 pub mod cipher_suite_aes_128_gcm_sha256;
 pub mod cipher_suite_aes_256_cbc_sha;
+pub mod cipher_suite_aes_256_gcm_sha384;
 pub mod cipher_suite_chacha20_poly1305_sha256;
 pub mod cipher_suite_tls_ecdhe_ecdsa_with_aes_128_ccm;
 pub mod cipher_suite_tls_ecdhe_ecdsa_with_aes_128_ccm8;
@@ -29,6 +30,7 @@ use super::record_layer::record_layer_header::*;
 #[allow(non_camel_case_types)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum CipherSuiteId {
+    Tls_Ecdhe_Ecdsa_With_Aes_256_Gcm_Sha384 = 0xc02c,
     // AES-128-CCM
     Tls_Ecdhe_Ecdsa_With_Aes_128_Ccm = 0xc0ac,
     Tls_Ecdhe_Ecdsa_With_Aes_128_Ccm_8 = 0xc0ae,
@@ -55,6 +57,9 @@ pub enum CipherSuiteId {
 impl fmt::Display for CipherSuiteId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
+            CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_256_Gcm_Sha384 => {
+                write!(f, "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384")
+            }
             CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Ccm => {
                 write!(f, "TLS_ECDHE_ECDSA_WITH_AES_128_CCM")
             }
@@ -93,6 +98,7 @@ impl fmt::Display for CipherSuiteId {
 impl From<u16> for CipherSuiteId {
     fn from(val: u16) -> Self {
         match val {
+            0xc02c => CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_256_Gcm_Sha384,
             // AES-128-CCM
             0xc0ac => CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Ccm,
             0xc0ae => CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Ccm_8,
@@ -121,6 +127,9 @@ impl From<u16> for CipherSuiteId {
 impl From<&str> for CipherSuiteId {
     fn from(val: &str) -> Self {
         match val {
+            "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384" => {
+                CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_256_Gcm_Sha384
+            }
             "TLS_ECDHE_ECDSA_WITH_AES_128_CCM" => CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Ccm,
             "TLS_ECDHE_ECDSA_WITH_AES_128_CCM_8" => {
                 CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Ccm_8
@@ -154,12 +163,21 @@ impl From<&str> for CipherSuiteId {
 #[derive(Copy, Clone, Debug)]
 pub enum CipherSuiteHash {
     Sha256,
+    Sha384,
 }
 
 impl CipherSuiteHash {
+    pub(crate) fn digest(self, data: &[u8]) -> Vec<u8> {
+        use sha2::Digest;
+        match self {
+            Self::Sha256 => sha2::Sha256::digest(data).to_vec(),
+            Self::Sha384 => sha2::Sha384::digest(data).to_vec(),
+        }
+    }
     pub(crate) fn size(&self) -> usize {
         match *self {
             CipherSuiteHash::Sha256 => 32,
+            CipherSuiteHash::Sha384 => 48,
         }
     }
 }
@@ -190,6 +208,9 @@ pub trait CipherSuite {
 // function.
 pub fn cipher_suite_for_id(id: CipherSuiteId) -> Result<Box<dyn CipherSuite + Send + Sync>> {
     match id {
+        CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_256_Gcm_Sha384 => Ok(Box::<
+            cipher_suite_aes_256_gcm_sha384::CipherSuiteAes256GcmSha384,
+        >::default()),
         CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_128_Ccm => {
             Ok(Box::new(new_cipher_suite_tls_ecdhe_ecdsa_with_aes_128_ccm()))
         }

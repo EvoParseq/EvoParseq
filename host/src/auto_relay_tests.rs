@@ -1535,10 +1535,20 @@ async fn host_accepts_two_sessions_after_rejection_and_releases_idle_capture() {
         }
     }
     let f = Fixture::new(3).await;
-    let a = Keys::generate();
-    let b = Keys::generate();
-    let mut client = Mailbox::empty(a.clone(), b.public_key(), false);
-    let mut host = Mailbox::empty(b, a.public_key(), false);
+    let a = crate::secure::Identity::generate();
+    let b = crate::secure::Identity::generate();
+    let ap = crate::secure::Peer::parse(&a.public.to_string()).unwrap();
+    let bp = crate::secure::Peer::parse(&b.public.to_string()).unwrap();
+    let mut client = Mailbox::empty(a.keys.clone(), b.keys.public_key(), false);
+    let mut host = Mailbox::empty(b.keys.clone(), a.keys.public_key(), false);
+    client.protection = Some(Arc::new(super::super::Protection {
+        identity: a,
+        peer: bp,
+    }));
+    host.protection = Some(Arc::new(super::super::Protection {
+        identity: b,
+        peer: ap,
+    }));
     for m in [&mut client, &mut host] {
         m.instance = Some(session_id().unwrap());
         assert!(m.attach(0, f.network.open(&f.urls[0]).await.unwrap()).await);
@@ -1577,7 +1587,8 @@ async fn host_accepts_two_sessions_after_rejection_and_releases_idle_capture() {
             let Body::Offer { description } = offer.body else {
                 panic!("missing offer")
             };
-            let endpoint = Endpoint::new(Attempt::Direct, None, true).await?;
+            let mut endpoint = Endpoint::new(Attempt::Direct, None, true).await?;
+            endpoint.secure(client.protection())?;
             client
                 .send(&Signal::new(
                     id,

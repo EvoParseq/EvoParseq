@@ -17,7 +17,6 @@ use crate::{
 };
 use anyhow::{anyhow, bail, ensure, Result};
 use dtls::conn::DTLSConn;
-use nostr::prelude::*;
 use std::{
     path::Path,
     sync::atomic::Ordering,
@@ -27,14 +26,14 @@ use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 async fn mailbox(settings: &Settings) -> Result<Inbox> {
     let keys = step("identity_load", async {
-        crate::identity::load(&settings.identity)
+        crate::identity::load_secure(&settings.identity)
     })
     .await?;
     step(
         "nostr_connect",
-        Inbox::open(
+        Inbox::open_secure(
             keys,
-            PublicKey::from_hex(&settings.peer)?,
+            crate::secure::Peer::parse(&settings.peer)?,
             settings.relays.as_deref(),
             &settings.cache_path(),
         ),
@@ -152,8 +151,9 @@ pub async fn receive_into_with_turn(
         let Body::Offer { description } = offer.body else {
             bail!("host rejected the connection attempt");
         };
-        let endpoint = tokio::select! { result=&mut stop=>return result,
+        let mut endpoint = tokio::select! { result=&mut stop=>return result,
         result=step("ice_agent_create",Endpoint::new(attempt,turn.as_ref(),false))=>result?};
+        endpoint.secure(mailbox.protection())?;
         let mut active = None;
         let result = tokio::select! {result=&mut stop=>result,result=async {
             let mut gathering=endpoint.start_gathering()?;
@@ -335,9 +335,9 @@ impl HostSession {
                 .await;
         }
         // TURN allocation belongs to the receiver alone.
-        let endpoint = &*self
-            .transport
-            .insert(Endpoint::new(Attempt::Direct, None, loopback).await?);
+        let mut transport = Endpoint::new(Attempt::Direct, None, loopback).await?;
+        transport.secure(mailbox.protection())?;
+        let endpoint = &*self.transport.insert(transport);
         let failed = ice_failure(endpoint);
         let mut gathering = endpoint.start_gathering()?;
         let description = match step("ice_initial_candidates", gathering.initial(endpoint)).await {

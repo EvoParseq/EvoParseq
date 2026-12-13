@@ -56,7 +56,7 @@ impl Settings {
             "too many macroblock rows"
         );
         self.mode()?;
-        nostr::prelude::PublicKey::from_hex(&self.peer)?;
+        crate::secure::nostr_address(&self.peer)?;
         if let Some(relays) = &self.relays {
             ensure!(
                 (2..=4).contains(&relays.len()),

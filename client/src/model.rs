@@ -57,12 +57,16 @@ pub struct Host {
 impl Host {
     pub fn new(name: &str, key: &str) -> Result<Self> {
         ensure!(
-            !key.trim().is_empty() && key.len() <= 256,
+            !key.trim().is_empty() && key.len() <= 512,
             "Enter a valid host public key"
         );
-        let public_key = PublicKey::parse(key.trim())
-            .context("Enter a valid host public key")?
-            .to_hex();
+        let public_key = if key.trim().starts_with(evoparseq_host::secure::KEY_PREFIX) {
+            evoparseq_host::secure::Peer::parse(key.trim())?.to_string()
+        } else {
+            PublicKey::parse(key.trim())
+                .context("Enter a valid host public key")?
+                .to_hex()
+        };
         let name = if name.trim().is_empty() {
             public_key[..12].to_string()
         } else {
@@ -246,6 +250,18 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+    #[test]
+    fn strong_pairing_bundle_roundtrips_without_truncating_the_pin() {
+        let identity = evoparseq_host::secure::Identity::generate();
+        let key = identity.public.to_string();
+        assert_eq!(key.len(), 459);
+        let host = Host::new("Studio", &key).unwrap();
+        assert_eq!(host.public_key, key);
+        let mut book = Book::default();
+        book.add(host).unwrap();
+        book.validate().unwrap();
+        assert!(Host::new("Bad", &"x".repeat(513)).is_err());
     }
     #[test]
     fn keys_names_duplicates_and_limits_are_validated_without_profiles() {

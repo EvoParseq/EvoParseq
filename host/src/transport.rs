@@ -78,6 +78,7 @@ impl TurnProvider for EnvironmentTurn {
 pub struct Endpoint {
     pub agent: Agent,
     certificate: Certificate,
+    peer_p384: Option<Vec<u8>>,
 }
 pub(crate) struct Gathering {
     updates: watch::Receiver<crate::candidate_exchange::Snapshot>,
@@ -117,6 +118,20 @@ impl std::fmt::Display for Unreachable {
 }
 impl std::error::Error for Unreachable {}
 impl Endpoint {
+    pub(crate) fn secure(
+        &mut self,
+        protection: Option<&Arc<crate::signaling::Protection>>,
+    ) -> Result<()> {
+        if let Some(p) = protection {
+            self.certificate = Certificate::from_p384_secret(
+                &p.identity.signing_secret(),
+                vec!["evoparseq.invalid".into()],
+            )?;
+            self.peer_p384 = Some(p.peer.signing_public_bytes());
+        }
+        Ok(())
+    }
+
     pub fn require_receiver_route(&self, attempt: Attempt) -> Result<()> {
         let pair = self
             .agent
@@ -194,7 +209,11 @@ impl Endpoint {
         })
         .await?;
         let certificate = Certificate::generate_self_signed(vec!["evoparseq.invalid".into()])?;
-        Ok(Self { agent, certificate })
+        Ok(Self {
+            agent,
+            certificate,
+            peer_p384: None,
+        })
     }
     pub async fn description(&self) -> Result<Description> {
         let (done, wait) = oneshot::channel();
@@ -282,12 +301,16 @@ impl Endpoint {
             "ICE completed without selected-pair evidence"
         );
         let fingerprint = remote.fingerprint.clone();
+        let peer_p384 = self.peer_p384.clone();
         let verify = Arc::new(
             move |certificates: &[Vec<u8>], _: &[rustls::pki_types::CertificateDer<'static>]| {
-                if certificates
-                    .first()
-                    .is_some_and(|cert| Sha256::digest(cert).as_slice() == fingerprint.as_slice())
-                {
+                if certificates.first().is_some_and(|cert| {
+                    Sha256::digest(cert).as_slice() == fingerprint.as_slice()
+                        && peer_p384.as_ref().is_none_or(|pin| {
+                            dtls::crypto::p384_certificate_public(cert)
+                                .is_ok_and(|public| public == *pin)
+                        })
+                }) {
                     Ok(())
                 } else {
                     Err(dtls::Error::Other(
@@ -296,7 +319,7 @@ impl Endpoint {
                 }
             },
         );
-        let config = Config {
+        let mut config = Config {
             certificates: vec![self.certificate.clone()],
             client_auth: ClientAuthType::RequireAnyClientCert,
             extended_master_secret: ExtendedMasterSecretType::Require,
@@ -307,12 +330,27 @@ impl Endpoint {
             mtu: 1200,
             ..Default::default()
         };
+        if self.peer_p384.is_some() {
+            config.cipher_suites =
+                vec![dtls::cipher_suite::CipherSuiteId::Tls_Ecdhe_Ecdsa_With_Aes_256_Gcm_Sha384];
+            config.signature_schemes =
+                vec![dtls::signature_hash_algorithm::SignatureScheme::EcdsaWithP384AndSha384];
+            config.elliptic_curves = vec![dtls::curve::named_curve::NamedCurve::P384];
+        }
         step("dtls_handshake", async {
-            Ok(tokio::time::timeout(
+            let connection=tokio::time::timeout(
                 Duration::from_secs(8),
                 DTLSConn::new(raw, config, client, None),
             )
-            .await??)
+            .await??;
+            if self.peer_p384.is_some(){
+                if !connection.classical_p384_aes256().await {
+                    let _=connection.close().await;
+                    anyhow::bail!("Negotiated security profile mismatch");
+                }
+                log::info!(target:crate::diagnostics::TARGET,"security_profile=ECDHE_P384_ECDSA_P384_AES256GCM_SHA384");
+            }
+            Ok(connection)
         })
         .await
     }
@@ -356,6 +394,7 @@ mod tests {
         .await
         .unwrap();
         let a = Endpoint {
+            peer_p384: None,
             agent,
             certificate: Certificate::generate_self_signed(vec!["fixture.invalid".into()]).unwrap(),
         };
@@ -427,6 +466,35 @@ mod tests {
         assert_eq!(a.selected_route(), Some("Direct"));
         let _ = ac.close().await;
         let _ = bc.close().await;
+        a.close().await;
+        b.close().await;
+    }
+    #[tokio::test]
+    async fn p384_pinning_rejects_another_valid_p384_certificate() {
+        let mut a = Endpoint::new(Attempt::Direct, None, true).await.unwrap();
+        let mut b = Endpoint::new(Attempt::Direct, None, true).await.unwrap();
+        let ai = crate::secure::Identity::generate();
+        let bi = crate::secure::Identity::generate();
+        let ci = crate::secure::Identity::generate();
+        let ap = crate::secure::Peer::parse(&ai.public.to_string()).unwrap();
+        a.secure(Some(&Arc::new(crate::signaling::Protection {
+            identity: ai,
+            peer: ci.public,
+        })))
+        .unwrap();
+        b.secure(Some(&Arc::new(crate::signaling::Protection {
+            identity: bi,
+            peer: ap,
+        })))
+        .unwrap();
+        let (ad, bd) = tokio::join!(a.description(), b.description());
+        let (ad, bd) = (ad.unwrap(), bd.unwrap());
+        let (ac, bc) = tokio::join!(a.establish(&bd, true), b.establish(&ad, false));
+        assert!(ac.is_err());
+        assert!(!ac.err().unwrap().is::<Unreachable>());
+        if let Ok(c) = bc {
+            let _ = c.close().await;
+        }
         a.close().await;
         b.close().await;
     }

@@ -17,6 +17,7 @@ pub mod recovery;
 mod relay_policy;
 pub mod repair;
 pub mod route;
+pub mod secure;
 #[cfg(windows)]
 mod services;
 #[cfg(windows)]

@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::io::BufReader;
 use std::sync::Arc;
 
-use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use crate::cipher_suite::*;
@@ -230,12 +229,6 @@ impl HandshakeCache {
 
         merged.extend_from_slice(additional);
 
-        let mut hasher = match hf {
-            CipherSuiteHash::Sha256 => Sha256::new(),
-        };
-        hasher.update(&merged);
-        let result = hasher.finalize();
-
-        Ok(result.as_slice().to_vec())
+        Ok(hf.digest(&merged))
     }
 }

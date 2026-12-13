@@ -174,8 +174,20 @@ async fn exercise_carrier(directory: &Path, attempt: Attempt) -> Result<()> {
     let mut url = Url::parse_url(&url)?;
     url.username = "fixture-user".into();
     url.password = "fixture-password".into();
-    let client = Endpoint::configured(vec![url], vec![CandidateType::Relay], true).await?;
-    let host = Endpoint::new(Attempt::Direct, None, true).await?;
+    let mut client = Endpoint::configured(vec![url], vec![CandidateType::Relay], true).await?;
+    let mut host = Endpoint::new(Attempt::Direct, None, true).await?;
+    let a = crate::secure::Identity::generate();
+    let b = crate::secure::Identity::generate();
+    let ap = crate::secure::Peer::parse(&a.public.to_string())?;
+    let bp = crate::secure::Peer::parse(&b.public.to_string())?;
+    client.secure(Some(&Arc::new(crate::signaling::Protection {
+        identity: a,
+        peer: bp,
+    })))?;
+    host.secure(Some(&Arc::new(crate::signaling::Protection {
+        identity: b,
+        peer: ap,
+    })))?;
     let (cd, hd) = tokio::try_join!(
         async {
             client

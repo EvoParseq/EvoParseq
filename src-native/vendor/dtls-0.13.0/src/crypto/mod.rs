@@ -5,6 +5,7 @@ pub mod crypto_cbc;
 pub mod crypto_ccm;
 pub mod crypto_chacha20;
 pub mod crypto_gcm;
+pub mod crypto_gcm256;
 pub mod padding;
 
 use std::convert::TryFrom;
@@ -144,6 +145,7 @@ pub(crate) fn value_key_message(
 pub enum CryptoPrivateKeyKind {
     Ed25519(Ed25519KeyPair),
     Ecdsa256(EcdsaKeyPair),
+    Ecdsa384(p384::ecdsa::SigningKey),
     Rsa256(ring::rsa::KeyPair),
 }
 
@@ -156,12 +158,82 @@ pub struct CryptoPrivateKey {
     pub serialized_der: Vec<u8>,
 }
 
+impl Drop for CryptoPrivateKey {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.serialized_der.zeroize();
+    }
+}
+impl CryptoPrivateKey {
+    /// RFC 5480 P-384 certificate backed by RustCrypto rather than an FFI signer.
+    pub fn from_p384_secret(secret: &[u8]) -> Result<Self> {
+        use p384::pkcs8::EncodePrivateKey;
+        let key = p384::SecretKey::from_slice(secret).map_err(|e| Error::Other(e.to_string()))?;
+        let serialized_der = key
+            .to_pkcs8_der()
+            .map_err(|e| Error::Other(e.to_string()))?
+            .as_bytes()
+            .to_vec();
+        Ok(Self {
+            kind: CryptoPrivateKeyKind::Ecdsa384(key.into()),
+            serialized_der,
+        })
+    }
+}
+struct P384CertificateSigner {
+    key: p384::ecdsa::SigningKey,
+    public: Vec<u8>,
+}
+impl rcgen::RemoteKeyPair for P384CertificateSigner {
+    fn public_key(&self) -> &[u8] {
+        &self.public
+    }
+    fn sign(&self, message: &[u8]) -> std::result::Result<Vec<u8>, rcgen::Error> {
+        use p384::ecdsa::signature::Signer;
+        let signature: p384::ecdsa::Signature = self
+            .key
+            .try_sign(message)
+            .map_err(|_| rcgen::Error::RemoteKeyError)?;
+        Ok(signature.to_der().as_bytes().to_vec())
+    }
+    fn algorithm(&self) -> &'static rcgen::SignatureAlgorithm {
+        &rcgen::PKCS_ECDSA_P384_SHA384
+    }
+}
+impl Certificate {
+    pub fn from_p384_secret(secret: &[u8], names: Vec<String>) -> Result<Self> {
+        let private_key = CryptoPrivateKey::from_p384_secret(secret)?;
+        let CryptoPrivateKeyKind::Ecdsa384(key) = &private_key.kind else {
+            unreachable!()
+        };
+        let public = key.verifying_key().to_sec1_point(false).as_bytes().to_vec();
+        let signer = KeyPair::from_remote(Box::new(P384CertificateSigner {
+            key: key.clone(),
+            public,
+        }))?;
+        let params = rcgen::CertificateParams::new(names)?;
+        let certificate = params.self_signed(&signer)?.der().clone();
+        Ok(Self {
+            certificate: vec![certificate],
+            private_key,
+        })
+    }
+}
 impl PartialEq for CryptoPrivateKey {
     fn eq(&self, other: &Self) -> bool {
         if self.serialized_der != other.serialized_der {
             return false;
         }
 
+        if matches!(
+            (&self.kind, &other.kind),
+            (
+                CryptoPrivateKeyKind::Ecdsa384(_),
+                CryptoPrivateKeyKind::Ecdsa384(_)
+            )
+        ) {
+            return true;
+        }
         matches!(
             (&self.kind, &other.kind),
             (
@@ -181,6 +253,10 @@ impl PartialEq for CryptoPrivateKey {
 impl Clone for CryptoPrivateKey {
     fn clone(&self) -> Self {
         match self.kind {
+            CryptoPrivateKeyKind::Ecdsa384(ref key) => Self {
+                kind: CryptoPrivateKeyKind::Ecdsa384(key.clone()),
+                serialized_der: self.serialized_der.clone(),
+            },
             CryptoPrivateKeyKind::Ed25519(_) => CryptoPrivateKey {
                 kind: CryptoPrivateKeyKind::Ed25519(
                     Ed25519KeyPair::from_pkcs8_maybe_unchecked(&self.serialized_der).unwrap(),
@@ -239,6 +315,14 @@ impl CryptoPrivateKey {
                 ),
                 serialized_der,
             })
+        } else if key_pair.is_compatible(&rcgen::PKCS_ECDSA_P384_SHA384) {
+            use p384::pkcs8::DecodePrivateKey;
+            let key = p384::SecretKey::from_pkcs8_der(&serialized_der)
+                .map_err(|e| Error::Other(e.to_string()))?;
+            Ok(CryptoPrivateKey {
+                kind: CryptoPrivateKeyKind::Ecdsa384(key.into()),
+                serialized_der,
+            })
         } else if key_pair.is_compatible(&rcgen::PKCS_RSA_SHA256) {
             Ok(CryptoPrivateKey {
                 kind: CryptoPrivateKeyKind::Rsa256(
@@ -267,6 +351,12 @@ pub(crate) fn generate_key_signature(
 ) -> Result<Vec<u8>> {
     let msg = value_key_message(client_random, server_random, public_key, named_curve);
     let signature = match &private_key.kind {
+        CryptoPrivateKeyKind::Ecdsa384(kp) => {
+            use p384::ecdsa::signature::Signer;
+            let signature: p384::ecdsa::Signature =
+                kp.try_sign(&msg).map_err(|e| Error::Other(e.to_string()))?;
+            signature.to_der().as_bytes().to_vec()
+        }
         CryptoPrivateKeyKind::Ed25519(kp) => kp.sign(&msg).as_ref().to_vec(),
         CryptoPrivateKeyKind::Ecdsa256(kp) => {
             let system_random = SystemRandom::new();
@@ -295,6 +385,27 @@ pub(crate) fn generate_key_signature(
 
 // add OID_ED25519 which is not defined in x509_parser
 pub const OID_ED25519: Oid<'static> = oid!(1.3.101 .112);
+/// RFC 5480 P-384 SubjectPublicKeyInfo, rejecting other algorithms/curves.
+pub fn p384_certificate_public(der: &[u8]) -> Result<Vec<u8>> {
+    let (remaining, cert) =
+        x509_parser::parse_x509_certificate(der).map_err(|e| Error::Other(e.to_string()))?;
+    let spki = &cert.tbs_certificate.subject_pki;
+    if !remaining.is_empty()
+        || spki.algorithm.algorithm != OID_ECDSA
+        || spki
+            .algorithm
+            .parameters
+            .as_ref()
+            .and_then(|p| p.as_oid().ok())
+            != Some(oid!(1.3.132 .0 .34))
+        || spki.subject_public_key.unused_bits != 0
+    {
+        return Err(Error::Other("Expected P-384 certificate".into()));
+    }
+    let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(spki.subject_public_key.data.as_ref())
+        .map_err(|e| Error::Other(e.to_string()))?;
+    Ok(key.to_sec1_point(false).as_bytes().to_vec())
+}
 pub const OID_ECDSA: Oid<'static> = oid!(1.2.840 .10045 .2 .1);
 
 fn verify_signature(
@@ -311,6 +422,25 @@ fn verify_signature(
     let (_, certificate) = x509_parser::parse_x509_certificate(&raw_certificates[0])
         .map_err(|e| Error::Other(e.to_string()))?;
 
+    if hash_algorithm.signature == SignatureAlgorithm::Ecdsa
+        && hash_algorithm.hash == HashAlgorithm::Sha384
+    {
+        use p384::ecdsa::signature::Verifier;
+        let key = p384::ecdsa::VerifyingKey::from_sec1_bytes(
+            certificate
+                .tbs_certificate
+                .subject_pki
+                .subject_public_key
+                .data
+                .as_ref(),
+        )
+        .map_err(|e| Error::Other(e.to_string()))?;
+        let signature = p384::ecdsa::Signature::from_der(remote_key_signature)
+            .map_err(|e| Error::Other(e.to_string()))?;
+        return key
+            .verify(message, &signature)
+            .map_err(|e| Error::Other(e.to_string()));
+    }
     let verify_alg: &dyn ring::signature::VerificationAlgorithm = match hash_algorithm.signature {
         SignatureAlgorithm::Ed25519 => &ring::signature::ED25519,
         SignatureAlgorithm::Ecdsa if hash_algorithm.hash == HashAlgorithm::Sha256 => {
@@ -389,6 +519,13 @@ pub(crate) fn generate_certificate_verify(
     private_key: &CryptoPrivateKey, /*, hashAlgorithm hashAlgorithm*/
 ) -> Result<Vec<u8>> {
     let signature = match &private_key.kind {
+        CryptoPrivateKeyKind::Ecdsa384(key) => {
+            use p384::ecdsa::signature::Signer;
+            let signature: p384::ecdsa::Signature = key
+                .try_sign(handshake_bodies)
+                .map_err(|e| Error::Other(e.to_string()))?;
+            signature.to_der().as_bytes().to_vec()
+        }
         CryptoPrivateKeyKind::Ed25519(kp) => kp.sign(handshake_bodies).as_ref().to_vec(),
         CryptoPrivateKeyKind::Ecdsa256(kp) => {
             let system_random = SystemRandom::new();

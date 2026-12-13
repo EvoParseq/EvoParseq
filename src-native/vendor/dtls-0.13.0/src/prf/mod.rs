@@ -6,7 +6,7 @@ use std::fmt;
 
 use hmac::{Hmac, Mac};
 use sha1::Sha1;
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
 type HmacSha1 = Hmac<Sha1>;
@@ -140,15 +140,20 @@ fn elliptic_curve_pre_master_secret(
 //
 // https://tools.ietf.org/html/rfc4346w
 fn hmac_sha(h: CipherSuiteHash, key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
-    let mut mac = match h {
+    match h {
         CipherSuiteHash::Sha256 => {
-            HmacSha256::new_from_slice(key).map_err(|e| Error::Other(e.to_string()))?
+            let mut mac =
+                HmacSha256::new_from_slice(key).map_err(|e| Error::Other(e.to_string()))?;
+            mac.update(data);
+            Ok(mac.finalize().into_bytes().to_vec())
         }
-    };
-    mac.update(data);
-    let result = mac.finalize();
-    let code_bytes = result.into_bytes();
-    Ok(code_bytes.to_vec())
+        CipherSuiteHash::Sha384 => {
+            let mut mac = Hmac::<sha2::Sha384>::new_from_slice(key)
+                .map_err(|e| Error::Other(e.to_string()))?;
+            mac.update(data);
+            Ok(mac.finalize().into_bytes().to_vec())
+        }
+    }
 }
 
 pub(crate) fn prf_p_hash(
@@ -251,11 +256,7 @@ pub(crate) fn prf_verify_data(
     label: &str,
     h: CipherSuiteHash,
 ) -> Result<Vec<u8>> {
-    let mut hasher = match h {
-        CipherSuiteHash::Sha256 => Sha256::new(),
-    };
-    hasher.update(handshake_bodies);
-    let result = hasher.finalize();
+    let result = h.digest(handshake_bodies);
     let mut seed = label.as_bytes().to_vec();
     seed.extend_from_slice(&result);
 

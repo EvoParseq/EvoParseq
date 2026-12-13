@@ -55,8 +55,8 @@ unsafe fn crypt(bytes: &[u8], protect: bool) -> Result<Zeroizing<Vec<u8>>> {
     Ok(copy)
 }
 pub fn create(path: &Path) -> Result<PublicKey> {
-    let keys = Keys::generate();
-    let secret = Zeroizing::new(keys.secret_key().to_secret_bytes());
+    let identity = crate::secure::Identity::generate();
+    let secret = identity.encode_secret();
     let protected = unsafe { crypt(secret.as_slice(), true)? };
     // Never replace an established identity as a side effect of init.
     let mut file = std::fs::OpenOptions::new()
@@ -65,7 +65,7 @@ pub fn create(path: &Path) -> Result<PublicKey> {
         .open(path)?;
     file.write_all(&protected)?;
     file.sync_all()?;
-    Ok(keys.public_key())
+    Ok(identity.keys.public_key())
 }
 /// CurrentUser-protected local application secret; never a signaling payload.
 pub fn protect_secret(bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
@@ -80,10 +80,22 @@ pub fn load(path: &Path) -> Result<Keys> {
         .take(16 * 1024 + 1)
         .read_to_end(&mut bytes)?;
     let secret = unsafe { crypt(&bytes, false)? };
-    ensure!(secret.len() == 32, "unexpected Nostr identity size");
-    Ok(Keys::new(SecretKey::from_slice(&secret)?))
+    if secret.len() == 32 {
+        return Ok(Keys::new(SecretKey::from_slice(&secret)?));
+    }
+    Ok(crate::secure::Identity::decode_secret(&secret)?.keys)
 }
 
+pub fn load_secure(path: &Path) -> Result<crate::secure::Identity> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(16 * 1024 + 1)
+        .read_to_end(&mut bytes)?;
+    crate::secure::Identity::decode_secret(&unprotect_secret(&bytes)?)
+}
+pub fn public_pairing_key(path: &Path) -> Result<String> {
+    Ok(load_secure(path)?.public.to_string())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,6 +118,24 @@ mod tests {
         let public = create(&path).unwrap();
         assert_eq!(load(&path).unwrap().public_key(), public);
         assert!(create(&path).is_err());
+        let bundle = public_pairing_key(&path).unwrap();
+        assert_eq!(crate::secure::Peer::parse(&bundle).unwrap().nostr, public);
+        let legacy = std::env::temp_dir().join(format!(
+            "evoparseq-legacy-{}.dpapi",
+            crate::signaling::session_id().unwrap()
+        ));
+        let legacy_keys = Keys::generate();
+        std::fs::write(
+            &legacy,
+            &*protect_secret(&legacy_keys.secret_key().to_secret_bytes()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            load(&legacy).unwrap().public_key(),
+            legacy_keys.public_key()
+        );
+        assert!(load_secure(&legacy).is_err());
+        std::fs::remove_file(legacy).unwrap();
         std::fs::remove_file(path).unwrap();
     }
 }

@@ -90,8 +90,22 @@ async fn decoder_backpressure_and_recovery_use_authenticated_feedback() {
     b.close().await;
 }
 async fn pair() -> (Endpoint, Endpoint, DTLSConn, DTLSConn) {
-    let a = Endpoint::new(Attempt::Direct, None, true).await.unwrap();
-    let b = Endpoint::new(Attempt::Direct, None, true).await.unwrap();
+    let mut a = Endpoint::new(Attempt::Direct, None, true).await.unwrap();
+    let mut b = Endpoint::new(Attempt::Direct, None, true).await.unwrap();
+    let ai = crate::secure::Identity::generate();
+    let bi = crate::secure::Identity::generate();
+    let ap = crate::secure::Peer::parse(&ai.public.to_string()).unwrap();
+    let bp = crate::secure::Peer::parse(&bi.public.to_string()).unwrap();
+    a.secure(Some(&Arc::new(crate::signaling::Protection {
+        identity: ai,
+        peer: bp,
+    })))
+    .unwrap();
+    b.secure(Some(&Arc::new(crate::signaling::Protection {
+        identity: bi,
+        peer: ap,
+    })))
+    .unwrap();
     let (ad, bd) = tokio::join!(a.description(), b.description());
     let ad = ad.unwrap();
     let bd = bd.unwrap();

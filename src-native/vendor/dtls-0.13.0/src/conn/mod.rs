@@ -215,6 +215,11 @@ impl DTLSConn {
         }
 
         let cfg = HandshakeConfig {
+            local_curves: if config.elliptic_curves.is_empty() {
+                vec![NamedCurve::P256, NamedCurve::X25519, NamedCurve::P384]
+            } else {
+                config.elliptic_curves.clone()
+            },
             local_psk_callback: config.psk.take(),
             local_psk_identity_hint: config.psk_identity_hint.take(),
             local_cipher_suites,
@@ -522,6 +527,10 @@ impl DTLSConn {
 
     /// connection_state returns basic DTLS details about the connection.
     /// Note that this replaced the `Export` function of v1.
+    /// Selected security evidence from the completed handshake.
+    pub async fn classical_p384_aes256(&self) -> bool {
+        self.state.classical_p384_aes256().await
+    }
     pub async fn connection_state(&self) -> State {
         self.state.clone().await
     }

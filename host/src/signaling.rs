@@ -181,6 +181,9 @@ pub fn seal(keys: &Keys, peer: PublicKey, signal: &Signal) -> Result<Event> {
     signal.validate(unix_seconds()?)?;
     let content = serde_json::to_string(signal)?;
     ensure!(content.len() < 16 * 1024, "signal payload too large");
+    seal_content(keys, peer, content)
+}
+fn seal_content(keys: &Keys, peer: PublicKey, content: String) -> Result<Event> {
     let rumor =
         EventBuilder::new(Kind::Custom(SIGNAL_KIND), content).finalize_unsigned(keys.public_key());
     // Outer timestamps are randomized by NIP-59. Actual freshness is checked
@@ -211,6 +214,7 @@ enum Received {
 }
 const PEER_LIST_SUBSCRIPTION: &str = "evoparseq-peer";
 pub struct Mailbox {
+    protection: Option<std::sync::Arc<Protection>>,
     instance: Option<String>,
     keys: Keys,
     peer: PublicKey,
@@ -231,7 +235,42 @@ pub struct Mailbox {
     pings: Vec<Option<(Vec<u8>, Instant)>>,
     peer_subscriptions: Vec<bool>,
 }
+pub(crate) struct Protection {
+    pub identity: crate::secure::Identity,
+    pub peer: crate::secure::Peer,
+}
 impl Mailbox {
+    fn seal_signal(&self, signal: &Signal) -> Result<Event> {
+        let Some(p) = &self.protection else {
+            return seal(&self.keys, self.peer, signal);
+        };
+        signal.validate(unix_seconds()?)?;
+        let plain = zeroize::Zeroizing::new(serde_json::to_string(signal)?);
+        ensure!(plain.len() < 16 * 1024, "signal payload too large");
+        seal_content(
+            &self.keys,
+            self.peer,
+            p.identity.seal(&p.peer, plain.as_bytes())?,
+        )
+    }
+    fn unseal_signal(&self, event: &Event, now: u64) -> Result<Signal> {
+        let Some(p) = &self.protection else {
+            return unseal(&self.keys, self.peer, event, now);
+        };
+        ensure!(event.as_json().len() <= MAX_SIGNAL, "oversized Nostr event");
+        let gift = UnwrappedGift::from_gift_wrap(&self.keys, event)?;
+        ensure!(
+            gift.sender == self.peer
+                && gift.rumor.pubkey == self.peer
+                && gift.rumor.kind == Kind::Custom(SIGNAL_KIND),
+            "unpaired sender or foreign event kind"
+        );
+        let plain = p.identity.open(&p.peer, &gift.rumor.content)?;
+        let signal: Signal = serde_json::from_slice(&plain)?;
+        signal.validate(now)?;
+        Ok(signal)
+    }
+
     pub async fn connect(keys: Keys, peer: PublicKey, relays: &[String]) -> Result<Self> {
         Self::connect_using(keys, peer, relays, None).await
     }
@@ -278,6 +317,7 @@ impl Mailbox {
     }
     fn empty(keys: Keys, peer: PublicKey, public_only: bool) -> Self {
         Self {
+            protection: None,
             instance: None,
             keys,
             peer,
@@ -331,7 +371,7 @@ impl Mailbox {
         true
     }
     pub async fn send(&mut self, signal: &Signal) -> Result<()> {
-        let event = seal(&self.keys, self.peer, signal)?;
+        let event = self.seal_signal(signal)?;
         let message = Message::Text(serde_json::json!(["EVENT", event]).to_string().into());
         let mut sent = false;
         for (index, sink) in self.sinks.iter_mut().enumerate() {
@@ -435,7 +475,7 @@ impl Mailbox {
                     continue;
                 };
                 let now = unix_seconds()?;
-                let Ok(signal) = unseal(&self.keys, self.peer, &event, now) else {
+                let Ok(signal) = self.unseal_signal(&event, now) else {
                     log::warn!(target:crate::diagnostics::TARGET,"relay={} envelope_not_accepted reason_class=unclassified",self.relay_indices[index]);
                     continue;
                 };
@@ -590,6 +630,37 @@ mod tests {
         for task in tasks {
             task.abort();
         }
+    }
+    #[test]
+    fn protected_mailboxes_reject_legacy_plaintext_and_wrong_p384_sender() {
+        let a = crate::secure::Identity::generate();
+        let b = crate::secure::Identity::generate();
+        let ap = crate::secure::Peer::parse(&a.public.to_string()).unwrap();
+        let bp = crate::secure::Peer::parse(&b.public.to_string()).unwrap();
+        let mut sender = Mailbox::empty(a.keys.clone(), b.keys.public_key(), false);
+        let mut receiver = Mailbox::empty(b.keys.clone(), a.keys.public_key(), false);
+        let signal = Signal::new(session_id().unwrap(), Body::Discover).unwrap();
+        let legacy = seal(&a.keys, b.keys.public_key(), &signal).unwrap();
+        sender.protection = Some(std::sync::Arc::new(Protection {
+            identity: a,
+            peer: bp,
+        }));
+        receiver.protection = Some(std::sync::Arc::new(Protection {
+            identity: b,
+            peer: ap,
+        }));
+        assert!(receiver
+            .unseal_signal(&legacy, unix_seconds().unwrap())
+            .is_err());
+        let sealed = sender.seal_signal(&signal).unwrap();
+        assert!(matches!(
+            receiver
+                .unseal_signal(&sealed, unix_seconds().unwrap())
+                .unwrap()
+                .body,
+            Body::Discover
+        ));
+        assert!(receiver.unseal_signal(&sealed, signal.expires).is_err());
     }
     #[test]
     fn synthetic_pairing_encryption_expiry_and_sender_authentication() {

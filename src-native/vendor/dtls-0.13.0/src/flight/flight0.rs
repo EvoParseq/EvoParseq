@@ -112,12 +112,14 @@ impl Flight for Flight0 {
                                 Some(Error::ErrNoSupportedEllipticCurves),
                             ));
                         }
-                        for curve in e.elliptic_curves.iter() {
-                            if curve != &NamedCurve::Unsupported {
-                                state.named_curve = *curve;
-                                break;
-                            }
-                        }
+                        state.named_curve = *e
+                            .elliptic_curves
+                            .iter()
+                            .find(|curve| {
+                                **curve != NamedCurve::Unsupported
+                                    && cfg.local_curves.contains(curve)
+                            })
+                            .ok_or((None, Some(Error::ErrNoSupportedEllipticCurves)))?;
                     }
                     Extension::UseSrtp(e) => {
                         if let Ok(profile) = find_matching_srtp_profile(
@@ -190,7 +192,7 @@ impl Flight for Flight0 {
         &self,
         state: &mut State,
         _cache: &HandshakeCache,
-        _cfg: &HandshakeConfig,
+        cfg: &HandshakeConfig,
     ) -> Result<Vec<Packet>, (Option<Alert>, Option<Error>)> {
         // Initialize
         state.cookie = vec![0; COOKIE_LENGTH];
@@ -201,7 +203,13 @@ impl Flight for Flight0 {
         state.local_epoch.store(zero_epoch, Ordering::SeqCst);
         state.remote_epoch.store(zero_epoch, Ordering::SeqCst);
 
-        state.named_curve = DEFAULT_NAMED_CURVE;
+        state.named_curve = if cfg.local_curves.contains(&DEFAULT_NAMED_CURVE) {
+            DEFAULT_NAMED_CURVE
+        } else {
+            *cfg.local_curves
+                .first()
+                .ok_or((None, Some(Error::ErrInvalidNamedCurve)))?
+        };
         state.local_random.populate();
 
         Ok(vec![])

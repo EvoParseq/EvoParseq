@@ -80,7 +80,7 @@ features = [
 [dependencies.p384]
 version = "0.14"
 default-features = false
-features = ["ecdh", "precomputed-tables", "std"]
+features = ["ecdh", "ecdsa", "pkcs8", "precomputed-tables", "std"]
 
 [dependencies.pem]
 version = "3"
@@ -152,3 +152,5 @@ features = ["static_secrets", "getrandom"]
 version = "0.16"
 
 [dev-dependencies]
+[dependencies.zeroize]
+version = "1"
