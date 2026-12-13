@@ -47,7 +47,7 @@ macro_rules! api {
 // MFX_CDECL is extern C, including Windows x64. No private runtime entry points.
 api! {
     load: unsafe extern "C" fn() -> mfxLoader => "MFXLoad",
-    unload: unsafe extern "C" fn(mfxLoader) => "MFXUnload",
+    unload: unsafe extern "C" fn(mfxLoader) -> () => "MFXUnload",
     config: unsafe extern "C" fn(mfxLoader) -> mfxConfig => "MFXCreateConfig",
     filter: unsafe extern "C" fn(mfxConfig, *const u8, mfxVariant) -> mfxStatus => "MFXSetConfigFilterProperty",
     create: unsafe extern "C" fn(mfxLoader, u32, *mut mfxSession) -> mfxStatus => "MFXCreateSession",
@@ -78,12 +78,12 @@ impl Parameters {
                 ..Default::default()
             };
             let mut mfx = mfxInfoMFX {
-                CodecId: MFX_CODEC_AVC,
+                CodecId: MFX_CODEC_AVC as u32,
                 CodecProfile: MFX_PROFILE_AVC_HIGH as u16,
                 ..Default::default()
             };
             let info = &mut mfx.FrameInfo;
-            info.FourCC = MFX_FOURCC_NV12;
+            info.FourCC = MFX_FOURCC_NV12 as u32;
             info.ChromaFormat = MFX_CHROMAFORMAT_YUV420 as u16;
             info.PicStruct = MFX_PICSTRUCT_PROGRESSIVE as u16;
             info.FrameRateExtN = video.fps;
@@ -107,7 +107,7 @@ impl Parameters {
             raw.__bindgen_anon_1.mfx = mfx;
             let mut coding = Box::<mfxExtCodingOption2>::default();
             coding.Header = mfxExtBuffer {
-                BufferId: MFX_EXTBUFF_CODING_OPTION2,
+                BufferId: MFX_EXTBUFF_CODING_OPTION2 as u32,
                 BufferSz: std::mem::size_of::<mfxExtCodingOption2>() as u32,
             };
             coding.RepeatPPS = MFX_CODINGOPTION_ON as u16;
@@ -120,7 +120,7 @@ impl Parameters {
             }
             let mut signal = Box::<mfxExtVideoSignalInfo>::default();
             signal.Header = mfxExtBuffer {
-                BufferId: MFX_EXTBUFF_VIDEO_SIGNAL_INFO,
+                BufferId: MFX_EXTBUFF_VIDEO_SIGNAL_INFO as u32,
                 BufferSz: std::mem::size_of::<mfxExtVideoSignalInfo>() as u32,
             };
             signal.VideoFormat = 5;
@@ -171,8 +171,8 @@ impl Parameters {
             ensure!(
                 self.raw.AsyncDepth == 1
                     && self.raw.IOPattern == MFX_IOPATTERN_IN_VIDEO_MEMORY as u16
-                    && mfx.CodecId == MFX_CODEC_AVC
-                    && mfx.FrameInfo.FourCC == MFX_FOURCC_NV12
+                    && mfx.CodecId == MFX_CODEC_AVC as u32
+                    && mfx.FrameInfo.FourCC == MFX_FOURCC_NV12 as u32
                     && crop.CropW as u32 == video.width
                     && crop.CropH as u32 == video.height
                     && mfx.FrameInfo.FrameRateExtN == video.fps
@@ -192,7 +192,7 @@ struct Surface {
     texture: ID3D11Texture2D,
 }
 struct Allocation {
-    _surfaces: Vec<Box<Surface>>,
+    _surfaces: Box<[Surface]>,
     ids: Box<[mfxMemId]>,
 }
 struct Allocator {
@@ -211,8 +211,8 @@ unsafe extern "C" fn allocate(
     unsafe {
         let allocator = &*this.cast::<Allocator>();
         let request = &*request;
-        if request.Info.FourCC != MFX_FOURCC_NV12
-            || request.Type as u32 & MFX_MEMTYPE_SYSTEM_MEMORY != 0
+        if request.Info.FourCC != MFX_FOURCC_NV12 as u32
+            || request.Type as i32 & MFX_MEMTYPE_SYSTEM_MEMORY != 0
             || request.NumFrameSuggested == 0
             || request.NumFrameSuggested > 32
             || request.NumFrameSuggested < request.NumFrameMin
@@ -224,7 +224,7 @@ unsafe extern "C" fn allocate(
             return MFX_ERR_UNSUPPORTED;
         }
         let mut surfaces = Vec::new();
-        let bind = if request.Type as u32 & MFX_MEMTYPE_VIDEO_MEMORY_PROCESSOR_TARGET != 0 {
+        let bind = if request.Type as i32 & MFX_MEMTYPE_VIDEO_MEMORY_PROCESSOR_TARGET != 0 {
             D3D11_BIND_RENDER_TARGET
         } else {
             D3D11_BIND_DECODER
@@ -255,11 +255,13 @@ unsafe extern "C" fn allocate(
             let Some(texture) = texture else {
                 return MFX_ERR_MEMORY_ALLOC;
             };
-            surfaces.push(Box::new(Surface { texture }));
+            surfaces.push(Surface { texture });
         }
+        // Box the contiguous array before exposing stable MemId addresses.
+        let mut surfaces = surfaces.into_boxed_slice();
         let mut ids: Box<[_]> = surfaces
             .iter_mut()
-            .map(|s| (&mut **s as *mut Surface).cast::<c_void>())
+            .map(|s| (s as *mut Surface).cast::<c_void>())
             .collect();
         let key = ids.as_mut_ptr() as usize;
         let Ok(mut allocations) = allocator.allocations.lock() else {
@@ -326,7 +328,7 @@ unsafe extern "C" fn free(this: mfxHDL, response: *mut mfxFrameAllocResponse) ->
 struct Input {
     _surface: Box<Surface>,
     frame: Box<mfxFrameSurface1>,
-    _sample: IMFSample,
+    _sample: Option<IMFSample>,
 }
 // mfxBitstream requires 32-byte-aligned compressed storage. This is not a
 // decoded-frame buffer and never contains CPU-readback pixels.
@@ -408,14 +410,17 @@ impl Encoder {
         for (name, value) in [
             (
                 c"mfxImplDescription.Impl",
-                variant_u32(MFX_IMPL_TYPE_HARDWARE),
+                variant_u32(MFX_IMPL_TYPE_HARDWARE as u32),
             ),
             (
                 c"mfxImplDescription.AccelerationMode",
-                variant_u32(MFX_ACCEL_MODE_VIA_D3D11),
+                variant_u32(MFX_ACCEL_MODE_VIA_D3D11 as u32),
             ),
             (c"DXGIAdapterIndex", variant_u32(adapter_index)),
-            (c"mfxHandleType", variant_u32(MFX_HANDLE_D3D11_DEVICE)),
+            (
+                c"mfxHandleType",
+                variant_u32(MFX_HANDLE_D3D11_DEVICE as u32),
+            ),
             (c"mfxHDL", variant_pointer(device.as_raw())),
         ] {
             encoder.filter(name.to_bytes_with_nul(), value)?;
@@ -521,19 +526,22 @@ impl Encoder {
                 self.input.as_ref().is_none_or(|i| i.frame.Data.Locked == 0),
                 "Quick Sync input is still locked"
             );
-            let mut surface = Box::new(Surface {
-                texture: texture.clone(),
+            // Reuse stable input metadata after synchronization; no per-frame
+            // boxes, metadata queue or extra uncompressed-frame storage.
+            let input = self.input.get_or_insert_with(|| Input {
+                _surface: Box::new(Surface {
+                    texture: texture.clone(),
+                }),
+                frame: Box::default(),
+                _sample: None,
             });
-            let mut frame = Box::<mfxFrameSurface1>::default();
-            frame.Info = self.parameters.raw.__bindgen_anon_1.mfx.FrameInfo;
-            frame.Data.MemId = (&mut *surface as *mut Surface).cast();
-            frame.Data.TimeStamp = ticks;
-            frame.Data.FrameOrder = self.order;
-            self.input = Some(Input {
-                _surface: surface,
-                frame,
-                _sample: sample.clone(),
-            });
+            input._surface.texture = texture.clone();
+            *input.frame = mfxFrameSurface1::default();
+            input.frame.Info = self.parameters.raw.__bindgen_anon_1.mfx.FrameInfo;
+            input.frame.Data.MemId = (&mut *input._surface as *mut Surface).cast();
+            input.frame.Data.TimeStamp = ticks;
+            input.frame.Data.FrameOrder = self.order;
+            input._sample = Some(sample.clone());
             *self.bitstream = mfxBitstream {
                 Data: self.bytes.as_mut_ptr().cast(),
                 MaxLength: (self.bytes.len() * 32) as u32,
@@ -583,7 +591,7 @@ impl Encoder {
                 "Quick Sync output timestamp mismatch"
             );
             ensure!(
-                self.bitstream.FrameType as u32 & MFX_FRAMETYPE_B == 0,
+                self.bitstream.FrameType as i32 & MFX_FRAMETYPE_B == 0,
                 "Quick Sync returned a B-frame"
             );
             let start = self.bitstream.DataOffset as usize;
@@ -605,23 +613,27 @@ impl Encoder {
                 .as_ref()
                 .is_some_and(|i| i.frame.Data.Locked == 0)
             {
-                self.input.take();
+                self.input.as_mut().unwrap()._sample.take();
             }
             Ok((result, timestamp))
         }
     }
 }
 fn variant_u32(value: u32) -> mfxVariant {
-    let mut result = mfxVariant::default();
-    result.Version.Version = 0x100;
-    result.Type = MFX_VARIANT_TYPE_U32;
+    let mut result = mfxVariant {
+        Version: mfxStructVersion { Version: 0x100 },
+        Type: MFX_VARIANT_TYPE_U32,
+        ..Default::default()
+    };
     result.Data.U32 = value;
     result
 }
 fn variant_pointer(value: *mut c_void) -> mfxVariant {
-    let mut result = mfxVariant::default();
-    result.Version.Version = 0x100;
-    result.Type = MFX_VARIANT_TYPE_PTR;
+    let mut result = mfxVariant {
+        Version: mfxStructVersion { Version: 0x100 },
+        Type: MFX_VARIANT_TYPE_PTR,
+        ..Default::default()
+    };
     result.Data.Ptr = value;
     result
 }
@@ -683,7 +695,7 @@ mod tests {
         match key {
             "mfxHDL" => TRACE.with(|t| t.borrow_mut().device = value.Data.Ptr),
             "DXGIAdapterIndex" => assert_eq!(value.Data.U32, 7),
-            "mfxImplDescription.Impl" => assert_eq!(value.Data.U32, MFX_IMPL_TYPE_HARDWARE),
+            "mfxImplDescription.Impl" => assert_eq!(value.Data.U32, MFX_IMPL_TYPE_HARDWARE as u32),
             _ => {}
         }
         MFX_ERR_NONE
@@ -769,7 +781,7 @@ mod tests {
         assert!(pair.second.is_null());
         TRACE.with(|t| {
             let mut t = t.borrow_mut();
-            t.idr = (*control).FrameType as u32 & MFX_FRAMETYPE_IDR != 0;
+            t.idr = (*control).FrameType as i32 & MFX_FRAMETYPE_IDR != 0;
             t.frames += 1;
         });
         assert_eq!((*output).Data as usize % 32, 0);
@@ -939,10 +951,10 @@ mod tests {
             assert_eq!(handle(this, null_mut(), null_mut()), MFX_ERR_NULL_PTR);
             assert_eq!(free(null_mut(), &mut response), MFX_ERR_NULL_PTR);
             assert_eq!(free(this, &mut response), MFX_ERR_INVALID_HANDLE);
-            let mut surfaces = vec![Box::new(Surface { texture })];
+            let mut surfaces = vec![Surface { texture }].into_boxed_slice();
             let mut ids: Box<[_]> = surfaces
                 .iter_mut()
-                .map(|s| (&mut **s as *mut Surface).cast::<c_void>())
+                .map(|s| (s as *mut Surface).cast::<c_void>())
                 .collect();
             response.mids = ids.as_mut_ptr();
             response.NumFrameActual = 1;

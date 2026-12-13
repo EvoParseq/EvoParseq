@@ -119,3 +119,16 @@ The MIT permission and disclaimer reproduced above apply. HPKE and the newly
 used RustCrypto P-384/ECDSA/HKDF/SHA-384 components are Rust implementations;
 their upstream license files remain in the Cargo source distribution. The HPKE
 upstream documents no paid crate audit, with an earlier internal review of version 0.8.
+
+## Native AMD/Intel encoder API declarations
+
+AMF v1.5.2 API headers, copyright (c) 2016 Advanced Micro Devices, Inc.
+All rights reserved. Intel libvpl v2.16.0 API headers, copyright (c) 2020
+Intel Corporation. Both use the MIT permission and disclaimer reproduced
+above. Exact upstream licenses are retained in
+`host/crates/native-encode-sys/vendor/amf/LICENSE.txt` and
+`host/crates/native-encode-sys/vendor/vpl/LICENSE` in the source distribution.
+Only API declarations are used; no AMD/Intel SDK implementation or FFmpeg
+library is compiled or bundled. Vendor driver/dispatcher DLLs are separate
+runtime prerequisites. AMD's standards notice does not grant codec patent
+licenses. Bindgen 0.72.1 (BSD-3-Clause) is a CI build tool, not a runtime library.

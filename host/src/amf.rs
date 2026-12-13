@@ -52,26 +52,34 @@ impl<T> Drop for Owned<T> {
 }
 
 fn integer(value: i64) -> AMFVariantStruct {
-    let mut result = AMFVariantStruct::default();
-    result.type_ = AMF_VARIANT_INT64;
+    let mut result = AMFVariantStruct {
+        type_: AMF_VARIANT_INT64,
+        ..Default::default()
+    };
     result.__bindgen_anon_1.int64Value = value;
     result
 }
 fn boolean(value: bool) -> AMFVariantStruct {
-    let mut result = AMFVariantStruct::default();
-    result.type_ = AMF_VARIANT_BOOL;
+    let mut result = AMFVariantStruct {
+        type_: AMF_VARIANT_BOOL,
+        ..Default::default()
+    };
     result.__bindgen_anon_1.boolValue = value as amf_bool;
     result
 }
 fn settings(video: Video, rows: u32) -> Vec<(PCWSTR, AMFVariantStruct)> {
-    let mut size = AMFVariantStruct::default();
-    size.type_ = AMF_VARIANT_SIZE;
+    let mut size = AMFVariantStruct {
+        type_: AMF_VARIANT_SIZE,
+        ..Default::default()
+    };
     size.__bindgen_anon_1.sizeValue = AMFSize {
         width: video.width as i32,
         height: video.height as i32,
     };
-    let mut rate = AMFVariantStruct::default();
-    rate.type_ = AMF_VARIANT_RATE;
+    let mut rate = AMFVariantStruct {
+        type_: AMF_VARIANT_RATE,
+        ..Default::default()
+    };
     rate.__bindgen_anon_1.rateValue = AMFRate {
         num: video.fps,
         den: 1,
@@ -131,7 +139,7 @@ struct Lease {
     observer: AMFSurfaceObserver,
     sample: Mutex<Option<IMFSample>>,
 }
-unsafe extern "system" fn surface_released(observer: *mut AMFSurfaceObserver, _: *mut AMFSurface) {
+unsafe extern "C" fn surface_released(observer: *mut AMFSurfaceObserver, _: *mut AMFSurface) {
     // SAFETY: stable boxed Lease outlives component/context termination. No Rust
     // panic crosses the callback; the mutex also serializes a vendor thread.
     let lease = unsafe { &*observer.cast::<Lease>() };
@@ -425,15 +433,15 @@ mod tests {
     fn failing(name: &str) -> bool {
         TRACE.with(|t| t.borrow().fail == name)
     }
-    unsafe extern "system" fn release_component(_: *mut AMFComponent) -> amf_long {
+    unsafe extern "C" fn release_component(_: *mut AMFComponent) -> amf_long {
         TRACE.with(|t| t.borrow_mut().released += 1);
         0
     }
-    unsafe extern "system" fn release_context(_: *mut AMFContext) -> amf_long {
+    unsafe extern "C" fn release_context(_: *mut AMFContext) -> amf_long {
         TRACE.with(|t| t.borrow_mut().released += 1);
         0
     }
-    unsafe extern "system" fn property(
+    unsafe extern "C" fn property(
         _: *mut AMFComponent,
         key: *const u16,
         _: AMFVariantStruct,
@@ -449,7 +457,7 @@ mod tests {
             AMF_OK
         }
     }
-    unsafe extern "system" fn init(
+    unsafe extern "C" fn init(
         _: *mut AMFComponent,
         format: AMF_SURFACE_FORMAT,
         width: i32,
@@ -462,7 +470,7 @@ mod tests {
             AMF_OK
         }
     }
-    unsafe extern "system" fn terminate(_: *mut AMFComponent) -> AMF_RESULT {
+    unsafe extern "C" fn terminate(_: *mut AMFComponent) -> AMF_RESULT {
         TRACE.with(|t| {
             let mut trace = t.borrow_mut();
             trace.terminated += 1;
@@ -475,7 +483,7 @@ mod tests {
         });
         AMF_OK
     }
-    unsafe extern "system" fn terminate_context(_: *mut AMFContext) -> AMF_RESULT {
+    unsafe extern "C" fn terminate_context(_: *mut AMFContext) -> AMF_RESULT {
         AMF_OK
     }
     #[repr(C)]
@@ -484,7 +492,7 @@ mod tests {
         refs: u32,
         observer: *mut AMFSurfaceObserver,
     }
-    unsafe extern "system" fn release_surface(raw: *mut AMFSurface) -> amf_long {
+    unsafe extern "C" fn release_surface(raw: *mut AMFSurface) -> amf_long {
         let surface = &mut *raw.cast::<FakeSurface>();
         surface.refs -= 1;
         if surface.refs == 0 {
@@ -493,13 +501,13 @@ mod tests {
         }
         0
     }
-    unsafe extern "system" fn pts(_: *mut AMFSurface, value: i64) {
+    unsafe extern "C" fn pts(_: *mut AMFSurface, value: i64) {
         TRACE.with(|t| t.borrow_mut().pts = value);
     }
-    unsafe extern "system" fn duration(_: *mut AMFSurface, value: i64) {
+    unsafe extern "C" fn duration(_: *mut AMFSurface, value: i64) {
         assert!(value > 0);
     }
-    unsafe extern "system" fn surface_property(
+    unsafe extern "C" fn surface_property(
         _: *mut AMFSurface,
         _: *const u16,
         _: AMFVariantStruct,
@@ -517,7 +525,7 @@ mod tests {
         SetProperty: Some(surface_property),
         ..Default::default()
     });
-    unsafe extern "system" fn wrap(
+    unsafe extern "C" fn wrap(
         _: *mut AMFContext,
         texture: *mut c_void,
         out: *mut *mut AMFSurface,
@@ -537,7 +545,7 @@ mod tests {
         .cast();
         AMF_OK
     }
-    unsafe extern "system" fn submit(_: *mut AMFComponent, data: *mut AMFData) -> AMF_RESULT {
+    unsafe extern "C" fn submit(_: *mut AMFComponent, data: *mut AMFData) -> AMF_RESULT {
         if failing("submit") {
             return AMF_FAIL;
         }
@@ -552,7 +560,7 @@ mod tests {
         refs: u32,
         bytes: Vec<u8>,
     }
-    unsafe extern "system" fn release_buffer(raw: *mut AMFBuffer) -> amf_long {
+    unsafe extern "C" fn release_buffer(raw: *mut AMFBuffer) -> amf_long {
         let b = &mut *raw.cast::<FakeBuffer>();
         b.refs -= 1;
         if b.refs == 0 {
@@ -560,7 +568,7 @@ mod tests {
         }
         0
     }
-    unsafe extern "system" fn query_buffer(
+    unsafe extern "C" fn query_buffer(
         raw: *mut AMFBuffer,
         _: *const AMFGuid,
         out: *mut *mut c_void,
@@ -572,20 +580,20 @@ mod tests {
         *out = raw.cast();
         AMF_OK
     }
-    unsafe extern "system" fn buffer_pts(_: *mut AMFBuffer) -> i64 {
+    unsafe extern "C" fn buffer_pts(_: *mut AMFBuffer) -> i64 {
         TRACE.with(|t| t.borrow().pts) + i64::from(failing("pts"))
     }
-    unsafe extern "system" fn memory(_: *mut AMFBuffer) -> AMF_MEMORY_TYPE {
+    unsafe extern "C" fn memory(_: *mut AMFBuffer) -> AMF_MEMORY_TYPE {
         if failing("memory") {
             AMF_MEMORY_DX11
         } else {
             AMF_MEMORY_HOST
         }
     }
-    unsafe extern "system" fn data_type(_: *mut AMFBuffer) -> AMF_DATA_TYPE {
+    unsafe extern "C" fn data_type(_: *mut AMFBuffer) -> AMF_DATA_TYPE {
         AMF_DATA_BUFFER
     }
-    unsafe extern "system" fn frame_type(
+    unsafe extern "C" fn frame_type(
         _: *mut AMFBuffer,
         _: *const u16,
         out: *mut AMFVariantStruct,
@@ -597,14 +605,14 @@ mod tests {
         } as i64);
         AMF_OK
     }
-    unsafe extern "system" fn size(raw: *mut AMFBuffer) -> usize {
+    unsafe extern "C" fn size(raw: *mut AMFBuffer) -> usize {
         if failing("size") {
             crate::protocol::MAX_FRAME + 1
         } else {
             (*raw.cast::<FakeBuffer>()).bytes.len()
         }
     }
-    unsafe extern "system" fn native(raw: *mut AMFBuffer) -> *mut c_void {
+    unsafe extern "C" fn native(raw: *mut AMFBuffer) -> *mut c_void {
         if failing("null") {
             null_mut()
         } else {
@@ -622,7 +630,7 @@ mod tests {
         GetNative: Some(native),
         ..Default::default()
     });
-    unsafe extern "system" fn output(_: *mut AMFComponent, out: *mut *mut AMFData) -> AMF_RESULT {
+    unsafe extern "C" fn output(_: *mut AMFComponent, out: *mut *mut AMFData) -> AMF_RESULT {
         if failing("output") {
             return AMF_FAIL;
         }

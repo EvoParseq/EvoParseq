@@ -26,7 +26,18 @@ and encoder share that adapter; cross-adapter pixel readback is not introduced.
 D3D11 video processing converts/scales BGRA to studio-range BT.709 NV12, then
 passes allocator-managed GPU samples to the hardware H.264 encoder. NVIDIA uses
 its supported NVENC API 13.0 on that D3D11 device, registering the original NV12
-textures. Other GPUs use an asynchronous Media Foundation MFT. MFTEnum2 binds hardware-only enumeration to the
+textures. AMD uses the public AMF C API with `CreateSurfaceFromDX11Native` on
+the same device, retaining each allocator sample until AMF's surface-release
+callback. Intel uses the official oneVPL dispatcher, hardware/D3D11 and exact
+DXGI-adapter filters, an external GPU allocator and synchronous completion of a
+single in-flight frame. Its NV12 allocation is aligned to 16 pixels with the
+requested visible crop. Neither path maps or uploads uncompressed pixels.
+Both use H.264 High, CBR, no B frames or lookahead, and support live bitrate and
+IDR requests. AMD uses ultra-low-latency usage with pre-analysis disabled;
+Intel verifies the effective low-latency configuration after init/reset.
+AMD/Intel encoder errors never fall back to MFT or software. Other vendors,
+and builds explicitly disabling the native encoder features, retain the
+asynchronous Media Foundation MFT. MFTEnum2 binds hardware-only enumeration to the
 capture/D3D adapter's LUID; software and remote DXGI adapters are rejected.
 NVENC uses High profile, P4 ultra-low-latency tuning, CBR, zero B-frames and no
 lookahead; the driver must support API 13.0. It is loaded only from System32 and
@@ -39,6 +50,18 @@ there is no software encoding fallback. Format conversion/output texture writes
 are necessary, so this is **GPU-resident processing**, not Zero copy mode.
 Only compressed H.264 is copied into CPU memory. Property acceptance and hardware
 enumeration are not measurements of latency or proof of internal driver work.
+
+AMF requires the AMD driver's `amfrt64.dll`. Quick Sync requires Intel's official
+oneVPL dispatcher `libvpl.dll` and a compatible Intel hardware runtime. Both
+DLLs are loaded only from System32, with an explicit error if unavailable;
+the host does not install or download a runtime. The Rust host parses pinned
+MIT-licensed vendor API headers during CI to generate target-correct FFI
+declarations; it builds no C/C++ helper or SDK implementation. See
+[ABI provenance](crates/native-encode-sys/README.md). Client decoder backends
+are unchanged. AMF/Quick Sync driver behavior and sustained live latency need
+separate hardware validation; mock-driver regression tests establish API
+handling and ownership, not hardware throughput. Slice rows request a bounded
+slice partition; vendor adjustments are not proof of exact subframe boundaries.
 
 Initial stream settings come from the client Settings page, not host configuration.
 A new client starts with 1920x1080, 60 FPS, 20 Mbit/s H.264 High (Baseline when
