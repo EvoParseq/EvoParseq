@@ -23,9 +23,9 @@ use windows::{
     },
 };
 
-struct Runtime;
+pub(crate) struct Runtime;
 impl Runtime {
-    unsafe fn start() -> Result<Self> {
+    pub(crate) unsafe fn start() -> Result<Self> {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
         if let Err(error) = MFStartup(MF_VERSION, MFSTARTUP_FULL) {
             CoUninitialize();
@@ -538,6 +538,10 @@ enum Backend {
     MediaFoundation(Encoder),
     #[cfg(feature = "nvenc")]
     Nvidia(Box<crate::nvenc::Encoder>),
+    #[cfg(feature = "native-encoders")]
+    Amd(Box<crate::amf::Encoder>),
+    #[cfg(feature = "native-encoders")]
+    Intel(Box<crate::quicksync::Encoder>),
 }
 impl Backend {
     fn mft(&self) -> Result<&Encoder> {
@@ -545,6 +549,10 @@ impl Backend {
             Self::MediaFoundation(encoder) => Ok(encoder),
             #[cfg(feature = "nvenc")]
             Self::Nvidia(_) => bail!("unexpected Media Foundation operation on NVENC"),
+            #[cfg(feature = "native-encoders")]
+            Self::Amd(_) | Self::Intel(_) => {
+                bail!("unexpected Media Foundation operation on native encoder")
+            }
         }
     }
     fn slice_rows(&self) -> u32 {
@@ -552,6 +560,10 @@ impl Backend {
             Self::MediaFoundation(encoder) => encoder.slice_rows,
             #[cfg(feature = "nvenc")]
             Self::Nvidia(encoder) => encoder.slice_rows(),
+            #[cfg(feature = "native-encoders")]
+            Self::Amd(encoder) => encoder.slice_rows(),
+            #[cfg(feature = "native-encoders")]
+            Self::Intel(encoder) => encoder.slice_rows(),
         }
     }
     unsafe fn event(&mut self) -> Result<u32> {
@@ -559,6 +571,8 @@ impl Backend {
             Self::MediaFoundation(encoder) => encoder.events.wait(Duration::from_secs(2)),
             #[cfg(feature = "nvenc")]
             Self::Nvidia(_) => Ok(METransformNeedInput.0 as u32),
+            #[cfg(feature = "native-encoders")]
+            Self::Amd(_) | Self::Intel(_) => Ok(METransformNeedInput.0 as u32),
         }
     }
     unsafe fn submit(
@@ -567,7 +581,7 @@ impl Backend {
         texture: &ID3D11Texture2D,
         timestamp: u64,
     ) -> Result<Option<(Vec<u8>, u64)>> {
-        #[cfg(not(feature = "nvenc"))]
+        #[cfg(not(any(feature = "nvenc", feature = "native-encoders")))]
         let _ = (texture, timestamp);
         match self {
             Self::MediaFoundation(encoder) => {
@@ -576,6 +590,10 @@ impl Backend {
             }
             #[cfg(feature = "nvenc")]
             Self::Nvidia(encoder) => encoder.encode(texture, timestamp).map(Some),
+            #[cfg(feature = "native-encoders")]
+            Self::Amd(encoder) => encoder.encode(sample, texture, timestamp).map(Some),
+            #[cfg(feature = "native-encoders")]
+            Self::Intel(encoder) => encoder.encode(sample, texture, timestamp).map(Some),
         }
     }
 }
@@ -637,6 +655,20 @@ impl crate::media::Source for Capture {
             ..self.video
         }
         .validate()?;
+        #[cfg(feature = "native-encoders")]
+        match &mut self.encoder {
+            Backend::Amd(encoder) => {
+                encoder.set_bitrate(bitrate)?;
+                self.video.bitrate = bitrate;
+                return Ok(());
+            }
+            Backend::Intel(encoder) => {
+                encoder.set_bitrate(bitrate)?;
+                self.video.bitrate = bitrate;
+                return Ok(());
+            }
+            _ => {}
+        }
         #[cfg(feature = "nvenc")]
         if let Backend::Nvidia(encoder) = &mut self.encoder {
             encoder.set_bitrate(bitrate)?;
@@ -842,11 +874,24 @@ impl Capture {
             MFCreateAttributes(&mut attributes, 1)?;
             let attributes = attributes.context("allocator attributes missing")?;
             attributes.SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET.0 as u32)?;
+            // oneVPL requires progressive NV12 allocation dimensions aligned to
+            // 16; the VP still writes the visible destination rectangle. Crop
+            // dimensions remain the requested stream size; no extra GPU copy.
+            let allocation_video =
+                if cfg!(feature = "native-encoders") && identity.vendor_id == 0x8086 {
+                    Video {
+                        width: video.width.div_ceil(16) * 16,
+                        height: video.height.div_ceil(16) * 16,
+                        ..video
+                    }
+                } else {
+                    video
+                };
             allocator.InitializeSampleAllocatorEx(
                 2,
                 2,
                 &attributes,
-                &media_type(video, &MFVideoFormat_NV12)?,
+                &media_type(allocation_video, &MFVideoFormat_NV12)?,
             )?;
             let rows = meters.slice_rows.load(std::sync::atomic::Ordering::Relaxed);
             #[cfg(feature = "nvenc")]
@@ -863,13 +908,33 @@ impl Capture {
                     unreachable!()
                 }
             } else {
-                log::info!(target:crate::diagnostics::TARGET,"encoder_backend=media_foundation");
-                Backend::MediaFoundation(Encoder::create(
-                    video,
-                    &manager,
-                    adapter_desc.AdapterLuid,
-                    rows,
-                )?)
+                #[cfg(feature = "native-encoders")]
+                if identity.vendor_id == 0x1002 {
+                    Backend::Amd(Box::new(crate::amf::Encoder::open(&device, video, rows)?))
+                } else if identity.vendor_id == 0x8086 {
+                    Backend::Intel(Box::new(crate::quicksync::Encoder::open(
+                        &device, video, rows,
+                    )?))
+                } else {
+                    // Other vendors retain the existing hardware-only MFT
+                    // path. AMD/Intel errors above propagate without fallback.
+                    Backend::MediaFoundation(Encoder::create(
+                        video,
+                        &manager,
+                        adapter_desc.AdapterLuid,
+                        rows,
+                    )?)
+                }
+                #[cfg(not(feature = "native-encoders"))]
+                {
+                    log::info!(target:crate::diagnostics::TARGET,"encoder_backend=media_foundation");
+                    Backend::MediaFoundation(Encoder::create(
+                        video,
+                        &manager,
+                        adapter_desc.AdapterLuid,
+                        rows,
+                    )?)
+                }
             };
             *meters.active_gpu.lock().unwrap() = Some(identity.luid);
             *meters.output.lock().unwrap() = Some([rect.left, rect.top, rect.right, rect.bottom]);
@@ -1049,6 +1114,20 @@ impl Capture {
         self.frames
     }
     pub fn request_keyframe(&self) -> Result<()> {
+        #[cfg(feature = "native-encoders")]
+        match &self.encoder {
+            Backend::Amd(encoder) => {
+                encoder.request_keyframe();
+                self.refresh.set(true);
+                return Ok(());
+            }
+            Backend::Intel(encoder) => {
+                encoder.request_keyframe();
+                self.refresh.set(true);
+                return Ok(());
+            }
+            _ => {}
+        }
         #[cfg(feature = "nvenc")]
         if let Backend::Nvidia(encoder) = &self.encoder {
             encoder.request_keyframe();

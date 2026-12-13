@@ -1,0 +1,756 @@
+//! AMD's public C AMF API. Original D3D11 NV12 surfaces, no pixel readback.
+use crate::config::Video;
+use anyhow::{ensure, Context, Result};
+use evoparseq_native_encode_sys::amf::*;
+use std::{
+    cell::Cell,
+    ffi::c_void,
+    ptr::null_mut,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use windows::{
+    core::{w, Interface, PCWSTR},
+    Win32::{Graphics::Direct3D11::*, Media::MediaFoundation::IMFSample},
+};
+
+fn check(code: AMF_RESULT, step: &str) -> Result<()> {
+    ensure!(code == AMF_OK, "AMF {step} failed (status={code})");
+    Ok(())
+}
+macro_rules! call {
+    ($object:expr, $method:ident $(, $arg:expr)*) => {{
+        let object = $object;
+        ((*(*object).pVtbl).$method.context(concat!("AMF missing ", stringify!($method)))?)(object $(, $arg)*)
+    }};
+}
+
+/// All AMF reference-counted C objects inherit the AMFInterface prefix.
+struct Owned<T>(*mut T);
+impl<T> Owned<T> {
+    fn new(raw: *mut T) -> Result<Self> {
+        ensure!(!raw.is_null(), "AMF returned a null object");
+        // SAFETY: successful vendor creation returns an AMFInterface-derived
+        // object. Validate the inherited release entry before taking ownership.
+        unsafe {
+            let base = raw.cast::<AMFInterface>();
+            ensure!(!(*base).pVtbl.is_null(), "AMF returned a null vtable");
+            ensure!((*(*base).pVtbl).Release.is_some(), "AMF missing Release");
+        }
+        Ok(Self(raw))
+    }
+}
+impl<T> Drop for Owned<T> {
+    fn drop(&mut self) {
+        // SAFETY: Owned holds one acquired reference and a validated prefix;
+        // driver library stays loaded until all objects have been released.
+        unsafe {
+            let base = self.0.cast::<AMFInterface>();
+            ((*(*base).pVtbl).Release.unwrap())(base);
+        }
+    }
+}
+
+fn integer(value: i64) -> AMFVariantStruct {
+    let mut result = AMFVariantStruct::default();
+    result.type_ = AMF_VARIANT_INT64;
+    result.__bindgen_anon_1.int64Value = value;
+    result
+}
+fn boolean(value: bool) -> AMFVariantStruct {
+    let mut result = AMFVariantStruct::default();
+    result.type_ = AMF_VARIANT_BOOL;
+    result.__bindgen_anon_1.boolValue = value as amf_bool;
+    result
+}
+fn settings(video: Video, rows: u32) -> Vec<(PCWSTR, AMFVariantStruct)> {
+    let mut size = AMFVariantStruct::default();
+    size.type_ = AMF_VARIANT_SIZE;
+    size.__bindgen_anon_1.sizeValue = AMFSize {
+        width: video.width as i32,
+        height: video.height as i32,
+    };
+    let mut rate = AMFVariantStruct::default();
+    rate.type_ = AMF_VARIANT_RATE;
+    rate.__bindgen_anon_1.rateValue = AMFRate {
+        num: video.fps,
+        den: 1,
+    };
+    vec![
+        (
+            w!("Usage"),
+            integer(AMF_VIDEO_ENCODER_USAGE_ULTRA_LOW_LATENCY as i64),
+        ),
+        (w!("FrameSize"), size),
+        (w!("FrameRate"), rate),
+        (
+            w!("Profile"),
+            integer(AMF_VIDEO_ENCODER_PROFILE_HIGH as i64),
+        ),
+        (
+            w!("QualityPreset"),
+            integer(AMF_VIDEO_ENCODER_QUALITY_PRESET_BALANCED as i64),
+        ),
+        (
+            w!("RateControlMethod"),
+            integer(AMF_VIDEO_ENCODER_RATE_CONTROL_METHOD_CBR as i64),
+        ),
+        (w!("LowLatencyInternal"), boolean(true)),
+        (w!("EnablePreAnalysis"), boolean(false)),
+        (w!("BPicturesPattern"), integer(0)),
+        (w!("TargetBitrate"), integer(video.bitrate as i64)),
+        (
+            w!("VBVBufferSize"),
+            integer(video.bitrate.div_ceil(video.fps) as i64),
+        ),
+        (w!("InitialVBVBufferFullness"), integer(64)),
+        (w!("IDRPeriod"), integer(i32::MAX as i64)),
+        (
+            w!("SlicesPerFrame"),
+            integer(if rows == 0 {
+                1
+            } else {
+                video.height.div_ceil(16).div_ceil(rows)
+            } as i64),
+        ),
+        (w!("InputFullRangeColor"), boolean(false)),
+        (w!("FullRangeColor"), boolean(false)),
+        (w!("OutColorPrimaries"), integer(1)),
+        (w!("OutColorTransferChar"), integer(1)),
+        (w!("OutMatrixCoeff"), integer(1)),
+        // QueryOutput waits for ready compressed output, without a polling thread.
+        (w!("QueryTimeout"), integer(2000)),
+    ]
+}
+
+/// The driver may retain a texture after SubmitInput. Keep the allocator's
+/// IMFSample reference until its documented surface-release callback, so that
+/// the capture pool cannot overwrite a still-consumed texture.
+#[repr(C)]
+struct Lease {
+    observer: AMFSurfaceObserver,
+    sample: Mutex<Option<IMFSample>>,
+}
+unsafe extern "system" fn surface_released(observer: *mut AMFSurfaceObserver, _: *mut AMFSurface) {
+    // SAFETY: stable boxed Lease outlives component/context termination. No Rust
+    // panic crosses the callback; the mutex also serializes a vendor thread.
+    let lease = unsafe { &*observer.cast::<Lease>() };
+    if let Ok(mut sample) = lease.sample.lock() {
+        sample.take();
+    }
+}
+static OBSERVER: AMFSurfaceObserverVtbl = AMFSurfaceObserverVtbl {
+    OnSurfaceDataRelease: Some(surface_released),
+};
+
+pub(crate) struct Encoder {
+    component: Owned<AMFComponent>,
+    context: Owned<AMFContext>,
+    leases: [Box<Lease>; 2],
+    video: Video,
+    rows: u32,
+    idr: Cell<bool>,
+    // Last: all vendor objects and callback payloads must die before unloading.
+    _library: Option<libloading::os::windows::Library>,
+}
+impl Encoder {
+    pub fn open(device: &ID3D11Device, video: Video, rows: u32) -> Result<Self> {
+        video.validate()?;
+        // SAFETY: documented public AMF C entry point from the installed driver,
+        // restricted to System32. No current-directory or PATH DLL search.
+        unsafe {
+            let library = libloading::os::windows::Library::load_with_flags("amfrt64.dll", 0x800)
+                .context("AMD AMF driver runtime unavailable in System32")?;
+            let init = library
+                .get::<AMFInit_Fn>(b"AMFInit\0")?
+                .context("AMF missing init")?;
+            let mut factory = null_mut();
+            let version = ((AMF_VERSION_MAJOR as u64) << 48)
+                | ((AMF_VERSION_MINOR as u64) << 32)
+                | ((AMF_VERSION_RELEASE as u64) << 16)
+                | AMF_VERSION_BUILD_NUM as u64;
+            check(init(version, &mut factory), "initialize")?;
+            ensure!(
+                !factory.is_null() && !(*factory).pVtbl.is_null(),
+                "AMF null factory"
+            );
+            let mut context = null_mut();
+            check(
+                call!(factory, CreateContext, &mut context),
+                "create_context",
+            )?;
+            let context = Owned::new(context)?;
+            check(
+                call!(context.0, InitDX11, device.as_raw(), AMF_DX11_0),
+                "attach_d3d11_device",
+            )?;
+            let mut component = null_mut();
+            check(
+                call!(
+                    factory,
+                    CreateComponent,
+                    context.0,
+                    w!("AMFVideoEncoderVCE_AVC").as_ptr(),
+                    &mut component
+                ),
+                "create_h264",
+            )?;
+            let mut encoder = Self {
+                component: Owned::new(component)?,
+                context,
+                leases: std::array::from_fn(|_| {
+                    Box::new(Lease {
+                        observer: AMFSurfaceObserver { pVtbl: &OBSERVER },
+                        sample: Mutex::new(None),
+                    })
+                }),
+                video,
+                rows,
+                idr: Cell::new(true),
+                _library: Some(library),
+            };
+            encoder.initialize()?;
+            log::info!(target:crate::diagnostics::TARGET, "encoder_backend=amd_amf gpu_input=d3d11_nv12 b_frames=0");
+            Ok(encoder)
+        }
+    }
+    unsafe fn initialize(&mut self) -> Result<()> {
+        for (name, value) in settings(self.video, self.rows) {
+            self.set(name, value)?;
+        }
+        check(
+            call!(
+                self.component.0,
+                Init,
+                AMF_SURFACE_NV12,
+                self.video.width as i32,
+                self.video.height as i32
+            ),
+            "h264_init",
+        )
+    }
+    unsafe fn set(&self, name: PCWSTR, value: AMFVariantStruct) -> Result<()> {
+        check(
+            call!(self.component.0, SetProperty, name.as_ptr(), value),
+            "set_property",
+        )
+    }
+    pub fn slice_rows(&self) -> u32 {
+        self.rows
+    }
+    pub fn request_keyframe(&self) {
+        self.idr.set(true);
+    }
+    pub fn set_bitrate(&mut self, bitrate: u32) -> Result<()> {
+        Video {
+            bitrate,
+            ..self.video
+        }
+        .validate()?;
+        if bitrate != self.video.bitrate {
+            // SAFETY: component and scalar variants live through each call.
+            unsafe {
+                self.set(w!("TargetBitrate"), integer(bitrate as i64))?;
+            }
+            self.video.bitrate = bitrate;
+        }
+        Ok(())
+    }
+    pub fn encode(
+        &mut self,
+        sample: &IMFSample,
+        texture: &ID3D11Texture2D,
+        timestamp: u64,
+    ) -> Result<(Vec<u8>, u64)> {
+        ensure!(
+            timestamp <= (i64::MAX / 10) as u64,
+            "AMF timestamp overflow"
+        );
+        // SAFETY: original GPU texture/sample, context and driver are alive on
+        // this capture worker. Only compressed AMFBuffer bytes reach CPU memory.
+        unsafe {
+            let lease = self
+                .leases
+                .iter_mut()
+                .find(|lease| lease.sample.lock().is_ok_and(|s| s.is_none()))
+                .context("AMF has not released either capture surface")?;
+            *lease
+                .sample
+                .lock()
+                .map_err(|_| anyhow::anyhow!("AMF surface lease poisoned"))? = Some(sample.clone());
+            let mut surface = null_mut();
+            let wrapped = call!(
+                self.context.0,
+                CreateSurfaceFromDX11Native,
+                texture.as_raw(),
+                &mut surface,
+                &mut lease.observer
+            );
+            if wrapped != AMF_OK {
+                lease
+                    .sample
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("AMF surface lease poisoned"))?
+                    .take();
+                check(wrapped, "wrap_nv12")?;
+            }
+            let surface = Owned::new(surface)?;
+            call!(surface.0, SetPts, (timestamp * 10) as i64);
+            call!(surface.0, SetDuration, (10_000_000 / self.video.fps) as i64);
+            let idr = self.idr.get();
+            if idr {
+                for (key, val) in [
+                    (
+                        w!("ForcePictureType"),
+                        integer(AMF_VIDEO_ENCODER_PICTURE_TYPE_IDR as i64),
+                    ),
+                    (w!("InsertSPS"), boolean(true)),
+                    (w!("InsertPPS"), boolean(true)),
+                ] {
+                    check(
+                        call!(surface.0, SetProperty, key.as_ptr(), val),
+                        "force_idr",
+                    )?;
+                }
+            }
+            check(
+                call!(self.component.0, SubmitInput, surface.0.cast()),
+                "submit_nv12",
+            )?;
+            self.idr.set(false);
+            drop(surface);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let data = loop {
+                let mut raw = null_mut();
+                let result = call!(self.component.0, QueryOutput, &mut raw);
+                if !raw.is_null() {
+                    let owned = Owned::new(raw)?;
+                    check(result, "output")?;
+                    break owned;
+                }
+                ensure!(
+                    result == AMF_REPEAT || result == AMF_OK,
+                    "AMF output failed (status={result})"
+                );
+                ensure!(
+                    Instant::now() < deadline,
+                    "AMF H.264 output deadline elapsed"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            ensure!(
+                call!(data.0, GetPts) == (timestamp * 10) as i64,
+                "AMF output timestamp mismatch"
+            );
+            ensure!(
+                call!(data.0, GetMemoryType) == AMF_MEMORY_HOST
+                    && call!(data.0, GetDataType) == AMF_DATA_BUFFER,
+                "AMF compressed output is not a host buffer"
+            );
+            let mut kind = AMFVariantStruct::default();
+            check(
+                call!(
+                    data.0,
+                    GetProperty,
+                    w!("OutputDataType").as_ptr(),
+                    &mut kind
+                ),
+                "frame_type",
+            )?;
+            ensure!(
+                kind.type_ == AMF_VARIANT_INT64
+                    && kind.__bindgen_anon_1.int64Value
+                        != AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_B as i64,
+                "AMF returned a B-frame"
+            );
+            let iid = AMFGuid {
+                data1: 0xb04b7248,
+                data2: 0xb6f0,
+                data3: 0x4321,
+                data41: 0xb6,
+                data42: 0x91,
+                data43: 0xba,
+                data44: 0xa4,
+                data45: 0x74,
+                data46: 0x0f,
+                data47: 0x9f,
+                data48: 0xcb,
+            };
+            let mut buffer: *mut c_void = null_mut();
+            check(
+                call!(data.0, QueryInterface, &iid, &mut buffer),
+                "query_buffer",
+            )?;
+            let buffer = Owned::new(buffer.cast::<AMFBuffer>())?;
+            let size = call!(buffer.0, GetSize);
+            let bytes = call!(buffer.0, GetNative).cast::<u8>();
+            ensure!(
+                !bytes.is_null() && size > 0 && size <= crate::protocol::MAX_FRAME,
+                "AMF invalid compressed output bounds"
+            );
+            Ok((std::slice::from_raw_parts(bytes, size).to_vec(), timestamp))
+        }
+    }
+}
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        // SAFETY: stop vendor work and release retained input surfaces/callbacks
+        // before Owned fields, observers, samples and DLL are dropped.
+        unsafe {
+            if let Some(terminate) = (*(*self.component.0).pVtbl).Terminate {
+                terminate(self.component.0);
+            }
+            if let Some(terminate) = (*(*self.context.0).pVtbl).Terminate {
+                terminate(self.context.0);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, sync::LazyLock};
+    use windows::Win32::Media::MediaFoundation::MFCreateSample;
+    #[derive(Default)]
+    struct Trace {
+        fail: &'static str,
+        properties: Vec<String>,
+        surface: *mut FakeSurface,
+        pts: i64,
+        terminated: u32,
+        released: u32,
+    }
+    thread_local! { static TRACE: RefCell<Trace> = RefCell::default(); }
+    fn failing(name: &str) -> bool {
+        TRACE.with(|t| t.borrow().fail == name)
+    }
+    unsafe extern "system" fn release_component(_: *mut AMFComponent) -> amf_long {
+        TRACE.with(|t| t.borrow_mut().released += 1);
+        0
+    }
+    unsafe extern "system" fn release_context(_: *mut AMFContext) -> amf_long {
+        TRACE.with(|t| t.borrow_mut().released += 1);
+        0
+    }
+    unsafe extern "system" fn property(
+        _: *mut AMFComponent,
+        key: *const u16,
+        _: AMFVariantStruct,
+    ) -> AMF_RESULT {
+        TRACE.with(|t| {
+            t.borrow_mut()
+                .properties
+                .push(PCWSTR(key).to_string().unwrap())
+        });
+        if failing("property") {
+            AMF_FAIL
+        } else {
+            AMF_OK
+        }
+    }
+    unsafe extern "system" fn init(
+        _: *mut AMFComponent,
+        format: AMF_SURFACE_FORMAT,
+        width: i32,
+        height: i32,
+    ) -> AMF_RESULT {
+        assert_eq!((format, width, height), (AMF_SURFACE_NV12, 1920, 1080));
+        if failing("init") {
+            AMF_FAIL
+        } else {
+            AMF_OK
+        }
+    }
+    unsafe extern "system" fn terminate(_: *mut AMFComponent) -> AMF_RESULT {
+        TRACE.with(|t| {
+            let mut trace = t.borrow_mut();
+            trace.terminated += 1;
+            let surface = trace.surface;
+            trace.surface = null_mut();
+            drop(trace);
+            if !surface.is_null() {
+                release_surface(surface.cast());
+            }
+        });
+        AMF_OK
+    }
+    unsafe extern "system" fn terminate_context(_: *mut AMFContext) -> AMF_RESULT {
+        AMF_OK
+    }
+    #[repr(C)]
+    struct FakeSurface {
+        base: AMFSurface,
+        refs: u32,
+        observer: *mut AMFSurfaceObserver,
+    }
+    unsafe extern "system" fn release_surface(raw: *mut AMFSurface) -> amf_long {
+        let surface = &mut *raw.cast::<FakeSurface>();
+        surface.refs -= 1;
+        if surface.refs == 0 {
+            ((*(*surface.observer).pVtbl).OnSurfaceDataRelease.unwrap())(surface.observer, raw);
+            drop(Box::from_raw(raw.cast::<FakeSurface>()));
+        }
+        0
+    }
+    unsafe extern "system" fn pts(_: *mut AMFSurface, value: i64) {
+        TRACE.with(|t| t.borrow_mut().pts = value);
+    }
+    unsafe extern "system" fn duration(_: *mut AMFSurface, value: i64) {
+        assert!(value > 0);
+    }
+    unsafe extern "system" fn surface_property(
+        _: *mut AMFSurface,
+        _: *const u16,
+        _: AMFVariantStruct,
+    ) -> AMF_RESULT {
+        if failing("idr") {
+            AMF_FAIL
+        } else {
+            AMF_OK
+        }
+    }
+    static SURFACE_TABLE: LazyLock<AMFSurfaceVtbl> = LazyLock::new(|| AMFSurfaceVtbl {
+        Release: Some(release_surface),
+        SetPts: Some(pts),
+        SetDuration: Some(duration),
+        SetProperty: Some(surface_property),
+        ..Default::default()
+    });
+    unsafe extern "system" fn wrap(
+        _: *mut AMFContext,
+        texture: *mut c_void,
+        out: *mut *mut AMFSurface,
+        observer: *mut AMFSurfaceObserver,
+    ) -> AMF_RESULT {
+        assert!(!texture.is_null());
+        if failing("wrap") {
+            return AMF_FAIL;
+        }
+        *out = Box::into_raw(Box::new(FakeSurface {
+            base: AMFSurface {
+                pVtbl: &*SURFACE_TABLE,
+            },
+            refs: 1,
+            observer,
+        }))
+        .cast();
+        AMF_OK
+    }
+    unsafe extern "system" fn submit(_: *mut AMFComponent, data: *mut AMFData) -> AMF_RESULT {
+        if failing("submit") {
+            return AMF_FAIL;
+        }
+        let surface = data.cast::<FakeSurface>();
+        (*surface).refs += 1;
+        TRACE.with(|t| t.borrow_mut().surface = surface);
+        AMF_OK
+    }
+    #[repr(C)]
+    struct FakeBuffer {
+        base: AMFBuffer,
+        refs: u32,
+        bytes: Vec<u8>,
+    }
+    unsafe extern "system" fn release_buffer(raw: *mut AMFBuffer) -> amf_long {
+        let b = &mut *raw.cast::<FakeBuffer>();
+        b.refs -= 1;
+        if b.refs == 0 {
+            drop(Box::from_raw(raw.cast::<FakeBuffer>()));
+        }
+        0
+    }
+    unsafe extern "system" fn query_buffer(
+        raw: *mut AMFBuffer,
+        _: *const AMFGuid,
+        out: *mut *mut c_void,
+    ) -> AMF_RESULT {
+        if failing("qi") {
+            return AMF_FAIL;
+        }
+        (*raw.cast::<FakeBuffer>()).refs += 1;
+        *out = raw.cast();
+        AMF_OK
+    }
+    unsafe extern "system" fn buffer_pts(_: *mut AMFBuffer) -> i64 {
+        TRACE.with(|t| t.borrow().pts) + i64::from(failing("pts"))
+    }
+    unsafe extern "system" fn memory(_: *mut AMFBuffer) -> AMF_MEMORY_TYPE {
+        if failing("memory") {
+            AMF_MEMORY_DX11
+        } else {
+            AMF_MEMORY_HOST
+        }
+    }
+    unsafe extern "system" fn data_type(_: *mut AMFBuffer) -> AMF_DATA_TYPE {
+        AMF_DATA_BUFFER
+    }
+    unsafe extern "system" fn frame_type(
+        _: *mut AMFBuffer,
+        _: *const u16,
+        out: *mut AMFVariantStruct,
+    ) -> AMF_RESULT {
+        *out = integer(if failing("b") {
+            AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_B
+        } else {
+            AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_IDR
+        } as i64);
+        AMF_OK
+    }
+    unsafe extern "system" fn size(raw: *mut AMFBuffer) -> usize {
+        if failing("size") {
+            crate::protocol::MAX_FRAME + 1
+        } else {
+            (*raw.cast::<FakeBuffer>()).bytes.len()
+        }
+    }
+    unsafe extern "system" fn native(raw: *mut AMFBuffer) -> *mut c_void {
+        if failing("null") {
+            null_mut()
+        } else {
+            (*raw.cast::<FakeBuffer>()).bytes.as_mut_ptr().cast()
+        }
+    }
+    static BUFFER_TABLE: LazyLock<AMFBufferVtbl> = LazyLock::new(|| AMFBufferVtbl {
+        Release: Some(release_buffer),
+        QueryInterface: Some(query_buffer),
+        GetPts: Some(buffer_pts),
+        GetMemoryType: Some(memory),
+        GetDataType: Some(data_type),
+        GetProperty: Some(frame_type),
+        GetSize: Some(size),
+        GetNative: Some(native),
+        ..Default::default()
+    });
+    unsafe extern "system" fn output(_: *mut AMFComponent, out: *mut *mut AMFData) -> AMF_RESULT {
+        if failing("output") {
+            return AMF_FAIL;
+        }
+        let surface = TRACE.with(|t| {
+            let mut t = t.borrow_mut();
+            std::mem::replace(&mut t.surface, null_mut())
+        });
+        release_surface(surface.cast());
+        *out = Box::into_raw(Box::new(FakeBuffer {
+            base: AMFBuffer {
+                pVtbl: &*BUFFER_TABLE,
+            },
+            refs: 1,
+            bytes: vec![0, 0, 0, 1, 0x65],
+        }))
+        .cast();
+        AMF_OK
+    }
+    #[test]
+    fn amf_hardware_contract_and_ffi_lifetimes() {
+        let _runtime = unsafe { crate::windows::Runtime::start().unwrap() };
+        let (device, texture) = crate::encoder_test::texture();
+        let sample = unsafe { MFCreateSample().unwrap() };
+        for fail in [
+            "", "property", "init", "wrap", "idr", "submit", "output", "pts", "memory", "b", "qi",
+            "size", "null",
+        ] {
+            TRACE.with(|t| {
+                *t.borrow_mut() = Trace {
+                    fail,
+                    ..Default::default()
+                }
+            });
+            let ct = AMFComponentVtbl {
+                Release: Some(release_component),
+                SetProperty: Some(property),
+                Init: Some(init),
+                Terminate: Some(terminate),
+                SubmitInput: Some(submit),
+                QueryOutput: Some(output),
+                ..Default::default()
+            };
+            let xt = AMFContextVtbl {
+                Release: Some(release_context),
+                Terminate: Some(terminate_context),
+                CreateSurfaceFromDX11Native: Some(wrap),
+                ..Default::default()
+            };
+            let mut component = AMFComponent { pVtbl: &ct };
+            let mut context = AMFContext { pVtbl: &xt };
+            let mut encoder = Encoder {
+                component: Owned::new(&mut component).unwrap(),
+                context: Owned::new(&mut context).unwrap(),
+                leases: std::array::from_fn(|_| {
+                    Box::new(Lease {
+                        observer: AMFSurfaceObserver { pVtbl: &OBSERVER },
+                        sample: Mutex::new(None),
+                    })
+                }),
+                video: Video::default(),
+                rows: 8,
+                idr: Cell::new(true),
+                _library: None,
+            };
+            let initialized = unsafe { encoder.initialize() };
+            if matches!(fail, "property" | "init") {
+                assert!(initialized.is_err());
+            } else {
+                initialized.unwrap();
+                assert_eq!(encoder.slice_rows(), 8);
+                let result = encoder.encode(&sample, &texture, 900_123);
+                if fail.is_empty() {
+                    assert_eq!(result.unwrap(), (vec![0, 0, 0, 1, 0x65], 900_123));
+                    assert!(encoder
+                        .leases
+                        .iter()
+                        .all(|l| l.sample.lock().unwrap().is_none()));
+                    encoder.set_bitrate(10_000_000).unwrap();
+                    encoder.set_bitrate(10_000_000).unwrap();
+                    assert_eq!(encoder.video.bitrate, 10_000_000);
+                    assert!(encoder.set_bitrate(0).is_err());
+                    encoder.request_keyframe();
+                    assert!(encoder.idr.get());
+                    encoder.encode(&sample, &texture, 900_321).unwrap();
+                    assert!(encoder.encode(&sample, &texture, u64::MAX).is_err());
+                } else {
+                    assert!(result.is_err(), "{fail}");
+                }
+            }
+            drop(encoder);
+            TRACE.with(|t| {
+                let t = t.borrow();
+                assert_eq!(t.terminated, 1);
+                assert_eq!(t.released, 2);
+                assert!(t.surface.is_null());
+            });
+        }
+        drop(device);
+        assert!(Owned::<AMFContext>::new(null_mut()).is_err());
+        let mut bad = AMFContext {
+            pVtbl: std::ptr::null(),
+        };
+        assert!(Owned::new(&mut bad).is_err());
+        let table = AMFContextVtbl::default();
+        bad.pVtbl = &table;
+        assert!(Owned::new(&mut bad).is_err());
+        assert!(check(AMF_FAIL, "failure").is_err());
+    }
+    #[test]
+    fn amf_frame_budget_and_settings_follow_client_values() {
+        for fps in [30, 60, 120, 240] {
+            for rows in [0, 1, 8] {
+                let video = Video {
+                    fps,
+                    ..Default::default()
+                };
+                let settings = settings(video, rows);
+                let vbv = settings
+                    .iter()
+                    .find(|(k, _)| unsafe { k.to_string().unwrap() } == "VBVBufferSize")
+                    .unwrap()
+                    .1;
+                assert_eq!(
+                    unsafe { vbv.__bindgen_anon_1.int64Value },
+                    video.bitrate.div_ceil(fps) as i64
+                );
+                assert_eq!(settings.len(), 20);
+            }
+        }
+    }
+}

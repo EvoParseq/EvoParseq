@@ -1,6 +1,8 @@
 //! Independent experimental host. No dependency on the existing client runtime.
 #[cfg(windows)]
 mod aac;
+#[cfg(all(windows, feature = "native-encoders"))]
+mod amf;
 pub mod audio;
 pub mod candidate_exchange;
 #[cfg(windows)]
@@ -14,6 +16,8 @@ pub mod cursor;
 #[cfg(all(windows, feature = "devices"))]
 mod devices;
 pub mod diagnostics;
+#[cfg(all(test, windows, feature = "native-encoders"))]
+mod encoder_test;
 #[cfg(windows)]
 #[path = "../../src-native/src/gpu_windows.rs"]
 pub mod gpu_windows;
@@ -25,6 +29,8 @@ pub mod negotiation;
 #[cfg(all(windows, feature = "nvenc"))]
 mod nvenc;
 pub mod protocol;
+#[cfg(all(windows, feature = "native-encoders"))]
+mod quicksync;
 pub mod recovery;
 mod relay_policy;
 pub mod repair;

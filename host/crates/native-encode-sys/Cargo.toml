@@ -1,0 +1,9 @@
+[package]
+name = "evoparseq-native-encode-sys"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+publish = false
+
+[build-dependencies]
+bindgen = { version = "=0.72.1", default-features = false, features = ["runtime"] }

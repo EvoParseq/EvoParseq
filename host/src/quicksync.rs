@@ -1,0 +1,961 @@
+//! Intel's documented oneVPL dispatcher and D3D11 external-allocator API.
+//! One in-flight frame on the capture worker; no CPU pixel mapping/upload.
+use crate::config::Video;
+use anyhow::{ensure, Context, Result};
+use evoparseq_native_encode_sys::vpl::*;
+use std::{
+    cell::Cell,
+    collections::HashMap,
+    ffi::c_void,
+    ptr::null_mut,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use windows::{
+    core::Interface,
+    Win32::{
+        Graphics::{
+            Direct3D11::*,
+            Dxgi::{Common::*, *},
+        },
+        Media::MediaFoundation::IMFSample,
+    },
+};
+
+fn check(code: mfxStatus, step: &str) -> Result<()> {
+    // Positive warnings are inspected by the caller through GetVideoParam;
+    // IN_EXECUTION/DEVICE_BUSY are not successful completion.
+    ensure!(
+        code == MFX_ERR_NONE || code == MFX_WRN_INCOMPATIBLE_VIDEO_PARAM,
+        "Quick Sync {step} failed (status={code})"
+    );
+    Ok(())
+}
+macro_rules! api {
+    ($( $field:ident : $signature:ty => $name:literal ),+ $(,)?) => {
+        struct Api { $( $field: $signature, )+ _library: Option<libloading::os::windows::Library> }
+        impl Api {
+            unsafe fn load() -> Result<Self> {
+                let library = libloading::os::windows::Library::load_with_flags("libvpl.dll", 0x800)
+                    .context("Intel oneVPL dispatcher libvpl.dll unavailable in System32; install the official Intel oneVPL dispatcher/runtime")?;
+                Ok(Self { $( $field: *library.get::<$signature>(concat!($name, "\0").as_bytes())?, )+ _library: Some(library) })
+            }
+        }
+    }
+}
+// Signatures match the pinned public mfxdispatcher.h, mfxsession.h/mfxvideo.h.
+// MFX_CDECL is extern C, including Windows x64. No private runtime entry points.
+api! {
+    load: unsafe extern "C" fn() -> mfxLoader => "MFXLoad",
+    unload: unsafe extern "C" fn(mfxLoader) => "MFXUnload",
+    config: unsafe extern "C" fn(mfxLoader) -> mfxConfig => "MFXCreateConfig",
+    filter: unsafe extern "C" fn(mfxConfig, *const u8, mfxVariant) -> mfxStatus => "MFXSetConfigFilterProperty",
+    create: unsafe extern "C" fn(mfxLoader, u32, *mut mfxSession) -> mfxStatus => "MFXCreateSession",
+    close: unsafe extern "C" fn(mfxSession) -> mfxStatus => "MFXClose",
+    handle: unsafe extern "C" fn(mfxSession, mfxHandleType, *mut mfxHDL) -> mfxStatus => "MFXVideoCORE_GetHandle",
+    allocator: unsafe extern "C" fn(mfxSession, *mut mfxFrameAllocator) -> mfxStatus => "MFXVideoCORE_SetFrameAllocator",
+    init: unsafe extern "C" fn(mfxSession, *mut mfxVideoParam) -> mfxStatus => "MFXVideoENCODE_Init",
+    params: unsafe extern "C" fn(mfxSession, *mut mfxVideoParam) -> mfxStatus => "MFXVideoENCODE_GetVideoParam",
+    reset: unsafe extern "C" fn(mfxSession, *mut mfxVideoParam) -> mfxStatus => "MFXVideoENCODE_Reset",
+    encode: unsafe extern "C" fn(mfxSession, *mut mfxEncodeCtrl, *mut mfxFrameSurface1, *mut mfxBitstream, *mut mfxSyncPoint) -> mfxStatus => "MFXVideoENCODE_EncodeFrameAsync",
+    sync: unsafe extern "C" fn(mfxSession, mfxSyncPoint, u32) -> mfxStatus => "MFXVideoCORE_SyncOperation",
+}
+
+struct Parameters {
+    raw: mfxVideoParam,
+    coding: Box<mfxExtCodingOption2>,
+    signal: Box<mfxExtVideoSignalInfo>,
+    _extensions: Box<[*mut mfxExtBuffer; 2]>,
+}
+impl Parameters {
+    fn new(video: Video, rows: u32) -> Self {
+        // SAFETY: all unions are the documented AVC/progressive-frame members;
+        // generated POD defaults zero reserved fields before selecting them.
+        unsafe {
+            let mut raw = mfxVideoParam {
+                AsyncDepth: 1,
+                IOPattern: MFX_IOPATTERN_IN_VIDEO_MEMORY as u16,
+                ..Default::default()
+            };
+            let mut mfx = mfxInfoMFX {
+                CodecId: MFX_CODEC_AVC,
+                CodecProfile: MFX_PROFILE_AVC_HIGH as u16,
+                ..Default::default()
+            };
+            let info = &mut mfx.FrameInfo;
+            info.FourCC = MFX_FOURCC_NV12;
+            info.ChromaFormat = MFX_CHROMAFORMAT_YUV420 as u16;
+            info.PicStruct = MFX_PICSTRUCT_PROGRESSIVE as u16;
+            info.FrameRateExtN = video.fps;
+            info.FrameRateExtD = 1;
+            info.__bindgen_anon_1.__bindgen_anon_1.Width = video.width.div_ceil(16) as u16 * 16;
+            info.__bindgen_anon_1.__bindgen_anon_1.Height = video.height.div_ceil(16) as u16 * 16;
+            info.__bindgen_anon_1.__bindgen_anon_1.CropW = video.width as u16;
+            info.__bindgen_anon_1.__bindgen_anon_1.CropH = video.height as u16;
+            let options = &mut mfx.__bindgen_anon_1.__bindgen_anon_1;
+            options.TargetUsage = MFX_TARGETUSAGE_BALANCED as u16;
+            options.GopPicSize = u16::MAX;
+            options.GopRefDist = 1;
+            options.GopOptFlag = MFX_GOP_STRICT as u16;
+            options.RateControlMethod = MFX_RATECONTROL_CBR as u16;
+            options.NumRefFrame = 1;
+            options.NumSlice = if rows == 0 {
+                1
+            } else {
+                video.height.div_ceil(16).div_ceil(rows) as u16
+            };
+            raw.__bindgen_anon_1.mfx = mfx;
+            let mut coding = Box::<mfxExtCodingOption2>::default();
+            coding.Header = mfxExtBuffer {
+                BufferId: MFX_EXTBUFF_CODING_OPTION2,
+                BufferSz: std::mem::size_of::<mfxExtCodingOption2>() as u32,
+            };
+            coding.RepeatPPS = MFX_CODINGOPTION_ON as u16;
+            coding.BRefType = MFX_B_REF_OFF as u16;
+            // CBR, depth 1, no B frames and no look-ahead: no future-frame wait.
+            coding.LookAheadDepth = 0;
+            if rows != 0 {
+                coding.NumMbPerSlice =
+                    (video.width.div_ceil(16) * rows).min(u16::MAX as u32) as u16;
+            }
+            let mut signal = Box::<mfxExtVideoSignalInfo>::default();
+            signal.Header = mfxExtBuffer {
+                BufferId: MFX_EXTBUFF_VIDEO_SIGNAL_INFO,
+                BufferSz: std::mem::size_of::<mfxExtVideoSignalInfo>() as u32,
+            };
+            signal.VideoFormat = 5;
+            signal.VideoFullRange = 0;
+            signal.ColourDescriptionPresent = 1;
+            signal.ColourPrimaries = 1;
+            signal.TransferCharacteristics = 1;
+            signal.MatrixCoefficients = 1;
+            let mut extensions =
+                Box::new([&mut coding.Header as *mut _, &mut signal.Header as *mut _]);
+            raw.ExtParam = extensions.as_mut_ptr();
+            raw.NumExtParam = 2;
+            let mut result = Self {
+                raw,
+                coding,
+                signal,
+                _extensions: extensions,
+            };
+            result.bitrate(video);
+            result
+        }
+    }
+    fn bitrate(&mut self, video: Video) {
+        let kbps = video.bitrate.div_ceil(1000);
+        let multiplier = kbps.div_ceil(u16::MAX as u32).max(1);
+        // SAFETY: CodecId AVC selects the encoding options of this public union.
+        unsafe {
+            let mfx = &mut self.raw.__bindgen_anon_1.mfx;
+            mfx.BRCParamMultiplier = multiplier as u16;
+            let options = &mut mfx.__bindgen_anon_1.__bindgen_anon_1;
+            options.__bindgen_anon_2.TargetKbps = kbps.div_ceil(multiplier) as u16;
+            options.__bindgen_anon_3.MaxKbps = kbps.div_ceil(multiplier) as u16;
+            let kb = video
+                .bitrate
+                .div_ceil(video.fps * 8000)
+                .div_ceil(multiplier)
+                .max(1) as u16;
+            options.BufferSizeInKB = kb;
+            options.__bindgen_anon_1.InitialDelayInKB = kb;
+        }
+    }
+    fn verify(&self, video: Video) -> Result<()> {
+        // SAFETY: AVC encoding parameters were requested/returned by oneVPL.
+        unsafe {
+            let mfx = &self.raw.__bindgen_anon_1.mfx;
+            let options = &mfx.__bindgen_anon_1.__bindgen_anon_1;
+            let crop = &mfx.FrameInfo.__bindgen_anon_1.__bindgen_anon_1;
+            ensure!(
+                self.raw.AsyncDepth == 1
+                    && self.raw.IOPattern == MFX_IOPATTERN_IN_VIDEO_MEMORY as u16
+                    && mfx.CodecId == MFX_CODEC_AVC
+                    && mfx.FrameInfo.FourCC == MFX_FOURCC_NV12
+                    && crop.CropW as u32 == video.width
+                    && crop.CropH as u32 == video.height
+                    && mfx.FrameInfo.FrameRateExtN == video.fps
+                    && mfx.FrameInfo.FrameRateExtD == 1
+                    && options.GopRefDist == 1
+                    && options.RateControlMethod == MFX_RATECONTROL_CBR as u16
+                    && self.coding.LookAheadDepth == 0
+                    && self.signal.VideoFullRange == 0,
+                "Quick Sync did not preserve the low-latency GPU H.264 contract"
+            );
+        }
+        Ok(())
+    }
+}
+
+struct Surface {
+    texture: ID3D11Texture2D,
+}
+struct Allocation {
+    _surfaces: Vec<Box<Surface>>,
+    ids: Box<[mfxMemId]>,
+}
+struct Allocator {
+    device: ID3D11Device,
+    allocations: Mutex<HashMap<usize, Allocation>>,
+}
+unsafe extern "C" fn allocate(
+    this: mfxHDL,
+    request: *mut mfxFrameAllocRequest,
+    response: *mut mfxFrameAllocResponse,
+) -> mfxStatus {
+    if this.is_null() || request.is_null() || response.is_null() {
+        return MFX_ERR_NULL_PTR;
+    }
+    // SAFETY: oneVPL calls with the stable boxed allocator and valid API structs.
+    unsafe {
+        let allocator = &*this.cast::<Allocator>();
+        let request = &*request;
+        if request.Info.FourCC != MFX_FOURCC_NV12
+            || request.Type as u32 & MFX_MEMTYPE_SYSTEM_MEMORY != 0
+            || request.NumFrameSuggested == 0
+            || request.NumFrameSuggested > 32
+            || request.NumFrameSuggested < request.NumFrameMin
+        {
+            return MFX_ERR_UNSUPPORTED;
+        }
+        let dimensions = request.Info.__bindgen_anon_1.__bindgen_anon_1;
+        if dimensions.Width == 0 || dimensions.Height == 0 {
+            return MFX_ERR_UNSUPPORTED;
+        }
+        let mut surfaces = Vec::new();
+        let bind = if request.Type as u32 & MFX_MEMTYPE_VIDEO_MEMORY_PROCESSOR_TARGET != 0 {
+            D3D11_BIND_RENDER_TARGET
+        } else {
+            D3D11_BIND_DECODER
+        };
+        for _ in 0..request.NumFrameSuggested {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: dimensions.Width as u32,
+                Height: dimensions.Height as u32,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_NV12,
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: bind.0 as u32,
+                ..Default::default()
+            };
+            let mut texture = None;
+            if allocator
+                .device
+                .CreateTexture2D(&desc, None, Some(&mut texture))
+                .is_err()
+            {
+                return MFX_ERR_MEMORY_ALLOC;
+            }
+            let Some(texture) = texture else {
+                return MFX_ERR_MEMORY_ALLOC;
+            };
+            surfaces.push(Box::new(Surface { texture }));
+        }
+        let mut ids: Box<[_]> = surfaces
+            .iter_mut()
+            .map(|s| (&mut **s as *mut Surface).cast::<c_void>())
+            .collect();
+        let key = ids.as_mut_ptr() as usize;
+        let Ok(mut allocations) = allocator.allocations.lock() else {
+            return MFX_ERR_UNKNOWN;
+        };
+        (*response).AllocId = request.__bindgen_anon_1.AllocId;
+        (*response).mids = ids.as_mut_ptr();
+        (*response).NumFrameActual = ids.len() as u16;
+        allocations.insert(
+            key,
+            Allocation {
+                _surfaces: surfaces,
+                ids,
+            },
+        );
+        MFX_ERR_NONE
+    }
+}
+unsafe extern "C" fn lock(_: mfxHDL, _: mfxMemId, _: *mut mfxFrameData) -> mfxStatus {
+    MFX_ERR_UNSUPPORTED
+}
+unsafe extern "C" fn unlock(_: mfxHDL, _: mfxMemId, _: *mut mfxFrameData) -> mfxStatus {
+    MFX_ERR_NONE
+}
+unsafe extern "C" fn handle(_: mfxHDL, mid: mfxMemId, out: *mut mfxHDL) -> mfxStatus {
+    if mid.is_null() || out.is_null() {
+        return MFX_ERR_NULL_PTR;
+    }
+    // SAFETY: MemId is a stable Surface (input or reconstructed). As in Intel's
+    // D3D11 allocator sample, GetHDL returns a borrowed texture + subresource pair;
+    // the external allocator owns the texture until Free/session close.
+    unsafe {
+        let surface = &*mid.cast::<Surface>();
+        *out.cast::<mfxHDLPair>() = mfxHDLPair {
+            first: surface.texture.as_raw(),
+            second: null_mut(),
+        };
+    }
+    MFX_ERR_NONE
+}
+unsafe extern "C" fn free(this: mfxHDL, response: *mut mfxFrameAllocResponse) -> mfxStatus {
+    if this.is_null() || response.is_null() {
+        return MFX_ERR_NULL_PTR;
+    }
+    // SAFETY: oneVPL returns the same response array that allocate handed out.
+    unsafe {
+        let allocator = &*this.cast::<Allocator>();
+        let Ok(mut allocations) = allocator.allocations.lock() else {
+            return MFX_ERR_UNKNOWN;
+        };
+        let key = (*response).mids as usize;
+        if !allocations
+            .get(&key)
+            .is_some_and(|a| a.ids.len() == (*response).NumFrameActual as usize)
+        {
+            return MFX_ERR_INVALID_HANDLE;
+        }
+        allocations.remove(&key);
+        (*response).mids = null_mut();
+        (*response).NumFrameActual = 0;
+        MFX_ERR_NONE
+    }
+}
+struct Input {
+    _surface: Box<Surface>,
+    frame: Box<mfxFrameSurface1>,
+    _sample: IMFSample,
+}
+// mfxBitstream requires 32-byte-aligned compressed storage. This is not a
+// decoded-frame buffer and never contains CPU-readback pixels.
+#[repr(C, align(32))]
+#[derive(Clone)]
+struct Block([u8; 32]);
+pub(crate) struct Encoder {
+    session: mfxSession,
+    loader: mfxLoader,
+    parameters: Parameters,
+    allocator: Box<Allocator>,
+    callbacks: Box<mfxFrameAllocator>,
+    input: Option<Input>,
+    bitstream: Box<mfxBitstream>,
+    bytes: Vec<Block>,
+    video: Video,
+    rows: u32,
+    idr: Cell<bool>,
+    order: u32,
+    // Last: all runtime work/handles/callbacks end before unloading the DLL.
+    api: Api,
+}
+impl Encoder {
+    pub fn open(device: &ID3D11Device, video: Video, rows: u32) -> Result<Self> {
+        video.validate()?;
+        // SAFETY: supported dispatcher functions, stable boxed API payloads and
+        // the selected physical D3D11 device; all calls remain on capture worker.
+        unsafe {
+            let selected: IDXGIDevice = device.cast()?;
+            let expected = selected.GetAdapter()?.GetDesc()?.AdapterLuid;
+            let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+            let mut selected_index = None;
+            for index in 0..64 {
+                let adapter = match factory.EnumAdapters1(index) {
+                    Ok(adapter) => adapter,
+                    Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+                    Err(error) => return Err(error.into()),
+                };
+                let luid = adapter.GetDesc1()?.AdapterLuid;
+                if luid.HighPart == expected.HighPart && luid.LowPart == expected.LowPart {
+                    selected_index = Some(index);
+                    break;
+                }
+            }
+            let adapter_index =
+                selected_index.context("Quick Sync selected GPU is absent from DXGI")?;
+            Self::with_api(Api::load()?, device, adapter_index, video, rows)
+        }
+    }
+    unsafe fn with_api(
+        api: Api,
+        device: &ID3D11Device,
+        adapter_index: u32,
+        video: Video,
+        rows: u32,
+    ) -> Result<Self> {
+        let selected: IDXGIDevice = device.cast()?;
+        let expected = selected.GetAdapter()?.GetDesc()?.AdapterLuid;
+        let loader = (api.load)();
+        ensure!(!loader.is_null(), "oneVPL loader failed");
+        let mut encoder = Self {
+            session: null_mut(),
+            loader,
+            parameters: Parameters::new(video, rows),
+            allocator: Box::new(Allocator {
+                device: device.clone(),
+                allocations: Mutex::new(HashMap::new()),
+            }),
+            callbacks: Box::default(),
+            input: None,
+            bitstream: Box::default(),
+            bytes: vec![Block([0; 32]); crate::protocol::MAX_FRAME / 32],
+            video,
+            rows,
+            idr: Cell::new(true),
+            order: 0,
+            api,
+        };
+        for (name, value) in [
+            (
+                c"mfxImplDescription.Impl",
+                variant_u32(MFX_IMPL_TYPE_HARDWARE),
+            ),
+            (
+                c"mfxImplDescription.AccelerationMode",
+                variant_u32(MFX_ACCEL_MODE_VIA_D3D11),
+            ),
+            (c"DXGIAdapterIndex", variant_u32(adapter_index)),
+            (c"mfxHandleType", variant_u32(MFX_HANDLE_D3D11_DEVICE)),
+            (c"mfxHDL", variant_pointer(device.as_raw())),
+        ] {
+            encoder.filter(name.to_bytes_with_nul(), value)?;
+        }
+        check(
+            (encoder.api.create)(loader, 0, &mut encoder.session),
+            "create_selected_gpu_session",
+        )?;
+        ensure!(!encoder.session.is_null(), "Quick Sync null session");
+        let mut attached = null_mut();
+        check(
+            (encoder.api.handle)(encoder.session, MFX_HANDLE_D3D11_DEVICE, &mut attached),
+            "get_d3d11_device",
+        )?;
+        ensure!(
+            !attached.is_null(),
+            "Quick Sync returned a null D3D11 device"
+        );
+        let attached = ID3D11Device::from_raw_borrowed(&attached)
+            .context("Quick Sync invalid D3D11 device")?;
+        let actual: IDXGIDevice = attached.cast()?;
+        let found = actual.GetAdapter()?.GetDesc()?.AdapterLuid;
+        ensure!(
+            expected.HighPart == found.HighPart && expected.LowPart == found.LowPart,
+            "Quick Sync selected a different GPU"
+        );
+        encoder.callbacks.pthis = (&mut *encoder.allocator as *mut Allocator).cast();
+        encoder.callbacks.Alloc = Some(allocate);
+        encoder.callbacks.Free = Some(free);
+        encoder.callbacks.Lock = Some(lock);
+        encoder.callbacks.Unlock = Some(unlock);
+        encoder.callbacks.GetHDL = Some(handle);
+        check(
+            (encoder.api.allocator)(encoder.session, &mut *encoder.callbacks),
+            "set_gpu_allocator",
+        )?;
+        check(
+            (encoder.api.init)(encoder.session, &mut encoder.parameters.raw),
+            "h264_init",
+        )?;
+        encoder.read_parameters()?;
+        log::info!(target:crate::diagnostics::TARGET, "encoder_backend=intel_quicksync gpu_input=d3d11_nv12 async_depth=1 b_frames=0");
+        Ok(encoder)
+    }
+    unsafe fn filter(&self, name: &[u8], value: mfxVariant) -> Result<()> {
+        let config = (self.api.config)(self.loader);
+        ensure!(!config.is_null(), "Quick Sync null filter config");
+        check(
+            (self.api.filter)(config, name.as_ptr(), value),
+            "filter_selected_gpu",
+        )
+    }
+    unsafe fn read_parameters(&mut self) -> Result<()> {
+        check(
+            (self.api.params)(self.session, &mut self.parameters.raw),
+            "read_h264_parameters",
+        )?;
+        self.parameters.verify(self.video)
+    }
+    pub fn slice_rows(&self) -> u32 {
+        self.rows
+    }
+    pub fn request_keyframe(&self) {
+        self.idr.set(true);
+    }
+    pub fn set_bitrate(&mut self, bitrate: u32) -> Result<()> {
+        let video = Video {
+            bitrate,
+            ..self.video
+        };
+        video.validate()?;
+        if bitrate != self.video.bitrate {
+            self.parameters.bitrate(video);
+            // SAFETY: previous encode was synchronized. The same stable
+            // extension buffers remain alive through reset and parameter query.
+            unsafe {
+                check(
+                    (self.api.reset)(self.session, &mut self.parameters.raw),
+                    "reset_bitrate",
+                )?;
+            }
+            self.video = video;
+            unsafe {
+                self.read_parameters()?;
+            }
+        }
+        Ok(())
+    }
+    pub fn encode(
+        &mut self,
+        sample: &IMFSample,
+        texture: &ID3D11Texture2D,
+        timestamp: u64,
+    ) -> Result<(Vec<u8>, u64)> {
+        let ticks = timestamp
+            .checked_mul(9)
+            .context("Quick Sync timestamp overflow")?
+            / 100;
+        // SAFETY: input and bitstream storage stay boxed/alive until sync, or
+        // until session close on any error. No stack-local async payloads escape.
+        unsafe {
+            ensure!(
+                self.input.as_ref().is_none_or(|i| i.frame.Data.Locked == 0),
+                "Quick Sync input is still locked"
+            );
+            let mut surface = Box::new(Surface {
+                texture: texture.clone(),
+            });
+            let mut frame = Box::<mfxFrameSurface1>::default();
+            frame.Info = self.parameters.raw.__bindgen_anon_1.mfx.FrameInfo;
+            frame.Data.MemId = (&mut *surface as *mut Surface).cast();
+            frame.Data.TimeStamp = ticks;
+            frame.Data.FrameOrder = self.order;
+            self.input = Some(Input {
+                _surface: surface,
+                frame,
+                _sample: sample.clone(),
+            });
+            *self.bitstream = mfxBitstream {
+                Data: self.bytes.as_mut_ptr().cast(),
+                MaxLength: (self.bytes.len() * 32) as u32,
+                ..Default::default()
+            };
+            let idr = self.idr.get();
+            let mut control = mfxEncodeCtrl {
+                FrameType: if idr {
+                    (MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF) as u16
+                } else {
+                    (MFX_FRAMETYPE_P | MFX_FRAMETYPE_REF) as u16
+                },
+                ..Default::default()
+            };
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut sync = null_mut();
+            loop {
+                let input = self.input.as_mut().unwrap();
+                let code = (self.api.encode)(
+                    self.session,
+                    &mut control,
+                    &mut *input.frame,
+                    &mut *self.bitstream,
+                    &mut sync,
+                );
+                if code == MFX_WRN_DEVICE_BUSY && sync.is_null() {
+                    ensure!(
+                        Instant::now() < deadline,
+                        "Quick Sync device busy deadline elapsed"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                check(code, "submit_nv12")?;
+                break;
+            }
+            ensure!(
+                !sync.is_null(),
+                "Quick Sync buffered input despite the low-latency contract"
+            );
+            check(
+                (self.api.sync)(self.session, sync, 2000),
+                "synchronize_h264",
+            )?;
+            ensure!(
+                self.bitstream.TimeStamp == ticks,
+                "Quick Sync output timestamp mismatch"
+            );
+            ensure!(
+                self.bitstream.FrameType as u32 & MFX_FRAMETYPE_B == 0,
+                "Quick Sync returned a B-frame"
+            );
+            let start = self.bitstream.DataOffset as usize;
+            let length = self.bitstream.DataLength as usize;
+            ensure!(
+                length > 0
+                    && start
+                        .checked_add(length)
+                        .is_some_and(|end| end <= self.bytes.len() * 32),
+                "Quick Sync invalid compressed output bounds"
+            );
+            self.idr.set(false);
+            self.order = self.order.wrapping_add(1);
+            let result =
+                std::slice::from_raw_parts(self.bytes.as_ptr().cast::<u8>().add(start), length)
+                    .to_vec();
+            if self
+                .input
+                .as_ref()
+                .is_some_and(|i| i.frame.Data.Locked == 0)
+            {
+                self.input.take();
+            }
+            Ok((result, timestamp))
+        }
+    }
+}
+fn variant_u32(value: u32) -> mfxVariant {
+    let mut result = mfxVariant::default();
+    result.Version.Version = 0x100;
+    result.Type = MFX_VARIANT_TYPE_U32;
+    result.Data.U32 = value;
+    result
+}
+fn variant_pointer(value: *mut c_void) -> mfxVariant {
+    let mut result = mfxVariant::default();
+    result.Version.Version = 0x100;
+    result.Type = MFX_VARIANT_TYPE_PTR;
+    result.Data.Ptr = value;
+    result
+}
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        // SAFETY: closing joins outstanding runtime work before buffers,
+        // callbacks, GPU resources, device, loader or DLL can be released.
+        unsafe {
+            if !self.session.is_null() {
+                (self.api.close)(self.session);
+            }
+            if !self.loader.is_null() {
+                (self.api.unload)(self.loader);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, ffi::CStr};
+    use windows::Win32::Media::MediaFoundation::MFCreateSample;
+    #[derive(Default)]
+    struct Trace {
+        fail: &'static str,
+        device: *mut c_void,
+        closed: bool,
+        unloaded: bool,
+        idr: bool,
+        frames: u32,
+    }
+    thread_local! { static TRACE: RefCell<Trace> = RefCell::default(); }
+    fn failing(step: &str) -> bool {
+        TRACE.with(|t| t.borrow().fail == step)
+    }
+    unsafe extern "C" fn load() -> mfxLoader {
+        if failing("load") {
+            null_mut()
+        } else {
+            std::ptr::without_provenance_mut(1)
+        }
+    }
+    unsafe extern "C" fn unload(_: mfxLoader) {
+        TRACE.with(|t| t.borrow_mut().unloaded = true);
+    }
+    unsafe extern "C" fn config(_: mfxLoader) -> mfxConfig {
+        if failing("config") {
+            null_mut()
+        } else {
+            std::ptr::without_provenance_mut(2)
+        }
+    }
+    unsafe extern "C" fn filter(_: mfxConfig, key: *const u8, value: mfxVariant) -> mfxStatus {
+        if failing("filter") {
+            return MFX_ERR_UNSUPPORTED;
+        }
+        let key = CStr::from_ptr(key.cast()).to_str().unwrap();
+        match key {
+            "mfxHDL" => TRACE.with(|t| t.borrow_mut().device = value.Data.Ptr),
+            "DXGIAdapterIndex" => assert_eq!(value.Data.U32, 7),
+            "mfxImplDescription.Impl" => assert_eq!(value.Data.U32, MFX_IMPL_TYPE_HARDWARE),
+            _ => {}
+        }
+        MFX_ERR_NONE
+    }
+    unsafe extern "C" fn create(_: mfxLoader, index: u32, out: *mut mfxSession) -> mfxStatus {
+        assert_eq!(index, 0);
+        if failing("create") {
+            return MFX_ERR_NOT_FOUND;
+        }
+        *out = if failing("nullsession") {
+            null_mut()
+        } else {
+            std::ptr::without_provenance_mut(3)
+        };
+        MFX_ERR_NONE
+    }
+    unsafe extern "C" fn close(_: mfxSession) -> mfxStatus {
+        TRACE.with(|t| t.borrow_mut().closed = true);
+        MFX_ERR_NONE
+    }
+    unsafe extern "C" fn device(_: mfxSession, kind: mfxHandleType, out: *mut mfxHDL) -> mfxStatus {
+        assert_eq!(kind, MFX_HANDLE_D3D11_DEVICE);
+        *out = if failing("device") {
+            null_mut()
+        } else {
+            TRACE.with(|t| t.borrow().device)
+        };
+        MFX_ERR_NONE
+    }
+    unsafe extern "C" fn allocator(_: mfxSession, allocator: *mut mfxFrameAllocator) -> mfxStatus {
+        assert!((*allocator).Alloc.is_some());
+        assert!(!(*allocator).pthis.is_null());
+        if failing("allocator") {
+            MFX_ERR_UNSUPPORTED
+        } else {
+            MFX_ERR_NONE
+        }
+    }
+    unsafe extern "C" fn init(_: mfxSession, _: *mut mfxVideoParam) -> mfxStatus {
+        if failing("init") {
+            MFX_ERR_UNSUPPORTED
+        } else {
+            MFX_ERR_NONE
+        }
+    }
+    unsafe extern "C" fn params(_: mfxSession, out: *mut mfxVideoParam) -> mfxStatus {
+        if failing("contract") {
+            (*out).AsyncDepth = 4;
+        }
+        if failing("params") {
+            MFX_ERR_NOT_INITIALIZED
+        } else {
+            MFX_ERR_NONE
+        }
+    }
+    unsafe extern "C" fn reset(_: mfxSession, _: *mut mfxVideoParam) -> mfxStatus {
+        if failing("reset") {
+            MFX_ERR_UNSUPPORTED
+        } else {
+            MFX_ERR_NONE
+        }
+    }
+    unsafe extern "C" fn encode(
+        _: mfxSession,
+        control: *mut mfxEncodeCtrl,
+        frame: *mut mfxFrameSurface1,
+        output: *mut mfxBitstream,
+        sync: *mut mfxSyncPoint,
+    ) -> mfxStatus {
+        if failing("encode") {
+            return MFX_ERR_DEVICE_FAILED;
+        }
+        let mut pair = mfxHDLPair::default();
+        assert_eq!(
+            handle(
+                null_mut(),
+                (*frame).Data.MemId,
+                (&mut pair as *mut mfxHDLPair).cast()
+            ),
+            MFX_ERR_NONE
+        );
+        assert!(!pair.first.is_null());
+        assert!(pair.second.is_null());
+        TRACE.with(|t| {
+            let mut t = t.borrow_mut();
+            t.idr = (*control).FrameType as u32 & MFX_FRAMETYPE_IDR != 0;
+            t.frames += 1;
+        });
+        assert_eq!((*output).Data as usize % 32, 0);
+        std::ptr::copy_nonoverlapping([0, 0, 0, 1, 0x65].as_ptr(), (*output).Data, 5);
+        (*output).DataLength = if failing("bounds") {
+            (*output).MaxLength + 1
+        } else {
+            5
+        };
+        (*output).TimeStamp = (*frame).Data.TimeStamp + u64::from(failing("pts"));
+        (*output).FrameType = if failing("b") {
+            MFX_FRAMETYPE_B as u16
+        } else {
+            MFX_FRAMETYPE_P as u16
+        };
+        *sync = if failing("buffered") {
+            null_mut()
+        } else {
+            std::ptr::without_provenance_mut(4)
+        };
+        MFX_ERR_NONE
+    }
+    unsafe extern "C" fn sync(_: mfxSession, _: mfxSyncPoint, wait: u32) -> mfxStatus {
+        assert_eq!(wait, 2000);
+        if failing("sync") {
+            MFX_WRN_IN_EXECUTION
+        } else {
+            MFX_ERR_NONE
+        }
+    }
+    fn api() -> Api {
+        Api {
+            load,
+            unload,
+            config,
+            filter,
+            create,
+            close,
+            handle: device,
+            allocator,
+            init,
+            params,
+            reset,
+            encode,
+            sync,
+            _library: None,
+        }
+    }
+    #[test]
+    fn quicksync_adapter_filters_encode_controls_and_failure_cleanup() {
+        let _runtime = unsafe { crate::windows::Runtime::start().unwrap() };
+        let (device, texture) = crate::encoder_test::texture();
+        let sample = unsafe { MFCreateSample().unwrap() };
+        for fail in [
+            "",
+            "load",
+            "config",
+            "filter",
+            "create",
+            "nullsession",
+            "device",
+            "allocator",
+            "init",
+            "contract",
+            "params",
+        ] {
+            TRACE.with(|t| {
+                *t.borrow_mut() = Trace {
+                    fail,
+                    ..Default::default()
+                }
+            });
+            let result = unsafe { Encoder::with_api(api(), &device, 7, Video::default(), 8) };
+            if fail.is_empty() {
+                let mut encoder = result.unwrap();
+                assert_eq!(encoder.slice_rows(), 8);
+                assert_eq!(
+                    encoder.encode(&sample, &texture, 123_456).unwrap(),
+                    (vec![0, 0, 0, 1, 0x65], 123_456)
+                );
+                assert!(TRACE.with(|t| t.borrow().idr));
+                encoder.encode(&sample, &texture, 123_789).unwrap();
+                assert!(!TRACE.with(|t| t.borrow().idr));
+                encoder.request_keyframe();
+                encoder.encode(&sample, &texture, 124_000).unwrap();
+                assert!(TRACE.with(|t| t.borrow().idr));
+                encoder.set_bitrate(7_000_000).unwrap();
+                encoder.set_bitrate(7_000_000).unwrap();
+                assert!(encoder.set_bitrate(0).is_err());
+                assert!(encoder.encode(&sample, &texture, u64::MAX).is_err());
+                for error in ["reset", "encode", "sync", "buffered", "pts", "b", "bounds"] {
+                    TRACE.with(|t| t.borrow_mut().fail = error);
+                    if error == "reset" {
+                        assert!(encoder.set_bitrate(8_000_000).is_err());
+                    } else {
+                        assert!(
+                            encoder.encode(&sample, &texture, 200_000).is_err(),
+                            "{error}"
+                        );
+                    }
+                }
+                drop(encoder);
+            } else {
+                assert!(result.is_err(), "{fail}");
+            }
+            TRACE.with(|t| {
+                let t = t.borrow();
+                assert_eq!(t.unloaded, fail != "load");
+                assert_eq!(
+                    t.closed,
+                    !matches!(
+                        fail,
+                        "load" | "config" | "filter" | "create" | "nullsession"
+                    )
+                );
+            });
+        }
+    }
+    #[test]
+    fn quicksync_parameters_preserve_visible_size_and_bounded_latency() {
+        for fps in [30, 60, 120, 240] {
+            for rows in [0, 1, 8] {
+                for bitrate in [1_000_000, 20_000_000, 100_000_000] {
+                    let video = Video {
+                        fps,
+                        bitrate,
+                        ..Default::default()
+                    };
+                    let parameters = Parameters::new(video, rows);
+                    parameters.verify(video).unwrap();
+                    unsafe {
+                        let mfx = parameters.raw.__bindgen_anon_1.mfx;
+                        assert_eq!(mfx.FrameInfo.__bindgen_anon_1.__bindgen_anon_1.Height, 1088);
+                        let options = mfx.__bindgen_anon_1.__bindgen_anon_1;
+                        assert!(
+                            options.BufferSizeInKB as u64 * mfx.BRCParamMultiplier as u64 * 8000
+                                >= (bitrate / fps) as u64
+                        );
+                    }
+                }
+            }
+        }
+        assert!(check(MFX_WRN_DEVICE_BUSY, "busy").is_err());
+        assert!(check(MFX_WRN_IN_EXECUTION, "pending").is_err());
+    }
+    #[test]
+    fn quicksync_gpu_allocator_rejects_cpu_mapping_and_invalid_callbacks() {
+        let (device, texture) = crate::encoder_test::texture();
+        let mut allocator = Allocator {
+            device,
+            allocations: Mutex::new(HashMap::new()),
+        };
+        let this = (&mut allocator as *mut Allocator).cast();
+        let mut response = mfxFrameAllocResponse::default();
+        let mut request = mfxFrameAllocRequest::default();
+        unsafe {
+            assert_eq!(
+                allocate(null_mut(), &mut request, &mut response),
+                MFX_ERR_NULL_PTR
+            );
+            assert_eq!(
+                allocate(this, &mut request, &mut response),
+                MFX_ERR_UNSUPPORTED
+            );
+            assert_eq!(lock(this, null_mut(), null_mut()), MFX_ERR_UNSUPPORTED);
+            assert_eq!(unlock(this, null_mut(), null_mut()), MFX_ERR_NONE);
+            assert_eq!(handle(this, null_mut(), null_mut()), MFX_ERR_NULL_PTR);
+            assert_eq!(free(null_mut(), &mut response), MFX_ERR_NULL_PTR);
+            assert_eq!(free(this, &mut response), MFX_ERR_INVALID_HANDLE);
+            let mut surfaces = vec![Box::new(Surface { texture })];
+            let mut ids: Box<[_]> = surfaces
+                .iter_mut()
+                .map(|s| (&mut **s as *mut Surface).cast::<c_void>())
+                .collect();
+            response.mids = ids.as_mut_ptr();
+            response.NumFrameActual = 1;
+            allocator.allocations.lock().unwrap().insert(
+                response.mids as usize,
+                Allocation {
+                    _surfaces: surfaces,
+                    ids,
+                },
+            );
+            assert_eq!(free(this, &mut response), MFX_ERR_NONE);
+            assert!(response.mids.is_null());
+            assert!(allocator.allocations.lock().unwrap().is_empty());
+        }
+    }
+}
