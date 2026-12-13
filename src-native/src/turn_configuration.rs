@@ -1,5 +1,5 @@
 //! Shared STUN/TURN validation and Cloudflare credential exchange; no storage/UI.
-#[path = "cloudflare_api.rs"]
+#[path = "../../shared/src/cloudflare_api.rs"]
 mod cloudflare_api;
 use anyhow::{bail, Context, Result};
 use webrtc::{

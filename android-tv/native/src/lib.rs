@@ -14,15 +14,15 @@ mod audio_preferences;
 mod audio_recovery;
 #[path = "../../../src-native/src/audio_stream.rs"]
 pub mod audio_stream;
-#[path = "../../../src-native/src/codec_initialization.rs"]
+#[path = "../../../shared/src/codec_initialization.rs"]
 pub mod codec_initialization;
 #[path = "../../../src-native/src/control.rs"]
 pub mod control;
 #[cfg(any(target_os = "android", test))]
 mod decode_state;
-#[path = "../../../src-native/src/event_log.rs"]
+#[path = "../../../shared/src/event_log.rs"]
 mod event_log;
-#[path = "../../../src-native/src/frame_timing.rs"]
+#[path = "../../../shared/src/frame_timing.rs"]
 pub mod frame_timing;
 #[path = "../../../src-native/src/native_core/host_video.rs"]
 pub mod host_video;
@@ -44,9 +44,9 @@ pub mod signaling;
 pub mod stream_loading;
 #[path = "../../../src-native/src/transport.rs"]
 pub mod transport;
-#[path = "../../../src-native/src/video_output.rs"]
+#[path = "../../../shared/src/video_output.rs"]
 pub mod video_output;
-#[path = "../../../src-native/src/video_stream.rs"]
+#[path = "../../../shared/src/video_stream.rs"]
 pub mod video_stream;
 
 #[cfg(target_os = "android")]
@@ -94,7 +94,7 @@ pub mod input;
 #[path = "../../../src-native/src/input_handoff.rs"]
 pub mod input_handoff;
 pub mod keyboard;
-#[path = "../../../src-native/src/viewport.rs"]
+#[path = "../../../shared/src/viewport.rs"]
 pub mod viewport;
 
 #[path = "../../../src-native/src/release_apk.rs"]

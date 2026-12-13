@@ -21,6 +21,7 @@ mod audio_windows;
 mod branding;
 mod clipboard_sync;
 #[cfg(any(target_os = "android", test))]
+#[path = "../../shared/src/codec_initialization.rs"]
 mod codec_initialization;
 mod connection_settings;
 #[cfg(windows)]
@@ -36,13 +37,16 @@ mod cursor_pixels;
 mod data_only_policy_tests;
 #[cfg(any(windows, test))]
 mod display_stream;
+#[path = "../../shared/src/event_log.rs"]
 mod event_log;
 mod event_queue;
 #[cfg(windows)]
+#[path = "../../shared/src/frame_timing.rs"]
 mod frame_timing;
 #[cfg(windows)]
 mod fullscreen;
 #[cfg(windows)]
+#[path = "../../shared/src/gpu_windows.rs"]
 mod gpu_windows;
 #[cfg(all(windows, feature = "lowlat"))]
 mod hid_input;
@@ -55,9 +59,11 @@ mod input_windows;
 mod interop_session;
 #[cfg(windows)]
 mod loading_windows;
+#[path = "../../shared/src/connection_settings.rs"]
 pub mod presentation_settings;
 pub mod stream_loading;
 #[cfg(windows)]
+#[path = "../../shared/src/video_surface_windows.rs"]
 mod video_surface_windows;
 // Exercise the shared Linux/Android Phaze binding in the native Windows test
 // suite too, using isolated fixtures rather than live sessions.
@@ -79,6 +85,7 @@ mod lowlat_media;
 mod lowlat_routes;
 mod media_ingress;
 #[cfg(windows)]
+#[path = "../../shared/src/media_scheduling.rs"]
 mod media_scheduling;
 #[cfg(windows)]
 mod native_core;
@@ -86,6 +93,7 @@ mod native_core;
 mod native_wire;
 mod network_settings;
 #[cfg(windows)]
+#[path = "../../shared/src/nvidia_vsr.rs"]
 mod nvidia_vsr;
 #[cfg(windows)]
 mod performance;
@@ -112,15 +120,21 @@ mod turn_configuration;
 mod updater;
 #[cfg(windows)]
 mod updater_ui;
+#[path = "../../shared/src/video_color.rs"]
 mod video_color;
 #[cfg(test)]
 mod video_format;
+#[path = "../../shared/src/video_output.rs"]
 mod video_output;
+#[path = "../../shared/src/video_stream.rs"]
 mod video_stream;
 #[cfg(windows)]
+#[path = "../../shared/src/video_upscale.rs"]
 mod video_upscale;
 #[cfg(windows)]
+#[path = "../../shared/src/video_windows.rs"]
 mod video_windows;
+#[path = "../../shared/src/viewport.rs"]
 mod viewport;
 #[cfg(windows)]
 mod wake_lock;

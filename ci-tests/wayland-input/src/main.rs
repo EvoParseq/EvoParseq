@@ -37,7 +37,7 @@ mod control {
 #[path = "../../../src-native/src/desktop_input.rs"]
 mod desktop_input;
 #[allow(dead_code)]
-#[path = "../../../src-native/src/viewport.rs"]
+#[path = "../../../shared/src/viewport.rs"]
 mod viewport;
 mod input_handoff {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]

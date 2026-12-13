@@ -1,4 +1,4 @@
-#[path = "../src-native/build.rs"]
+#[path = "../shared/build/windows_resources.rs"]
 mod resources;
 fn main() {
     // This consumer shares the documented MF/D3D backend, with vendor SDK

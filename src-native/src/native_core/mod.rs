@@ -7,6 +7,7 @@ mod display_windows;
 #[cfg(feature = "experimental-host")]
 mod experimental;
 #[cfg(feature = "experimental-host")]
+#[path = "../../../shared/src/connection_log.rs"]
 mod experimental_log;
 pub(crate) mod host_displays;
 mod host_video;

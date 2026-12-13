@@ -830,15 +830,13 @@ mod tests {
     }
     #[test]
     fn cropped_fixture_reports_visible_and_coded_dimensions_separately() {
-        let config =
-            hevc_configuration(include_bytes!("../crates/video/fixtures/hevc-crop.sps")).unwrap();
+        let config = hevc_configuration(include_bytes!("../fixtures/hevc-crop.sps")).unwrap();
         assert_eq!((config.width, config.height), (152, 152));
         assert_eq!((config.visible_width, config.visible_height), (150, 146));
     }
     #[test]
     fn full_chroma_main10_is_identified_from_actual_sps() {
-        let config =
-            hevc_configuration(include_bytes!("../crates/video/fixtures/hevc-444-10.sps")).unwrap();
+        let config = hevc_configuration(include_bytes!("../fixtures/hevc-444-10.sps")).unwrap();
         assert_eq!(
             (config.profile, config.chroma, config.bit_depth),
             (4, 3, 10)

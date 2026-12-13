@@ -16,7 +16,7 @@ mod audio_pipewire;
 mod audio_recovery;
 #[path = "../../src-native/src/audio_stream.rs"]
 pub mod audio_stream;
-#[path = "../../src-native/src/codec_initialization.rs"]
+#[path = "../../shared/src/codec_initialization.rs"]
 pub mod codec_initialization;
 mod connection;
 #[path = "../../src-native/src/connection_settings.rs"]
@@ -35,7 +35,7 @@ mod lowlat_ingress;
 mod lowlat_routes;
 #[path = "../../src-native/src/network_settings.rs"]
 mod network_settings;
-#[path = "../../src-native/src/presentation_settings.rs"]
+#[path = "../../shared/src/connection_settings.rs"]
 pub mod presentation_settings;
 #[path = "../../src-native/src/native_core/profile.rs"]
 pub(crate) mod profile;
@@ -81,9 +81,9 @@ mod desktop_ui;
 mod display_routes;
 #[path = "../../src-native/src/display_stream.rs"]
 mod display_stream;
-#[path = "../../src-native/src/event_log.rs"]
+#[path = "../../shared/src/event_log.rs"]
 mod event_log;
-#[path = "../../src-native/src/frame_timing.rs"]
+#[path = "../../shared/src/frame_timing.rs"]
 pub mod frame_timing;
 #[path = "../../src-native/src/gamepad.rs"]
 pub mod gamepad;
@@ -121,15 +121,15 @@ pub mod transport;
 #[path = "../../src-native/src/video_format.rs"]
 pub mod video_format;
 mod video_layout;
-#[path = "../../src-native/src/video_output.rs"]
+#[path = "../../shared/src/video_output.rs"]
 pub mod video_output;
 mod video_planes;
 mod video_probe;
 mod video_profile;
-#[path = "../../src-native/src/video_stream.rs"]
+#[path = "../../shared/src/video_stream.rs"]
 pub mod video_stream;
 mod video_vulkan;
-#[path = "../../src-native/src/viewport.rs"]
+#[path = "../../shared/src/viewport.rs"]
 pub mod viewport;
 mod wayland_drag;
 mod wayland_keys;

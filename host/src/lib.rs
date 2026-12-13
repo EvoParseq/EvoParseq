@@ -9,7 +9,7 @@ pub mod candidate_exchange;
 pub mod clock;
 pub mod config;
 pub mod congestion;
-#[path = "../../src-native/src/presentation_settings.rs"]
+#[path = "../../shared/src/connection_settings.rs"]
 pub mod connection_settings;
 pub mod control;
 pub mod cursor;
@@ -19,7 +19,7 @@ pub mod diagnostics;
 #[cfg(all(test, windows, feature = "native-encoders"))]
 mod encoder_test;
 #[cfg(windows)]
-#[path = "../../src-native/src/gpu_windows.rs"]
+#[path = "../../shared/src/gpu_windows.rs"]
 pub mod gpu_windows;
 pub mod h264;
 #[cfg(windows)]
