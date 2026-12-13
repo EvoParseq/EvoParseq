@@ -128,8 +128,9 @@ fn settings(video: Video, rows: u32) -> Vec<(PCWSTR, AMFVariantStruct)> {
         (w!("OutColorPrimaries"), integer(1)),
         (w!("OutColorTransferChar"), integer(1)),
         (w!("OutMatrixCoeff"), integer(1)),
-        // QueryOutput waits for ready compressed output, without a polling thread.
-        (w!("QueryTimeout"), integer(2000)),
+        // Documented 50 ms blocking wait returns as soon as output is ready;
+        // the outer two-second deadline handles stalls without another thread.
+        (w!("QueryTimeout"), integer(50)),
     ]
 }
 
