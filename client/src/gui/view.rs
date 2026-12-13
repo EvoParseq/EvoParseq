@@ -443,12 +443,35 @@ fn hosts(app: &App, p: Palette) -> Element<'_, Message> {
                 if app.is_active_host(&host.public_key) {
                     status(app)
                 } else {
-                    "Saved computer"
+                    app.presence
+                        .iter()
+                        .find(|entry| entry.key == host.public_key)
+                        .map_or("Unknown", |entry| entry.status.label())
                 },
                 p
             )
         ]
         .spacing(7);
+        let presence = app
+            .presence
+            .iter()
+            .find(|entry| entry.key == host.public_key);
+        let state = presence.map_or(evoparseq_core::presence::Status::Unknown, |entry| {
+            entry.status
+        });
+        let color = match state {
+            evoparseq_core::presence::Status::Online => iced::Color::from_rgb8(52, 199, 89),
+            evoparseq_core::presence::Status::Busy => iced::Color::from_rgb8(255, 159, 10),
+            evoparseq_core::presence::Status::Offline => iced::Color::from_rgb8(255, 69, 58),
+            evoparseq_core::presence::Status::Unknown => p.muted,
+        };
+        let name = column![
+            name,
+            row![text("●").size(10).color(color), subtitle(state.detail(), p)]
+                .spacing(6)
+                .align_y(Alignment::Center)
+        ]
+        .spacing(5);
         let select = button(row![glyph, name].spacing(16).align_y(Alignment::Center))
             .padding(0)
             .width(Length::Fill)
@@ -698,6 +721,23 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
             p
         ),
         card(network, p),
+        card(
+            column![
+                title("Logging", 21),
+                toggler(crate::event_log::enabled())
+                    .label("Save diagnostic log")
+                    .on_toggle(Message::Logging),
+                subtitle(
+                    "Connection and performance metadata. No media content or credentials.",
+                    p
+                ),
+                text(app.log_path.display().to_string())
+                    .size(12)
+                    .color(p.muted),
+            ]
+            .spacing(12),
+            p
+        ),
         row![
             Space::new().width(Length::Fill),
             action("Save settings", enabled.then_some(Message::Save), p, true)
@@ -901,10 +941,13 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
     } else if app.stats {
         if let Some(panel) = app.panel() {
             let stats = panel.stats.lock().unwrap();
-            let client = app
+            let mut client = app
                 .active
                 .as_ref()
                 .and_then(|s| s.window.video_report.lock().unwrap().clone());
+            if let Some(report) = &mut client {
+                report.throughput = app.throughput;
+            }
             let groups = crate::presentation::stats_groups(panel, stats.as_ref(), client.as_ref());
             let mut cards = column![title("Connection stats", 18)].spacing(14);
             for group in groups {

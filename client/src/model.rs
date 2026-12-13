@@ -109,6 +109,8 @@ impl Host {
 #[serde(deny_unknown_fields)]
 pub struct Book {
     #[serde(default)]
+    pub logging: bool,
+    #[serde(default)]
     pub defaults: evoparseq_core::control::SessionDefaults,
     pub version: u8,
     #[serde(default)]
@@ -127,6 +129,7 @@ impl Default for Book {
         Self {
             defaults: Default::default(),
             version: 1,
+            logging: false,
             window_size: Default::default(),
             appearance: Default::default(),
             hosts: Vec::new(),
@@ -382,5 +385,24 @@ mod tests {
         assert_eq!(state.phase, Phase::Idle);
         state.receiving();
         assert_eq!(state.phase, Phase::Idle);
+    }
+}
+
+#[cfg(test)]
+mod logging_preference_tests {
+    #[test]
+    fn old_books_default_to_disabled_and_saved_books_retain_the_switch() {
+        let mut old = serde_json::to_value(super::Book::default()).unwrap();
+        old.as_object_mut().unwrap().remove("logging");
+        let mut book: super::Book = serde_json::from_value(old).unwrap();
+        assert!(!book.logging);
+        book.logging = true;
+        let saved = serde_json::to_vec(&book).unwrap();
+        assert!(
+            serde_json::from_slice::<super::Book>(&saved)
+                .unwrap()
+                .logging
+        );
+        book.validate().unwrap();
     }
 }

@@ -28,6 +28,7 @@ pub mod media;
 pub mod negotiation;
 #[cfg(all(windows, feature = "nvenc"))]
 mod nvenc;
+pub mod presence;
 pub mod protocol;
 #[cfg(all(windows, feature = "native-encoders"))]
 mod quicksync;

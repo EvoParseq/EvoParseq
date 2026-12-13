@@ -1687,3 +1687,151 @@ async fn protected_startup_and_pool_replacement_never_accept_a_legacy_message() 
     assert_eq!(received.session, signal.session);
     assert_ne!(received.session, legacy.session);
 }
+
+#[tokio::test]
+async fn private_presence_tracks_busy_shutdown_without_advertising_or_opening_media() {
+    use crate::{
+        presence::{State, Status},
+        secure::Identity,
+    };
+    let f = Fixture::new(3).await;
+    let client = Identity::generate();
+    let host = Identity::generate();
+    let host_peer = host.public.clone();
+    let client_peer = client.public.clone();
+    let mut server = f
+        .inbox(host.keys.clone(), client.keys.public_key(), "presence-host")
+        .await;
+    server.mailbox.protection = Some(Arc::new(super::super::Protection {
+        identity: host,
+        peer: client_peer,
+    }));
+    let public_lists = f
+        .stores
+        .iter()
+        .map(|s| {
+            s.lock()
+                .unwrap()
+                .events
+                .iter()
+                .filter(|e| e.kind == Kind::RelayList)
+                .count()
+        })
+        .sum::<usize>();
+    let mut server = Inbox::Automatic(Box::new(server));
+    let (commands, mut command) = tokio::sync::mpsc::channel(4);
+    let serving = tokio::spawn(async move {
+        server.presence(State::Online).await;
+        let unrelated = session_id().unwrap();
+        loop {
+            tokio::select! {
+                msg=server.receive(Some(&unrelated))=>panic!("presence leaked to session: {}",msg.err().map_or_else(||"unexpected signal".into(),|e|e.to_string())),
+                Some(state)=command.recv()=>{server.presence(state).await;if state==State::Offline{return;}}
+            }
+        }
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<crate::presence::Entry>>(8);
+    let network = f.network.clone();
+    let anchors = f.urls[..2].to_vec();
+    let watching = tokio::spawn(async move {
+        presence_network::monitor_using(client, vec![host_peer], network, anchors, |snapshot| {
+            tx.try_send(snapshot).is_ok()
+        })
+        .await
+    });
+    async fn wait(
+        rx: &mut tokio::sync::mpsc::Receiver<Vec<crate::presence::Entry>>,
+        expected: Status,
+    ) {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let entries = rx.recv().await.unwrap();
+                if entries.iter().any(|e| e.status == expected) {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap();
+    }
+    wait(&mut rx, Status::Online).await;
+    commands.send(State::Busy).await.unwrap();
+    wait(&mut rx, Status::Busy).await;
+    commands.send(State::Offline).await.unwrap();
+    wait(&mut rx, Status::Offline).await;
+    serving.await.unwrap();
+    watching.abort();
+    assert!(watching.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        f.stores
+            .iter()
+            .map(|s| s
+                .lock()
+                .unwrap()
+                .events
+                .iter()
+                .filter(|e| e.kind == Kind::RelayList)
+                .count())
+            .sum::<usize>(),
+        public_lists,
+        "presence must not overwrite session inbox advertisements"
+    );
+}
+
+#[tokio::test]
+async fn paired_presence_query_is_out_of_band_and_duplicate_queries_are_rate_limited() {
+    let f = Fixture::new(3).await;
+    let client = crate::secure::Identity::generate();
+    let host = crate::secure::Identity::generate();
+    let mut cm = Mailbox::empty(client.keys.clone(), host.keys.public_key(), false);
+    let mut hm = Mailbox::empty(host.keys.clone(), client.keys.public_key(), false);
+    cm.protection = Some(Arc::new(super::super::Protection {
+        peer: host.public.clone(),
+        identity: client,
+    }));
+    hm.protection = Some(Arc::new(super::super::Protection {
+        peer: cm.protection.as_ref().unwrap().identity.public.clone(),
+        identity: host,
+    }));
+    hm.instance = Some(session_id().unwrap());
+    assert!(
+        cm.attach(0, f.network.open(&f.urls[0]).await.unwrap())
+            .await
+    );
+    assert!(
+        hm.attach(0, f.network.open(&f.urls[0]).await.unwrap())
+            .await
+    );
+    let mut server = Inbox::Manual(Box::new(hm));
+    server.presence(crate::presence::State::Busy).await;
+    let query = Signal::new(session_id().unwrap(), Body::PresenceQuery).unwrap();
+    let session = session_id().unwrap();
+    let server_task = async {
+        let signal = server.receive(Some(&session)).await.unwrap();
+        assert!(matches!(signal.body, Body::Reject));
+        let p = server
+            .mailbox_mut()
+            .presence
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap();
+        assert_eq!(p.sequence_for_test(), 2);
+    };
+    let client_task = async {
+        cm.send(&query).await.unwrap();
+        let answer = cm.receive(Some(&query.session)).await.unwrap();
+        assert!(
+            matches!(answer.body,Body::Presence{lease} if lease.status==crate::presence::State::Busy)
+        );
+        cm.send(&query).await.unwrap();
+        cm.send(&Signal::new(session.clone(), Body::Reject).unwrap())
+            .await
+            .unwrap();
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(server_task, client_task);
+    })
+    .await
+    .unwrap();
+}

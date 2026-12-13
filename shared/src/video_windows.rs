@@ -1979,7 +1979,7 @@ impl Session {
                 unavailable("video-zero-copy-process")
             })?;
             update(shared, |s| {
-                s.frames_submitted += 1;
+                s.record_decoder_input(frame.bytes.len());
                 s.frames_decoded += output.decoded as u64;
                 if catching_up {
                     s.display_updates_skipped += output.decoded as u64;
@@ -2103,7 +2103,7 @@ impl Session {
                 })
                 .map(|decoded| {
                     update(shared, |s| {
-                        s.frames_submitted = s.frames_submitted.saturating_add(1);
+                        s.record_decoder_input(frame.bytes.len());
                         // VPL can skip display updates while keeping every
                         // compressed picture decoded and its references intact.
                         let skipped = decoded.saturating_sub(consumed) as u64;
@@ -2158,9 +2158,7 @@ impl Session {
             result = self.mf()?.ProcessInput(0, &sample, 0);
         }
         api("video-process-input", result)?;
-        update(shared, |s| {
-            s.frames_submitted = s.frames_submitted.saturating_add(1)
-        });
+        update(shared, |s| s.record_decoder_input(frame.bytes.len()));
         self.output(shared, window)
     }
     unsafe fn output(&mut self, shared: &Shared, window: &crate::window::Window) -> Result<()> {

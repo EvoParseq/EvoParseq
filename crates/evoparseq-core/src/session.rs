@@ -240,6 +240,13 @@ pub(crate) async fn await_request(mailbox: &mut Inbox) -> Result<Signal> {
 }
 #[cfg(feature = "host-capture")]
 pub async fn serve(settings: &Settings) -> Result<()> {
+    serve_until(settings, async { Ok(tokio::signal::ctrl_c().await?) }).await
+}
+#[cfg(feature = "host-capture")]
+pub async fn serve_until(
+    settings: &Settings,
+    stop: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
     serve_sessions(
         Video::MAXIMUM,
         mailbox(settings).await?,
@@ -249,7 +256,7 @@ pub async fn serve(settings: &Settings) -> Result<()> {
             worker.permissions = settings.permissions;
             worker
         },
-        async { Ok(tokio::signal::ctrl_c().await?) },
+        stop,
         || mailbox(settings),
     )
     .await
@@ -294,9 +301,10 @@ pub(crate) async fn serve_sessions<F: std::future::Future<Output = Result<Inbox>
 ) -> Result<()> {
     tokio::pin!(stop);
     loop {
+        inbox.presence(crate::presence::State::Online).await;
         println!("Waiting for a paired EvoParseq client...");
         let request = tokio::select! { biased;
-            result=&mut stop=>return result,
+            result=&mut stop=>{inbox.presence(crate::presence::State::Offline).await;return result},
             result=await_request(&mut inbox)=>result
         };
         let Ok(request) = request else {
@@ -311,6 +319,7 @@ pub(crate) async fn serve_sessions<F: std::future::Future<Output = Result<Inbox>
         };
         // Own both handles outside the cancellable future. Drop the driver
         // and capture worker before closing DTLS, then the ICE agent.
+        inbox.presence(crate::presence::State::Busy).await;
         let mut session = HostSession::default();
         let outcome = tokio::select! { biased;
             result=&mut stop=>Control::Stop(result),
@@ -318,7 +327,10 @@ pub(crate) async fn serve_sessions<F: std::future::Future<Output = Result<Inbox>
         };
         session.close().await;
         match outcome {
-            Control::Stop(result) => return result,
+            Control::Stop(result) => {
+                inbox.presence(crate::presence::State::Offline).await;
+                return result;
+            }
             Control::Session(Err(error))
                 if matches!(
                     error.downcast_ref::<dtls::Error>(),

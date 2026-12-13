@@ -84,6 +84,16 @@ pub fn initialize(path: PathBuf, enable: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Start the existing bounded writer only when logging is first enabled.
+/// Disabling/re-enabling keeps one writer and its original destination.
+pub fn configure_at(path: &std::path::Path, enable: bool) -> anyhow::Result<()> {
+    if enable && LOG.get().is_none() {
+        initialize(path.to_path_buf(), true)
+    } else {
+        configure(enable)
+    }
+}
+
 pub fn configure(enable: bool) -> anyhow::Result<()> {
     if let Some(log) = LOG.get() {
         if enable {
@@ -263,5 +273,62 @@ mod tests {
             "decoder_error"
         );
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod toggle_tests {
+    #[test]
+    fn gui_toggle_is_lazy_persistent_and_keeps_disabled_records_out_of_the_file() {
+        const MARKER: &str = "EVOPARSEQ_LOG_TOGGLE_FIXTURE";
+        if let Some(path) = std::env::var_os(MARKER) {
+            let path = std::path::PathBuf::from(path);
+            super::configure_at(&path, false).unwrap();
+            assert!(super::LOG.get().is_none());
+            assert!(!path.exists());
+            assert!(super::configure_at(&path.join("missing"), true).is_err());
+            super::configure_at(&path, true).unwrap();
+            let _guard = super::Guard;
+            super::record("INFO", "before_toggle", serde_json::json!({}));
+            super::configure_at(&path, false).unwrap();
+            assert!(!super::enabled());
+            super::record("INFO", "must_not_be_written", serde_json::json!({}));
+            super::configure_at(&path, true).unwrap();
+            assert!(super::enabled());
+            super::record("INFO", "after_toggle", serde_json::json!({}));
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "evoparseq-log-toggle-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("events.jsonl");
+        let module = module_path!().split_once("::").unwrap().1;
+        let result=std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact",&format!("{module}::gui_toggle_is_lazy_persistent_and_keeps_disabled_records_out_of_the_file"),"--test-threads=1"])
+            .env(MARKER,&path).output().unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let log = std::fs::read_to_string(&path).unwrap();
+        for expected in [
+            "before_toggle",
+            "logging_disabled",
+            "logging_enabled",
+            "after_toggle",
+            "application_stopped",
+        ] {
+            assert!(log.contains(expected));
+        }
+        assert!(!log.contains("must_not_be_written"));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 }

@@ -40,6 +40,9 @@ unaffected. Use matching client and host builds from this branch.
 - **Windows absolute input**, cursor shape/coordinate handling, and optional
   Alluno virtual HID input. Alluno virtual displays are created and removed
   for the session; automatic display selection prefers a physical display.
+- **Private host presence**: authenticated Online/Busy/Offline states with a
+  bounded lease and Unknown when liveness cannot be established. See
+  [presence and lifecycle](docs/HOST_PRESENCE_AND_SERVICE.md).
 - **Persistent host process**: after disconnect, the host waits for another
   authorized connection. The current executable is not yet a Windows service.
 

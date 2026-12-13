@@ -188,6 +188,28 @@ pub fn stats_groups(
             values: vec![
                 metric("GPU", client.and_then(|c| c.adapter.clone()), ""),
                 metric(
+                    "Decoded FPS",
+                    client
+                        .and_then(|c| c.throughput)
+                        .map(|r| format!("{:.1}", r.decoded_fps)),
+                    "fps",
+                ),
+                metric(
+                    "Presentation rate",
+                    client
+                        .and_then(|c| c.throughput)
+                        .map(|r| format!("{:.1}", r.presentation_fps)),
+                    "fps",
+                ),
+                metric(
+                    "Decoder input bitrate",
+                    client
+                        .and_then(|c| c.throughput)
+                        .and_then(|r| r.decoder_input_mbps)
+                        .map(|v| format!("{v:.2}")),
+                    "Mbps",
+                ),
+                metric(
                     "Decode",
                     timing(client.map(|c| &c.local_timing.decoder_residence)),
                     "ms",
@@ -328,6 +350,11 @@ mod tests {
             .local_timing
             .decoder_residence
             .record(std::time::Duration::from_micros(450));
+        client.throughput = Some(crate::video_output::Throughput {
+            decoded_fps: 59.94,
+            presentation_fps: 58.,
+            decoder_input_mbps: Some(12.345),
+        });
         let metric = |groups: Vec<MetricGroup>, label| {
             groups
                 .into_iter()
@@ -339,6 +366,23 @@ mod tests {
             metric(stats_groups(&panel, Some(&host), Some(&client)), "Decode").value,
             "0.45"
         );
+        assert_eq!(
+            metric(stats_groups(&panel, None, Some(&client)), "Decoded FPS").value,
+            "59.9"
+        );
+        assert_eq!(
+            metric(
+                stats_groups(&panel, None, Some(&client)),
+                "Presentation rate"
+            )
+            .value,
+            "58.0"
+        );
+        let bitrate = metric(
+            stats_groups(&panel, None, Some(&client)),
+            "Decoder input bitrate",
+        );
+        assert_eq!((bitrate.value, bitrate.unit), ("12.35".into(), "Mbps"));
         let capture = metric(stats_groups(&panel, Some(&host), None), "Capture");
         assert_eq!((capture.value, capture.unit), ("0.72".into(), "ms"));
         assert_eq!(

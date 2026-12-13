@@ -50,7 +50,7 @@ pub const BODY: f32 = 15.0;
 pub const HEADING: f32 = 34.0;
 pub const OVERLAY_MINI: f32 = 64.0;
 pub const OVERLAY_WIDTH: f32 = 744.0;
-pub const OVERLAY_COLLAPSED: f32 = 28.0;
+pub const OVERLAY_COLLAPSED: f32 = 44.0;
 pub const OVERLAY_EXPANDED: f32 = 354.0;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -345,7 +345,7 @@ mod tests {
             );
             assert!(!t.to_string().is_empty());
         }
-        assert_eq!(overlay_size(false), (744., 28.));
+        assert_eq!(overlay_size(false), (744., 44.));
         assert_eq!(overlay_size(true), (404., 354.));
         assert_eq!(short_key("N/A"), "N/A");
         assert!(short_key(&"a".repeat(64)).contains('…'));

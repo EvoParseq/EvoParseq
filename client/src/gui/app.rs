@@ -14,6 +14,7 @@ pub struct App {
     pub live_video: desktop::VideoDraft,
     pub live_slice_rows: u32,
     pub public: String,
+    pub log_path: PathBuf,
     identity: PathBuf,
     path: PathBuf,
     pub main: window::Id,
@@ -30,10 +31,16 @@ pub struct App {
     flyout_handle: Option<usize>,
     size_changed: Option<std::time::Instant>,
     learned_gpus: bool,
+    pub presence: Vec<evoparseq_core::presence::Entry>,
+    monitor_enabled: bool,
+    rate_sampler: crate::video_output::RateSampler,
+    pub throughput: Option<crate::video_output::Throughput>,
 }
 #[derive(Clone)]
 pub enum Message {
     Ignore,
+    Logging(bool),
+    Presence(Vec<evoparseq_core::presence::Entry>),
     Opened(window::Id),
     Close(window::Id),
     Tick,
@@ -110,21 +117,21 @@ pub fn run() -> Result<()> {
         Err(e) => return Err(e.into()),
     };
     let public = evoparseq_core::identity::public_pairing_key(&identity)?;
-    let _guard = if let Some(log) = options.log {
-        if let Ok(existing) = std::fs::canonicalize(&log) {
-            anyhow::ensure!(
-                existing != std::fs::canonicalize(&identity)?,
-                "Diagnostic log must not overwrite the identity"
-            );
-        }
-        crate::event_log::initialize(log, true)?;
-        crate::experimental_log::install()?;
-        Some(crate::event_log::Guard)
-    } else {
-        None
-    };
     let path = directory.join("evoparseq-hosts.json");
     let book = Book::load(&path)?;
+    let enable_logging = options.log.is_some() || book.logging;
+    let log_path = options
+        .log
+        .unwrap_or_else(|| directory.join("client-connection.jsonl"));
+    if let Ok(existing) = std::fs::canonicalize(&log_path) {
+        anyhow::ensure!(
+            existing != std::fs::canonicalize(&identity)?,
+            "Diagnostic log must not overwrite the identity"
+        );
+    }
+    crate::experimental_log::install()?;
+    crate::event_log::configure_at(&log_path, enable_logging)?;
+    let _guard = crate::event_log::Guard;
     let boot = move || {
         let (main, open) = window::open(window::Settings {
             size: iced::Size::new(book.window_size.width, book.window_size.height),
@@ -141,6 +148,7 @@ pub fn run() -> Result<()> {
             live_slice_rows: book.slice_rows,
             book: book.clone(),
             public: public.clone(),
+            log_path: log_path.clone(),
             identity: identity.clone(),
             path: path.clone(),
             main,
@@ -157,6 +165,10 @@ pub fn run() -> Result<()> {
             flyout_handle: None,
             size_changed: None,
             learned_gpus: false,
+            presence: Vec::new(),
+            rate_sampler: Default::default(),
+            throughput: None,
+            monitor_enabled: true,
         };
         (app, open.map(Message::Opened))
     };
@@ -176,6 +188,28 @@ pub fn run() -> Result<()> {
         .run()
         .map_err(Into::into)
 }
+fn presence_stream(data: &(PathBuf, Vec<String>)) -> impl iced::futures::Stream<Item = Message> {
+    let (path, keys) = data.clone();
+    iced::stream::channel(1, async move |mut output| {
+        let peers = keys
+            .iter()
+            .filter_map(|key| evoparseq_core::secure::Peer::parse(key).ok())
+            .collect::<Vec<_>>();
+        loop {
+            if let Ok(identity) = evoparseq_core::identity::load_secure(&path) {
+                let result =
+                    evoparseq_core::presence::monitor(identity, peers.clone(), |entries| {
+                        output.try_send(Message::Presence(entries)).is_ok()
+                    })
+                    .await;
+                if result.is_err() {
+                    let _ = output.try_send(Message::Presence(Vec::new()));
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(20)).await;
+        }
+    })
+}
 impl App {
     #[cfg(test)]
     pub(super) fn path_for_test(&self) -> PathBuf {
@@ -192,6 +226,7 @@ impl App {
                 .public
                 .to_string(),
             identity: directory.join("unused.dpapi"),
+            log_path: directory.join("connection.jsonl"),
             path: directory.join("isolated-hosts.json"),
             main,
             overlay: None,
@@ -207,6 +242,10 @@ impl App {
             flyout_handle: None,
             size_changed: None,
             learned_gpus: false,
+            presence: Vec::new(),
+            rate_sampler: Default::default(),
+            throughput: None,
+            monitor_enabled: false,
         }
     }
     pub fn busy(&self) -> bool {
@@ -291,6 +330,8 @@ impl App {
         self.book.network.validate()?;
         self.peer = Some(settings.peer.clone());
         self.starting = true;
+        self.rate_sampler = Default::default();
+        self.throughput = None;
         self.edit.error = None;
         let network = self.book.network.clone();
         let turn = self.turn.clone();
@@ -315,6 +356,11 @@ impl App {
             self.save_size();
         }
         if let Some(active) = &mut self.active {
+            if let Some(report) = active.window.video_report.lock().unwrap().as_ref() {
+                if let Some(rate) = self.rate_sampler.sample(std::time::Instant::now(), report) {
+                    self.throughput = Some(rate);
+                }
+            }
             if !self.learned_gpus {
                 let gpus = active.window.panel.gpus.lock().unwrap().clone();
                 if let Some(gpus) = gpus {
@@ -414,6 +460,23 @@ impl App {
                 }
             }
             Message::DefaultAudio(value) => self.edit.defaults.audio = value,
+            Message::Presence(entries) => {
+                self.presence = entries
+                    .into_iter()
+                    .filter(|entry| self.book.hosts.iter().any(|h| h.public_key == entry.key))
+                    .collect();
+            }
+            Message::Logging(enabled) => {
+                let was_enabled = crate::event_log::enabled();
+                let mut next = self.book.clone();
+                next.logging = enabled;
+                if let Err(error) = crate::event_log::configure_at(&self.log_path, enabled)
+                    .and_then(|_| self.persist(next))
+                {
+                    let _ = crate::event_log::configure_at(&self.log_path, was_enabled);
+                    self.error(error);
+                }
+            }
             Message::LiveResolution(value) => {
                 if let Err(error) = self
                     .live_video
@@ -791,7 +854,23 @@ impl App {
         Task::none()
     }
     pub(super) fn subscription(&self) -> Subscription<Message> {
+        let presence = if self.monitor_enabled && !self.quitting && !self.book.hosts.is_empty() {
+            Subscription::run_with(
+                (
+                    self.identity.clone(),
+                    self.book
+                        .hosts
+                        .iter()
+                        .map(|h| h.public_key.clone())
+                        .collect::<Vec<_>>(),
+                ),
+                presence_stream,
+            )
+        } else {
+            Subscription::none()
+        };
         let windows = Subscription::batch([
+            presence,
             window::close_requests().map(Message::Close),
             window::resize_events().map(|(id, _)| Message::Resized(id)),
         ]);

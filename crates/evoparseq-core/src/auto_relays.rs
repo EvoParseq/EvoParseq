@@ -27,6 +27,9 @@ use tokio_tungstenite::{
     tungstenite::{protocol::WebSocketConfig, Message},
 };
 
+#[path = "presence_network.rs"]
+pub(crate) mod presence_network;
+
 const IO_TIMEOUT: Duration = Duration::from_secs(8);
 const HEALTH_INTERVAL: Duration = Duration::from_secs(15);
 const CACHE_LIMIT: usize = 128 * 1024;
@@ -187,23 +190,71 @@ impl Inbox {
             Self::Automatic(m) => m.send(signal).await,
         }
     }
-    pub(crate) async fn receive(&mut self, session: Option<&str>) -> Result<Signal> {
+    fn mailbox_mut(&mut self) -> &mut Mailbox {
         match self {
-            Self::Manual(m) => m.receive(session).await,
-            Self::Automatic(m) => m.receive(session).await,
+            Self::Manual(m) => m,
+            Self::Automatic(m) => &mut m.mailbox,
+        }
+    }
+    #[cfg(any(feature = "host-capture", test))]
+    pub(crate) async fn presence(&mut self, state: crate::presence::State) {
+        let mailbox = self.mailbox_mut();
+        if mailbox.presence.is_none() {
+            if let Some(instance) = &mailbox.instance {
+                mailbox.presence = Some(Arc::new(std::sync::Mutex::new(
+                    crate::presence::Publisher::new(instance.clone()),
+                )));
+            }
+        }
+        if let Some(publisher) = &mailbox.presence {
+            publisher.lock().unwrap().set(state);
+        }
+        mailbox.publish_presence(None).await;
+    }
+    pub(crate) async fn receive(&mut self, session: Option<&str>) -> Result<Signal> {
+        if session.is_some() {
+            tokio::time::timeout(Duration::from_secs(30), self.receive_with_presence(session))
+                .await?
+        } else {
+            self.receive_with_presence(None).await
+        }
+    }
+    async fn receive_with_presence(&mut self, session: Option<&str>) -> Result<Signal> {
+        loop {
+            let due = self
+                .mailbox_mut()
+                .presence
+                .as_ref()
+                .map(|p| p.lock().unwrap().due);
+            let receive = async {
+                match self {
+                    Self::Manual(m) => m.receive(session).await,
+                    Self::Automatic(m) => m.receive(session).await,
+                }
+            };
+            if let Some(due) = due {
+                tokio::select! {
+                    result=receive=>return result,
+                    _=tokio::time::sleep_until(due.into())=>{}
+                }
+                self.mailbox_mut().publish_presence(None).await;
+            } else {
+                return receive.await;
+            }
         }
     }
     pub(crate) async fn maintain(&mut self) -> Result<()> {
-        match self {
-            Self::Manual(_) => std::future::pending().await,
-            Self::Automatic(m) => loop {
-                // Signaling outages must not stop an authenticated media path.
-                if m.receive_loop(None).await.is_err() {
-                    log::warn!(target:crate::diagnostics::TARGET,"relay_maintenance=degraded");
-                    tokio::time::sleep(HEALTH_INTERVAL).await;
-                }
-                tokio::task::yield_now().await;
-            },
+        if matches!(self, Self::Manual(_)) && self.mailbox_mut().presence.is_none() {
+            return std::future::pending().await;
+        }
+        loop {
+            // Signaling loss cannot stop an authenticated media path. The same
+            // receiver services presence during both candidate exchange and idle.
+            if self.receive(None).await.is_err() {
+                log::warn!(target:crate::diagnostics::TARGET,"relay_maintenance=degraded");
+                tokio::time::sleep(HEALTH_INTERVAL).await;
+            }
+            tokio::task::yield_now().await;
         }
     }
 }
@@ -869,6 +920,7 @@ impl AutoMailbox {
         }
         let mut next = Mailbox::empty(self.mailbox.keys.clone(), self.mailbox.peer, true);
         next.protection = self.mailbox.protection.clone();
+        next.presence = self.mailbox.presence.clone();
         next.instance = self.mailbox.instance.clone();
         let network = &self.network;
         let inputs: Vec<_> = selected
@@ -1430,6 +1482,7 @@ impl AutoMailbox {
         self.expire_relays(Instant::now());
         let mut mailbox = Mailbox::empty(self.mailbox.keys.clone(), self.mailbox.peer, true);
         mailbox.protection = self.mailbox.protection.clone();
+        mailbox.presence = self.mailbox.presence.clone();
         mailbox.instance = self.mailbox.instance.clone();
         let mut work = Box::new(Self {
             mailbox,

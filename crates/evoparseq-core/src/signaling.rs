@@ -22,7 +22,7 @@ use tokio_tungstenite::{
 };
 
 #[path = "auto_relays.rs"]
-mod automatic;
+pub(crate) mod automatic;
 pub(crate) use automatic::Inbox;
 
 pub const SIGNAL_KIND: u16 = 21_731; // Application-specific inner rumor; not a registered NIP.
@@ -99,6 +99,10 @@ pub enum Body {
         snapshot: crate::candidate_exchange::Snapshot,
     },
     Discover,
+    PresenceQuery,
+    Presence {
+        lease: crate::presence::Lease,
+    },
     Challenge {
         host_instance: String,
     },
@@ -151,7 +155,14 @@ impl Signal {
             Body::Answer { description } => description.validate()?,
             Body::Reject | Body::Unavailable => {}
             Body::Candidates { snapshot } => snapshot.validate()?,
-            Body::Discover => {}
+            Body::Discover | Body::PresenceQuery => {}
+            Body::Presence { lease } => {
+                lease.validate(now)?;
+                ensure!(
+                    self.expires == lease.expires,
+                    "presence envelope expiry mismatch"
+                );
+            }
             Body::Challenge { host_instance } => validate_instance(host_instance)?,
         }
         Ok(())
@@ -175,6 +186,13 @@ impl Signal {
                     self.session,
                     snapshot.candidates.len(),
                     snapshot.complete
+                )
+            }
+            Body::PresenceQuery => 8,
+            Body::Presence { ref lease } => {
+                return format!(
+                    "{}:9:{}:{}",
+                    self.session, lease.host_instance, lease.sequence
                 )
             }
             Body::Discover => 6,
@@ -219,6 +237,38 @@ pub fn unseal(keys: &Keys, peer: PublicKey, event: &Event, now: u64) -> Result<S
     Ok(signal)
 }
 
+fn protected_seal(
+    identity: &crate::secure::Identity,
+    peer: &crate::secure::Peer,
+    signal: &Signal,
+) -> Result<Event> {
+    signal.validate(unix_seconds()?)?;
+    let plain = zeroize::Zeroizing::new(serde_json::to_string(signal)?);
+    ensure!(plain.len() < 16 * 1024, "signal payload too large");
+    seal_content(
+        &identity.keys,
+        peer.nostr,
+        identity.seal(peer, plain.as_bytes())?,
+    )
+}
+fn protected_unseal(
+    identity: &crate::secure::Identity,
+    peer: &crate::secure::Peer,
+    gift: UnwrappedGift,
+    now: u64,
+) -> Result<Signal> {
+    ensure!(
+        gift.sender == peer.nostr
+            && gift.rumor.pubkey == peer.nostr
+            && gift.rumor.kind == Kind::Custom(SIGNAL_KIND),
+        "unpaired sender or foreign event kind"
+    );
+    let plain = identity.open(peer, &gift.rumor.content)?;
+    let signal: Signal = serde_json::from_slice(&plain)?;
+    signal.validate(now)?;
+    Ok(signal)
+}
+
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 enum Received {
     Signal(Box<Signal>),
@@ -228,6 +278,7 @@ enum Received {
 const PEER_LIST_SUBSCRIPTION: &str = "evoparseq-peer";
 pub struct Mailbox {
     protection: Option<std::sync::Arc<Protection>>,
+    presence: Option<std::sync::Arc<std::sync::Mutex<crate::presence::Publisher>>>,
     instance: Option<String>,
     keys: Keys,
     peer: PublicKey,
@@ -257,14 +308,7 @@ impl Mailbox {
         let Some(p) = &self.protection else {
             return seal(&self.keys, self.peer, signal);
         };
-        signal.validate(unix_seconds()?)?;
-        let plain = zeroize::Zeroizing::new(serde_json::to_string(signal)?);
-        ensure!(plain.len() < 16 * 1024, "signal payload too large");
-        seal_content(
-            &self.keys,
-            self.peer,
-            p.identity.seal(&p.peer, plain.as_bytes())?,
-        )
+        protected_seal(&p.identity, &p.peer, signal)
     }
     fn unseal_signal(&self, event: &Event, now: u64) -> Result<Signal> {
         let Some(p) = &self.protection else {
@@ -272,16 +316,7 @@ impl Mailbox {
         };
         ensure!(event.as_json().len() <= MAX_SIGNAL, "oversized Nostr event");
         let gift = UnwrappedGift::from_gift_wrap(&self.keys, event)?;
-        ensure!(
-            gift.sender == self.peer
-                && gift.rumor.pubkey == self.peer
-                && gift.rumor.kind == Kind::Custom(SIGNAL_KIND),
-            "unpaired sender or foreign event kind"
-        );
-        let plain = p.identity.open(&p.peer, &gift.rumor.content)?;
-        let signal: Signal = serde_json::from_slice(&plain)?;
-        signal.validate(now)?;
-        Ok(signal)
+        protected_unseal(&p.identity, &p.peer, gift, now)
     }
 
     pub async fn connect(keys: Keys, peer: PublicKey, relays: &[String]) -> Result<Self> {
@@ -331,6 +366,7 @@ impl Mailbox {
     fn empty(keys: Keys, peer: PublicKey, public_only: bool) -> Self {
         Self {
             protection: None,
+            presence: None,
             instance: None,
             keys,
             peer,
@@ -382,6 +418,42 @@ impl Mailbox {
             .push(stream.map(move |item| (index, item)).boxed());
         log::info!(target:crate::diagnostics::TARGET,"relay={relay_index} websocket_connect=completed subscription_write=completed");
         true
+    }
+    /// Best effort on the already subscribed host inboxes, never peer discovery
+    /// or ACK waits. These same inboxes are discoverable via the host's NIP-65.
+    async fn publish_presence(&mut self, query: Option<&str>) {
+        let Some(publisher) = &self.presence else {
+            return;
+        };
+        let Ok(now) = unix_seconds() else { return };
+        let lease = publisher
+            .lock()
+            .unwrap()
+            .issue(now, Instant::now(), query.is_some());
+        let Some(lease) = lease else { return };
+        let id = query.unwrap_or(&lease.host_instance).to_string();
+        let expires = lease.expires;
+        let Ok(mut signal) = Signal::new(id, Body::Presence { lease }) else {
+            return;
+        };
+        signal.expires = expires;
+        let Ok(event) = self.seal_signal(&signal) else {
+            return;
+        };
+        let message = Message::Text(serde_json::json!(["EVENT", event]).to_string().into());
+        let sends = self
+            .sinks
+            .iter_mut()
+            .zip(&self.live)
+            .filter(|(_, live)| **live)
+            .map(|(sink, _)| {
+                let message = message.clone();
+                async move {
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(100), sink.send(message)).await;
+                }
+            });
+        futures_util::future::join_all(sends).await;
     }
     pub async fn send(&mut self, signal: &Signal) -> Result<()> {
         let event = self.seal_signal(signal)?;
@@ -492,7 +564,9 @@ impl Mailbox {
                     log::warn!(target:crate::diagnostics::TARGET,"relay={} envelope_not_accepted reason_class=unclassified",self.relay_indices[index]);
                     continue;
                 };
-                if session.is_some_and(|s| s != signal.session) {
+                if session.is_some_and(|s| s != signal.session)
+                    && !matches!(signal.body, Body::PresenceQuery)
+                {
                     continue;
                 }
                 self.seen.retain(|(_, expires)| *expires > now);
@@ -506,6 +580,10 @@ impl Mailbox {
                     continue;
                 }
                 self.seen.push_back((key, signal.expires));
+                if matches!(signal.body, Body::PresenceQuery) && self.presence.is_some() {
+                    self.publish_presence(Some(&signal.session)).await;
+                    continue;
+                }
                 return Ok(Received::Signal(Box::new(signal)));
             }
             tokio::task::yield_now().await;
