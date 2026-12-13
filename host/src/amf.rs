@@ -279,7 +279,7 @@ impl Encoder {
         unsafe {
             let lease = self
                 .leases
-                .iter_mut()
+                .iter()
                 .find(|lease| lease.sample.lock().is_ok_and(|s| s.is_none()))
                 .context("AMF has not released either capture surface")?;
             *lease
@@ -292,7 +292,7 @@ impl Encoder {
                 CreateSurfaceFromDX11Native,
                 texture.as_raw(),
                 &mut surface,
-                &mut lease.observer
+                std::ptr::addr_of!(lease.observer).cast_mut()
             );
             if wrapped != AMF_OK {
                 lease

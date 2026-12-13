@@ -10,19 +10,51 @@ and scanout need measurements on the actual AMD/NVIDIA machine.
 | --- | --- | --- |
 | Desktop capture | DXGI Desktop Duplication returns a BGRA D3D11 texture | No application CPU pixel readback |
 | Encoder input | D3D11 video processor reads the acquired texture and writes an allocator-owned NV12 texture, combining scaling and color conversion | One necessary GPU processing/output pass; not Zero copy |
-| Hardware encoder | NVIDIA: documented NVENC API 13.0 on the selected D3D11 device; other GPUs: adapter-LUID-filtered hardware `MFTEnum2`, shared DXGI device manager | NVENC registers the original two allocator textures; MFT receives the original sample. No additional application raw-frame copy |
+| Hardware encoder | NVIDIA NVENC API 13.0, AMD AMF C API, Intel oneVPL with hardware/D3D11/exact-adapter filters; same capture device | Original allocator NV12 textures registered/wrapped/passed through the external GPU allocator. No additional application raw-frame copy |
 | Network | Encoded H.264 sample is read into an owned compressed-byte buffer | Compressed bytes necessarily reach the CPU/network; this is not pixel readback |
 | Client decoder | Compressed input goes to the Media Foundation decoder with the renderer's D3D11 device manager | Encoded-byte copying is separate from decoded pixels |
 | Client output | `IMFDXGIBuffer` yields the decoder texture and array slice directly to the presentation pass | No extra application decoded-frame copy in the current H.264 path |
 | Presentation | The video processor converts/scales the original decoder surface into the swap-chain output | GPU-resident processing; not the application's Zero copy mode |
 
 The host requires a hardware encoder and has no software encoder fallback.
-NVENC device binding or MFT enumeration/accepted D3D11 samples identify the selected
+Vendor API/device binding or MFT enumeration/accepted D3D11 samples identify the selected
 backend, not an independent hardware utilization or latency measurement. The
 client distinguishes actual reported hardware decode from the weaker observation
 of a D3D11 decoder-bound output surface.
 
 ### NVIDIA backend and display-transition recovery
+
+Default host builds now select native AMF and Quick Sync for AMD and Intel as
+well. Their failures do not fall back to MFT/software. The client decoder and
+the necessary GPU conversion passes remain unchanged. Other vendors retain
+the hardware-only MFT path. The shared sample allocator still uses Media
+Foundation; this does not route AMD/Intel video encoding through an MFT.
+
+AMF wraps the original texture with its documented DX11-native API. A stable
+surface observer retains the allocator sample until the driver releases it.
+Ultra-low-latency usage, no B frames, no pre-analysis, CBR, explicit IDR/SPS/PPS
+and checked output timestamps bound the application configuration. Synchronous
+output completion stays on the capture worker.
+
+Quick Sync uses Intel's documented dispatcher filters and supplied D3D11
+device, verifying both adapter LUID and COM device identity after session
+creation. An external allocator supplies GPU-only reconstruction surfaces;
+its CPU Lock operation is unsupported and it creates no staging textures.
+The original capture input has 16-pixel allocation alignment with the visible
+crop preserved. AsyncDepth=1, GopRefDist=1, CBR and no lookahead are checked
+against effective parameters. A single reusable input descriptor and aligned
+compressed buffer remain alive through synchronization/session close, including
+failure paths. No extra media thread, frame queue or CPU pixel transfer is added.
+
+Official references: [AMF API](https://github.com/GPUOpen-LibrariesAndSDKs/AMF/blob/v1.5.2/amf/doc/AMF_API_Reference.md),
+[oneVPL session/adapter filters](https://intel.github.io/libvpl/latest/programming_guide/VPL_prg_session.html),
+[external GPU allocation](https://intel.github.io/libvpl/latest/programming_guide/VPL_prg_mem.html),
+[Intel D3D11 GetHDL sample](https://github.com/intel/libvpl-tools/blob/main/tools/legacy/sample_common/src/d3d11_allocator.cpp).
+Pinned MIT API declarations generate Rust ABI layouts in GitHub CI; no C/C++
+implementation is compiled. AMF uses the AMD driver DLL and Intel requires the
+official `libvpl.dll` dispatcher/runtime in System32. Missing runtimes fail
+explicitly. Mock-driver tests validate ownership/control handling; sustained
+AMF/Quick Sync throughput, driver copies and end-to-end latency remain unmeasured.
 
 The user's secondary RTX 3060 returned `E_UNEXPECTED` from the driver's MFT
 activation, before format/property configuration. A similar failure with a

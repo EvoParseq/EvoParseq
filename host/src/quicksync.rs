@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
-    core::Interface,
+    core::{IUnknown, Interface},
     Win32::{
         Graphics::{
             Direct3D11::*,
@@ -326,7 +326,6 @@ unsafe extern "C" fn free(this: mfxHDL, response: *mut mfxFrameAllocResponse) ->
     }
 }
 struct Input {
-    _surface: Box<Surface>,
     frame: Box<mfxFrameSurface1>,
     _sample: Option<IMFSample>,
 }
@@ -342,7 +341,9 @@ pub(crate) struct Encoder {
     allocator: Box<Allocator>,
     callbacks: Box<mfxFrameAllocator>,
     input: Option<Input>,
+    surfaces: [Option<Box<Surface>>; 2],
     bitstream: Box<mfxBitstream>,
+    control: Box<mfxEncodeCtrl>,
     bytes: Vec<Block>,
     video: Video,
     rows: u32,
@@ -399,7 +400,9 @@ impl Encoder {
             }),
             callbacks: Box::default(),
             input: None,
+            surfaces: [None, None],
             bitstream: Box::default(),
+            control: Box::default(),
             bytes: vec![Block([0; 32]); crate::protocol::MAX_FRAME / 32],
             video,
             rows,
@@ -446,6 +449,10 @@ impl Encoder {
         ensure!(
             expected.HighPart == found.HighPart && expected.LowPart == found.LowPart,
             "Quick Sync selected a different GPU"
+        );
+        ensure!(
+            device.cast::<IUnknown>()?.as_raw() == attached.cast::<IUnknown>()?.as_raw(),
+            "Quick Sync did not retain the supplied D3D11 device; original textures cannot be shared"
         );
         encoder.callbacks.pthis = (&mut *encoder.allocator as *mut Allocator).cast();
         encoder.callbacks.Alloc = Some(allocate);
@@ -528,17 +535,32 @@ impl Encoder {
             );
             // Reuse stable input metadata after synchronization; no per-frame
             // boxes, metadata queue or extra uncompressed-frame storage.
-            let input = self.input.get_or_insert_with(|| Input {
-                _surface: Box::new(Surface {
+            // MemId is a resource identity: never remap it to another texture.
+            // Keep at most the capture allocator's two original texture handles.
+            let slot = if let Some(slot) = self.surfaces.iter().position(|s| {
+                s.as_ref()
+                    .is_some_and(|s| s.texture.as_raw() == texture.as_raw())
+            }) {
+                slot
+            } else {
+                let slot = self
+                    .surfaces
+                    .iter()
+                    .position(Option::is_none)
+                    .context("Quick Sync capture texture pool exceeds two surfaces")?;
+                self.surfaces[slot] = Some(Box::new(Surface {
                     texture: texture.clone(),
-                }),
+                }));
+                slot
+            };
+            let mid = std::ptr::from_mut(&mut **self.surfaces[slot].as_mut().unwrap()).cast();
+            let input = self.input.get_or_insert_with(|| Input {
                 frame: Box::default(),
                 _sample: None,
             });
-            input._surface.texture = texture.clone();
             *input.frame = mfxFrameSurface1::default();
             input.frame.Info = self.parameters.raw.__bindgen_anon_1.mfx.FrameInfo;
-            input.frame.Data.MemId = (&mut *input._surface as *mut Surface).cast();
+            input.frame.Data.MemId = mid;
             input.frame.Data.TimeStamp = ticks;
             input.frame.Data.FrameOrder = self.order;
             input._sample = Some(sample.clone());
@@ -548,7 +570,7 @@ impl Encoder {
                 ..Default::default()
             };
             let idr = self.idr.get();
-            let mut control = mfxEncodeCtrl {
+            *self.control = mfxEncodeCtrl {
                 FrameType: if idr {
                     (MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF) as u16
                 } else {
@@ -562,7 +584,7 @@ impl Encoder {
                 let input = self.input.as_mut().unwrap();
                 let code = (self.api.encode)(
                     self.session,
-                    &mut control,
+                    &mut *self.control,
                     &mut *input.frame,
                     &mut *self.bitstream,
                     &mut sync,
@@ -665,6 +687,7 @@ mod tests {
         unloaded: bool,
         idr: bool,
         frames: u32,
+        mappings: HashMap<usize, usize>,
     }
     thread_local! { static TRACE: RefCell<Trace> = RefCell::default(); }
     fn failing(step: &str) -> bool {
@@ -781,6 +804,18 @@ mod tests {
         assert!(pair.second.is_null());
         TRACE.with(|t| {
             let mut t = t.borrow_mut();
+            if let Some(previous) = t
+                .mappings
+                .insert((*frame).Data.MemId as usize, pair.first as usize)
+            {
+                assert_eq!(
+                    previous, pair.first as usize,
+                    "one MemId changed its native texture"
+                );
+            }
+        });
+        TRACE.with(|t| {
+            let mut t = t.borrow_mut();
             t.idr = (*control).FrameType as i32 & MFX_FRAMETYPE_IDR != 0;
             t.frames += 1;
         });
@@ -858,15 +893,25 @@ mod tests {
             if fail.is_empty() {
                 let mut encoder = result.unwrap();
                 assert_eq!(encoder.slice_rows(), 8);
+                let second = unsafe {
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    texture.GetDesc(&mut desc);
+                    let mut second = None;
+                    device
+                        .CreateTexture2D(&desc, None, Some(&mut second))
+                        .unwrap();
+                    second.unwrap()
+                };
                 assert_eq!(
                     encoder.encode(&sample, &texture, 123_456).unwrap(),
                     (vec![0, 0, 0, 1, 0x65], 123_456)
                 );
                 assert!(TRACE.with(|t| t.borrow().idr));
-                encoder.encode(&sample, &texture, 123_789).unwrap();
+                encoder.encode(&sample, &second, 123_789).unwrap();
                 assert!(!TRACE.with(|t| t.borrow().idr));
                 encoder.request_keyframe();
                 encoder.encode(&sample, &texture, 124_000).unwrap();
+                assert_eq!(TRACE.with(|t| t.borrow().mappings.len()), 2);
                 assert!(TRACE.with(|t| t.borrow().idr));
                 encoder.set_bitrate(7_000_000).unwrap();
                 encoder.set_bitrate(7_000_000).unwrap();

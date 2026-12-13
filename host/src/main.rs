@@ -25,7 +25,7 @@ async fn main() -> Result<()> {
             let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(output)?;
             let mut capture=Capture::open(Video::default())?;
             for _ in 0..frames {file.write_all(&capture.next_access_unit()?)?;}
-            println!("Captured {} submitted frames using a hardware-enumerated H.264 MFT; GPU BGRA-to-NV12 processing",capture.submitted_frames());
+            println!("Captured {} submitted frames using the selected hardware H.264 backend; GPU BGRA-to-NV12 processing",capture.submitted_frames());
         }
         [command,config] if command=="serve"=>session::serve(&Settings::read_host(Path::new(config))?).await?,
         [command,config,output] if command=="receive"=>session::receive(&Settings::read(Path::new(config))?,Path::new(output)).await?,
