@@ -132,7 +132,8 @@ or NIP-40 deletion is not trusted as an authorization control. Nostr does not
 offer signaling forward secrecy or conceal a client's IP from its relays.
 
 Automatic initial routing attempts direct ICE, then Cloudflare TURN over UDP,
-TCP and TLS. Each retry has a fresh certificate/session ID; valid client credentials may be cached. Only ICE
+TCP and TLS. Each retry has fresh ephemeral DTLS agreement and a session ID; the paired signing
+certificate can be reused and valid client credentials may be cached. Only ICE
 reachability failures permit a retry; authentication/protocol failures and an
 established-session failure do not silently select another route. Route output
 comes from the selected ICE pair, only after authenticated DTLS succeeds.

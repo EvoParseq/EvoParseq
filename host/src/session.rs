@@ -58,7 +58,7 @@ fn route(value: u8) -> Result<Attempt> {
     }
 }
 
-/// Each attempt has fresh ICE credentials, certificate and session id. No live
+/// Each attempt has fresh ICE credentials, ephemeral DTLS agreement and session id. No live
 /// route switching and no fallback on Nostr or DTLS authentication failure.
 pub async fn receive(settings: &Settings, output: &Path) -> Result<()> {
     // create_new prevents overwriting an existing recording. Recording is a
