@@ -103,9 +103,15 @@ fn segments(kind: Kind) -> Vec<([f32; 2], [f32; 2])> {
     }
 }
 pub fn icon<'a, M: 'a>(kind: Kind, color: Color) -> iced::Element<'a, M> {
+    sized_icon(kind, color, 24.)
+}
+pub fn compact_icon<'a, M: 'a>(kind: Kind, color: Color) -> iced::Element<'a, M> {
+    sized_icon(kind, color, 16.)
+}
+fn sized_icon<'a, M: 'a>(kind: Kind, color: Color, size: f32) -> iced::Element<'a, M> {
     Canvas::new(Icon { kind, color })
-        .width(24)
-        .height(24)
+        .width(size)
+        .height(size)
         .into()
 }
 impl<M> canvas::Program<M> for Icon {
@@ -119,6 +125,7 @@ impl<M> canvas::Program<M> for Icon {
         _: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
+        frame.scale((bounds.width / 24.).min(bounds.height / 24.));
         let stroke = Stroke::default()
             .with_color(self.color)
             .with_width(1.6)

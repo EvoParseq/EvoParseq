@@ -5,13 +5,14 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-pub const CAPTION_HEIGHT: f32 = 70.;
+pub const CAPTION_HEIGHT: f32 = 35.;
+pub const CAPTION_CENTER: f32 = CAPTION_HEIGHT / 2.;
 pub const WINDOW_RADIUS: f32 = 22.;
 pub const WINDOW_BUTTON_COLORS: [[u8; 3]; 3] = [[255, 96, 88], [255, 191, 47], [40, 201, 65]];
 pub fn caption_button(point: (f32, f32)) -> Option<usize> {
     [26., 50., 74.]
         .iter()
-        .position(|x| (point.0 - x).powi(2) + (point.1 - 35.).powi(2) <= 100.)
+        .position(|x| (point.0 - x).powi(2) + (point.1 - CAPTION_CENTER).powi(2) <= 100.)
 }
 pub const FONT_FAMILY: &str = "Segoe UI";
 pub const WIDTH: f32 = 1240.0;
@@ -49,7 +50,7 @@ pub const BODY: f32 = 15.0;
 pub const HEADING: f32 = 34.0;
 pub const OVERLAY_MINI: f32 = 64.0;
 pub const OVERLAY_WIDTH: f32 = 744.0;
-pub const OVERLAY_COLLAPSED: f32 = 50.0;
+pub const OVERLAY_COLLAPSED: f32 = 28.0;
 pub const OVERLAY_EXPANDED: f32 = 354.0;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -344,7 +345,7 @@ mod tests {
             );
             assert!(!t.to_string().is_empty());
         }
-        assert_eq!(overlay_size(false), (744., 50.));
+        assert_eq!(overlay_size(false), (744., 28.));
         assert_eq!(overlay_size(true), (404., 354.));
         assert_eq!(short_key("N/A"), "N/A");
         assert!(short_key(&"a".repeat(64)).contains('…'));
@@ -372,9 +373,9 @@ mod tests {
         }
         assert!(caption_hit(1000., (250., 30.)));
         for (i, x) in [26., 50., 74.].iter().enumerate() {
-            assert_eq!(caption_button((*x, 35.)), Some(i));
+            assert_eq!(caption_button((*x, CAPTION_CENTER)), Some(i));
         }
-        assert_eq!(caption_button((120., 35.)), None);
+        assert_eq!(caption_button((120., CAPTION_CENTER)), None);
         assert_eq!(caption_button((26., 60.)), None);
         for p in [(40., 30.), (950., 30.), (250., 100.)] {
             assert!(!caption_hit(1000., p));

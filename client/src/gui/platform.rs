@@ -56,6 +56,7 @@ pub fn material(raw: RawWindowHandle, dark: bool, overlay: bool) {
     if let RawWindowHandle::Win32(raw) = raw {
         unsafe {
             let hwnd = raw.hwnd.get() as HWND;
+            suppress_border(hwnd);
             let mode = i32::from(dark);
             // The main window paints an opaque client area and uses a native
             // region. A full-window Mica backdrop can remain rectangular behind
@@ -103,6 +104,19 @@ pub fn material(raw: RawWindowHandle, dark: bool, overlay: bool) {
                 main_shape(hwnd, false);
             }
         }
+    }
+}
+pub(super) fn suppress_border(hwnd: HWND) {
+    // Documented Windows 11 border suppression. Older Windows may reject it;
+    // the client-painted, borderless geometry remains the supported fallback.
+    let color = 0xfffffffeu32; // DWMWA_COLOR_NONE
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR as u32,
+            (&color as *const u32).cast(),
+            4,
+        );
     }
 }
 // Runs only on the owning Iced window thread. No application pointers are stored.
@@ -1040,6 +1054,19 @@ mod tests {
                 NonZeroIsize::new(hwnd as isize).unwrap(),
             ));
             material(raw, false, false);
+            let mut border = 0u32;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR as u32,
+                (&mut border as *mut u32).cast(),
+                4,
+            ) == 0
+            {
+                assert_eq!(
+                    border, 0xfffffffe,
+                    "native DWM border must be suppressed where supported"
+                );
+            }
             let normal = restored_size(raw).unwrap();
             let region = CreateRectRgn(0, 0, 0, 0);
             assert_ne!(GetWindowRgn(hwnd, region), 0);

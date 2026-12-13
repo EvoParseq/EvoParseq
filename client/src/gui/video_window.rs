@@ -96,6 +96,7 @@ impl Window {
             );
             ensure!(!hwnd.is_null(), "Cannot create video window");
             window.handle.store(hwnd as usize, Ordering::Release);
+            super::platform::suppress_border(hwnd);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::into_raw(window.clone()) as isize);
             let surface_class = wide("EvoParseq.VideoSurface");
             RegisterClassW(&WNDCLASSW {
@@ -309,8 +310,16 @@ impl Window {
     }
 }
 unsafe fn layout(window: &Window) {
+    // Keep the last valid video surface while iconic. Resizing the child to
+    // 0x0 lets the renderer create a 1-pixel swapchain which may remain visible
+    // after restore when the remote desktop is static and sends no new frame.
+    if IsIconic(window.handle()) != 0 {
+        return;
+    }
     let mut r = std::mem::zeroed();
-    GetClientRect(window.handle(), &mut r);
+    if GetClientRect(window.handle(), &mut r) == 0 || r.right <= 0 || r.bottom <= 0 {
+        return;
+    }
     MoveWindow(
         window.surface.load(Ordering::Acquire) as HWND,
         0,
@@ -365,6 +374,14 @@ unsafe fn map_pointer(
 }
 
 unsafe extern "system" fn surface_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCHITTEST {
+        let hit = SendMessageW(GetParent(hwnd), msg, wp, lp);
+        if (HTLEFT as isize..=HTBOTTOMRIGHT as isize).contains(&hit) {
+            // The child fills the borderless client area. Let Windows hit-test
+            // its same-thread owner for resize handles along the video edges.
+            return HTTRANSPARENT as LRESULT;
+        }
+    }
     if msg == WM_SETCURSOR {
         return SendMessageW(GetParent(hwnd), msg, wp, lp);
     }
@@ -451,7 +468,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return 0;
             }
             WM_SIZE | WM_MOVE => {
-                layout(window);
+                if msg != WM_SIZE || wp != SIZE_MINIMIZED as usize {
+                    layout(window);
+                }
                 super::platform::follow(window);
             }
             WM_SHOWWINDOW | WM_ACTIVATE | OVERLAY_CHANGED => {
@@ -598,6 +617,19 @@ mod tests {
                 origin.y - outer.top,
                 (crate::desktop::CAPTION_HEIGHT * scale).round() as i32
             );
+            assert_eq!(origin.x, outer.left);
+            let mut client = RECT::default();
+            GetClientRect(hwnd, &mut client);
+            assert_eq!(client.right, outer.right - outer.left);
+            assert_eq!(origin.y + client.bottom, outer.bottom);
+            let mut short = RECT {
+                left: 0,
+                top: 0,
+                right: 160,
+                bottom: 20,
+            };
+            SendMessageW(hwnd, WM_NCCALCSIZE, 0, (&mut short as *mut RECT) as isize);
+            assert_eq!((short.top, short.bottom), (0, 20));
             for (x, expected) in [
                 (26., HTCLOSE),
                 (50., HTMINBUTTON),
@@ -605,7 +637,7 @@ mod tests {
                 (160., HTCAPTION),
             ] {
                 let x = outer.left + (x * scale) as i32;
-                let y = outer.top + (35. * scale) as i32;
+                let y = outer.top + (crate::desktop::CAPTION_CENTER * scale).round() as i32;
                 let point = (((y as u16 as usize) << 16) | x as u16 as usize) as isize;
                 assert_eq!(
                     SendMessageW(hwnd, WM_NCHITTEST, 0, point),
@@ -617,9 +649,66 @@ mod tests {
                 SendMessageW(hwnd, APPEARANCE_CHANGED, 0, 0);
                 assert_eq!(window.caption_dark.load(Ordering::Acquire), dark);
             }
+            let video_surface = window.ensure_video_surface().unwrap() as HWND;
+            let mut before_minimize = RECT::default();
+            GetClientRect(video_surface, &mut before_minimize);
             SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTMINBUTTON as usize, 0);
             assert_ne!(IsIconic(hwnd), 0);
+            let mut proposed = NCCALCSIZE_PARAMS {
+                rgrc: [
+                    RECT {
+                        left: 0,
+                        top: 0,
+                        right: 320,
+                        bottom: 200,
+                    },
+                    RECT::default(),
+                    RECT::default(),
+                ],
+                ..std::mem::zeroed()
+            };
+            SendMessageW(
+                hwnd,
+                WM_NCCALCSIZE,
+                1,
+                (&mut proposed as *mut NCCALCSIZE_PARAMS) as isize,
+            );
+            assert_eq!(
+                proposed.rgrc[0].top,
+                (crate::desktop::CAPTION_HEIGHT * scale).round() as i32
+            );
+            assert_eq!(
+                (
+                    proposed.rgrc[0].left,
+                    proposed.rgrc[0].right,
+                    proposed.rgrc[0].bottom
+                ),
+                (0, 320, 200)
+            );
+            SendMessageW(hwnd, WM_SIZE, SIZE_MINIMIZED as usize, 0);
+            let mut while_minimized = RECT::default();
+            GetClientRect(video_surface, &mut while_minimized);
+            assert_eq!(
+                (while_minimized.right, while_minimized.bottom),
+                (before_minimize.right, before_minimize.bottom)
+            );
             ShowWindow(hwnd, SW_RESTORE);
+            let mut restored = RECT::default();
+            GetClientRect(video_surface, &mut restored);
+            assert_eq!(
+                (restored.right, restored.bottom),
+                (before_minimize.right, before_minimize.bottom)
+            );
+            GetWindowRect(hwnd, &mut outer);
+            origin = POINT::default();
+            ClientToScreen(hwnd, &mut origin);
+            let point = (((origin.y + 80) as u16 as usize) << 16 | (outer.left + 1) as u16 as usize)
+                as isize;
+            assert_eq!(
+                SendMessageW(video_surface, WM_NCHITTEST, 0, point),
+                HTTRANSPARENT as isize
+            );
+            assert_eq!(SendMessageW(hwnd, WM_NCHITTEST, 0, point), HTLEFT as isize);
             SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTMAXBUTTON as usize, 0);
             assert_ne!(IsZoomed(hwnd), 0);
             SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTMAXBUTTON as usize, 0);

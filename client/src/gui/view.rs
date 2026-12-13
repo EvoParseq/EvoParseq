@@ -1,6 +1,6 @@
 use super::{
     app::{App, Message},
-    icons::{icon, Kind},
+    icons::{compact_icon, icon, Kind},
     style::Palette,
 };
 use crate::desktop::{self, Appearance, Page};
@@ -185,7 +185,7 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
     let drag = mouse_area(
         container(
             row![
-                title("EvoParseq", 20),
+                title("EvoParseq", 16),
                 Space::new().width(10),
                 subtitle("Remote Desktop Client", p),
                 Space::new().width(Length::Fill)
@@ -193,7 +193,7 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
             .align_y(Alignment::Center),
         )
         .width(Length::Fill)
-        .padding([12, 18]),
+        .padding([0, 18]),
     );
     let caption = row![
         dots,
@@ -206,7 +206,7 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
             },
             p.fg
         ))
-        .padding(10)
+        .padding(2)
         .style(p.neutral_button())
         .on_press(Message::Appearance(
             if app.book.appearance == Appearance::Dark {
@@ -217,7 +217,8 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
         ))
     ]
     .align_y(Alignment::Center)
-    .padding([10, 18])
+    .padding([0, 18])
+    .height(desktop::CAPTION_HEIGHT)
     .spacing(18);
     let mut nav = column![Space::new().height(2)].spacing(8);
     for (page, label) in desktop::NAVIGATION {
@@ -343,10 +344,10 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
             container(caption).style(move |_| {
                 let mut s = p.glass();
                 s.border.radius = 0.into();
+                s.border.width = 0.;
                 s.shadow = Default::default();
                 s
             }),
-            rule::horizontal(1),
             main
         ]
         .height(Length::Fill),
@@ -357,6 +358,7 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
         let mut s = p.card();
         s.background = Some(p.bg.into());
         s.border.radius = 0.into();
+        s.border.width = 0.;
         s
     })
     .into()
@@ -732,11 +734,11 @@ fn overlay(app: &App, p: Palette) -> Element<'_, Message> {
             .load(std::sync::atomic::Ordering::Acquire)
     }) {
         return button(
-            row![icon(Kind::Computer, p.fg), text("›").size(21)]
+            row![compact_icon(Kind::Computer, p.fg), text("›").size(17)]
                 .spacing(4)
                 .align_y(Alignment::Center),
         )
-        .padding(9)
+        .padding([2, 8])
         .width(Length::Fill)
         .height(Length::Fill)
         .style(p.neutral_button())
@@ -745,11 +747,11 @@ fn overlay(app: &App, p: Palette) -> Element<'_, Message> {
     }
     let control = |kind, label: &'static str, message, selected| {
         button(
-            row![icon(kind, p.fg), text(label).size(13)]
+            row![compact_icon(kind, p.fg), text(label).size(11)]
                 .spacing(7)
                 .align_y(Alignment::Center),
         )
-        .padding([7, 10])
+        .padding([2, 8])
         .style(move |theme, status| {
             if selected {
                 p.neutral_button()(theme, status)
@@ -761,17 +763,17 @@ fn overlay(app: &App, p: Palette) -> Element<'_, Message> {
     };
     let stream = mouse_area(
         container(
-            row![icon(Kind::Computer, p.fg), text("Stream").size(13)]
+            row![compact_icon(Kind::Computer, p.fg), text("Stream").size(11)]
                 .spacing(8)
                 .align_y(Alignment::Center),
         )
-        .padding([7, 10]),
+        .padding([2, 8]),
     )
     .on_press(Message::Drag(id));
     let pill = row![
         stream,
-        button(icon(Kind::Hide, p.fg))
-            .padding(8)
+        button(compact_icon(Kind::Hide, p.fg))
+            .padding(2)
             .style(p.button(false, false))
             .on_press(Message::ToggleOverlay),
         Space::new().width(Length::Fill),
@@ -784,10 +786,10 @@ fn overlay(app: &App, p: Palette) -> Element<'_, Message> {
         separator(p),
         button(
             text("Disconnect")
-                .size(13)
+                .size(11)
                 .color(iced::Color::from_rgb8(239, 111, 111))
         )
-        .padding([8, 12])
+        .padding([2, 8])
         .style(p.button(false, false))
         .on_press(Message::Disconnect)
     ]
@@ -795,7 +797,7 @@ fn overlay(app: &App, p: Palette) -> Element<'_, Message> {
     .align_y(Alignment::Center);
     container(
         container(pill)
-            .padding(6)
+            .padding(2)
             .center_y(Length::Fill)
             .style(move |_| p.glass()),
     )

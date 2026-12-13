@@ -2,6 +2,8 @@
 
 The user's standing requirement is to keep current and future development standards-compliant and maintainable.
 
+- Builds, Clippy and tests that require compilation must run only in GitHub CI. Do not run local compilation or create local build caches; download tested binaries from GitHub Actions. Source editing, formatting and read-only checks remain local.
+
 ## Direction of `codex/experimental-windows-host`
 
 - This branch is the foundation for EvoParseq's next evolution, not a disposable host experiment or an additional legacy protocol option. Design and name its product client as EvoParseq.

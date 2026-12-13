@@ -22,11 +22,12 @@ pub(super) unsafe fn calculate(window: &Window, wp: WPARAM, lp: LPARAM) -> LRESU
         &mut *(lp as *mut RECT)
     };
     let scale = dpi(window.handle());
-    let edge = (7. * scale).round() as i32;
-    rect.left += edge;
-    rect.right -= edge;
-    rect.top += (desktop::CAPTION_HEIGHT * scale).round() as i32;
-    rect.bottom -= edge;
+    let height = (desktop::CAPTION_HEIGHT * scale).round() as i32;
+    // Use the proposed geometry, not IsIconic: during restore Windows may
+    // calculate the normal client rectangle before clearing the iconic flag.
+    if rect.bottom - rect.top > height {
+        rect.top += height;
+    }
     0
 }
 pub(super) unsafe fn hit(window: &Window, lp: LPARAM) -> Option<LRESULT> {
@@ -116,7 +117,13 @@ pub(super) unsafe fn paint(window: &Window) {
         }
         let old = SelectObject(dc, brush);
         let x = 26. + 24. * i as f32;
-        Ellipse(dc, px(x - 5.), px(30.), px(x + 5.), px(40.));
+        Ellipse(
+            dc,
+            px(x - 5.),
+            px(desktop::CAPTION_CENTER - 5.),
+            px(x + 5.),
+            px(desktop::CAPTION_CENTER + 5.),
+        );
         SelectObject(dc, old);
         DeleteObject(brush);
     }
@@ -124,7 +131,7 @@ pub(super) unsafe fn paint(window: &Window) {
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, color(p.fg));
     let font = CreateFontW(
-        -px(20.),
+        -px(16.),
         0,
         0,
         0,
