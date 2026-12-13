@@ -1,4 +1,11 @@
-# EvoParseq Linux Flatpak preview
+# Retained Linux platform reference
+
+> This directory documents the earlier application and its retained platform/media
+> backends during extraction. It is not a supported application of this branch.
+> The current products are the independent Windows EvoParseq client and host;
+> see the [root README](../README.md) and [refactor status](../docs/BRANCH_REFACTOR.md).
+> Features and commands below describe the earlier implementation, not the current
+> EvoParseq protocol. Do not use these instructions for a new client/host setup.
 
 The experimental Linux Flatpak is included with **EvoParseq v0.9.8** for unmodified Parsec hosts.
 Windows and Android TV feature availability differs; see the [root README](../README.md).

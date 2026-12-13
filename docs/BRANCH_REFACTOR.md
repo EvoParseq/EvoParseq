@@ -131,3 +131,8 @@ primary handwritten-library Clippy target. Its Rust declarations are generated
 unchanged from pinned vendor headers. The host job explicitly runs all generated
 ABI layout tests; the handwritten encoder facade retains strict Clippy and its
 fake-driver regressions. No new lint allowance or Sonar exclusion is added.
+
+Earlier Windows/Linux/Android README entry points are explicitly marked as
+historical extraction references and link to the current Windows setup. Their
+retained backend descriptions do not advertise old applications or protocols as
+products of this branch.
