@@ -78,8 +78,8 @@ pub struct Identity {
 impl Identity {
     pub fn generate() -> Self {
         let keys = Keys::generate();
-        let (private, public) = Kem::gen_keypair(&mut rand::rng());
-        let (signing, signing_public) = Kem::gen_keypair(&mut rand::rng());
+        let (private, public) = Kem::gen_keypair_with_rng(&mut rand::rng());
+        let (signing, signing_public) = Kem::gen_keypair_with_rng(&mut rand::rng());
         let peer = Peer {
             nostr: keys.public_key(),
             public,
@@ -128,7 +128,7 @@ impl Identity {
     pub fn seal(&self, peer: &Peer, plaintext: &[u8]) -> Result<String> {
         ensure!(plaintext.len() <= 32 * 1024, "Signaling payload too large");
         let info = info(&self.public, peer);
-        let (enc, mut context) = hpke::setup_sender::<AesGcm256, HkdfSha384, Kem, _>(
+        let (enc, mut context) = hpke::setup_sender_with_rng::<AesGcm256, HkdfSha384, Kem>(
             &OpModeS::Auth((self.private.clone(), self.public.public.clone())),
             &peer.public,
             &info,

@@ -94,8 +94,8 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ## Classical signaling
 
-HPKE 0.13.0 (MIT or Apache-2.0; MIT selected): Copyright (c) 2020 Michael Rosenberg.
+HPKE 0.15.2 (MIT or Apache-2.0; MIT selected): Copyright (c) 2020 Michael Rosenberg.
 The MIT permission and disclaimer reproduced above apply. HPKE and the newly
 used RustCrypto P-384/ECDSA/HKDF/SHA-384 components are Rust implementations;
 their upstream license files remain in the Cargo source distribution. The HPKE
-upstream explicitly states that the implementation has not been audited.
+upstream documents no paid crate audit, with an earlier internal review of version 0.8.

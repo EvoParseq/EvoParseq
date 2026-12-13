@@ -1649,3 +1649,41 @@ async fn lost_idle_inbox_retries_with_delay_and_can_stop_during_backoff() {
     server.await.unwrap();
     assert_eq!(attempts.get(), 2);
 }
+#[tokio::test]
+async fn protected_startup_and_pool_replacement_never_accept_a_legacy_message() {
+    let f = Fixture::new(3).await;
+    let a = crate::secure::Identity::generate();
+    let b = crate::secure::Identity::generate();
+    let ap = crate::secure::Peer::parse(&a.public.to_string()).unwrap();
+    let bp = crate::secure::Peer::parse(&b.public.to_string()).unwrap();
+    let legacy = Signal::new(session_id().unwrap(), Body::Discover).unwrap();
+    let event = seal(&b.keys, a.keys.public_key(), &legacy).unwrap();
+    f.stores[0].lock().unwrap().events.push(event);
+    let mut am = Mailbox::empty(a.keys.clone(), b.keys.public_key(), true);
+    let mut bm = Mailbox::empty(b.keys.clone(), a.keys.public_key(), true);
+    am.protection = Some(Arc::new(super::super::Protection {
+        identity: a,
+        peer: bp,
+    }));
+    bm.protection = Some(Arc::new(super::super::Protection {
+        identity: b,
+        peer: ap,
+    }));
+    let (apath, bpath) = (f.cache("protected-a"), f.cache("protected-b"));
+    let (mut am, mut bm) = tokio::try_join!(
+        AutoMailbox::start_mailbox(am, &apath, f.network.clone(), f.urls[..2].to_vec(), vec![]),
+        AutoMailbox::start_mailbox(bm, &bpath, f.network.clone(), f.urls[..2].to_vec(), vec![])
+    )
+    .unwrap();
+    am.measure(f.urls.clone()).await;
+    am.replace().await.unwrap();
+    assert!(am.mailbox.protection.is_some());
+    let signal = Signal::new(session_id().unwrap(), Body::Discover).unwrap();
+    bm.send(&signal).await.unwrap();
+    let received = tokio::time::timeout(Duration::from_secs(3), am.receive(None))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(received.session, signal.session);
+    assert_ne!(received.session, legacy.session);
+}

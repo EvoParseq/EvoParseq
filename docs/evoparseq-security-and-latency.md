@@ -33,8 +33,8 @@ Documented OS/graphics APIs remain platform adapters.
 - Its available cipher list is not a TLS 1.3 provider. Enabling a rustls PQ
   provider for relay WSS or TURN/TLS would protect that server-facing TLS leg
   when negotiated, not replace end-to-end Nostr encryption or media DTLS.
-- Neither path is post-quantum secure. The hpke 0.13 Rust implementation explicitly
-  warns that it has not been audited. This is a development profile requiring
+- Neither path is post-quantum secure. HPKE 0.15.2 documents that there is no paid audit of the crate;
+  its earlier version 0.8 had a Cloudflare internal review. This is a development profile requiring
   independent cryptographic review before production security assurances.
 
 References: [NIP-44](https://github.com/nostr-protocol/nips/blob/master/44.md),
@@ -47,7 +47,7 @@ Informational RFC, not an Internet Standards Track protocol. The DTLS suite
 and EC certificate encodings follow their published RFCs.
 
 References: [HPKE](https://www.rfc-editor.org/rfc/rfc9180.html),
-[HPKE Rust API/audit status](https://docs.rs/hpke/0.13.0/hpke/),
+[HPKE Rust API/audit status](https://github.com/rozbb/rust-hpke#readme),
 [RFC 5289](https://www.rfc-editor.org/rfc/rfc5289.html),
 [EC SubjectPublicKeyInfo](https://www.rfc-editor.org/rfc/rfc5480.html).
 
