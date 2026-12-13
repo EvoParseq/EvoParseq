@@ -333,6 +333,8 @@ pub struct Desktop {
     video: Video,
     meters: Arc<Meters>,
     requested: u8,
+    epoch: u32,
+    recoveries: u8,
 }
 impl Desktop {
     pub fn open(video: Video, meters: Arc<Meters>) -> Result<Self> {
@@ -343,6 +345,8 @@ impl Desktop {
             video,
             meters,
             requested: 0,
+            epoch: 0,
+            recoveries: 0,
         };
         desktop.switch(mode)?;
         Ok(desktop)
@@ -379,25 +383,51 @@ impl Desktop {
                 self.meters.encoder.as_ref(),
             )?);
         }
-        for _ in 0..20 {
-            let name = if effective == 0 {
-                physical.clone()
-            } else {
-                self.monitor.as_ref().and_then(Monitor::output)
-            };
-            if name.is_some() {
-                if let Ok(capture) =
-                    Capture::target(self.video, name.as_deref(), self.meters.clone())
-                {
-                    self.capture = Some(capture);
-                    self.meters.active.store(effective, Ordering::Relaxed);
-                    return Ok(());
-                }
-            }
-            thread::sleep(Duration::from_millis(100));
-        }
-        anyhow::bail!("requested display is not available on the physical capture GPU")
+        self.reopen()?;
+        self.meters.active.store(effective, Ordering::Relaxed);
+        Ok(())
     }
+    fn reopen(&mut self) -> Result<()> {
+        self.capture.take();
+        let capture = retry_capture(
+            || {
+                let name = if let Some(monitor) = &self.monitor {
+                    monitor.driver.ping()?;
+                    monitor.output()
+                } else {
+                    physical_output(self.meters.encoder.as_ref())?
+                };
+                name.map(|name| Capture::target(self.video, Some(&name), self.meters.clone()))
+                    .transpose()
+            },
+            || thread::sleep(Duration::from_millis(100)),
+            20,
+        )?;
+        self.capture = Some(capture);
+        self.epoch = self.epoch.wrapping_add(1);
+        Ok(())
+    }
+}
+/// Retry only documented output/topology transitions. Encoder/permission/driver
+/// failures retain their original cause instead of becoming a display timeout.
+fn retry_capture<T>(
+    mut open: impl FnMut() -> Result<Option<T>>,
+    mut pause: impl FnMut(),
+    attempts: usize,
+) -> Result<T> {
+    let mut last = anyhow::Error::from(crate::windows::OutputUnavailable);
+    for index in 0..attempts {
+        match open() {
+            Ok(Some(value)) => return Ok(value),
+            Ok(None) => {}
+            Err(error) if crate::windows::topology_transition(&error) => last = error,
+            Err(error) => return Err(error),
+        }
+        if index + 1 < attempts {
+            pause();
+        }
+    }
+    Err(last)
 }
 /// A failed/unknown topology query is not evidence that the host is headless.
 fn physical_technology(
@@ -510,6 +540,9 @@ fn physical_output(
     anyhow::bail!("display topology changed repeatedly")
 }
 impl Source for Desktop {
+    fn epoch(&self) -> u32 {
+        self.epoch
+    }
     fn timestamp_us(&self) -> Option<u64> {
         self.capture.as_ref().and_then(Source::timestamp_us)
     }
@@ -550,24 +583,7 @@ impl Source for Desktop {
                     .update_mode(&monitor.added.monitor_guid, w, h, hz, 8, 0)?;
                 monitor.last_ping = Instant::now();
             }
-            for _ in 0..20 {
-                let name = if let Some(monitor) = &self.monitor {
-                    monitor.driver.ping()?;
-                    monitor.output()
-                } else {
-                    physical_output(self.meters.encoder.as_ref())?
-                };
-                if let Some(name) = name {
-                    if let Ok(capture) =
-                        Capture::target(value.video, Some(&name), self.meters.clone())
-                    {
-                        self.capture = Some(capture);
-                        return Ok(());
-                    }
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
-            anyhow::bail!("requested video mode is unavailable")
+            self.reopen()
         };
         if let Err(error) = reopen(next) {
             if reopen(previous).is_err() {
@@ -586,6 +602,7 @@ impl Source for Desktop {
                 self.switch(previous)?;
                 self.requested = desired;
             }
+            return Ok(None);
         }
         if let Some(m) = &mut self.monitor {
             if m.last_ping.elapsed() >= Duration::from_secs(1) {
@@ -593,7 +610,31 @@ impl Source for Desktop {
                 m.last_ping = Instant::now();
             }
         }
-        self.capture.as_mut().unwrap().poll()
+        match self.capture.as_mut().unwrap().poll() {
+            Err(error)
+                if error
+                    .downcast_ref::<windows::core::Error>()
+                    .is_some_and(|e| {
+                        e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_ACCESS_LOST
+                    }) =>
+            {
+                ensure!(
+                    self.recoveries < 3,
+                    "desktop capture repeatedly lost before producing video"
+                );
+                self.recoveries += 1;
+                log::info!(target:crate::diagnostics::TARGET,"capture_recovery=started reason=access_lost attempt={}",self.recoveries);
+                self.reopen()?;
+                log::info!(target:crate::diagnostics::TARGET,"capture_recovery=completed");
+                Ok(None)
+            }
+            result => {
+                if matches!(&result, Ok(Some(_))) {
+                    self.recoveries = 0;
+                }
+                result
+            }
+        }
     }
     fn request_keyframe(&self) -> Result<()> {
         self.capture.as_ref().unwrap().request_keyframe()
@@ -607,6 +648,57 @@ impl Source for Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capture_retries_only_transient_topology_and_preserves_encoder_failures() {
+        use windows::{
+            core::Error,
+            Win32::{Foundation::E_UNEXPECTED, Graphics::Dxgi::*},
+        };
+        let mut calls = 0;
+        let mut pauses = 0;
+        let value = retry_capture(
+            || {
+                calls += 1;
+                match calls {
+                    1 => Ok(None),
+                    2 => Err(crate::windows::OutputUnavailable.into()),
+                    3 => Err(Error::from_hresult(DXGI_ERROR_ACCESS_LOST).into()),
+                    _ => Ok(Some(42)),
+                }
+            },
+            || pauses += 1,
+            5,
+        )
+        .unwrap();
+        assert_eq!((value, calls, pauses), (42, 4, 3));
+        calls = 0;
+        let error = retry_capture::<()>(
+            || {
+                calls += 1;
+                Err(anyhow::Error::from(Error::from_hresult(E_UNEXPECTED))
+                    .context("encoder activation"))
+            },
+            || panic!("a fatal encoder error must not be retried"),
+            20,
+        )
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert_eq!(error.downcast_ref::<Error>().unwrap().code(), E_UNEXPECTED);
+        assert!(format!("{error:#}").contains("encoder activation"));
+        pauses = 0;
+        assert!(retry_capture::<()>(|| Ok(None), || pauses += 1, 3)
+            .unwrap_err()
+            .is::<crate::windows::OutputUnavailable>());
+        assert_eq!(pauses, 2);
+        for code in [DXGI_ERROR_NOT_FOUND, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE] {
+            assert!(crate::windows::topology_transition(
+                &Error::from_hresult(code).into()
+            ));
+        }
+        assert!(
+            retry_capture::<()>(|| panic!("zero attempts"), || panic!("zero pauses"), 0).is_err()
+        );
+    }
     #[test]
     fn physical_connector_evidence_never_turns_unknown_indirect_outputs_into_headless() {
         use windows::Win32::Devices::Display::*;

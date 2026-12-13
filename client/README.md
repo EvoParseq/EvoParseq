@@ -56,6 +56,13 @@ preference. A selected GPU needs an attached capture output or a compatible
 session virtual display rendered by it. No CPU readback is added for arbitrary
 cross-GPU desktop transfers.
 
+For **Physical** display, choose the GPU to which that monitor is connected;
+the Computer details page states this restriction. For a virtual display the
+selected physical GPU is used for both rendering and encoding. NVIDIA uses the
+documented direct NVENC D3D11 backend (driver API 13.0 required), avoiding the
+secondary-GPU Media Foundation activation path; AMD retains hardware MFT.
+Both combinations still need validation on the actual host's installed drivers.
+
 * **Windows absolute** is the default input. Video letterboxing and capture
   origins determine coordinates; black-bar clicks are ignored and drags clamp
   to the video. Standard cursor identities include resize, text and hand.

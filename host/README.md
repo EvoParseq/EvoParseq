@@ -24,10 +24,14 @@ The paired client receives host GPU identities through protected signaling and
 can save a per-host encoder choice for the next connection. The capture device
 and encoder share that adapter; cross-adapter pixel readback is not introduced.
 D3D11 video processing converts/scales BGRA to studio-range BT.709 NV12, then
-passes allocator-managed GPU samples to an asynchronous hardware-enumerated
-Media Foundation H.264 encoder. MFTEnum2 binds hardware-only enumeration to the
+passes allocator-managed GPU samples to the hardware H.264 encoder. NVIDIA uses
+its supported NVENC API 13.0 on that D3D11 device, registering the original NV12
+textures. Other GPUs use an asynchronous Media Foundation MFT. MFTEnum2 binds hardware-only enumeration to the
 capture/D3D adapter's LUID; software and remote DXGI adapters are rejected.
-Low-latency and CBR properties must be accepted. High profile requires an
+NVENC uses High profile, P4 ultra-low-latency tuning, CBR, zero B-frames and no
+lookahead; the driver must support API 13.0. It is loaded only from System32 and
+uses no CUDA context or C/C++ helper. On MFT backends, low-latency and CBR
+properties must be accepted. High profile requires an
 accepted zero B-frame setting or a verified zero property readback. If this
 optional driver property cannot establish zero, Baseline profile enforces no
 B-slices instead, at a possible compression-efficiency cost. A rejected encoder is shut down before trying another;

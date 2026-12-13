@@ -22,6 +22,8 @@ pub mod h264;
 pub mod identity;
 pub mod media;
 pub mod negotiation;
+#[cfg(all(windows, feature = "nvenc"))]
+mod nvenc;
 pub mod protocol;
 pub mod recovery;
 mod relay_policy;

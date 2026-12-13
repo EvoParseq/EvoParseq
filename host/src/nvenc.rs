@@ -1,0 +1,842 @@
+//! NVIDIA's documented NVENC driver ABI, with D3D11 NV12 texture registration.
+//! No CUDA context, C/C++ helper, CPU pixel upload, or uncompressed-frame copy.
+use crate::config::Video;
+use anyhow::{ensure, Context, Result};
+use mini_nvcodec::{guids::*, nvenc_sys::*, nvenc_ver::NvencApiVersion};
+use std::{cell::Cell, ffi::c_void, ptr::null_mut};
+use windows::{core::Interface, Win32::Graphics::Direct3D11::*};
+
+const VERSION: NvencApiVersion = NvencApiVersion::V13_0;
+type Library = libloading::os::windows::Library;
+type Create = unsafe extern "C" fn(*mut NV_ENCODE_API_FUNCTION_LIST) -> NVENCSTATUS;
+type Maximum = unsafe extern "C" fn(*mut u32) -> NVENCSTATUS;
+fn status(code: NVENCSTATUS, step: &str) -> Result<()> {
+    ensure!(
+        code == NVENCSTATUS::SUCCESS,
+        "NVENC {step} failed (status={})",
+        code.0
+    );
+    Ok(())
+}
+/// # Safety
+/// Implement only for all-zero-valid ABI types. References, Rust enums and
+/// resource-owning wrappers do not meet this contract.
+unsafe trait ZeroAbi: Copy {}
+macro_rules! zero_abi {
+    ($($kind:ty),+ $(,)?) => { $(
+        // SAFETY: audited NVENC POD contains only nullable function pointers,
+        // transparent integer newtypes, raw pointers, primitives and POD unions.
+        unsafe impl ZeroAbi for $kind {}
+    )+ };
+}
+zero_abi!(
+    NV_ENCODE_API_FUNCTION_LIST,
+    NV_ENC_CONFIG,
+    NV_ENC_INITIALIZE_PARAMS,
+    NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS,
+    NV_ENC_PRESET_CONFIG,
+    NV_ENC_CREATE_BITSTREAM_BUFFER,
+    NV_ENC_RECONFIGURE_PARAMS,
+    NV_ENC_REGISTER_RESOURCE,
+    NV_ENC_MAP_INPUT_RESOURCE,
+    NV_ENC_PIC_PARAMS,
+    NV_ENC_LOCK_BITSTREAM
+);
+fn pod<T: ZeroAbi>() -> T {
+    // SAFETY: restricted to the explicitly audited zero-valid ABI types above.
+    unsafe { std::mem::zeroed() }
+}
+struct Api {
+    table: NV_ENCODE_API_FUNCTION_LIST,
+    _library: Option<Library>,
+}
+impl Api {
+    unsafe fn flush(&self, session: *mut c_void) -> Result<()> {
+        let mut eos = NV_ENC_PIC_PARAMS {
+            version: VERSION.pic_params_ver(),
+            encodePicFlags: NV_ENC_PIC_FLAG_EOS,
+            ..pod()
+        };
+        status(
+            (self.table.nvEncEncodePicture.unwrap())(session, &mut eos),
+            "flush",
+        )
+    }
+    fn validate(table: &NV_ENCODE_API_FUNCTION_LIST) -> Result<()> {
+        ensure!(
+            table.nvEncOpenEncodeSessionEx.is_some()
+                && table.nvEncGetEncodePresetConfigEx.is_some()
+                && table.nvEncInitializeEncoder.is_some()
+                && table.nvEncCreateBitstreamBuffer.is_some()
+                && table.nvEncDestroyBitstreamBuffer.is_some()
+                && table.nvEncEncodePicture.is_some()
+                && table.nvEncLockBitstream.is_some()
+                && table.nvEncUnlockBitstream.is_some()
+                && table.nvEncRegisterResource.is_some()
+                && table.nvEncUnregisterResource.is_some()
+                && table.nvEncMapInputResource.is_some()
+                && table.nvEncUnmapInputResource.is_some()
+                && table.nvEncReconfigureEncoder.is_some()
+                && table.nvEncDestroyEncoder.is_some(),
+            "NVENC driver function table is incomplete"
+        );
+        Ok(())
+    }
+    fn load() -> Result<Self> {
+        // SAFETY: only the installed System32 driver library is searched. No
+        // current-directory/PATH loading, global DLL search changes or private API.
+        unsafe {
+            let library = Library::load_with_flags("nvEncodeAPI64.dll", 0x800)
+                .context("NVIDIA NVENC driver library unavailable in System32")?;
+            let maximum = library.get::<Maximum>(b"NvEncodeAPIGetMaxSupportedVersion\0")?;
+            let mut max = 0;
+            status(maximum(&mut max), "driver_version")?;
+            ensure!(
+                VERSION.supported_by(max),
+                "NVIDIA driver does not support NVENC API 13.0"
+            );
+            let create = library.get::<Create>(b"NvEncodeAPICreateInstance\0")?;
+            let mut table: NV_ENCODE_API_FUNCTION_LIST = pod();
+            table.version = VERSION.function_list_ver();
+            status(create(&mut table), "create_instance")?;
+            Self::validate(&table)?;
+            Ok(Self {
+                table,
+                _library: Some(library),
+            })
+        }
+    }
+}
+
+fn configuration(mut config: NV_ENC_CONFIG, video: Video, rows: u32) -> NV_ENC_CONFIG {
+    config.version = VERSION.config_ver();
+    config.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
+    config.gopLength = NVENC_INFINITE_GOPLENGTH;
+    config.frameIntervalP = 1; // IPP: zero B-frames.
+    config.rcParams.version = VERSION.rc_params_ver();
+    config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_MODE::CBR;
+    config.rcParams.averageBitRate = video.bitrate;
+    config.rcParams.maxBitRate = video.bitrate;
+    config.rcParams.vbvBufferSize = video.bitrate.div_ceil(video.fps);
+    config.rcParams.vbvInitialDelay = config.rcParams.vbvBufferSize;
+    config.rcParams.set_enableLookahead(0);
+    config.rcParams.lookaheadDepth = 0;
+    config.rcParams.set_enableTemporalAQ(0);
+    config.rcParams.set_zeroReorderDelay(1);
+    config.rcParams.multiPass = NV_ENC_MULTI_PASS::DISABLED;
+    // SAFETY: the H.264 codec GUID selects this union member throughout.
+    let h264 = unsafe { &mut config.encodeCodecConfig.h264Config };
+    h264.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+    h264.tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL::LEVEL_0;
+    h264.set_repeatSPSPPS(1);
+    h264.chromaFormatIDC = 1;
+    h264.sliceMode = if rows == 0 { 3 } else { 2 };
+    h264.sliceModeData = rows.max(1);
+    h264.h264VUIParameters.videoSignalTypePresentFlag = 1;
+    h264.h264VUIParameters.videoFormat = NV_ENC_VUI_VIDEO_FORMAT(5);
+    h264.h264VUIParameters.videoFullRangeFlag = 0;
+    h264.h264VUIParameters.colourDescriptionPresentFlag = 1;
+    h264.h264VUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES(1);
+    h264.h264VUIParameters.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC(1);
+    h264.h264VUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS(1);
+    config
+}
+fn initialization(video: Video, config: &mut NV_ENC_CONFIG) -> NV_ENC_INITIALIZE_PARAMS {
+    NV_ENC_INITIALIZE_PARAMS {
+        version: VERSION.initialize_params_ver(),
+        encodeGUID: NV_ENC_CODEC_H264_GUID,
+        presetGUID: NV_ENC_PRESET_P4_GUID,
+        encodeWidth: video.width,
+        encodeHeight: video.height,
+        darWidth: video.width,
+        darHeight: video.height,
+        frameRateNum: video.fps,
+        frameRateDen: 1,
+        enablePTD: 1,
+        tuningInfo: NV_ENC_TUNING_INFO::ULTRA_LOW_LATENCY,
+        encodeConfig: config,
+        ..pod()
+    }
+}
+struct Resource {
+    handle: NV_ENC_REGISTERED_PTR,
+    texture: ID3D11Texture2D,
+}
+pub(crate) struct Encoder {
+    api: Api,
+    session: *mut c_void,
+    bitstream: NV_ENC_OUTPUT_PTR,
+    resources: Vec<Resource>,
+    config: Box<NV_ENC_CONFIG>,
+    video: Video,
+    rows: u32,
+    initialized: bool,
+    force: Cell<bool>,
+    // NVENC binds the original D3D11 device; retain it until encoder destruction.
+    _device: ID3D11Device,
+}
+impl Encoder {
+    pub(crate) fn open(device: &ID3D11Device, video: Video, rows: u32) -> Result<Self> {
+        Self::with_api(Api::load()?, device, video, rows)
+    }
+    fn with_api(api: Api, device: &ID3D11Device, video: Video, rows: u32) -> Result<Self> {
+        let video = video.validate()?;
+        ensure!(
+            rows <= video.height.div_ceil(16),
+            "invalid H.264 slice rows"
+        );
+        Api::validate(&api.table)?;
+        let mut this = Self {
+            api,
+            session: null_mut(),
+            bitstream: null_mut(),
+            resources: Vec::with_capacity(2),
+            config: Box::new(pod()),
+            video,
+            rows,
+            initialized: false,
+            force: Cell::new(true),
+            _device: device.clone(),
+        };
+        // SAFETY: table entries were checked, parameter versions match one API
+        // vintage, and this owns all returned handles even on partial failure.
+        unsafe {
+            let mut open = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS {
+                version: VERSION.open_encode_session_ex_params_ver(),
+                deviceType: NV_ENC_DEVICE_TYPE::DIRECTX,
+                device: device.as_raw(),
+                apiVersion: VERSION.nvencapi_version(),
+                ..pod()
+            };
+            status(
+                (this.api.table.nvEncOpenEncodeSessionEx.unwrap())(&mut open, &mut this.session),
+                "open_session",
+            )?;
+            ensure!(!this.session.is_null(), "NVENC returned an empty session");
+            let mut preset: NV_ENC_PRESET_CONFIG = pod();
+            preset.version = VERSION.preset_config_ver();
+            preset.presetCfg.version = VERSION.config_ver();
+            status(
+                (this.api.table.nvEncGetEncodePresetConfigEx.unwrap())(
+                    this.session,
+                    NV_ENC_CODEC_H264_GUID,
+                    NV_ENC_PRESET_P4_GUID,
+                    NV_ENC_TUNING_INFO::ULTRA_LOW_LATENCY,
+                    &mut preset,
+                ),
+                "preset",
+            )?;
+            *this.config = configuration(preset.presetCfg, video, rows);
+            let mut init = initialization(video, &mut this.config);
+            status(
+                (this.api.table.nvEncInitializeEncoder.unwrap())(this.session, &mut init),
+                "initialize",
+            )?;
+            this.initialized = true;
+            let mut output = NV_ENC_CREATE_BITSTREAM_BUFFER {
+                version: VERSION.create_bitstream_buffer_ver(),
+                ..pod()
+            };
+            status(
+                (this.api.table.nvEncCreateBitstreamBuffer.unwrap())(this.session, &mut output),
+                "create_bitstream",
+            )?;
+            this.bitstream = output.bitstreamBuffer;
+            ensure!(
+                !this.bitstream.is_null(),
+                "NVENC returned an empty bitstream buffer"
+            );
+        }
+        log::info!(target:crate::diagnostics::TARGET,"encoder_backend=nvenc api=13.0 profile=high b_frames=0 lookahead=0 tuning=ultra_low_latency");
+        Ok(this)
+    }
+    pub(crate) fn slice_rows(&self) -> u32 {
+        self.rows
+    }
+    pub(crate) fn request_keyframe(&self) {
+        self.force.set(true);
+    }
+    pub(crate) fn set_bitrate(&mut self, bitrate: u32) -> Result<()> {
+        if bitrate == self.video.bitrate {
+            return Ok(());
+        }
+        let video = Video {
+            bitrate,
+            ..self.video
+        }
+        .validate()?;
+        let mut config = configuration(*self.config, video, self.rows);
+        let mut params = NV_ENC_RECONFIGURE_PARAMS {
+            version: VERSION.reconfigure_params_ver(),
+            reInitEncodeParams: initialization(video, &mut config),
+            ..pod()
+        };
+        // SAFETY: session/configuration remain alive through this synchronous call.
+        unsafe {
+            status(
+                (self.api.table.nvEncReconfigureEncoder.unwrap())(self.session, &mut params),
+                "bitrate_update",
+            )?;
+        }
+        *self.config = config;
+        self.video = video;
+        Ok(())
+    }
+    pub(crate) fn encode(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        timestamp: u64,
+    ) -> Result<(Vec<u8>, u64)> {
+        // SAFETY: GPU samples belong to the same device as this session. They
+        // are held by the caller until blocking bitstream completion and unmap.
+        unsafe {
+            let handle = if let Some(resource) = self
+                .resources
+                .iter()
+                .find(|r| r.texture.as_raw() == texture.as_raw())
+            {
+                resource.handle
+            } else {
+                ensure!(
+                    self.resources.len() < 2,
+                    "NVENC input texture pool exceeded"
+                );
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                texture.GetDesc(&mut desc);
+                ensure!(
+                    desc.Width == self.video.width
+                        && desc.Height == self.video.height
+                        && desc.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12
+                        && desc.MipLevels == 1
+                        && desc.ArraySize == 1
+                        && desc.SampleDesc.Count == 1,
+                    "NVENC requires a single matching NV12 texture"
+                );
+                let mut register = NV_ENC_REGISTER_RESOURCE {
+                    version: VERSION.register_resource_ver(),
+                    resourceType: NV_ENC_INPUT_RESOURCE_TYPE::DIRECTX,
+                    resourceToRegister: texture.as_raw(),
+                    width: self.video.width,
+                    height: self.video.height,
+                    bufferFormat: NV_ENC_BUFFER_FORMAT::NV12,
+                    bufferUsage: NV_ENC_BUFFER_USAGE::INPUT_IMAGE,
+                    ..pod()
+                };
+                status(
+                    (self.api.table.nvEncRegisterResource.unwrap())(self.session, &mut register),
+                    "register_texture",
+                )?;
+                ensure!(
+                    !register.registeredResource.is_null(),
+                    "NVENC returned an empty texture registration"
+                );
+                self.resources.push(Resource {
+                    handle: register.registeredResource,
+                    texture: texture.clone(),
+                });
+                register.registeredResource
+            };
+            let mut map = NV_ENC_MAP_INPUT_RESOURCE {
+                version: VERSION.map_input_resource_ver(),
+                registeredResource: handle,
+                ..pod()
+            };
+            status(
+                (self.api.table.nvEncMapInputResource.unwrap())(self.session, &mut map),
+                "map_texture",
+            )?;
+            let mapped = Mapped {
+                api: &self.api,
+                session: self.session,
+                handle: map.mappedResource,
+                output: self.bitstream,
+                pending: Cell::new(false),
+            };
+            ensure!(
+                !mapped.handle.is_null() && map.mappedBufferFmt == NV_ENC_BUFFER_FORMAT::NV12,
+                "NVENC returned an invalid mapped texture"
+            );
+            let mut picture = NV_ENC_PIC_PARAMS {
+                version: VERSION.pic_params_ver(),
+                inputWidth: self.video.width,
+                inputHeight: self.video.height,
+                inputTimeStamp: timestamp,
+                inputDuration: self.video.duration_100ns() as u64,
+                inputBuffer: mapped.handle,
+                outputBitstream: self.bitstream,
+                bufferFmt: NV_ENC_BUFFER_FORMAT::NV12,
+                pictureStruct: NV_ENC_PIC_STRUCT::FRAME,
+                encodePicFlags: if self.force.replace(false) {
+                    NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS
+                } else {
+                    0
+                },
+                ..pod()
+            };
+            let encoded = (self.api.table.nvEncEncodePicture.unwrap())(self.session, &mut picture);
+            mapped.pending.set(
+                encoded == NVENCSTATUS::SUCCESS || encoded == NVENCSTATUS::ERR_NEED_MORE_INPUT,
+            );
+            status(encoded, "encode_picture")?;
+            let mut locked = NV_ENC_LOCK_BITSTREAM {
+                version: VERSION.lock_bitstream_ver(),
+                outputBitstream: self.bitstream,
+                ..pod()
+            };
+            status(
+                (self.api.table.nvEncLockBitstream.unwrap())(self.session, &mut locked),
+                "lock_bitstream",
+            )?;
+            mapped.pending.set(false);
+            let lock = Locked {
+                api: &self.api,
+                session: self.session,
+                handle: self.bitstream,
+            };
+            ensure!(
+                !locked.bitstreamBufferPtr.is_null()
+                    && locked.bitstreamSizeInBytes > 0
+                    && locked.bitstreamSizeInBytes as usize <= crate::protocol::MAX_FRAME,
+                "NVENC returned invalid compressed output"
+            );
+            ensure!(
+                locked.outputTimeStamp == timestamp,
+                "NVENC output timestamp mismatch"
+            );
+            ensure!(
+                locked.pictureType != NV_ENC_PIC_TYPE::B
+                    && locked.pictureType != NV_ENC_PIC_TYPE::BI,
+                "NVENC returned a reordered B-frame"
+            );
+            let bytes = std::slice::from_raw_parts(
+                locked.bitstreamBufferPtr.cast::<u8>(),
+                locked.bitstreamSizeInBytes as usize,
+            )
+            .to_vec();
+            lock.release()?;
+            mapped.release()?;
+            Ok((bytes, timestamp / 10))
+        }
+    }
+}
+struct Mapped<'a> {
+    api: &'a Api,
+    session: *mut c_void,
+    handle: NV_ENC_INPUT_PTR,
+    output: NV_ENC_OUTPUT_PTR,
+    pending: Cell<bool>,
+}
+impl Mapped<'_> {
+    fn release(mut self) -> Result<()> {
+        unsafe {
+            status(
+                (self.api.table.nvEncUnmapInputResource.unwrap())(self.session, self.handle),
+                "unmap_texture",
+            )?;
+        }
+        self.handle = null_mut();
+        Ok(())
+    }
+}
+impl Drop for Mapped<'_> {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                // Flush outstanding work before releasing submitted input after
+                // a failed lock or an unexpected delayed-output result.
+                if self.pending.get() {
+                    if self.api.flush(self.session).is_err() {
+                        log::warn!(target:crate::diagnostics::TARGET,"nvenc_cleanup_flush=failed");
+                    }
+                    let mut output = NV_ENC_LOCK_BITSTREAM {
+                        version: VERSION.lock_bitstream_ver(),
+                        outputBitstream: self.output,
+                        ..pod()
+                    };
+                    if (self.api.table.nvEncLockBitstream.unwrap())(self.session, &mut output)
+                        == NVENCSTATUS::SUCCESS
+                    {
+                        let _ = (self.api.table.nvEncUnlockBitstream.unwrap())(
+                            self.session,
+                            self.output,
+                        );
+                    }
+                }
+                let _ =
+                    (self.api.table.nvEncUnmapInputResource.unwrap())(self.session, self.handle);
+            }
+        }
+    }
+}
+struct Locked<'a> {
+    api: &'a Api,
+    session: *mut c_void,
+    handle: NV_ENC_OUTPUT_PTR,
+}
+impl Locked<'_> {
+    fn release(mut self) -> Result<()> {
+        unsafe {
+            status(
+                (self.api.table.nvEncUnlockBitstream.unwrap())(self.session, self.handle),
+                "unlock_bitstream",
+            )?;
+        }
+        self.handle = null_mut();
+        Ok(())
+    }
+}
+impl Drop for Locked<'_> {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe {
+                let _ = (self.api.table.nvEncUnlockBitstream.unwrap())(self.session, self.handle);
+            }
+        }
+    }
+}
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        if self.session.is_null() {
+            return;
+        }
+        // SAFETY: no frame is in flight after synchronous completion. Resource
+        // registrations/buffer/session are released before their DLL and device.
+        unsafe {
+            if self.initialized && self.api.flush(self.session).is_err() {
+                log::warn!(target:crate::diagnostics::TARGET,"nvenc_cleanup_flush=failed");
+            }
+            for resource in &self.resources {
+                let _ = (self.api.table.nvEncUnregisterResource.unwrap())(
+                    self.session,
+                    resource.handle,
+                );
+            }
+            if !self.bitstream.is_null() {
+                let _ = (self.api.table.nvEncDestroyBitstreamBuffer.unwrap())(
+                    self.session,
+                    self.bitstream,
+                );
+            }
+            let _ = (self.api.table.nvEncDestroyEncoder.unwrap())(self.session);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, ptr::without_provenance_mut};
+    use windows::Win32::{
+        Foundation::HMODULE,
+        Graphics::{Direct3D::*, Dxgi::Common::*},
+    };
+    #[derive(Default)]
+    struct Trace {
+        calls: Vec<&'static str>,
+        fail: Option<&'static str>,
+        timestamp: u64,
+        flags: Vec<u32>,
+        malformed: u8,
+    }
+    thread_local! { static TRACE: RefCell<Trace> = RefCell::new(Trace::default()); }
+    fn call(name: &'static str) -> NVENCSTATUS {
+        TRACE.with(|trace| {
+            let mut trace = trace.borrow_mut();
+            trace.calls.push(name);
+            if trace.fail == Some(name) {
+                NVENCSTATUS::ERR_GENERIC
+            } else {
+                NVENCSTATUS::SUCCESS
+            }
+        })
+    }
+    unsafe extern "C" fn open(
+        params: *mut NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS,
+        out: *mut *mut c_void,
+    ) -> NVENCSTATUS {
+        assert_eq!((*params).deviceType, NV_ENC_DEVICE_TYPE::DIRECTX);
+        assert_eq!((*params).apiVersion, VERSION.nvencapi_version());
+        assert!(!(*params).device.is_null());
+        *out = without_provenance_mut(1);
+        call("open")
+    }
+    unsafe extern "C" fn preset(
+        _: *mut c_void,
+        codec: GUID,
+        _: GUID,
+        tuning: NV_ENC_TUNING_INFO,
+        out: *mut NV_ENC_PRESET_CONFIG,
+    ) -> NVENCSTATUS {
+        assert_eq!(codec, NV_ENC_CODEC_H264_GUID);
+        assert_eq!(tuning, NV_ENC_TUNING_INFO::ULTRA_LOW_LATENCY);
+        assert_eq!((*out).version, VERSION.preset_config_ver());
+        (*out).presetCfg = pod();
+        call("preset")
+    }
+    unsafe extern "C" fn init(
+        _: *mut c_void,
+        params: *mut NV_ENC_INITIALIZE_PARAMS,
+    ) -> NVENCSTATUS {
+        assert_eq!((*params).enableEncodeAsync, 0);
+        assert_eq!((*params).enablePTD, 1);
+        let config = &*(*params).encodeConfig;
+        assert_eq!(config.frameIntervalP, 1);
+        assert_eq!(config.profileGUID, NV_ENC_H264_PROFILE_HIGH_GUID);
+        assert_eq!(config.rcParams.enableLookahead(), 0);
+        assert_eq!(config.rcParams.multiPass, NV_ENC_MULTI_PASS::DISABLED);
+        call("init")
+    }
+    unsafe extern "C" fn buffer(
+        _: *mut c_void,
+        out: *mut NV_ENC_CREATE_BITSTREAM_BUFFER,
+    ) -> NVENCSTATUS {
+        (*out).bitstreamBuffer = without_provenance_mut(2);
+        call("buffer")
+    }
+    unsafe extern "C" fn destroy_buffer(_: *mut c_void, _: NV_ENC_OUTPUT_PTR) -> NVENCSTATUS {
+        call("destroy_buffer")
+    }
+    unsafe extern "C" fn register(
+        _: *mut c_void,
+        out: *mut NV_ENC_REGISTER_RESOURCE,
+    ) -> NVENCSTATUS {
+        assert_eq!((*out).resourceType, NV_ENC_INPUT_RESOURCE_TYPE::DIRECTX);
+        assert_eq!((*out).bufferFormat, NV_ENC_BUFFER_FORMAT::NV12);
+        assert_eq!((*out).pitch, 0);
+        (*out).registeredResource = without_provenance_mut(4);
+        call("register")
+    }
+    unsafe extern "C" fn unregister(_: *mut c_void, _: NV_ENC_REGISTERED_PTR) -> NVENCSTATUS {
+        call("unregister")
+    }
+    unsafe extern "C" fn map(_: *mut c_void, out: *mut NV_ENC_MAP_INPUT_RESOURCE) -> NVENCSTATUS {
+        (*out).mappedResource = without_provenance_mut(3);
+        (*out).mappedBufferFmt = NV_ENC_BUFFER_FORMAT::NV12;
+        call("map")
+    }
+    unsafe extern "C" fn unmap(_: *mut c_void, _: NV_ENC_INPUT_PTR) -> NVENCSTATUS {
+        call("unmap")
+    }
+    unsafe extern "C" fn encode(_: *mut c_void, params: *mut NV_ENC_PIC_PARAMS) -> NVENCSTATUS {
+        if (*params).encodePicFlags & NV_ENC_PIC_FLAG_EOS != 0 {
+            return call("flush");
+        }
+        TRACE.with(|trace| {
+            let mut trace = trace.borrow_mut();
+            trace.timestamp = (*params).inputTimeStamp;
+            trace.flags.push((*params).encodePicFlags);
+        });
+        call("encode")
+    }
+    static BYTES: [u8; 5] = [0, 0, 0, 1, 0x65];
+    unsafe extern "C" fn lock(_: *mut c_void, out: *mut NV_ENC_LOCK_BITSTREAM) -> NVENCSTATUS {
+        assert_eq!((*out).doNotWait(), 0);
+        (*out).bitstreamBufferPtr = BYTES.as_ptr().cast_mut().cast();
+        (*out).bitstreamSizeInBytes = BYTES.len() as u32;
+        (*out).pictureType = NV_ENC_PIC_TYPE::IDR;
+        TRACE.with(|trace| {
+            let trace = trace.borrow();
+            (*out).outputTimeStamp = trace.timestamp;
+            match trace.malformed {
+                1 => (*out).bitstreamBufferPtr = null_mut(),
+                2 => (*out).bitstreamSizeInBytes = (crate::protocol::MAX_FRAME + 1) as u32,
+                3 => (*out).outputTimeStamp += 1,
+                4 => (*out).pictureType = NV_ENC_PIC_TYPE::B,
+                _ => {}
+            }
+        });
+        call("lock")
+    }
+    unsafe extern "C" fn unlock(_: *mut c_void, _: NV_ENC_OUTPUT_PTR) -> NVENCSTATUS {
+        call("unlock")
+    }
+    unsafe extern "C" fn reconfigure(
+        _: *mut c_void,
+        params: *mut NV_ENC_RECONFIGURE_PARAMS,
+    ) -> NVENCSTATUS {
+        assert_eq!((*params).version, VERSION.reconfigure_params_ver());
+        call("reconfigure")
+    }
+    unsafe extern "C" fn destroy(_: *mut c_void) -> NVENCSTATUS {
+        call("destroy")
+    }
+    fn api() -> Api {
+        Api {
+            table: NV_ENCODE_API_FUNCTION_LIST {
+                nvEncOpenEncodeSessionEx: Some(open),
+                nvEncGetEncodePresetConfigEx: Some(preset),
+                nvEncInitializeEncoder: Some(init),
+                nvEncCreateBitstreamBuffer: Some(buffer),
+                nvEncDestroyBitstreamBuffer: Some(destroy_buffer),
+                nvEncEncodePicture: Some(encode),
+                nvEncLockBitstream: Some(lock),
+                nvEncUnlockBitstream: Some(unlock),
+                nvEncRegisterResource: Some(register),
+                nvEncUnregisterResource: Some(unregister),
+                nvEncMapInputResource: Some(map),
+                nvEncUnmapInputResource: Some(unmap),
+                nvEncReconfigureEncoder: Some(reconfigure),
+                nvEncDestroyEncoder: Some(destroy),
+                ..pod()
+            },
+            _library: None,
+        }
+    }
+    fn device() -> ID3D11Device {
+        let mut device = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .unwrap();
+        }
+        device.unwrap()
+    }
+    fn texture(device: &ID3D11Device) -> ID3D11Texture2D {
+        let video = Video::default();
+        let mut texture = None;
+        unsafe {
+            device
+                .CreateTexture2D(
+                    &D3D11_TEXTURE2D_DESC {
+                        Width: video.width,
+                        Height: video.height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: DXGI_FORMAT_NV12,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        ..Default::default()
+                    },
+                    None,
+                    Some(&mut texture),
+                )
+                .unwrap();
+        }
+        texture.unwrap()
+    }
+    fn reset(fail: Option<&'static str>) {
+        TRACE.with(|trace| {
+            *trace.borrow_mut() = Trace {
+                fail,
+                ..Default::default()
+            }
+        });
+    }
+    fn calls() -> Vec<&'static str> {
+        TRACE.with(|trace| trace.borrow().calls.clone())
+    }
+    #[test]
+    fn nvenc_config_versions_zero_b_frames_and_one_frame_vbv_are_explicit() {
+        for fps in [30, 60, 120, 240] {
+            for rows in [0, 1, 8] {
+                let video = Video {
+                    fps,
+                    ..Default::default()
+                };
+                let mut config = configuration(pod(), video, rows);
+                let init = initialization(video, &mut config);
+                assert_eq!(config.rcParams.vbvBufferSize, video.bitrate.div_ceil(fps));
+                assert_eq!(config.rcParams.zeroReorderDelay(), 1);
+                assert_eq!(config.rcParams.enableTemporalAQ(), 0);
+                assert_eq!(init.frameRateNum, fps);
+                assert_eq!(init.version, VERSION.initialize_params_ver());
+                let h264 = unsafe { config.encodeCodecConfig.h264Config };
+                assert_eq!(h264.sliceMode, if rows == 0 { 3 } else { 2 });
+                assert_eq!(h264.sliceModeData, rows.max(1));
+                assert_eq!(h264.tfLevel, NV_ENC_TEMPORAL_FILTER_LEVEL::LEVEL_0);
+                assert_eq!(h264.h264VUIParameters.colourMatrix.0, 1);
+                assert_eq!(h264.h264VUIParameters.videoFullRangeFlag, 0);
+            }
+        }
+        assert!(status(NVENCSTATUS(12345), "unknown").is_err());
+        assert!(Api::validate(&pod()).is_err());
+        let mut incomplete = api();
+        incomplete.table.nvEncLockBitstream = None;
+        assert!(Api::validate(&incomplete.table).is_err());
+    }
+    #[test]
+    fn nvenc_d3d11_registration_timestamps_keyframes_bitrate_and_cleanup() {
+        reset(None);
+        let device = device();
+        let texture = texture(&device);
+        let mut encoder = Encoder::with_api(api(), &device, Video::default(), 8).unwrap();
+        assert_eq!(encoder.slice_rows(), 8);
+        assert_eq!(
+            encoder.encode(&texture, 1000).unwrap(),
+            (BYTES.to_vec(), 100)
+        );
+        assert_eq!(encoder.encode(&texture, 2000).unwrap().1, 200);
+        encoder.request_keyframe();
+        encoder.encode(&texture, 3000).unwrap();
+        assert_eq!(calls().iter().filter(|c| **c == "register").count(), 1);
+        TRACE.with(|trace| assert_eq!(trace.borrow().flags, [6, 0, 6]));
+        encoder.set_bitrate(10_000_000).unwrap();
+        encoder.set_bitrate(10_000_000).unwrap();
+        assert_eq!(calls().iter().filter(|c| **c == "reconfigure").count(), 1);
+        assert!(encoder.set_bitrate(0).is_err());
+        drop(encoder);
+        let calls = calls();
+        assert!(calls.ends_with(&["flush", "unregister", "destroy_buffer", "destroy"]));
+        assert_eq!(calls.iter().filter(|c| **c == "unmap").count(), 3);
+    }
+    #[test]
+    fn nvenc_failures_release_only_created_handles_and_flush_before_unmapping() {
+        let device = device();
+        let texture = texture(&device);
+        for fail in [
+            "open",
+            "preset",
+            "init",
+            "buffer",
+            "register",
+            "map",
+            "encode",
+            "lock",
+            "unlock",
+            "unmap",
+            "reconfigure",
+        ] {
+            reset(Some(fail));
+            if let Ok(mut encoder) = Encoder::with_api(api(), &device, Video::default(), 0) {
+                if fail == "reconfigure" {
+                    assert!(encoder.set_bitrate(10_000_000).is_err());
+                    assert_eq!(encoder.video.bitrate, Video::default().bitrate);
+                } else {
+                    assert!(encoder.encode(&texture, 1000).is_err(), "{fail}");
+                }
+            }
+            let calls = calls();
+            assert_eq!(
+                calls.iter().filter(|c| **c == "destroy").count(),
+                1,
+                "{fail}: {calls:?}"
+            );
+            if fail == "lock" {
+                assert!(calls.windows(2).any(|p| p == ["flush", "lock"]));
+            }
+        }
+        for malformed in 1..=4 {
+            reset(None);
+            TRACE.with(|trace| trace.borrow_mut().malformed = malformed);
+            let mut encoder = Encoder::with_api(api(), &device, Video::default(), 0).unwrap();
+            assert!(encoder.encode(&texture, 1000).is_err());
+            drop(encoder);
+            assert!(calls().windows(2).any(|p| p == ["unlock", "unmap"]));
+        }
+        reset(None);
+        assert!(Encoder::with_api(api(), &device, Video::default(), 1000).is_err());
+        assert!(calls().is_empty());
+    }
+}

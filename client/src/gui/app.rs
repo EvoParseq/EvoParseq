@@ -131,7 +131,7 @@ pub fn run() -> Result<()> {
             min_size: Some(iced::Size::new(1000., 460.)),
             resizable: true,
             decorations: false,
-            transparent: true,
+            transparent: false,
             exit_on_close_request: false,
             ..Default::default()
         });

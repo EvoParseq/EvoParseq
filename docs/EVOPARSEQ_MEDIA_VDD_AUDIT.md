@@ -10,17 +10,58 @@ and scanout need measurements on the actual AMD/NVIDIA machine.
 | --- | --- | --- |
 | Desktop capture | DXGI Desktop Duplication returns a BGRA D3D11 texture | No application CPU pixel readback |
 | Encoder input | D3D11 video processor reads the acquired texture and writes an allocator-owned NV12 texture, combining scaling and color conversion | One necessary GPU processing/output pass; not Zero copy |
-| Hardware encoder | Adapter-LUID-filtered `MFTEnum2`, hardware flag, D3D11-aware asynchronous MFT, shared DXGI device manager | Original allocator sample is submitted; no intervening application decoded/raw-frame copy |
+| Hardware encoder | NVIDIA: documented NVENC API 13.0 on the selected D3D11 device; other GPUs: adapter-LUID-filtered hardware `MFTEnum2`, shared DXGI device manager | NVENC registers the original two allocator textures; MFT receives the original sample. No additional application raw-frame copy |
 | Network | Encoded H.264 sample is read into an owned compressed-byte buffer | Compressed bytes necessarily reach the CPU/network; this is not pixel readback |
 | Client decoder | Compressed input goes to the Media Foundation decoder with the renderer's D3D11 device manager | Encoded-byte copying is separate from decoded pixels |
 | Client output | `IMFDXGIBuffer` yields the decoder texture and array slice directly to the presentation pass | No extra application decoded-frame copy in the current H.264 path |
 | Presentation | The video processor converts/scales the original decoder surface into the swap-chain output | GPU-resident processing; not the application's Zero copy mode |
 
-The host requires a hardware-enumerated encoder and has no software encoder
-fallback. Enumeration/accepted D3D11 samples are evidence about the selected
+The host requires a hardware encoder and has no software encoder fallback.
+NVENC device binding or MFT enumeration/accepted D3D11 samples identify the selected
 backend, not an independent hardware utilization or latency measurement. The
 client distinguishes actual reported hardware decode from the weaker observation
 of a D3D11 decoder-bound output surface.
+
+### NVIDIA backend and display-transition recovery
+
+The user's secondary RTX 3060 returned `E_UNEXPECTED` from the driver's MFT
+activation, before format/property configuration. A similar failure with a
+non-NVIDIA primary display is [documented externally](https://alax.info/blog/1830),
+but that report does not prove a specific driver defect on this machine.
+The host instead uses [NVIDIA's supported NVENC D3D11 API](https://docs.nvidia.com/video-technologies/video-codec-sdk/13.0/nvenc-video-encoder-api-prog-guide/index.html).
+The selected D3D11 device opens the encode session directly; the primary display
+is not changed. The System32 driver DLL is loaded only for NVIDIA sessions.
+API 13.0 support and required entry points are checked before resource creation.
+There is no silent switch to another GPU, CPU encoder, CUDA context or SDK helper.
+
+`mini-nvcodec = 0.2.0` supplies Rust ABI declarations; `libloading = 0.9.1`
+supplies scoped DLL loading. The transitive `mini-cuda` types do not cause CUDA
+initialization. No SDK/header generation or C/C++ compilation is enabled in the
+application. The upstream optional header-vs-Rust ABI test is an isolated
+development check, not a production dependency. All seven header-layout,
+enum-literal and version checks passed locally for Windows x64. NVIDIA's installed driver is
+required and is not redistributed.
+
+NVENC uses H.264 High, P4 with ultra-low-latency tuning, CBR with a one-frame VBV,
+no B-frames, no lookahead/temporal AQ/multipass, and requested slice rows. The
+existing NV12 conversion pass remains necessary. Synchronous bitstream completion
+runs on the existing capture worker; it adds no thread or video queue. Texture
+registration is cached for the two-sample pool. The sample stays alive until
+completion/unmap; only compressed bytes are copied. Bitrate reconfiguration,
+IDR/header requests, output timestamps and zero-B-frame evidence are checked.
+Capture and encode timing use separate intervals. No throughput/latency speedup
+is claimed without measurements. Mock-driver tests use isolated WARP textures
+to verify the API contract and cleanup; they do not prove NVENC hardware execution.
+
+`DXGI_ERROR_ACCESS_LOST` invalidates Desktop Duplication after mode changes;
+[Microsoft requires releasing and recreating that interface](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgioutputduplication-acquirenextframe).
+The host now rebuilds capture/encoding on the same display and selected GPU,
+retaining its owned VDD. Output discovery has bounded retries, and at most three
+rebuilds are allowed without producing video. Encoder errors are not retried as
+topology transitions and retain their HRESULT. Replacement resources advance
+the video generation and request an IDR, including successful rollback after a
+rejected mode. Resolution/FPS requests still report requested versus applied
+state; unsupported modes cannot be advertised as applied.
 
 The normal H.264 client does not enable AI enhancement. Shared decoder code also
 contains optional Intel VSR output copying and synthetic offline readback; those

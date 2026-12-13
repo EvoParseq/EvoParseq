@@ -91,15 +91,15 @@ fn video_settings<'a>(
         .map(|v| v.to_string())
         .collect();
     column![
+        choice(
+            "Resolution",
+            desktop::choices(&desktop::RESOLUTIONS, &resolution),
+            resolution,
+            events[0],
+            enabled,
+            p
+        ),
         row![
-            choice(
-                "Resolution",
-                desktop::choices(&desktop::RESOLUTIONS, &resolution),
-                resolution,
-                events[0],
-                enabled,
-                p
-            ),
             choice(
                 "FPS",
                 desktop::choices(&desktop::FRAME_RATES, &draft.fps),
@@ -382,6 +382,8 @@ fn host_details(app: &App, p: Palette) -> Element<'_, Message> {
                 text(desktop::short_key(&host.public_key)).size(15),
                 subtitle("Encoder GPU · applies on next connection", p),
                 choice("Host GPU", gpu_choices, gpu, Message::Encoder, true, p),
+                text("Physical display: choose the GPU connected to that monitor. Virtual display: the selected GPU renders and encodes the session display.")
+                    .size(13).color(p.muted),
                 row![
                     action("Back", Some(Message::Navigate(Page::Hosts)), p, false),
                     button(row![icon(Kind::Copy, p.fg), text("Copy key")].spacing(8))

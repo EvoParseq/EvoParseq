@@ -16,6 +16,11 @@ use std::sync::{
 };
 
 pub trait Source {
+    /// Changes when capture/encoding resources are replaced without a new
+    /// negotiated format (for example after a display topology transition).
+    fn epoch(&self) -> u32 {
+        0
+    }
     fn timestamp_us(&self) -> Option<u64> {
         None
     }
@@ -110,6 +115,7 @@ impl Worker {
                 // Construction and destruction both occur on the media thread;
                 // the source itself does not need Send or an unsafe Send impl.
                 let mut source = open()?;
+                let mut epoch = source.epoch();
                 let mut current = initial.map(|mut value| {
                     value.slice_rows = source.slice_rows();
                     value
@@ -127,22 +133,25 @@ impl Worker {
                             if current != Some(next) {
                                 match source.configure(next) {
                                     Ok(()) => {
-                                        if current.is_none_or(|old| {
-                                            (
-                                                old.video.width,
-                                                old.video.height,
-                                                old.video.fps,
-                                                old.slice_rows,
-                                            ) != (
-                                                next.video.width,
-                                                next.video.height,
-                                                next.video.fps,
-                                                next.slice_rows,
-                                            )
-                                        }) {
+                                        if epoch != source.epoch()
+                                            || current.is_none_or(|old| {
+                                                (
+                                                    old.video.width,
+                                                    old.video.height,
+                                                    old.video.fps,
+                                                    old.slice_rows,
+                                                ) != (
+                                                    next.video.width,
+                                                    next.video.height,
+                                                    next.video.fps,
+                                                    next.slice_rows,
+                                                )
+                                            })
+                                        {
                                             generation = generation.wrapping_add(1);
                                             source.request_keyframe()?;
                                         }
+                                        epoch = source.epoch();
                                         current = Some(LiveVideo {
                                             slice_rows: source.slice_rows(),
                                             ..next
@@ -167,6 +176,11 @@ impl Worker {
                         source.set_bitrate(rate)?;
                     }
                     if worker_force.swap(false, Ordering::Relaxed) {
+                        source.request_keyframe()?;
+                    }
+                    if epoch != source.epoch() {
+                        epoch = source.epoch();
+                        generation = generation.wrapping_add(1);
                         source.request_keyframe()?;
                     }
                     if let Some(bytes) = source.poll()? {
@@ -216,6 +230,72 @@ impl Drop for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    struct Restarting {
+        epoch: u32,
+        commands: std::sync::mpsc::Receiver<bool>,
+        idrs: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl Source for Restarting {
+        fn epoch(&self) -> u32 {
+            self.epoch
+        }
+        fn poll(&mut self) -> Result<Option<Vec<u8>>> {
+            match self
+                .commands
+                .recv_timeout(std::time::Duration::from_millis(5))
+            {
+                Ok(true) => {
+                    self.epoch = self.epoch.wrapping_add(1);
+                    Ok(None)
+                }
+                Ok(false) => Ok(Some(vec![1])),
+                Err(_) => Ok(None),
+            }
+        }
+        fn request_keyframe(&self) -> Result<()> {
+            self.idrs.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        fn set_bitrate(&mut self, _: u32) -> Result<()> {
+            Ok(())
+        }
+        fn configure(&mut self, _: LiveVideo) -> Result<()> {
+            self.epoch = self.epoch.wrapping_add(1);
+            anyhow::bail!("rejected mode restored with new capture resources")
+        }
+    }
+    #[tokio::test]
+    async fn recovered_capture_and_rejected_mode_rollback_start_new_reference_generations() {
+        let (tx, commands) = std::sync::mpsc::channel();
+        let idrs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let source = Restarting {
+            epoch: u32::MAX,
+            commands,
+            idrs: idrs.clone(),
+        };
+        let initial = LiveVideo::default();
+        let mut worker = Worker::spawn_config(move || Ok(source), Some(initial));
+        tx.send(false).unwrap();
+        assert_eq!(worker.frames.recv().await.unwrap().unwrap().generation, 0);
+        tx.send(true).unwrap();
+        tx.send(false).unwrap();
+        assert_eq!(worker.frames.recv().await.unwrap().unwrap().generation, 1);
+        assert_eq!(idrs.load(Ordering::Relaxed), 1);
+        let next = LiveVideo {
+            video: crate::config::Video {
+                fps: 120,
+                ..initial.video
+            },
+            ..initial
+        };
+        worker.configuration.request(next).unwrap();
+        wait_status(&worker, |s| s.rejected).await;
+        tx.send(false).unwrap();
+        let frame = worker.frames.recv().await.unwrap().unwrap();
+        assert_eq!(frame.generation, 2);
+        assert_eq!(frame.configuration, Some(initial));
+        assert_eq!(idrs.load(Ordering::Relaxed), 2);
+    }
     struct Configurable {
         frames: std::sync::mpsc::Receiver<Vec<u8>>,
         calls: Arc<std::sync::atomic::AtomicUsize>,

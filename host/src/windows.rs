@@ -349,6 +349,7 @@ impl Encoder {
             Ok(())
         })?;
         log::info!(target:crate::diagnostics::TARGET,"hardware_h264_candidates={}",list.count);
+        let mut last_error = None;
         if !list.list.is_null() {
             for index in 0..list.count {
                 if let Some(activation) = &*list.list.add(index as usize) {
@@ -371,13 +372,14 @@ impl Encoder {
                                 .map(|e| format!("0x{:08X}", e.code().0 as u32))
                                 .unwrap_or_else(|| "not_reported".into());
                             log::warn!(target:crate::diagnostics::TARGET,"mft_candidate={index} accepted=false hresult={hresult}");
+                            last_error = Some(error.context(format!("hardware H.264 encoder initialization failed ({hresult}); software fallback is disabled")));
                             let _ = activation.ShutdownObject();
                         }
                     }
                 }
             }
         }
-        bail!("no hardware H.264 MFT accepted D3D11 NV12, low latency and zero B-frames; software fallback is disabled")
+        Err(last_error.unwrap_or_else(|| anyhow!("no hardware H.264 MFT was enumerated for the selected GPU; software fallback is disabled")))
     }
     unsafe fn activate(
         activation: &IMFActivate,
@@ -523,11 +525,81 @@ fn pointer_only(present: i64, refresh: bool, pending: usize) -> bool {
     present == 0 && !refresh && pending == 0
 }
 
+#[derive(Debug)]
+pub(crate) struct OutputUnavailable;
+impl std::fmt::Display for OutputUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no attached capture output on the selected hardware GPU; use a display rendered by that GPU")
+    }
+}
+impl std::error::Error for OutputUnavailable {}
+
+enum Backend {
+    MediaFoundation(Encoder),
+    #[cfg(feature = "nvenc")]
+    Nvidia(Box<crate::nvenc::Encoder>),
+}
+impl Backend {
+    fn mft(&self) -> Result<&Encoder> {
+        match self {
+            Self::MediaFoundation(encoder) => Ok(encoder),
+            #[cfg(feature = "nvenc")]
+            Self::Nvidia(_) => bail!("unexpected Media Foundation operation on NVENC"),
+        }
+    }
+    fn slice_rows(&self) -> u32 {
+        match self {
+            Self::MediaFoundation(encoder) => encoder.slice_rows,
+            #[cfg(feature = "nvenc")]
+            Self::Nvidia(encoder) => encoder.slice_rows(),
+        }
+    }
+    unsafe fn event(&mut self) -> Result<u32> {
+        match self {
+            Self::MediaFoundation(encoder) => encoder.events.wait(Duration::from_secs(2)),
+            #[cfg(feature = "nvenc")]
+            Self::Nvidia(_) => Ok(METransformNeedInput.0 as u32),
+        }
+    }
+    unsafe fn submit(
+        &mut self,
+        sample: &IMFSample,
+        texture: &ID3D11Texture2D,
+        timestamp: u64,
+    ) -> Result<Option<(Vec<u8>, u64)>> {
+        #[cfg(not(feature = "nvenc"))]
+        let _ = (texture, timestamp);
+        match self {
+            Self::MediaFoundation(encoder) => {
+                encoder.transform.ProcessInput(encoder.input, sample, 0)?;
+                Ok(None)
+            }
+            #[cfg(feature = "nvenc")]
+            Self::Nvidia(encoder) => encoder.encode(texture, timestamp).map(Some),
+        }
+    }
+}
+
+#[cfg(feature = "devices")]
+pub(crate) fn topology_transition(error: &anyhow::Error) -> bool {
+    error.is::<OutputUnavailable>()
+        || error
+            .downcast_ref::<windows::core::Error>()
+            .is_some_and(|e| {
+                matches!(
+                    e.code(),
+                    DXGI_ERROR_ACCESS_LOST
+                        | DXGI_ERROR_NOT_FOUND
+                        | DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+                )
+            })
+}
+
 /// All COM and GPU ownership stays on the creating thread; no unsafe Send impl.
 pub struct Capture {
     meters: Arc<crate::media::Meters>,
     submitted: std::collections::VecDeque<Instant>,
-    encoder: Encoder,
+    encoder: Backend,
     duplication: IDXGIOutputDuplication,
     video_device: ID3D11VideoDevice,
     context: ID3D11VideoContext1,
@@ -551,7 +623,7 @@ impl crate::media::Source for Capture {
         self.timestamp_us
     }
     fn slice_rows(&self) -> u32 {
-        self.encoder.slice_rows
+        self.encoder.slice_rows()
     }
     fn poll(&mut self) -> Result<Option<Vec<u8>>> {
         self.poll_access_unit()
@@ -565,8 +637,15 @@ impl crate::media::Source for Capture {
             ..self.video
         }
         .validate()?;
+        #[cfg(feature = "nvenc")]
+        if let Backend::Nvidia(encoder) = &mut self.encoder {
+            encoder.set_bitrate(bitrate)?;
+            self.video.bitrate = bitrate;
+            return Ok(());
+        }
         unsafe {
-            let codec: ICodecAPI = self.encoder.transform.cast()?;
+            let encoder = self.encoder.mft()?;
+            let codec: ICodecAPI = encoder.transform.cast()?;
             let updated = update_bitrate(
                 self.video.bitrate,
                 bitrate,
@@ -649,7 +728,7 @@ impl Capture {
                     break;
                 }
             }
-            let (adapter, output, identity) = found.context("no attached capture output on the selected hardware GPU; use a display rendered by that GPU")?;
+            let (adapter, output, identity) = found.context(OutputUnavailable)?;
             let adapter_desc = adapter.GetDesc1()?;
             log::info!(target:crate::diagnostics::TARGET,"capture_gpu={} vendor_id=0x{:04X} device_id=0x{:04X} adapter_transfer=none", identity.name, identity.vendor_id, identity.device_id);
             // GetDesc may return DPI-virtualized bounds. Match the physical
@@ -769,12 +848,29 @@ impl Capture {
                 &attributes,
                 &media_type(video, &MFVideoFormat_NV12)?,
             )?;
-            let encoder = Encoder::create(
-                video,
-                &manager,
-                adapter_desc.AdapterLuid,
-                meters.slice_rows.load(std::sync::atomic::Ordering::Relaxed),
-            )?;
+            let rows = meters.slice_rows.load(std::sync::atomic::Ordering::Relaxed);
+            #[cfg(feature = "nvenc")]
+            let nvidia = identity.vendor_id == 0x10de;
+            #[cfg(not(feature = "nvenc"))]
+            let nvidia = false;
+            let encoder = if nvidia {
+                #[cfg(feature = "nvenc")]
+                {
+                    Backend::Nvidia(Box::new(crate::nvenc::Encoder::open(&device, video, rows)?))
+                }
+                #[cfg(not(feature = "nvenc"))]
+                {
+                    unreachable!()
+                }
+            } else {
+                log::info!(target:crate::diagnostics::TARGET,"encoder_backend=media_foundation");
+                Backend::MediaFoundation(Encoder::create(
+                    video,
+                    &manager,
+                    adapter_desc.AdapterLuid,
+                    rows,
+                )?)
+            };
             *meters.active_gpu.lock().unwrap() = Some(identity.luid);
             *meters.output.lock().unwrap() = Some([rect.left, rect.top, rect.right, rect.bottom]);
             Ok(Self {
@@ -823,7 +919,7 @@ impl Capture {
                 let event = if self.input_ready {
                     METransformNeedInput.0 as u32
                 } else {
-                    self.encoder.events.wait(Duration::from_secs(2))?
+                    self.encoder.event()?
                 };
                 match event {
                     event if event == METransformNeedInput.0 as u32 => {
@@ -908,21 +1004,30 @@ impl Capture {
                         };
                         sample.SetSampleTime(i64::try_from(captured_at)?)?;
                         sample.SetSampleDuration(self.video.duration_100ns())?;
-                        self.encoder
-                            .transform
-                            .ProcessInput(self.encoder.input, &sample, 0)?;
                         self.meters.capture.store(
                             captured.elapsed().as_micros().max(1) as u32,
                             std::sync::atomic::Ordering::Relaxed,
                         );
-                        ensure!(self.submitted.len() < 32, "excessive MFT backlog");
+                        ensure!(self.submitted.len() < 32, "excessive encoder backlog");
                         self.submitted.push_back(Instant::now());
+                        let immediate = self.encoder.submit(&sample, &texture, captured_at)?;
                         self.input_ready = false;
                         self.refresh.set(false);
                         self.frames += 1;
+                        if let Some((bytes, timestamp)) = immediate {
+                            self.timestamp_us = Some(timestamp);
+                            if let Some(submitted) = self.submitted.pop_front() {
+                                self.meters.encode.store(
+                                    submitted.elapsed().as_micros().max(1) as u32,
+                                    std::sync::atomic::Ordering::Relaxed,
+                                );
+                            }
+                            return Ok(Some(bytes));
+                        }
                     }
                     event if event == METransformHaveOutput.0 as u32 => {
-                        let (bytes, timestamp) = self.encoder.output()?;
+                        let encoder = self.encoder.mft()?;
+                        let (bytes, timestamp) = encoder.output()?;
                         self.timestamp_us = Some(timestamp);
                         if let Some(submitted) = self.submitted.pop_front() {
                             self.meters.encode.store(
@@ -944,8 +1049,15 @@ impl Capture {
         self.frames
     }
     pub fn request_keyframe(&self) -> Result<()> {
+        #[cfg(feature = "nvenc")]
+        if let Backend::Nvidia(encoder) = &self.encoder {
+            encoder.request_keyframe();
+            self.refresh.set(true);
+            return Ok(());
+        }
         unsafe {
-            let codec: ICodecAPI = self.encoder.transform.cast()?;
+            let encoder = self.encoder.mft()?;
+            let codec: ICodecAPI = encoder.transform.cast()?;
             request_keyframe_with(|property, value| codec_set_value(&codec, property, value))?;
             self.refresh.set(true);
         }

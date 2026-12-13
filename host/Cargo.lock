@@ -782,7 +782,9 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "hpke",
+ "libloading",
  "log",
+ "mini-nvcodec",
  "nostr",
  "rand 0.10.5",
  "rcgen",
@@ -1271,6 +1273,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
+name = "libloading"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
+
+[[package]]
 name = "litemap"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1314,6 +1326,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5de893c32cde5f383baa4c04c5d6dbdd735cfd4a794b0debdb2bb1b421da5ff4"
 dependencies = [
  "autocfg",
+]
+
+[[package]]
+name = "mini-cuda"
+version = "0.2.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b3c0dc2c3863e7634894da9394cb6e6d3ccad66567741f925d6df8b58ffea69"
+dependencies = [
+ "libloading",
+ "log",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "mini-nvcodec"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2cae762ec96a433116f963d9d8c59300008cdb1cbc1ed4787f62c9e70ca4179c"
+dependencies = [
+ "libloading",
+ "log",
+ "mini-cuda",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

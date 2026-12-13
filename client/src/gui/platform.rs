@@ -57,9 +57,12 @@ pub fn material(raw: RawWindowHandle, dark: bool, overlay: bool) {
         unsafe {
             let hwnd = raw.hwnd.get() as HWND;
             let mode = i32::from(dark);
-            let backdrop = if overlay { 1u32 } else { 2u32 };
-            // Windows 11 can supply the native material. Older systems retain
-            // Iced's translucent fill when a documented DWM attribute is rejected.
+            // The main window paints an opaque client area and uses a native
+            // region. A full-window Mica backdrop can remain rectangular behind
+            // that region, exposing tinted wedges outside the rounded corners.
+            let backdrop = 1u32; // DWMSBT_NONE
+                                 // Iced paints the client area. Older systems may reject the
+                                 // documented DWM attributes without preventing application drawing.
             let _ = DwmSetWindowAttribute(
                 hwnd,
                 DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
@@ -72,12 +75,7 @@ pub fn material(raw: RawWindowHandle, dark: bool, overlay: bool) {
                 (&backdrop as *const u32).cast(),
                 4,
             );
-            let margins = windows_sys::Win32::UI::Controls::MARGINS {
-                cxLeftWidth: if overlay { 0 } else { -1 },
-                cxRightWidth: if overlay { 0 } else { -1 },
-                cyTopHeight: if overlay { 0 } else { -1 },
-                cyBottomHeight: if overlay { 0 } else { -1 },
-            };
+            let margins = windows_sys::Win32::UI::Controls::MARGINS::default();
             let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
             if overlay {
                 // DX12 HWND surfaces may be opaque. Clip the unused outer area
@@ -1047,6 +1045,28 @@ mod tests {
             assert_ne!(GetWindowRgn(hwnd, region), 0);
             assert_eq!(PtInRegion(region, 0, 0), 0);
             assert_ne!(PtInRegion(region, 100, 100), 0);
+            let mut rect = RECT::default();
+            assert_ne!(GetWindowRect(hwnd, &mut rect), 0);
+            for (x, y) in [
+                (rect.right - rect.left - 1, 0),
+                (0, rect.bottom - rect.top - 1),
+                (rect.right - rect.left - 1, rect.bottom - rect.top - 1),
+            ] {
+                assert_eq!(PtInRegion(region, x, y), 0);
+            }
+            let mut backdrop = 0u32;
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_SYSTEMBACKDROP_TYPE as u32,
+                (&mut backdrop as *mut u32).cast(),
+                4,
+            ) == 0
+            {
+                assert_eq!(
+                    backdrop, 1,
+                    "no rectangular Mica backing behind the application region"
+                );
+            }
             ShowWindow(hwnd, SW_MAXIMIZE);
             assert!(restored_size(raw).is_none());
             assert_eq!(GetWindowRgn(hwnd, region), 0);

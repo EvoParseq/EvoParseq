@@ -25,8 +25,28 @@ The following components carry the MIT permission text reproduced below:
 - `nostr 0.45.10`: Copyright (c) 2022-2023 Yuki Kishimoto;
   Copyright (c) 2023-present Nostr Dev Kit Developers.
 - `faster-hex 2.1.0`: Copyright (c) 2018 Nervos Foundation.
+- Optional Windows host NVENC ABI: `mini-nvcodec 0.2.0` and
+  `mini-cuda 0.2.2`, MIT option: Copyright (c) 2025 Adrian Eddy.
+- NVENC interface declarations: Copyright (c) 2010-2026 NVIDIA Corporation,
+  MIT-licensed interface headers (not the proprietary driver implementation).
 - Bundled C secp256k1 in `secp256k1-sys`, `depend/secp256k1/COPYING`:
   Copyright (c) 2013 Pieter Wuille.
+
+Optional NVENC loader `libloading 0.9.1` uses the ISC license:
+
+Copyright © 2015, Simonas Kazlauskas
+
+Permission to use, copy, modify, and/or distribute this software for any purpose
+with or without fee is hereby granted, provided that the above copyright notice
+and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY
+AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
+OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
 
 MIT permission and disclaimer (retain the applicable copyright notices above):
 
