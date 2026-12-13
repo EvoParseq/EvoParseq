@@ -518,7 +518,7 @@ impl Pipeline {
         }
     }
     pub fn submit(&self, bytes: &[u8], info: crate::video_stream::PacketInfo) -> bool {
-        self.submit_oriented(bytes, info, 0)
+        self.submit_at(bytes, info, None)
     }
     pub fn submit_oriented(
         &self,
