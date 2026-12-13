@@ -139,6 +139,15 @@ use eframe::{egui, egui_wgpu};
 use std::sync::{Arc, mpsc};
 use zeroize::Zeroizing;
 
+impl video_vulkan::Backlog for playback::Playback {
+    fn has_queued_video(&self) -> bool {
+        playback::Playback::has_queued_video(self)
+    }
+    fn defer_gpu(&self, ready: impl Fn() -> bool + Send + Sync + 'static) {
+        playback::Playback::defer_gpu(self, ready);
+    }
+}
+
 enum Command {
     Restore,
     SignIn(account::Login, account::Service, bool),
@@ -577,7 +586,16 @@ fn main() -> anyhow::Result<()> {
     let video_gpus = video_vulkan::adapters(&instance);
     let (wgpu_setup, video_context, video_error) =
         match video_vulkan::create(&instance, saved.video_gpu.as_ref()) {
-            Ok((setup, context)) => (egui_wgpu::WgpuSetup::Existing(setup), Some(context), None),
+            Ok((setup, context)) => (
+                egui_wgpu::WgpuSetup::Existing(egui_wgpu::WgpuSetupExisting {
+                    instance: setup.instance,
+                    adapter: setup.adapter,
+                    device: setup.device,
+                    queue: setup.queue,
+                }),
+                Some(context),
+                None,
+            ),
             Err(error) => (setup.into(), None, Some(error.to_string())),
         };
     let options = eframe::NativeOptions {
@@ -716,3 +734,38 @@ fn main() -> anyhow::Result<()> {
 #[cfg(test)]
 #[path = "../../ci-tests/video_reference.rs"]
 pub mod linux_video_reference;
+
+#[cfg(test)]
+mod backend_boundary_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn linux_gpu_backlog_adapter_keeps_one_wakeup_until_the_submission_is_ready() {
+        let playback = playback::Playback::new(egui::Context::default());
+        assert!(!video_vulkan::Backlog::has_queued_video(playback.as_ref()));
+        let bytes = [0, 0, 1, 0x65, 0x80];
+        let info = video_stream::Inspector::default().receive(&bytes).unwrap();
+        assert!(playback.submit_packet(&bytes, info).unwrap());
+        assert!(video_vulkan::Backlog::has_queued_video(playback.as_ref()));
+        let ready = Arc::new(AtomicBool::new(false));
+        let called = Arc::new(AtomicUsize::new(0));
+        let signal = ready.clone();
+        let observed = called.clone();
+        video_vulkan::Backlog::defer_gpu(playback.as_ref(), move || {
+            observed.fetch_add(1, Ordering::Relaxed);
+            signal.load(Ordering::Acquire)
+        });
+        video_vulkan::Backlog::defer_gpu(playback.as_ref(), || {
+            panic!("A pending submission must retain its original wakeup")
+        });
+        playback.poll_gpu();
+        assert_eq!(called.load(Ordering::Relaxed), 1);
+        ready.store(true, Ordering::Release);
+        playback.poll_gpu();
+        assert_eq!(called.load(Ordering::Relaxed), 2);
+        playback.poll_gpu();
+        assert_eq!(called.load(Ordering::Relaxed), 2);
+        playback.stop();
+    }
+}

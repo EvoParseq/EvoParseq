@@ -1,8 +1,15 @@
-//! One Vulkan device for decode and the existing egui renderer.
+//! One Vulkan device for decode and the presentation adapter.
 use anyhow::{Context as _, Result, bail, ensure};
 use ash::vk;
-use eframe::egui_wgpu::WgpuSetupExisting;
 use std::{ffi::CStr, sync::Arc};
+
+/// Opaque same-device handles transferred once to the presentation adapter.
+pub struct RenderSetup {
+    pub instance: wgpu::Instance,
+    pub adapter: wgpu::Adapter,
+    pub device: wgpu::Device,
+    pub queue: wgpu::Queue,
+}
 
 pub struct Context {
     pub adapter_name: String,
@@ -83,7 +90,7 @@ fn identity(
 pub fn create(
     instance: &wgpu::Instance,
     preference: Option<&crate::connection_settings::GpuPreference>,
-) -> Result<(WgpuSetupExisting, Arc<Context>)> {
+) -> Result<(RenderSetup, Arc<Context>)> {
     let requested = requested_adapter(std::env::args().skip(1))?;
     crate::event_log::record(
         "INFO",
@@ -122,7 +129,7 @@ pub fn create(
                         "adapter": info.name, "vendor_id": info.vendor, "device_id": info.device,
                     }),
                 );
-                let setup = WgpuSetupExisting {
+                let setup = RenderSetup {
                     instance: instance.clone(),
                     adapter,
                     device: context.device.clone(),

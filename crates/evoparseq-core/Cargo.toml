@@ -50,17 +50,3 @@ alluno-input-windows = { git = "https://github.com/alluno-io/alluno-input", rev 
 alluno-vdd = { git = "https://github.com/alluno-io/alluno-vdd", rev = "dc256235047e30b685ce652f52edc06ff7fb8ebe", optional = true }
 windows-core = "=0.62.2"
 windows = { version = "=0.62.2", features = ["Wdk_Graphics_Direct3D", "Win32_Devices_Display", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D10", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Media_MediaFoundation", "Win32_Media_Audio", "Win32_Media_Multimedia", "Win32_System_Performance", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Variant", "Win32_Security_Cryptography", "Win32_System_Memory"] }
-
-# Existing reviewed standard-protocol patches, never the Parsec/Phaze adapters.
-[patch.crates-io]
-faster-hex = { path = "../faster-hex-compat" }
-webrtc-util = { path = "../../vendor/webrtc-util-0.12.0" }
-webrtc-ice = { path = "../../vendor/webrtc-ice-0.14.0" }
-turn = { path = "../../vendor/turn-0.11.0" }
-dtls = { path = "../../vendor/dtls-0.13.0" }
-
-[profile.release]
-strip = true
-lto = "thin"
-codegen-units = 1
-opt-level = "s"

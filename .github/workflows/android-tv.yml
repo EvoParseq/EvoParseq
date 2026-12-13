@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
   push:
     branches: [main, dev]
-    paths: ['ci-tests/video_reference.rs', 'android-tv/**', '.github/workflows/android-tv.yml', 'src-native/src/**', 'src-native/vendor/**', 'src-native/crates/lowlat/**', 'src-native/crates/host-interop/**']
+    paths: ['Cargo.toml', 'Cargo.lock', 'vendor/**', 'ci-tests/video_reference.rs', 'android-tv/**', 'shared/**', 'crates/**', '.github/workflows/android-tv.yml', 'src-native/src/**', 'src-native/vendor/**', 'src-native/crates/lowlat/**', 'src-native/crates/host-interop/**']
   pull_request:
     branches: [dev]
-    paths: ['ci-tests/video_reference.rs', 'android-tv/**', '.github/workflows/android-tv.yml', 'src-native/src/**', 'src-native/vendor/**', 'src-native/crates/lowlat/**', 'src-native/crates/host-interop/**']
+    paths: ['Cargo.toml', 'Cargo.lock', 'vendor/**', 'ci-tests/video_reference.rs', 'android-tv/**', 'shared/**', 'crates/**', '.github/workflows/android-tv.yml', 'src-native/src/**', 'src-native/vendor/**', 'src-native/crates/lowlat/**', 'src-native/crates/host-interop/**']
 
 permissions:
   contents: read

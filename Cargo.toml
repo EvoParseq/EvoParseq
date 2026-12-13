@@ -1,0 +1,36 @@
+# Shared libraries only. Product roots opt out explicitly so host features
+# cannot be unified into the client by a workspace-wide library check.
+[workspace]
+resolver = "2"
+members = [
+    "crates/evoparseq-core",
+    "crates/faster-hex-compat",
+    "crates/native-encode-sys",
+    "crates/socket-qos",
+    "crates/video",
+]
+default-members = ["crates/evoparseq-core"]
+exclude = [
+    "client", "host", "src-native", "linux", "android-tv/native",
+    "src-native/crates/lowlat", "src-native/crates/host-interop",
+    "src-native/tests/turn-integration", "ci-tests/wayland-input",
+    "tools/qos-latency", "tools/pq-probe",
+    "vendor/webrtc-util-0.12.0", "vendor/webrtc-ice-0.14.0",
+    "vendor/turn-0.11.0", "vendor/dtls-0.13.0", "vendor/lowlat-drivers",
+]
+
+[patch.crates-io]
+faster-hex = { path = "crates/faster-hex-compat" }
+webrtc-util = { path = "vendor/webrtc-util-0.12.0" }
+webrtc-ice = { path = "vendor/webrtc-ice-0.14.0" }
+turn = { path = "vendor/turn-0.11.0" }
+dtls = { path = "vendor/dtls-0.13.0" }
+
+[patch."https://github.com/nomi-san/lowlat"]
+lowlat-drivers = { path = "vendor/lowlat-drivers" }
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+opt-level = "s"

@@ -140,6 +140,8 @@ does not mean that the protocol currently advertises that streaming mode.
 
 ## Source and verification
 
+- Root `Cargo.toml`/`Cargo.lock`: the shared-library workspace and its pinned test graph.
+  Client and host remain separate workspaces, with their own locked production graphs.
 - `client/`: Iced application, host book and Windows client adapters.
 - `host/`: command-line host entry point and CLI regression tests.
 - `crates/evoparseq-core/`: shared protocol, discovery, security, session models

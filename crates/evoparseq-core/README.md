@@ -12,8 +12,9 @@ enable the existing host adapters and imply `host-capture`.
 These are compile-time boundaries, not runtime switches. The host enables its
 adapters explicitly; the client leaves them disabled. No transport timing,
 wire/storage format, resource ownership or pixel path changes are introduced by
-this extraction. Keep the independent product manifests: a shared feature-unified
-workspace build must not accidentally enable host adapters in the client.
+this extraction. The repository workspace contains shared libraries only and
+uses the root Cargo.lock. Client and host explicitly own separate workspaces
+and locks: a workspace-wide library check cannot enable adapters in a product.
 
 GitHub CI checks/tests both receiver-only and host-adapter configurations, then
 checks the resolved production dependency graph for each executable. Builds and

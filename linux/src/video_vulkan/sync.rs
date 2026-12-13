@@ -35,7 +35,7 @@ impl Sync {
             state: Mutex::new(super::surface_usage::Usage::default()),
         }))
     }
-    pub fn defer_backlog(self: &Arc<Self>, playback: &crate::playback::Playback) {
+    pub fn defer_backlog(self: &Arc<Self>, playback: &impl super::Backlog) {
         if !playback.has_queued_video() {
             return;
         }

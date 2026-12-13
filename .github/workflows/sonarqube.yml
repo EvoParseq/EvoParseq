@@ -38,7 +38,11 @@ jobs:
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
-          workspaces: src-native
+          workspaces: |
+            src-native
+            .
+            client
+            host
           key: sonar-instrumented
       - name: Install pinned measurement tools
         shell: pwsh
@@ -90,20 +94,24 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          # DTLS is a dependency, not a harness workspace member. Instrument
-          # its retained tests through the locked graph, then export their exact
+          # DTLS is a patched dependency, not a shared-library workspace member. Instrument
+          # its complete existing suite through the locked core graph, then export the exact
           # Cargo-reported binary with the matching Rust toolchain's LLVM tools.
-          $coverageEnvironment = cargo llvm-cov show-env --manifest-path src-native/tests/turn-integration/Cargo.toml --target x86_64-pc-windows-msvc --dep-coverage dtls --pwsh
+          $coverageEnvironment = cargo llvm-cov show-env --manifest-path crates/evoparseq-core/Cargo.toml --target x86_64-pc-windows-msvc --dep-coverage dtls --pwsh
           if ($LASTEXITCODE -ne 0) { throw 'DTLS instrumentation setup failed' }
           Invoke-Expression ($coverageEnvironment | Out-String)
           $env:LLVM_PROFILE_FILE = Join-Path (Get-Location) 'coverage/dtls-%m-%p.profraw'
-          cargo llvm-cov clean --workspace --manifest-path src-native/tests/turn-integration/Cargo.toml
+          cargo llvm-cov clean --workspace --manifest-path crates/evoparseq-core/Cargo.toml
           if ($LASTEXITCODE -ne 0) { throw 'DTLS coverage cleanup failed' }
-          $artifacts = cargo test --locked --manifest-path src-native/tests/turn-integration/Cargo.toml --target x86_64-pc-windows-msvc -p dtls --lib --no-run --message-format=json
+          $artifacts = cargo test --locked --manifest-path crates/evoparseq-core/Cargo.toml --target x86_64-pc-windows-msvc -p dtls --lib --no-run --message-format=json
           if ($LASTEXITCODE -ne 0) { throw 'Instrumented DTLS test build failed' }
           $binaries = @($artifacts | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'dtls' -and $_.profile.test -and $_.executable } | ForEach-Object { $_.executable })
           if ($binaries.Count -ne 1) { throw 'Expected exactly one Cargo-reported DTLS test executable' }
-          & $binaries[0] evoparseq_tests --test-threads=1
+          Push-Location vendor/dtls-0.13.0
+          try {
+            & $binaries[0] --test-threads=1
+            if ($LASTEXITCODE -ne 0) { throw 'Instrumented complete DTLS regression suite failed' }
+          } finally { Pop-Location }
           if ($LASTEXITCODE -ne 0) { throw 'Instrumented DTLS crypto regression tests failed' }
           $sysroot = rustc --print sysroot
           if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain lookup failed' }

@@ -13,6 +13,12 @@ use eframe::{egui, egui_wgpu};
 use lowlat_decode::h264::{Read, Stream};
 use std::sync::Arc;
 
+/// Existing frontend wakeup registration; implementations retain their bounded queue.
+pub trait Backlog {
+    fn has_queued_video(&self) -> bool;
+    fn defer_gpu(&self, ready: impl Fn() -> bool + Send + Sync + 'static);
+}
+
 pub struct Decoder {
     context: Arc<Context>,
     stream: Option<Stream>,
@@ -119,7 +125,7 @@ impl Decoder {
 
     /// Nonblocking retirement. The two native submission slots bound CPU/GPU
     /// lead without dropping compressed references or blocking the UI thread.
-    pub fn defer_backlog(&self, playback: &crate::playback::Playback) {
+    pub fn defer_backlog(&self, playback: &impl Backlog) {
         if let Some(sync) = self
             .session
             .as_ref()

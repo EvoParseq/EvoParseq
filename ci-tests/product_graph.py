@@ -11,6 +11,8 @@ def validate(metadata, product):
     root = metadata["resolve"]["root"]
     if root not in packages or packages[root]["name"] != expected:
         raise ValueError("Wrong product root in Cargo metadata")
+    if metadata["workspace_members"] != [root]:
+        raise ValueError("Product must own a separate workspace")
     pending, visited = [root], set()
     while pending:
         current = pending.pop()

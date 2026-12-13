@@ -4,10 +4,10 @@ on:
   workflow_dispatch:
   pull_request:
     branches: [dev]
-    paths: ['ci-tests/wayland-input/**', 'ci-tests/video*.rs', 'linux/**', '.github/workflows/linux-flatpak.yml', 'src-native/**', 'shared/**', 'crates/**', 'assets/evoparseq.svg', 'assets/evoparseq.png']
+    paths: ['Cargo.toml', 'Cargo.lock', 'vendor/**', 'ci-tests/wayland-input/**', 'ci-tests/video*.rs', 'linux/**', '.github/workflows/linux-flatpak.yml', 'src-native/**', 'shared/**', 'crates/**', 'assets/evoparseq.svg', 'assets/evoparseq.png']
   push:
     branches: [main, dev]
-    paths: ['ci-tests/wayland-input/**', 'ci-tests/video*.rs', 'linux/**', '.github/workflows/linux-flatpak.yml', 'src-native/**', 'shared/**', 'crates/**', 'assets/evoparseq.svg', 'assets/evoparseq.png']
+    paths: ['Cargo.toml', 'Cargo.lock', 'vendor/**', 'ci-tests/wayland-input/**', 'ci-tests/video*.rs', 'linux/**', '.github/workflows/linux-flatpak.yml', 'src-native/**', 'shared/**', 'crates/**', 'assets/evoparseq.svg', 'assets/evoparseq.png']
 
 permissions:
   contents: read
@@ -51,10 +51,10 @@ jobs:
         run: |
           stage="$RUNNER_TEMP/linux-flatpak-src"
           mkdir -p "$stage"
-          git archive HEAD linux .cargo assets/evoparseq.svg assets/evoparseq.png LICENSE src-native shared crates vendor ci-tests | tar -x -C "$stage"
+          git archive HEAD Cargo.toml Cargo.lock linux .cargo assets/evoparseq.svg assets/evoparseq.png LICENSE src-native shared crates vendor ci-tests | tar -x -C "$stage"
           cd "$stage"
           rustfmt --edition 2024 --config skip_children=true --check linux/src/telemetry.rs linux/src/resources_linux.rs linux/src/secure_storage.rs linux/src/settings_linux.rs linux/src/main.rs linux/src/multi_display.rs linux/src/display_routes.rs linux/src/launcher.rs linux/src/desktop_linux.rs linux/src/native_loop.rs linux/src/session_overlay.rs linux/src/desktop_ui.rs linux/src/information_linux.rs linux/src/window_mode.rs linux/src/cursor_theme.rs linux/src/video_probe.rs linux/src/connection.rs linux/src/network_tests.rs linux/src/video_profile.rs linux/src/audio_pipewire.rs linux/src/audio_device.rs linux/src/gamepad_linux.rs linux/src/wayland_keys.rs linux/src/wayland_drag.rs linux/src/playback.rs linux/src/video_vulkan/*.rs linux/tests/video_contract.rs
-          cargo vendor --manifest-path linux/Cargo.toml --locked --versioned-dirs .cargo-vendor > .cargo/config.toml
+          cargo vendor --manifest-path linux/Cargo.toml --sync Cargo.toml --locked --versioned-dirs .cargo-vendor > .cargo/config.toml
       - name: Install Flatpak SDK
         run: |
           sudo apt-get update

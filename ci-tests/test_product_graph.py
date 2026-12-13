@@ -6,6 +6,7 @@ def graph(product="client", extra=(), features=()):
     names = ["evoparseq-" + product, "evoparseq-core", "webrtc-ice", "turn", "dtls", *extra]
     return {
         "packages": [{"id": n, "name": n} for n in names],
+        "workspace_members": [names[0]],
         "resolve": {
             "root": names[0],
             "nodes": [{
@@ -56,6 +57,17 @@ class ProductGraphTests(unittest.TestCase):
         data["resolve"]["nodes"][0]["deps"].pop()
         with self.assertRaises(ValueError):
             validate(data, "client")
+
+
+    def test_product_workspace_cannot_absorb_shared_library_members(self):
+        data = graph()
+        data["workspace_members"].append("evoparseq-core")
+        with self.assertRaises(ValueError):
+            validate(data, "client")
+        data = graph("host", features=("host-capture",))
+        data["workspace_members"] = []
+        with self.assertRaises(ValueError):
+            validate(data, "host")
 
 
 if __name__ == "__main__":

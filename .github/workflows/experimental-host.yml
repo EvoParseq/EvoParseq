@@ -24,7 +24,7 @@ jobs:
         with:
           workspaces: |
             host
-            crates/evoparseq-core
+            .
           cache-on-failure: true
       - name: Check standalone host
         shell: pwsh

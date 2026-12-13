@@ -50,7 +50,7 @@ jobs:
           workspaces: |
             src-native
             src-native/crates/lowlat
-            crates/video
+            .
             tools/qos-latency
             src-native/tests/turn-integration
       - name: Check application, adapters, tools and test targets

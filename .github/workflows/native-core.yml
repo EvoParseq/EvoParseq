@@ -30,7 +30,7 @@ jobs:
         with:
           workspaces: |
             client
-            crates/video
+            .
           cache-on-failure: true
       - name: Preserve optional GPU decoder contracts
         shell: pwsh

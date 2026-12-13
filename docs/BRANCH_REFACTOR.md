@@ -95,3 +95,33 @@ behavior and the absence of transport-specific metadata fields. Existing
 H.264/HEVC geometry, parameter-cache, format and recovery tests remain.
 This temporary fixture adapter is retired with the old applications; it is not
 a compatibility mode of the EvoParseq product or a new protocol layer.
+
+At `4579528`, all build/test jobs passed, including the independent client and
+host. Matching GitHub artifacts passed archive-digest/source association and
+offline version checks. Sonar reported 61.2% new coverage: relocated DTLS source
+had only 7.5% measured coverage because its explicit measurement ran only the
+EvoParseq-specific test filter. The complete existing DTLS suite is restored to
+that measurement, through the locked core graph and its correct fixture cwd.
+No coverage threshold or analyzed production-source scope is reduced.
+
+Seven new security findings identify missing ancestor Cargo.lock files after
+library extraction. Shared libraries now belong to a real root workspace with
+one canonical lock. Product manifests explicitly own independent workspaces;
+metadata confirms client core features remain empty and host core features are
+`devices,host-capture,native-encoders,nvenc`. Their production lockfiles are
+unchanged. Cargo workspace membership exclusions do not exclude Sonar source.
+
+The retained Vulkan backend no longer returns an Eframe type from device
+creation or names the application's concrete Playback type in GPU backlog
+registration. The presentation adapter transfers the same four initial opaque
+handles. A static Backlog interface delegates to the existing bounded queue and
+single coalesced wakeup; a hardware-free regression checks pending/ready/retired
+wakeup behavior. No pixels, GPU commands, timeline checks or buffers change.
+
+The shared-library root is the actual Cargo workspace used by library CI;
+member-local lockfiles are superseded by its canonical lock. Independent
+products/fixtures and upstream package roots have explicit membership bounds.
+Metadata validation creates no local target directory. The offline retained
+platform fixture includes the root manifests and vendors both locked graphs.
+The product graph guard now rejects multi-member product workspaces as well
+as leaked host features, with a dedicated malformed-membership regression.
