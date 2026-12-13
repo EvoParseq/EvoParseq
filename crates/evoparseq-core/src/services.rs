@@ -6,7 +6,9 @@ use crate::{
     protocol::{newer, Channel, Header},
     sound,
 };
-use anyhow::{ensure, Result};
+#[cfg(any(feature = "host-capture", test))]
+use anyhow::ensure;
+use anyhow::Result;
 use dtls::conn::DTLSConn;
 use std::{
     sync::{atomic::Ordering, Arc},

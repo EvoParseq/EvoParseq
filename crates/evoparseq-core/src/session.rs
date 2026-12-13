@@ -5,10 +5,10 @@ pub(crate) mod candidates;
 #[path = "session_tests.rs"]
 mod tests;
 use crate::{
-    config::{Settings, Video},
+    config::Settings,
     congestion::Feedback,
     diagnostics::step,
-    protocol::{Assembly, Channel, Header, MAX_FRAME},
+    protocol::{Assembly, Channel, Header},
     recovery::{Ack, AckCadence},
     route::{Attempt, Failure, Plan},
     signaling::{session_id, Body, Inbox, Signal},
@@ -16,11 +16,15 @@ use crate::{
 };
 #[cfg(any(feature = "host-capture", test))]
 use crate::{
+    config::Video,
     congestion::{adaptive_frame_budget, Controller},
     media::Worker,
+    protocol::MAX_FRAME,
     recovery::Pacer,
 };
-use anyhow::{anyhow, bail, ensure, Result};
+#[cfg(any(feature = "host-capture", test))]
+use anyhow::anyhow;
+use anyhow::{bail, ensure, Result};
 use dtls::conn::DTLSConn;
 use std::{
     path::Path,
@@ -330,10 +334,12 @@ pub(crate) async fn serve_sessions<F: std::future::Future<Output = Result<Inbox>
 }
 
 #[derive(Default)]
+#[cfg(any(feature = "host-capture", test))]
 struct HostSession {
     transport: Option<Endpoint>,
     active: Option<DTLSConn>,
 }
+#[cfg(any(feature = "host-capture", test))]
 impl HostSession {
     async fn close(self) {
         if let Some(connection) = self.active {
