@@ -1,5 +1,5 @@
 //! Offline synthetic image readback only. No stream, credentials or user pixels.
-#[path = "../../src-native/src/video_format.rs"]
+#[path = "../../shared/src/video_format.rs"]
 mod video_format;
 #[path = "../src/video_layout.rs"]
 mod video_layout;

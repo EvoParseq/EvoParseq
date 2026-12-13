@@ -1,12 +1,18 @@
 # Shared Rust media and platform source
 
-Canonical implementations used by the independent EvoParseq client and host.
+Canonical reusable media and platform implementations. The independent Windows
+products compile the modules they use; optional codec/platform helpers are
+retained for future ports without adding their dependencies to either product.
 Modules are compiled in their consumer's existing namespace; this relocation
 does not add an abstraction, event queue, buffer, thread or runtime dependency.
 
 - `src/connection_settings.rs`: shared presentation/GPU selection rules.
 - `src/video_*.rs`, `src/frame_timing.rs`, `src/viewport.rs`: codec inspection,
   decoder surfaces, scheduling, GPU presentation and their retained tests.
+- `src/audio_*.rs`: retained audio layout, bounded callback/recovery and raw
+  Opus codec helpers for platform backends. The current EvoParseq wire codec
+  remains AAC/PCM; retaining Opus code does not negotiate an Opus session.
+- `src/video_format.rs`, `src/cursor_pixels.rs`: reusable format and cursor models.
 - `src/gpu_windows.rs`, `src/media_scheduling.rs`: documented Windows adapters.
 - `src/cloudflare_api.rs`, `src/event_log.rs`, `src/connection_log.rs`: bounded
   credential exchange and diagnostics without an account-client dependency.

@@ -9,12 +9,12 @@ mod app_style;
 #[path = "../../src-native/src/attempt.rs"]
 pub mod attempt;
 mod audio_device;
-#[path = "../../src-native/src/audio_layout.rs"]
+#[path = "../../shared/src/audio_layout.rs"]
 pub mod audio_layout;
 mod audio_pipewire;
-#[path = "../../src-native/src/audio_recovery.rs"]
+#[path = "../../shared/src/audio_recovery.rs"]
 mod audio_recovery;
-#[path = "../../src-native/src/audio_stream.rs"]
+#[path = "../../shared/src/audio_stream.rs"]
 pub mod audio_stream;
 #[path = "../../shared/src/codec_initialization.rs"]
 pub mod codec_initialization;
@@ -71,7 +71,7 @@ mod clipboard_sync;
 #[path = "../../src-native/src/control.rs"]
 pub mod control;
 mod cursor_linux;
-#[path = "../../src-native/src/cursor_pixels.rs"]
+#[path = "../../shared/src/cursor_pixels.rs"]
 mod cursor_pixels;
 mod cursor_theme;
 #[path = "../../src-native/src/desktop_input.rs"]
@@ -118,7 +118,7 @@ mod session_overlay;
 pub mod signaling;
 #[path = "../../src-native/src/transport.rs"]
 pub mod transport;
-#[path = "../../src-native/src/video_format.rs"]
+#[path = "../../shared/src/video_format.rs"]
 pub mod video_format;
 mod video_layout;
 #[path = "../../shared/src/video_output.rs"]

@@ -274,7 +274,7 @@ jobs:
                   if line.startswith('DA:') and int(line.split(',')[1]) > 0:
                       executed.add(current)
           assert any(line.startswith('SF:linux/src/') for line in lines), 'Missing measured Linux coverage'
-          required = {'linux/src/video_planes.rs', 'linux/src/video_vulkan/hevc_parameters.rs', 'src-native/src/video_format.rs', 'linux/src/wayland_drag.rs', 'linux/vendor/wgpu-hal/src/dynamic/device.rs', 'linux/vendor/wgpu-hal/src/dynamic/command.rs', 'linux/vendor/wgpu-hal/src/dynamic/queue.rs'}
+          required = {'linux/src/video_planes.rs', 'linux/src/video_vulkan/hevc_parameters.rs', 'shared/src/video_format.rs', 'linux/src/wayland_drag.rs', 'linux/vendor/wgpu-hal/src/dynamic/device.rs', 'linux/vendor/wgpu-hal/src/dynamic/command.rs', 'linux/vendor/wgpu-hal/src/dynamic/queue.rs'}
           assert required <= executed, f'Missing executed production-module coverage: {required - executed}'
           Path('coverage/linux.info').write_text('\n'.join(lines) + '\n')
           PY

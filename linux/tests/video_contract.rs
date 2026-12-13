@@ -1,14 +1,14 @@
 extern crate alloc;
-#[path = "../../src-native/src/video_format.rs"]
+#[path = "../../shared/src/video_format.rs"]
 mod video_format;
 #[path = "../src/video_layout.rs"]
 mod video_layout;
 #[path = "../src/video_planes.rs"]
 mod video_planes;
 
-#[path = "../../src-native/src/audio_layout.rs"]
+#[path = "../../shared/src/audio_layout.rs"]
 mod audio_layout;
-#[path = "../../src-native/src/audio_stream.rs"]
+#[path = "../../shared/src/audio_stream.rs"]
 mod audio_stream;
 #[path = "../src/display_routes.rs"]
 mod display_routes;
@@ -19,7 +19,7 @@ mod lowlat_ingress;
 #[path = "../../src-native/src/stream_loading.rs"]
 mod stream_loading;
 
-#[path = "../../src-native/src/cursor_pixels.rs"]
+#[path = "../../shared/src/cursor_pixels.rs"]
 mod cursor_pixels;
 #[path = "../../src-native/src/desktop_input.rs"]
 mod desktop_input;

@@ -7,7 +7,7 @@ device reports the exact decode profile and original-surface format support.
 Phaze retains its existing HEVC 8-bit negotiation; Parsec can also request 10-bit.
 
 The OS-free format validation, crop units, capability selection and processing
-names live in `src-native/src/video_format.rs`. Native Vulkan operations remain
+names live in `shared/src/video_format.rs`. Native Vulkan operations remain
 Linux adapters. Initial connections, relay retries and additional display windows
 carry the same selected chroma setting. Transport/routing/timers are unchanged.
 

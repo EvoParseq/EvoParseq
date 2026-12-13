@@ -19,7 +19,7 @@ pub fn run(
     telemetry: &telemetry::Session,
     manager: &Manager,
 ) -> Result<String> {
-    playback.use_phaze_queue_policy();
+    playback.use_drop_newest_policy();
     let saved = manager.view().0;
     playback.local_cursor.store(true, Ordering::Release);
     let mut audio = crate::audio_pipewire::Config::new(&saved, crate::audio_layout::Layout::STEREO);

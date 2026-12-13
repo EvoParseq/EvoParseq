@@ -438,7 +438,7 @@ impl Pipeline {
             .flatten();
         let mut queue = Queue::with_display_policy(policy);
         if window.uses_reference_recovery_queue() {
-            queue.use_phaze_queue_policy();
+            queue.use_drop_newest_policy();
         }
         let shared = Arc::new((Mutex::new(queue), Condvar::new(), wake));
         shared

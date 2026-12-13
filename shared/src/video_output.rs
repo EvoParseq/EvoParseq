@@ -334,8 +334,8 @@ pub struct Queue {
     pub stream_generation: u64,
     recovery_started: Option<Instant>,
     recovery_attempts: u8,
-    phaze_drop_on_overflow: bool,
-    phaze_overflow_drops: u64,
+    drop_newest_on_overflow: bool,
+    overflow_drops: u64,
     recovery_healthy_since: Option<(Instant, u64)>,
     optional_setup: bool,
     request_pending: bool,
@@ -361,8 +361,8 @@ impl Default for Queue {
             stream_generation: 0,
             recovery_started: None,
             recovery_attempts: 0,
-            phaze_drop_on_overflow: false,
-            phaze_overflow_drops: 0,
+            drop_newest_on_overflow: false,
+            overflow_drops: 0,
             recovery_healthy_since: None,
             optional_setup: false,
             request_pending: false,
@@ -372,28 +372,28 @@ impl Default for Queue {
 }
 
 impl Queue {
-    /// Explicit Phaze session setup only; other transports retain their policy.
-    pub fn use_phaze_queue_policy(&mut self) {
-        self.phaze_drop_on_overflow = true;
+    /// Explicitly retain queued compressed work and drop an incoming picture on overflow.
+    pub fn use_drop_newest_policy(&mut self) {
+        self.drop_newest_on_overflow = true;
     }
 
     /// Called after input validation, before allocating/copying an incoming
     /// picture when an adapter already knows its size.
-    pub fn discard_phaze_overflow(&mut self, incoming_bytes: usize) -> bool {
-        if !self.phaze_drop_on_overflow
+    pub fn discard_queue_overflow(&mut self, incoming_bytes: usize) -> bool {
+        if !self.drop_newest_on_overflow
             || (self.frames.len() < MAX_FRAMES
                 && self.report.queue_bytes.saturating_add(incoming_bytes) <= MAX_BYTES)
         {
             return false;
         }
-        self.phaze_overflow_drops = self.phaze_overflow_drops.saturating_add(1);
+        self.overflow_drops = self.overflow_drops.saturating_add(1);
         self.report.frames_dropped = self.report.frames_dropped.saturating_add(1);
-        if self.phaze_overflow_drops.is_power_of_two() {
+        if self.overflow_drops.is_power_of_two() {
             crate::event_log::record(
                 "WARN",
                 "video_queue_overflow_drop",
-                serde_json::json!({"reason":"phaze_compressed_queue_full",
-                    "overflow_drops":self.phaze_overflow_drops,
+                serde_json::json!({"reason":"compressed_queue_full_drop_newest",
+                    "overflow_drops":self.overflow_drops,
                     "queue_depth":self.report.queue_depth,"queue_bytes":self.report.queue_bytes}),
             );
         }
@@ -557,17 +557,17 @@ impl Queue {
             self.recycle(bytes);
             return false;
         }
-        // Stock Phaze 0.15.2 retains queued work and drops the incoming
+        // When selected, the drop-newest policy retains queued work and drops the incoming
         // picture. Queue pressure alone must not restart the host stream,
         // recreate the decoder or exhaust a decoder-error budget.
-        if self.discard_phaze_overflow(bytes.len()) {
+        if self.discard_queue_overflow(bytes.len()) {
             self.recycle(bytes);
             return false;
         }
         if self.frames.len() >= MAX_FRAMES
             || self.report.queue_bytes.saturating_add(bytes.len()) > MAX_BYTES
         {
-            // Preserve the existing recovery policy of other transports.
+            // Recovery remains the default unless drop-newest was explicitly selected.
             self.recover_for(Instant::now(), "compressed_queue_full");
             self.report.frames_dropped = self.report.frames_dropped.saturating_add(1);
             return false;
@@ -1511,10 +1511,10 @@ mod tests {
         assert_eq!(snapshot.hardware_decode_status(), "No");
     }
     #[test]
-    fn phaze_overflow_keeps_queued_frames_and_drops_only_new_arrivals() {
+    fn drop_newest_overflow_keeps_queued_frames_and_drops_only_new_arrivals() {
         let now = Instant::now();
         let mut q = Queue::default();
-        q.use_phaze_queue_policy();
+        q.use_drop_newest_policy();
         for index in 0..MAX_FRAMES {
             assert!(q.submit(&[index as u8], index == 0, false, index as i64));
         }
@@ -1530,7 +1530,7 @@ mod tests {
             assert!(q.take_keyframe_request(now).is_none());
             assert!(q.report.failure_stage.is_none());
         }
-        assert_eq!(q.phaze_overflow_drops, 3);
+        assert_eq!(q.overflow_drops, 3);
         assert_eq!(q.report.frames_dropped, 3);
         for index in 0..MAX_FRAMES {
             let frame = q.pop().unwrap();
@@ -1546,7 +1546,7 @@ mod tests {
     fn repeated_phaze_queue_pressure_never_exhausts_a_decoder_error_budget() {
         let now = Instant::now();
         let mut q = Queue::default();
-        q.use_phaze_queue_policy();
+        q.use_drop_newest_policy();
         for attempt in 0..3 {
             assert!(q.recover(now + Duration::from_secs(attempt)));
             q.recovered(now + Duration::from_secs(attempt));
@@ -1568,7 +1568,7 @@ mod tests {
                 q.recycle(frame.bytes);
             }
         }
-        assert_eq!(q.phaze_overflow_drops, 40);
+        assert_eq!(q.overflow_drops, 40);
         assert_eq!(q.report.frames_dropped, 40);
         // A genuine fourth decoder failure still follows the existing bounded policy.
         assert!(!q.recover(now + Duration::from_secs(600)));
@@ -1576,9 +1576,9 @@ mod tests {
     }
 
     #[test]
-    fn phaze_byte_budget_drops_incoming_buffers_and_preserves_input_validation() {
+    fn drop_newest_byte_budget_drops_incoming_buffers_and_preserves_input_validation() {
         let mut q = Queue::default();
-        q.use_phaze_queue_policy();
+        q.use_drop_newest_policy();
         let packet_bytes = MAX_ENCODED_MESSAGE.min(MAX_BYTES);
         for index in 0..MAX_BYTES / packet_bytes {
             assert!(q.submit_codec(
@@ -1610,10 +1610,10 @@ mod tests {
     }
 
     #[test]
-    fn phaze_setup_pressure_does_not_restart_the_stream_or_disable_native_watchdogs() {
+    fn drop_newest_setup_pressure_does_not_restart_the_stream_or_disable_native_watchdogs() {
         let now = Instant::now();
         let mut q = Queue::default();
-        q.use_phaze_queue_policy();
+        q.use_drop_newest_policy();
         q.optional_setup(true);
         q.begin_native_call(NativeOperation::Setup, now);
         for _ in 0..MAX_FRAMES {

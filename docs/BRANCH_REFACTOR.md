@@ -48,3 +48,41 @@ names/licenses and provenance references are not evidence of an unused runtime.
 No local compilation or local build cache creation is permitted. No coverage
 threshold reduction, production-source analysis exclusion, warning suppression
 or disabled required check is an acceptable shortcut.
+
+## Implementation progress
+
+The shared source extraction and common-core split are implemented. The client
+and host no longer import source or package manifests from `src-native`.
+Standard connectivity/security patches now live in `vendor/`; optional GPU
+codec capabilities live in `crates/video`, with original licenses and package
+identities retained. The ICE socket adapter lives in `crates/socket-qos`.
+These relocations preserve implementation text and do not establish a speedup.
+
+The root README and client/host setup guides now describe the independent
+Windows products, public-key pairing, client-controlled settings and CI-only
+builds. They separate implemented behavior from future codecs/service hosting.
+
+Application retirement and final packaging cleanup remain a separate step:
+the earlier application trees still support retained platform-validation
+fixtures during extraction. Their presence is not a claim that those apps are
+products of this branch. Complete the platform/backend boundary before deleting
+source needed by future ports; then verify the final resolved product graphs
+and measured Sonar gate. Do not mark the entire refactor finished based only on
+successful documentation or relocation checks.
+
+The compressed-video queue's optional drop-newest policy and its tests now
+use transport-independent names. Queue bounds, frame ownership, default
+recovery and watchdog behavior are unchanged. The overflow event name remains
+`video_queue_overflow_drop`; its descriptive reason is now
+`compressed_queue_full_drop_newest`.
+
+The current client's CI builds/tests the Iced product and retains optional
+GPU decoder contract tests. It no longer packages the earlier Windows account
+application or its migration alias. Other retained backend validation remains
+until the platform extraction is complete.
+
+At `5d8a93f`, GitHub ran 136 host-feature core tests and 115 receiver-only core
+tests successfully. The thin host then identified a hex-fixture ownership
+error: the integration test still belonged to the executable after its helper
+dependency moved to the core. The fixture is moved intact to the core tests;
+this is not a disabled test. Final-head CI/Sonar validation remains required.

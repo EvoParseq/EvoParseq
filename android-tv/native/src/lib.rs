@@ -6,13 +6,13 @@ pub mod account;
 pub mod account_signaling;
 #[path = "../../../src-native/src/attempt.rs"]
 pub mod attempt;
-#[path = "../../../src-native/src/audio_layout.rs"]
+#[path = "../../../shared/src/audio_layout.rs"]
 pub mod audio_layout;
 mod audio_preferences;
 #[cfg(any(target_os = "android", test))]
-#[path = "../../../src-native/src/audio_recovery.rs"]
+#[path = "../../../shared/src/audio_recovery.rs"]
 mod audio_recovery;
-#[path = "../../../src-native/src/audio_stream.rs"]
+#[path = "../../../shared/src/audio_stream.rs"]
 pub mod audio_stream;
 #[path = "../../../shared/src/codec_initialization.rs"]
 pub mod codec_initialization;

@@ -10,10 +10,13 @@ pub mod app_style;
 mod attempt;
 #[cfg(windows)]
 mod audio_endpoint_windows;
+#[path = "../../shared/src/audio_layout.rs"]
 mod audio_layout;
 #[cfg(windows)]
 mod audio_output;
+#[path = "../../shared/src/audio_recovery.rs"]
 mod audio_recovery;
+#[path = "../../shared/src/audio_stream.rs"]
 mod audio_stream;
 #[cfg(windows)]
 mod audio_windows;
@@ -32,6 +35,7 @@ mod crypto_policy_tests;
 #[cfg(windows)]
 mod cursor;
 #[cfg(any(windows, test))]
+#[path = "../../shared/src/cursor_pixels.rs"]
 mod cursor_pixels;
 #[cfg(test)]
 mod data_only_policy_tests;
@@ -123,6 +127,7 @@ mod updater_ui;
 #[path = "../../shared/src/video_color.rs"]
 mod video_color;
 #[cfg(test)]
+#[path = "../../shared/src/video_format.rs"]
 mod video_format;
 #[path = "../../shared/src/video_output.rs"]
 mod video_output;
