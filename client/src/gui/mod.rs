@@ -1,5 +1,6 @@
 //! Iced owns every application widget. Native code only adapts Windows media.
 mod app;
+mod caption;
 mod icons;
 mod platform;
 mod style;

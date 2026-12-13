@@ -103,6 +103,11 @@ mod windows_test {
                             return Task::batch([bounds(bar, false), bounds(panel, true)]);
                         }
                         3 => {
+                            if std::env::args().any(|a| a == "--hold")
+                                && self.start.elapsed() < Duration::from_secs(40)
+                            {
+                                return Task::none();
+                            }
                             let (Some(bar), Some(panel)) = (self.bar, self.panel) else {
                                 return Task::none();
                             };
@@ -118,6 +123,7 @@ mod windows_test {
                                     panic!("Windows handle required")
                                 };
                                 unsafe {
+                                    SendMessageW(raw.hwnd.get() as HWND, WM_ENTERSIZEMOVE, 0, 0);
                                     SetWindowPos(
                                         raw.hwnd.get() as HWND,
                                         std::ptr::null_mut(),
@@ -127,6 +133,7 @@ mod windows_test {
                                         0,
                                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
                                     );
+                                    SendMessageW(raw.hwnd.get() as HWND, WM_EXITSIZEMOVE, 0, 0);
                                 }
                             })
                             .map(|_| Event::Ui(ui::Message::Ignore));
@@ -146,7 +153,13 @@ mod windows_test {
                             assert_eq!((bar[0], bar[1]), (origin[0] + 40, origin[1] + 30));
                             assert!((bar[2] - panel[2]).abs() <= 2);
                             let scale = (bar[2] - bar[0]) as f32 / desktop::OVERLAY_WIDTH;
-                            assert!((panel[1] - bar[1] - (60. * scale).round() as i32).abs() <= 2);
+                            assert!(
+                                (panel[1]
+                                    - bar[1]
+                                    - ((desktop::OVERLAY_COLLAPSED + 8.) * scale).round() as i32)
+                                    .abs()
+                                    <= 2
+                            );
                             self.stage = 6;
                             return self.app.update(ui::Message::Stats).map(Event::Ui);
                         }
@@ -228,7 +241,15 @@ mod windows_test {
             Smoke::view,
         )
         .default_font(iced::Font::with_name(desktop::FONT_FAMILY))
-        .title(|_: &Smoke, _| String::from("EvoParseq isolated overlay test"))
+        .title(|s: &Smoke, id| {
+            String::from(if s.app.overlay == Some(id) {
+                "EvoParseq toolbar fixture"
+            } else if s.app.flyout == Some(id) {
+                "EvoParseq panel fixture"
+            } else {
+                "EvoParseq isolated overlay test"
+            })
+        })
         .subscription(|s: &Smoke| {
             Subscription::batch([
                 ui::subscription(&s.app).map(Event::Ui),

@@ -16,10 +16,21 @@ pub fn local_metrics(snapshot: &crate::video_output::Snapshot) -> String {
         }
     };
     format!(
-        "Decode {} | Present {} | Drops {}",
+        "Decode {} | Present {} | Drops {}\nSubmission interval {} | Average {} | Peak {}",
         ms(&t.decoder_residence),
         ms(&t.present_call),
-        snapshot.frames_dropped
+        snapshot.frames_dropped,
+        ms(&t.present_interval),
+        if t.present_interval.count > 0 {
+            format!("{:.2} ms", t.present_interval.average_ms)
+        } else {
+            "N/A".into()
+        },
+        if t.present_interval.count > 0 {
+            format!("{:.2} ms", t.present_interval.peak_ms)
+        } else {
+            "N/A".into()
+        }
     )
 }
 pub fn connection_stats(
@@ -115,6 +126,19 @@ mod tests {
         assert!(connection_stats(&p, Some(&stats), "").contains("Route: N/A"));
         *p.route.lock().unwrap() = "TURN".into();
         assert!(connection_stats(&p, Some(&stats), "ok").contains("Route: TURN"));
-        assert!(local_metrics(&Default::default()).contains("Decode N/A"));
+        let mut snapshot = crate::video_output::Snapshot::default();
+        assert!(
+            local_metrics(&snapshot).contains("Submission interval N/A | Average N/A | Peak N/A")
+        );
+        snapshot
+            .local_timing
+            .present_interval
+            .record(std::time::Duration::from_millis(10));
+        snapshot
+            .local_timing
+            .present_interval
+            .record(std::time::Duration::from_millis(30));
+        assert!(local_metrics(&snapshot)
+            .contains("Submission interval 30.00 ms | Average 20.00 ms | Peak 30.00 ms"));
     }
 }

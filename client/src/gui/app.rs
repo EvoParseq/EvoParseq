@@ -26,7 +26,6 @@ pub struct App {
     peer: Option<String>,
     overlay_handle: Option<usize>,
     flyout_handle: Option<usize>,
-    bar_offset: (i32, i32),
 }
 #[derive(Clone)]
 pub enum Message {
@@ -34,8 +33,6 @@ pub enum Message {
     Opened(window::Id),
     Close(window::Id),
     Tick,
-    Moved(window::Id),
-    BarMoved(platform::Anchor),
     Drag(window::Id),
     Minimize,
     Maximize,
@@ -139,7 +136,6 @@ pub fn run() -> Result<()> {
             peer: None,
             overlay_handle: None,
             flyout_handle: None,
-            bar_offset: (0, 0),
         };
         (app, open.map(Message::Opened))
     };
@@ -184,7 +180,6 @@ impl App {
             peer: None,
             overlay_handle: None,
             flyout_handle: None,
-            bar_offset: (0, 0),
         }
     }
     pub fn busy(&self) -> bool {
@@ -236,7 +231,7 @@ impl App {
         } else if let Some(id) = self.flyout.take() {
             self.flyout_handle = None;
             if let Some(active) = &self.active {
-                platform::track(&active.window, self.overlay_handle, None, self.bar_offset);
+                platform::track(&active.window, self.overlay_handle, None);
             }
             return window::close(id);
         }
@@ -288,7 +283,6 @@ impl App {
             if let Some(result) = active.finished() {
                 self.active = None;
                 self.peer = None;
-                self.bar_offset = (0, 0);
                 self.overlay_handle = None;
                 self.flyout_handle = None;
                 if let Err(e) = result {
@@ -311,12 +305,7 @@ impl App {
             }
             return Task::none();
         };
-        platform::track(
-            &active.window,
-            self.overlay_handle,
-            self.flyout_handle,
-            self.bar_offset,
-        );
+        platform::track(&active.window, self.overlay_handle, self.flyout_handle);
         Task::none()
     }
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -361,38 +350,6 @@ impl App {
                 if !self.busy() {
                     return iced::exit();
                 }
-            }
-            Message::Moved(id) if self.overlay == Some(id) => {
-                return window::run(id, |w| {
-                    w.window_handle()
-                        .ok()
-                        .and_then(|h| platform::bounds(h.as_raw()))
-                })
-                .map(|a| a.map_or(Message::Ignore, Message::BarMoved));
-            }
-            Message::Moved(_) => {}
-            Message::BarMoved(anchor) => {
-                if let Some(active) = &self.active {
-                    let target = active.window.overlay_tracking.lock().unwrap().target;
-                    if target.is_some_and(|t| t.x == anchor.x && t.y == anchor.y) {
-                        return Task::none();
-                    }
-                    if let Some(base) = platform::anchor(
-                        &active.window,
-                        false,
-                        self.overlay_handle,
-                        self.flyout_handle,
-                    ) {
-                        self.bar_offset = (anchor.x - base.x, anchor.y - base.y);
-                    }
-                    platform::track(
-                        &active.window,
-                        self.overlay_handle,
-                        self.flyout_handle,
-                        self.bar_offset,
-                    );
-                }
-                return self.tick();
             }
             Message::Tick => return self.tick(),
             Message::Drag(id) => return window::drag(id),
@@ -454,6 +411,9 @@ impl App {
                 if let Err(e) = self.persist(next) {
                     self.error(e)
                 } else {
+                    if let Some(s) = &self.active {
+                        s.window.appearance(theme == Appearance::Dark);
+                    }
                     let mut tasks = vec![self.native_material(self.main)];
                     if let Some(id) = self.overlay {
                         tasks.push(self.native_material(id))
@@ -495,6 +455,9 @@ impl App {
                             if self.quitting {
                                 session.window.request_stop()
                             }
+                            session
+                                .window
+                                .appearance(self.book.appearance == Appearance::Dark);
                             self.active = Some(session);
                             self.expanded = false;
                             self.stats = false;
@@ -651,10 +614,6 @@ impl App {
         if self.busy() || self.quitting {
             Subscription::batch([
                 windows,
-                window::events().filter_map(|(id, event)| match event {
-                    window::Event::Moved(_) => Some(Message::Moved(id)),
-                    _ => None,
-                }),
                 iced::time::every(Duration::from_millis(100)).map(|_| Message::Tick),
             ])
         } else {
@@ -761,29 +720,13 @@ mod tests {
         let _ = app.update(Message::Display("Virtual 720p".into()));
         assert_eq!(handle.panel.state().display, 1);
         let _ = app.update(Message::Display("bad".into()));
-        let bar = platform::anchor(&handle, false, None, None).unwrap();
-        let _ = app.update(Message::BarMoved(platform::Anchor {
-            x: 125,
-            y: 110,
-            ..bar
-        }));
-        assert_eq!(app.bar_offset, (125 - bar.x, 110 - bar.y));
-        let saved = app.bar_offset;
-        let target = platform::Anchor {
-            x: 150,
-            y: 160,
-            ..bar
-        };
-        handle.overlay_tracking.lock().unwrap().target = Some(target);
-        let _ = app.update(Message::BarMoved(target));
-        assert_eq!(app.bar_offset, saved);
         let _ = app.update(Message::ToggleOverlay);
         assert!(handle
-            .overlay_hidden
+            .overlay_collapsed
             .load(std::sync::atomic::Ordering::Acquire));
         let _ = app.update(Message::ToggleOverlay);
         assert!(!handle
-            .overlay_hidden
+            .overlay_collapsed
             .load(std::sync::atomic::Ordering::Acquire));
         let overlay = app.overlay.unwrap();
         let flyout = window::Id::unique();

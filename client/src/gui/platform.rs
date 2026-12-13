@@ -32,7 +32,7 @@ pub fn material(raw: RawWindowHandle, dark: bool, overlay: bool) {
         unsafe {
             let hwnd = raw.hwnd.get() as HWND;
             let mode = i32::from(dark);
-            let backdrop = if overlay { 3u32 } else { 2u32 };
+            let backdrop = if overlay { 1u32 } else { 2u32 };
             // Windows 11 can supply the native material. Older systems retain
             // Iced's translucent fill when a documented DWM attribute is rejected.
             let _ = DwmSetWindowAttribute(
@@ -48,10 +48,10 @@ pub fn material(raw: RawWindowHandle, dark: bool, overlay: bool) {
                 4,
             );
             let margins = windows_sys::Win32::UI::Controls::MARGINS {
-                cxLeftWidth: -1,
-                cxRightWidth: -1,
-                cyTopHeight: -1,
-                cyBottomHeight: -1,
+                cxLeftWidth: if overlay { 0 } else { -1 },
+                cxRightWidth: if overlay { 0 } else { -1 },
+                cyTopHeight: if overlay { 0 } else { -1 },
+                cyBottomHeight: if overlay { 0 } else { -1 },
             };
             let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
             if overlay {
@@ -155,7 +155,7 @@ unsafe extern "system" fn overlay_proc(
         RemoveWindowSubclass(hwnd, Some(overlay_proc), 2);
     }
     let result = DefSubclassProc(hwnd, msg, wp, lp);
-    if msg == WM_SIZE || msg == WM_DPICHANGED {
+    if matches!(msg, WM_SIZE | WM_DPICHANGED | WM_WINDOWPOSCHANGED) {
         shape(hwnd);
     }
     result
@@ -166,7 +166,16 @@ unsafe fn shape(hwnd: HWND) {
         return;
     }
     let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32 / 96.;
-    let inset = (8. * dpi).round() as i32;
+    let inset = 0;
+    let mut existing = RECT::default();
+    if GetWindowRgnBox(hwnd, &mut existing) != 0
+        && existing.left == 0
+        && existing.top == 0
+        && existing.right == r.right - r.left
+        && existing.bottom == r.bottom - r.top
+    {
+        return;
+    }
     let radius = (48. * dpi).round() as i32;
     let region = CreateRoundRectRgn(
         inset,
@@ -186,9 +195,10 @@ pub struct Tracking {
     pub flyout: Option<usize>,
     pub offset: (i32, i32),
     pub target: Option<Anchor>,
+    dragging: bool,
     pending: bool,
 }
-pub fn track(window: &Arc<Window>, bar: Option<usize>, flyout: Option<usize>, offset: (i32, i32)) {
+pub fn track(window: &Arc<Window>, bar: Option<usize>, flyout: Option<usize>) {
     if let Some(bar) = bar {
         // This installer runs on the Iced HWND owner thread. A subclass owns
         // exactly one Arc until NCDESTROY; native video threads never dereference
@@ -214,13 +224,14 @@ pub fn track(window: &Arc<Window>, bar: Option<usize>, flyout: Option<usize>, of
         }
     }
     let mut tracking = window.overlay_tracking.lock().unwrap();
-    let changed = (tracking.bar, tracking.flyout, tracking.offset) != (bar, flyout, offset);
+    let changed = (tracking.bar, tracking.flyout) != (bar, flyout);
     if tracking.bar != bar {
         tracking.pending = false;
+        tracking.offset = (0, 0);
+        tracking.dragging = false;
     }
     tracking.bar = bar;
     tracking.flyout = flyout;
-    tracking.offset = offset;
     drop(tracking);
     if changed {
         window.refresh_overlay();
@@ -231,6 +242,9 @@ pub fn track(window: &Arc<Window>, bar: Option<usize>, flyout: Option<usize>, of
 pub fn follow(window: &Window) {
     let state = *window.overlay_tracking.lock().unwrap();
     let Some(bar) = state.bar else { return };
+    if state.dragging {
+        return;
+    }
     let Some(base) = anchor(window, false, state.bar, state.flyout) else {
         return;
     };
@@ -297,6 +311,31 @@ unsafe extern "system" fn follow_proc(
 ) -> LRESULT {
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     let window = &*(data as *const Window);
+    if msg == WM_ENTERSIZEMOVE {
+        window.overlay_tracking.lock().unwrap().dragging = true;
+    }
+    if msg == WM_WINDOWPOSCHANGED || msg == WM_EXITSIZEMOVE {
+        let dragging = window.overlay_tracking.lock().unwrap().dragging;
+        if dragging {
+            let raw = RawWindowHandle::Win32(raw_window_handle::Win32WindowHandle::new(
+                std::num::NonZeroIsize::new(hwnd as isize).unwrap(),
+            ));
+            if let (Some(actual), Some(base)) = (bounds(raw), anchor(window, false, None, None)) {
+                let mut state = window.overlay_tracking.lock().unwrap();
+                state.offset = (actual.x - base.x, actual.y - base.y);
+                state.target = Some(actual);
+                let panel = state.flyout;
+                drop(state);
+                if let Some(panel) = panel {
+                    position_hwnd(panel as HWND, flyout_anchor(actual));
+                }
+            }
+        }
+        if msg == WM_EXITSIZEMOVE {
+            window.overlay_tracking.lock().unwrap().dragging = false;
+            follow(window);
+        }
+    }
     if msg == follow_message() {
         let state = {
             let mut state = window.overlay_tracking.lock().unwrap();
@@ -307,7 +346,11 @@ unsafe extern "system" fn follow_proc(
             if let Some(target) = state.target {
                 position_hwnd(hwnd, target);
                 if let Some(panel) = state.flyout {
-                    position_hwnd(panel as HWND, flyout_anchor(target));
+                    let mut panel_target = flyout_anchor(target);
+                    panel_target.visible &= !window
+                        .overlay_collapsed
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    position_hwnd(panel as HWND, panel_target);
                 }
             }
         }
@@ -351,7 +394,17 @@ pub fn anchor(
             return None;
         }
         let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32 / 96.;
-        let (width, height) = crate::desktop::overlay_size(expanded);
+        let compact = window
+            .overlay_collapsed
+            .load(std::sync::atomic::Ordering::Acquire);
+        let (width, height) = if compact && !expanded {
+            (
+                crate::desktop::OVERLAY_MINI,
+                crate::desktop::OVERLAY_COLLAPSED,
+            )
+        } else {
+            crate::desktop::overlay_size(expanded)
+        };
         let w = (width * dpi).round() as i32;
         let h = (height * dpi).round() as i32;
         Some(Anchor {
@@ -359,11 +412,7 @@ pub fn anchor(
             y: p.y + (18. * dpi) as i32,
             width: w,
             height: h,
-            visible: IsWindowVisible(hwnd) != 0
-                && IsIconic(hwnd) == 0
-                && !window
-                    .overlay_hidden
-                    .load(std::sync::atomic::Ordering::Acquire),
+            visible: IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0,
         })
     }
 }
@@ -373,7 +422,7 @@ pub fn flyout_anchor(bar: Anchor) -> Anchor {
     let width = (w * scale).round() as i32;
     Anchor {
         x: bar.x + bar.width - width,
-        y: bar.y + (60. * scale).round() as i32,
+        y: bar.y + ((crate::desktop::OVERLAY_COLLAPSED + 8.) * scale).round() as i32,
         width,
         height: (h * scale).round() as i32,
         visible: bar.visible,
@@ -605,9 +654,9 @@ mod tests {
             SendMessageW(video.handle(), WM_NCLBUTTONDBLCLK, HTCAPTION as usize, 0);
             assert_eq!(IsZoomed(video.handle()), 0);
             let references = Arc::strong_count(&video);
-            track(&video, Some(bar as usize), Some(panel as usize), (20, 30));
+            track(&video, Some(bar as usize), Some(panel as usize));
             assert_eq!(Arc::strong_count(&video), references + 1);
-            track(&video, Some(bar as usize), Some(panel as usize), (20, 30));
+            track(&video, Some(bar as usize), Some(panel as usize));
             assert_eq!(Arc::strong_count(&video), references + 1);
             follow(&video);
             let target = video.overlay_tracking.lock().unwrap().target.unwrap();
@@ -627,13 +676,48 @@ mod tests {
             GetWindowRect(bar, &mut actual);
             assert_eq!((actual.left, actual.top), (target.x, target.y));
             assert_ne!(IsWindowVisible(bar), 0);
+            let origin = *video.overlay_tracking.lock().unwrap();
+            let initial = origin.target.unwrap();
+            SendMessageW(bar, WM_ENTERSIZEMOVE, 0, 0);
+            SetWindowPos(
+                bar,
+                null_mut(),
+                initial.x + 40,
+                initial.y + 30,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            SendMessageW(bar, WM_EXITSIZEMOVE, 0, 0);
+            assert_eq!(video.overlay_tracking.lock().unwrap().offset, (40, 30));
+            for x in [-300, 50, 400, -100, 200] {
+                SetWindowPos(
+                    video.handle(),
+                    null_mut(),
+                    x,
+                    100,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                follow(&video);
+                assert_eq!(video.overlay_tracking.lock().unwrap().offset, (40, 30));
+                let target = video.overlay_tracking.lock().unwrap().target.unwrap();
+                GetWindowRect(bar, &mut actual);
+                assert_eq!((actual.left, actual.top), (target.x, target.y));
+            }
             SetForegroundWindow(panel);
             follow(&video);
             assert_ne!(IsWindowVisible(bar), 0);
             video.toggle_overlay();
             follow(&video);
-            assert_eq!(IsWindowVisible(bar), 0);
+            assert_ne!(IsWindowVisible(bar), 0);
             assert_eq!(IsWindowVisible(panel), 0);
+            GetWindowRect(bar, &mut actual);
+            assert_eq!(
+                actual.right - actual.left,
+                crate::desktop::OVERLAY_MINI as i32
+            );
             video.toggle_overlay();
             follow(&video);
             assert_ne!(IsWindowVisible(bar), 0);
@@ -643,7 +727,7 @@ mod tests {
             ShowWindow(video.handle(), SW_RESTORE);
             follow(&video);
             assert_ne!(IsWindowVisible(bar), 0);
-            track(&video, None, None, (0, 0));
+            track(&video, None, None);
             follow(&video);
             DestroyWindow(panel);
             DestroyWindow(bar);
@@ -663,8 +747,11 @@ mod tests {
             };
             let panel = flyout_anchor(bar);
             assert_eq!(panel.x + panel.width, bar.x + bar.width);
-            assert_eq!(panel.y, bar.y + (60. * scale) as i32);
-            assert_eq!(panel.width, (420. * scale) as i32);
+            assert_eq!(
+                panel.y,
+                bar.y + ((crate::desktop::OVERLAY_COLLAPSED + 8.) * scale) as i32
+            );
+            assert_eq!(panel.width, (404. * scale) as i32);
             assert!(!panel.visible);
             assert!(panel.height > bar.height);
         }

@@ -178,15 +178,15 @@ controls or statistics. The panel follows the toolbar while dragging. The
 space outside these two small windows remains available to the video. It follows
 the video window from native move/size events and a coalesced native UI wakeup, hides when the video is minimized,
 and is draggable by its left status area. Switching to another application does
-not hide it. Its eye button hides it explicitly; Ctrl+Shift+O over the video, or
-Show session controls in the main window, restores it. Input controls remain gated by the
+not hide it. Its eye button folds it into a small clickable menu; it never disappears
+completely. Click the small menu, press Ctrl+Shift+O over the video, or use the
+main window's session-control action to expand it. Input controls remain gated by the
 host's explicit permissions. Desired and actual host states can differ.
 
-The overlay clips its unused outer pixels with a documented native rounded
-window region, preventing opaque DX12 surfaces from leaving a black rectangle.
+The overlay has no outer padding and disables the extended DWM backdrop on
+its own windows. The native rounded region matches the painted bounds.
 A documented layered-window alpha of 245/255 supplies slight whole-window
-translucency, including text; it is not per-pixel glass refraction. Windows 11 may
-add documented DWM backdrop materials. If opacity/backdrop APIs are unavailable,
+translucency, including text; it is not per-pixel glass refraction. The main window may use documented Windows 11 DWM backdrop materials. If opacity/backdrop APIs are unavailable,
 the shaped UI remains usable with its ordinary fill. Platform references:
 [window regions](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowrgn),
 [layered opacity](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setlayeredwindowattributes).
@@ -195,6 +195,10 @@ HID mode retains the documented desktop-coordinate limitation.
 The UI is inspired by the selected light and dark concepts. Backdrop effects
 depend on Windows/compositor support. No private composition API is required.
 
+The native video window has a themed non-client caption using the shared
+palette, Segoe UI title size and red/yellow/green close/minimize/maximize controls.
+Supported Win32 non-client APIs keep caption hit testing and resize behavior
+outside the decoded client surface. Fullscreen removes the caption.
 The native video window retains a dedicated Windows message pump so the shared
 D3D11/MF decoder and presentation ownership stays intact. Iced adds its own UI
 renderer. This change adds one native UI thread during a session and does not
@@ -222,3 +226,5 @@ and teardown. It writes PASS.txt only after all steps succeed.
 ```powershell
 cargo run --locked --manifest-path client/Cargo.toml --features ui-preview --example overlay_smoke -- .host-tools/iced-overlay-smoke
 ```
+Security/latency research and the isolated Rust cost probe are documented in
+[the investigation](../docs/evoparseq-security-and-latency.md). No PQ mode is enabled.

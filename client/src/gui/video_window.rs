@@ -24,12 +24,14 @@ use windows_sys::Win32::{
 const FULLSCREEN: u32 = WM_APP + 13;
 const READY: u32 = WM_APP + 10;
 const CURSOR_CHANGED: u32 = WM_APP + 12;
+const APPEARANCE_CHANGED: u32 = WM_APP + 15;
 const OVERLAY_CHANGED: u32 = WM_APP + 14;
 const DESTROY: u32 = WM_APP + 11;
 pub struct Window {
     pub panel: Arc<evoparseq_host::control::Panel>,
     pub local: Mutex<String>,
-    pub overlay_hidden: AtomicBool,
+    pub overlay_collapsed: AtomicBool,
+    pub caption_dark: AtomicBool,
     pub overlay_tracking: Mutex<super::platform::Tracking>,
     pointer_position: Mutex<Option<(i16, i16)>>,
     thread: u32,
@@ -48,7 +50,8 @@ impl Window {
         let window = Arc::new(Self {
             panel: Default::default(),
             local: Default::default(),
-            overlay_hidden: AtomicBool::new(false),
+            overlay_collapsed: AtomicBool::new(false),
+            caption_dark: AtomicBool::new(true),
             overlay_tracking: Default::default(),
             pointer_position: Default::default(),
             thread: unsafe { GetCurrentThreadId() },
@@ -117,10 +120,28 @@ impl Window {
                 anyhow::bail!("Cannot create video surface");
             }
             window.surface.store(surface as usize, Ordering::Release);
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_NOACTIVATE,
+            );
             ShowWindow(hwnd, SW_SHOW);
             layout(&window);
         }
         Ok(window)
+    }
+    pub fn is_fullscreen(&self) -> bool {
+        self.fullscreen.load(Ordering::Acquire)
+    }
+    pub fn appearance(&self, dark: bool) {
+        self.caption_dark.store(dark, Ordering::Release);
+        unsafe {
+            PostMessageW(self.handle(), APPEARANCE_CHANGED, 0, 0);
+        }
     }
     pub fn refresh_overlay(&self) {
         unsafe {
@@ -128,7 +149,7 @@ impl Window {
         }
     }
     pub fn toggle_overlay(&self) {
-        self.overlay_hidden.fetch_xor(true, Ordering::AcqRel);
+        self.overlay_collapsed.fetch_xor(true, Ordering::AcqRel);
         self.refresh_overlay();
     }
     pub fn refresh_cursor(&self) {
@@ -247,6 +268,7 @@ impl Window {
                 GWL_STYLE,
                 (WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN) as isize,
             );
+            self.fullscreen.store(true, Ordering::Release);
             let r = monitor.rcMonitor;
             SetWindowPos(
                 hwnd,
@@ -258,6 +280,7 @@ impl Window {
                 SWP_FRAMECHANGED,
             );
         } else {
+            self.fullscreen.store(false, Ordering::Release);
             SetWindowLongPtrW(
                 hwnd,
                 GWL_STYLE,
@@ -359,6 +382,41 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     if !pointer.is_null() {
         let window = &*pointer;
         match msg {
+            WM_NCCALCSIZE => return super::caption::calculate(window, wp, lp),
+            WM_NCHITTEST => {
+                if let Some(hit) = super::caption::hit(window, lp) {
+                    return hit;
+                }
+            }
+            WM_NCPAINT | APPEARANCE_CHANGED => {
+                super::caption::paint(window);
+                return 0;
+            }
+            WM_NCACTIVATE => {
+                super::caption::paint(window);
+                return 1;
+            }
+            WM_NCLBUTTONDOWN if matches!(wp as u32, HTCLOSE | HTMINBUTTON | HTMAXBUTTON) => {
+                match wp as u32 {
+                    HTCLOSE => {
+                        PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                    }
+                    HTMINBUTTON => {
+                        ShowWindow(hwnd, SW_MINIMIZE);
+                    }
+                    _ => {
+                        ShowWindow(
+                            hwnd,
+                            if IsZoomed(hwnd) != 0 {
+                                SW_RESTORE
+                            } else {
+                                SW_MAXIMIZE
+                            },
+                        );
+                    }
+                }
+                return 0;
+            }
             WM_SETCURSOR
                 if (lp as u32 & 0xffff) == HTCLIENT
                     && (wp == hwnd as usize || wp == window.surface.load(Ordering::Acquire)) =>
@@ -525,6 +583,41 @@ mod tests {
             let hwnd = window.handle();
             assert!(!hwnd.is_null());
             assert!(window.ensure_video_surface().unwrap() != 0);
+            let scale = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32 / 96.;
+            let mut outer = RECT::default();
+            GetWindowRect(hwnd, &mut outer);
+            let mut origin = POINT::default();
+            ClientToScreen(hwnd, &mut origin);
+            assert_eq!(
+                origin.y - outer.top,
+                (crate::desktop::CAPTION_HEIGHT * scale).round() as i32
+            );
+            for (x, expected) in [
+                (26., HTCLOSE),
+                (50., HTMINBUTTON),
+                (74., HTMAXBUTTON),
+                (160., HTCAPTION),
+            ] {
+                let x = outer.left + (x * scale) as i32;
+                let y = outer.top + (35. * scale) as i32;
+                let point = (((y as u16 as usize) << 16) | x as u16 as usize) as isize;
+                assert_eq!(
+                    SendMessageW(hwnd, WM_NCHITTEST, 0, point),
+                    expected as isize
+                );
+            }
+            for dark in [false, true] {
+                window.appearance(dark);
+                SendMessageW(hwnd, APPEARANCE_CHANGED, 0, 0);
+                assert_eq!(window.caption_dark.load(Ordering::Acquire), dark);
+            }
+            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTMINBUTTON as usize, 0);
+            assert_ne!(IsIconic(hwnd), 0);
+            ShowWindow(hwnd, SW_RESTORE);
+            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTMAXBUTTON as usize, 0);
+            assert_ne!(IsZoomed(hwnd), 0);
+            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTMAXBUTTON as usize, 0);
+            assert_eq!(IsZoomed(hwnd), 0);
             let surface = window.ensure_video_surface().unwrap() as HWND;
             assert_eq!(SendMessageW(surface, WM_ERASEBKGND, 0, 0), 1);
             InvalidateRect(surface, null(), 0);

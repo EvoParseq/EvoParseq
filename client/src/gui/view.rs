@@ -102,27 +102,27 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
         return flyout(app, p);
     }
     let dots = row![
-        button(
-            text("●")
-                .size(21)
-                .color(iced::Color::from_rgb8(255, 96, 88))
-        )
+        button(text("●").size(21).color(iced::Color::from_rgb8(
+            desktop::WINDOW_BUTTON_COLORS[0][0],
+            desktop::WINDOW_BUTTON_COLORS[0][1],
+            desktop::WINDOW_BUTTON_COLORS[0][2]
+        )))
         .padding(2)
         .style(button::text)
         .on_press(Message::Close(app.main)),
-        button(
-            text("●")
-                .size(21)
-                .color(iced::Color::from_rgb8(255, 191, 47))
-        )
+        button(text("●").size(21).color(iced::Color::from_rgb8(
+            desktop::WINDOW_BUTTON_COLORS[1][0],
+            desktop::WINDOW_BUTTON_COLORS[1][1],
+            desktop::WINDOW_BUTTON_COLORS[1][2]
+        )))
         .padding(2)
         .style(button::text)
         .on_press(Message::Minimize),
-        button(
-            text("●")
-                .size(21)
-                .color(iced::Color::from_rgb8(40, 201, 65))
-        )
+        button(text("●").size(21).color(iced::Color::from_rgb8(
+            desktop::WINDOW_BUTTON_COLORS[2][0],
+            desktop::WINDOW_BUTTON_COLORS[2][1],
+            desktop::WINDOW_BUTTON_COLORS[2][2]
+        )))
         .padding(2)
         .style(button::text)
         .on_press(Message::Maximize)
@@ -239,7 +239,7 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
         body = body.push(action(
             if session
                 .window
-                .overlay_hidden
+                .overlay_collapsed
                 .load(std::sync::atomic::Ordering::Acquire)
             {
                 "Show session controls · Ctrl+Shift+O"
@@ -727,6 +727,23 @@ fn separator<'a>(p: Palette) -> Element<'a, Message> {
 }
 fn overlay(app: &App, p: Palette) -> Element<'_, Message> {
     let id = app.overlay.unwrap();
+    if app.active.as_ref().is_some_and(|s| {
+        s.window
+            .overlay_collapsed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }) {
+        return button(
+            row![icon(Kind::Computer, p.fg), text("›").size(21)]
+                .spacing(4)
+                .align_y(Alignment::Center),
+        )
+        .padding(9)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .style(p.neutral_button())
+        .on_press(Message::ToggleOverlay)
+        .into();
+    }
     let control = |kind, label: &'static str, message, selected| {
         button(
             row![icon(kind, p.fg), text(label).size(13)]
@@ -783,7 +800,6 @@ fn overlay(app: &App, p: Palette) -> Element<'_, Message> {
             .center_y(Length::Fill)
             .style(move |_| p.glass()),
     )
-    .padding(8)
     .width(Length::Fill)
     .height(Length::Fill)
     .into()
@@ -882,7 +898,6 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
     }
 
     container(body.height(Length::Fill))
-        .padding(8)
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
@@ -895,7 +910,7 @@ pub(super) fn overlay_preview(app: &App) -> Element<'_, Message> {
         row![
             Space::new().width(Length::Fill),
             container(flyout(app, p))
-                .width(420)
+                .width(404)
                 .height(desktop::OVERLAY_EXPANDED)
         ]
     ]

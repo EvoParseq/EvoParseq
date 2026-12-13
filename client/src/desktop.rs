@@ -5,15 +5,23 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+pub const CAPTION_HEIGHT: f32 = 70.;
+pub const WINDOW_BUTTON_COLORS: [[u8; 3]; 3] = [[255, 96, 88], [255, 191, 47], [40, 201, 65]];
+pub fn caption_button(point: (f32, f32)) -> Option<usize> {
+    [26., 50., 74.]
+        .iter()
+        .position(|x| (point.0 - x).powi(2) + (point.1 - 35.).powi(2) <= 100.)
+}
 pub const FONT_FAMILY: &str = "Segoe UI";
 pub const WIDTH: f32 = 1240.0;
 pub const HEIGHT: f32 = 520.0;
 pub const SIDEBAR: f32 = 240.0;
 pub const BODY: f32 = 15.0;
 pub const HEADING: f32 = 34.0;
-pub const OVERLAY_WIDTH: f32 = 760.0;
-pub const OVERLAY_COLLAPSED: f32 = 66.0;
-pub const OVERLAY_EXPANDED: f32 = 370.0;
+pub const OVERLAY_MINI: f32 = 64.0;
+pub const OVERLAY_WIDTH: f32 = 744.0;
+pub const OVERLAY_COLLAPSED: f32 = 50.0;
+pub const OVERLAY_EXPANDED: f32 = 354.0;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Appearance {
@@ -58,7 +66,7 @@ pub const BITRATES: [&str; 10] = ["5", "10", "15", "20", "30", "40", "50", "75",
 pub const SCROLL_GUTTER: f32 = 22.;
 /// Native border hit testing consumes logical desktop coordinates.
 pub fn caption_hit(width: f32, point: (f32, f32)) -> bool {
-    (120. ..width - 80.).contains(&point.0) && (7. ..70.).contains(&point.1)
+    (120. ..width - 80.).contains(&point.0) && (7. ..CAPTION_HEIGHT).contains(&point.1)
 }
 pub fn resize_edge(size: (f32, f32), point: (f32, f32), maximized: bool) -> Option<(i8, i8)> {
     let (w, h) = size;
@@ -222,7 +230,7 @@ pub fn renderer_default(has_override: bool) -> Option<&'static str> {
 }
 pub fn overlay_size(expanded: bool) -> (f32, f32) {
     (
-        if expanded { 420. } else { OVERLAY_WIDTH },
+        if expanded { 404. } else { OVERLAY_WIDTH },
         if expanded {
             OVERLAY_EXPANDED
         } else {
@@ -245,8 +253,8 @@ mod tests {
             );
             assert!(!t.to_string().is_empty());
         }
-        assert_eq!(overlay_size(false), (760., 66.));
-        assert_eq!(overlay_size(true), (420., 370.));
+        assert_eq!(overlay_size(false), (744., 50.));
+        assert_eq!(overlay_size(true), (404., 354.));
         assert_eq!(short_key("N/A"), "N/A");
         assert!(short_key(&"a".repeat(64)).contains('…'));
         assert!(NAVIGATION.iter().all(|(_, label)| !label.is_empty()));
@@ -272,6 +280,11 @@ mod tests {
             assert_eq!(resize_edge((1000., 500.), point, true), None);
         }
         assert!(caption_hit(1000., (250., 30.)));
+        for (i, x) in [26., 50., 74.].iter().enumerate() {
+            assert_eq!(caption_button((*x, 35.)), Some(i));
+        }
+        assert_eq!(caption_button((120., 35.)), None);
+        assert_eq!(caption_button((26., 60.)), None);
         for p in [(40., 30.), (950., 30.), (250., 100.)] {
             assert!(!caption_hit(1000., p));
         }
