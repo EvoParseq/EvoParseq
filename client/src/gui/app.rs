@@ -15,6 +15,7 @@ pub struct App {
     pub live_slice_rows: u32,
     pub public: String,
     pub log_path: PathBuf,
+    logging_initialized: bool,
     identity: PathBuf,
     path: PathBuf,
     pub main: window::Id,
@@ -33,7 +34,7 @@ pub struct App {
     learned_gpus: bool,
     pub presence: Vec<evoparseq_core::presence::Entry>,
     monitor_enabled: bool,
-    rate_sampler: crate::video_output::RateSampler,
+    rate_sampler: crate::video_rates::RateSampler,
     pub throughput: Option<crate::video_output::Throughput>,
 }
 #[derive(Clone)]
@@ -130,7 +131,8 @@ pub fn run() -> Result<()> {
         );
     }
     crate::experimental_log::install()?;
-    crate::event_log::configure_at(&log_path, enable_logging)?;
+    let mut logging_initialized = false;
+    crate::logging::configure(&log_path, enable_logging, &mut logging_initialized)?;
     let _guard = crate::event_log::Guard;
     let boot = move || {
         let (main, open) = window::open(window::Settings {
@@ -149,6 +151,7 @@ pub fn run() -> Result<()> {
             book: book.clone(),
             public: public.clone(),
             log_path: log_path.clone(),
+            logging_initialized,
             identity: identity.clone(),
             path: path.clone(),
             main,
@@ -227,6 +230,7 @@ impl App {
                 .to_string(),
             identity: directory.join("unused.dpapi"),
             log_path: directory.join("connection.jsonl"),
+            logging_initialized: false,
             path: directory.join("isolated-hosts.json"),
             main,
             overlay: None,
@@ -470,10 +474,18 @@ impl App {
                 let was_enabled = crate::event_log::enabled();
                 let mut next = self.book.clone();
                 next.logging = enabled;
-                if let Err(error) = crate::event_log::configure_at(&self.log_path, enabled)
-                    .and_then(|_| self.persist(next))
+                if let Err(error) = crate::logging::configure(
+                    &self.log_path,
+                    enabled,
+                    &mut self.logging_initialized,
+                )
+                .and_then(|_| self.persist(next))
                 {
-                    let _ = crate::event_log::configure_at(&self.log_path, was_enabled);
+                    let _ = crate::logging::configure(
+                        &self.log_path,
+                        was_enabled,
+                        &mut self.logging_initialized,
+                    );
                     self.error(error);
                 }
             }

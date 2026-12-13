@@ -17,6 +17,7 @@ pub mod frame_timing;
 pub mod gpu_windows;
 #[cfg(windows)]
 pub mod gui;
+mod logging;
 #[cfg(windows)]
 #[path = "../../shared/src/media_scheduling.rs"]
 pub mod media_scheduling;
@@ -32,6 +33,8 @@ pub mod session;
 pub mod video_color;
 #[path = "../../shared/src/video_output.rs"]
 pub mod video_output;
+#[path = "../../shared/src/video_rates.rs"]
+pub mod video_rates;
 #[path = "../../shared/src/video_stream.rs"]
 pub mod video_stream;
 #[cfg(windows)]
