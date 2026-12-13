@@ -242,6 +242,7 @@ impl Endpoint {
     async fn describe(&self, candidates: Vec<String>) -> Result<Description> {
         let (ufrag, password) = self.agent.get_local_user_credentials().await;
         let description = Description {
+            gpus: None,
             ufrag,
             password,
             candidates,

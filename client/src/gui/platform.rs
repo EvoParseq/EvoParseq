@@ -16,6 +16,31 @@ pub fn configure_renderer() {
         std::env::set_var("WGPU_BACKEND", backend);
     }
 }
+pub fn restored_size(raw: RawWindowHandle) -> Option<crate::desktop::WindowSize> {
+    let RawWindowHandle::Win32(raw) = raw else {
+        return None;
+    };
+    unsafe {
+        let hwnd = raw.hwnd.get() as HWND;
+        if IsWindow(hwnd) == 0 || IsZoomed(hwnd) != 0 || IsIconic(hwnd) != 0 {
+            return None;
+        }
+        let mut rect = RECT::default();
+        if GetClientRect(hwnd, &mut rect) == 0 {
+            return None;
+        }
+        let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
+        if dpi == 0 {
+            return None;
+        }
+        crate::desktop::WindowSize {
+            width: (rect.right - rect.left) as f32 * 96. / dpi as f32,
+            height: (rect.bottom - rect.top) as f32 * 96. / dpi as f32,
+        }
+        .validate()
+        .ok()
+    }
+}
 pub fn fatal(message: &str) {
     unsafe {
         let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<_>>();
@@ -66,7 +91,7 @@ pub fn material(raw: RawWindowHandle, dark: bool, overlay: bool) {
                     log::warn!("overlay_opacity=unavailable");
                 }
                 windows_sys::Win32::UI::Shell::SetWindowSubclass(hwnd, Some(overlay_proc), 2, 0);
-                shape(hwnd);
+                shape(hwnd, 48., false);
             } else if windows_sys::Win32::UI::Shell::SetWindowSubclass(
                 hwnd,
                 Some(resize_proc),
@@ -75,6 +100,9 @@ pub fn material(raw: RawWindowHandle, dark: bool, overlay: bool) {
             ) == 0
             {
                 log::warn!("window_resize_adapter=unavailable");
+            }
+            if !overlay {
+                main_shape(hwnd, false);
             }
         }
     }
@@ -140,7 +168,11 @@ unsafe extern "system" fn resize_proc(
             }
         }
     }
-    DefSubclassProc(hwnd, msg, wp, lp)
+    let result = DefSubclassProc(hwnd, msg, wp, lp);
+    if matches!(msg, WM_SIZE | WM_DPICHANGED | WM_WINDOWPOSCHANGED) {
+        main_shape(hwnd, msg == WM_DPICHANGED);
+    }
+    result
 }
 unsafe extern "system" fn overlay_proc(
     hwnd: HWND,
@@ -156,11 +188,21 @@ unsafe extern "system" fn overlay_proc(
     }
     let result = DefSubclassProc(hwnd, msg, wp, lp);
     if matches!(msg, WM_SIZE | WM_DPICHANGED | WM_WINDOWPOSCHANGED) {
-        shape(hwnd);
+        shape(hwnd, 48., msg == WM_DPICHANGED);
     }
     result
 }
-unsafe fn shape(hwnd: HWND) {
+unsafe fn main_shape(hwnd: HWND, force: bool) {
+    if IsZoomed(hwnd) != 0 {
+        let mut region = RECT::default();
+        if GetWindowRgnBox(hwnd, &mut region) != 0 {
+            SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
+        }
+    } else {
+        shape(hwnd, 2. * crate::desktop::WINDOW_RADIUS, force);
+    }
+}
+unsafe fn shape(hwnd: HWND, diameter: f32, force: bool) {
     let mut r = RECT::default();
     if GetWindowRect(hwnd, &mut r) == 0 {
         return;
@@ -168,7 +210,8 @@ unsafe fn shape(hwnd: HWND) {
     let dpi = windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32 / 96.;
     let inset = 0;
     let mut existing = RECT::default();
-    if GetWindowRgnBox(hwnd, &mut existing) != 0
+    if !force
+        && GetWindowRgnBox(hwnd, &mut existing) != 0
         && existing.left == 0
         && existing.top == 0
         && existing.right == r.right - r.left
@@ -176,7 +219,7 @@ unsafe fn shape(hwnd: HWND) {
     {
         return;
     }
-    let radius = (48. * dpi).round() as i32;
+    let radius = (diameter * dpi).round() as i32;
     let region = CreateRoundRectRgn(
         inset,
         inset,
@@ -198,7 +241,40 @@ pub struct Tracking {
     dragging: bool,
     pending: bool,
 }
+/// Clear process-wide owner attributes before video destruction, leaving
+/// Iced responsible for closing its own HWNDs on its UI thread.
+pub(super) fn detach_owner(window: &Window) {
+    window
+        .closing
+        .store(true, std::sync::atomic::Ordering::Release);
+    let state = std::mem::take(&mut *window.overlay_tracking.lock().unwrap());
+    unsafe {
+        for handle in [state.flyout, state.bar].into_iter().flatten() {
+            let hwnd = handle as HWND;
+            if GetWindow(hwnd, GW_OWNER) == window.handle() {
+                SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
+            }
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE
+                    | SWP_NOSIZE
+                    | SWP_NOZORDER
+                    | SWP_NOACTIVATE
+                    | SWP_HIDEWINDOW
+                    | SWP_ASYNCWINDOWPOS,
+            );
+        }
+    }
+}
 pub fn track(window: &Arc<Window>, bar: Option<usize>, flyout: Option<usize>) {
+    if window.closing.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
     if let Some(bar) = bar {
         // This installer runs on the Iced HWND owner thread. A subclass owns
         // exactly one Arc until NCDESTROY; native video threads never dereference
@@ -223,6 +299,26 @@ pub fn track(window: &Arc<Window>, bar: Option<usize>, flyout: Option<usize>) {
             }
         }
     }
+    // Normal owned popups move through z-order together with their video.
+    unsafe {
+        for handle in [bar, flyout].into_iter().flatten() {
+            let hwnd = handle as HWND;
+            if GetWindow(hwnd, GW_OWNER) != window.handle() {
+                SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, window.handle() as isize);
+            }
+            if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST as isize != 0 {
+                SetWindowPos(
+                    hwnd,
+                    HWND_NOTOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
     let mut tracking = window.overlay_tracking.lock().unwrap();
     let changed = (tracking.bar, tracking.flyout) != (bar, flyout);
     if tracking.bar != bar {
@@ -233,6 +329,13 @@ pub fn track(window: &Arc<Window>, bar: Option<usize>, flyout: Option<usize>) {
     tracking.bar = bar;
     tracking.flyout = flyout;
     drop(tracking);
+    // Close may have raced the process-wide owner update above. Detach the
+    // handles we just recorded instead of leaving an Iced window owned by a
+    // HWND whose destruction has already started.
+    if window.closing.load(std::sync::atomic::Ordering::Acquire) {
+        detach_owner(window);
+        return;
+    }
     if changed {
         window.refresh_overlay();
     }
@@ -459,12 +562,13 @@ fn position_hwnd(hwnd: HWND, anchor: Anchor) {
         }
         SetWindowPos(
             hwnd,
-            HWND_TOPMOST,
+            std::ptr::null_mut(),
             anchor.x,
             anchor.y,
             anchor.width,
             anchor.height,
             SWP_NOACTIVATE
+                | SWP_NOZORDER
                 | if anchor.visible {
                     SWP_SHOWWINDOW
                 } else {
@@ -504,6 +608,11 @@ impl Session {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                     || -> anyhow::Result<()> {
                         let window = Window::create_native()?;
+                        window.panel.change(|s| *s = settings.defaults.state());
+                        window.panel.configure(evoparseq_host::control::LiveVideo {
+                            video: settings.video,
+                            slice_rows: settings.slice_rows,
+                        })?;
                         if ready.send(window.clone()).is_err() {
                             window.close();
                             return Ok(());
@@ -581,6 +690,60 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cross_thread_owner_is_detached_before_video_destruction_and_releases_its_arc() {
+        use std::{
+            ptr::{null, null_mut},
+            time::Duration,
+        };
+        let video = Window::create_native().unwrap();
+        let owner = video.clone();
+        let (ready, rx) = std::sync::mpsc::channel();
+        let (closed, done) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || unsafe {
+            let class: Vec<u16> = "STATIC".encode_utf16().chain(Some(0)).collect();
+            let bar = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                50,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!bar.is_null());
+            track(&owner, Some(bar as usize), None);
+            ready.send(bar as usize).unwrap();
+            let mut message = MSG::default();
+            while IsWindow(bar) != 0 && GetMessageW(&mut message, null_mut(), 0, 0) > 0 {
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+            closed.send(()).unwrap();
+        });
+        let bar = rx.recv_timeout(Duration::from_secs(2)).unwrap() as HWND;
+        unsafe {
+            assert_eq!(GetWindow(bar, GW_OWNER), video.handle());
+        }
+        video.close();
+        unsafe {
+            assert_ne!(
+                IsWindow(bar),
+                0,
+                "Iced-thread window must survive video teardown"
+            );
+            assert!(GetWindow(bar, GW_OWNER).is_null());
+            PostMessageW(bar, WM_CLOSE, 0, 0);
+        }
+        done.recv_timeout(Duration::from_secs(2)).unwrap();
+        thread.join().unwrap();
+        assert_eq!(Arc::strong_count(&video), 1);
+    }
     #[test]
     fn native_resize_clip_opacity_follow_and_hidden_state_have_real_effects() {
         use raw_window_handle::Win32WindowHandle;
@@ -661,6 +824,69 @@ mod tests {
             let references = Arc::strong_count(&video);
             track(&video, Some(bar as usize), Some(panel as usize));
             assert_eq!(Arc::strong_count(&video), references + 1);
+            for popup in [bar, panel] {
+                assert_eq!(GetWindow(popup, GW_OWNER), video.handle());
+                assert_eq!(
+                    GetWindowLongPtrW(popup, GWL_EXSTYLE) & WS_EX_TOPMOST as isize,
+                    0
+                );
+            }
+            let other = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                20,
+                20,
+                300,
+                200,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!other.is_null());
+            let above = |a: HWND, b: HWND| {
+                let mut next = GetWindow(a, GW_HWNDNEXT);
+                for _ in 0..1024 {
+                    if next == b {
+                        return true;
+                    }
+                    if next.is_null() {
+                        return false;
+                    }
+                    next = GetWindow(next, GW_HWNDNEXT);
+                }
+                false
+            };
+            SetWindowPos(
+                other,
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            assert!(
+                above(other, bar) && above(other, video.handle()),
+                "unrelated window must cover the entire owned group"
+            );
+            SetForegroundWindow(video.handle());
+            SetWindowPos(
+                video.handle(),
+                HWND_TOP,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE,
+            );
+            assert!(
+                above(bar, other) && above(video.handle(), other),
+                "raising video must raise its overlay group"
+            );
+            DestroyWindow(other);
             track(&video, Some(bar as usize), Some(panel as usize));
             assert_eq!(Arc::strong_count(&video), references + 1);
             follow(&video);
@@ -755,7 +981,11 @@ mod tests {
             ShowWindow(video.handle(), SW_RESTORE);
             follow(&video);
             assert_ne!(IsWindowVisible(bar), 0);
-            track(&video, None, None);
+            detach_owner(&video);
+            assert!(GetWindow(bar, GW_OWNER).is_null());
+            assert!(GetWindow(panel, GW_OWNER).is_null());
+            track(&video, Some(bar as usize), Some(panel as usize));
+            assert_eq!(video.overlay_tracking.lock().unwrap().bar, None);
             follow(&video);
             DestroyWindow(panel);
             DestroyWindow(bar);
@@ -782,6 +1012,53 @@ mod tests {
             assert_eq!(panel.width, (404. * scale) as i32);
             assert!(!panel.visible);
             assert!(panel.height > bar.height);
+        }
+    }
+    #[test]
+    fn restored_geometry_ignores_maximize_and_minimize_and_clips_corners() {
+        use raw_window_handle::Win32WindowHandle;
+        use std::{
+            num::NonZeroIsize,
+            ptr::{null, null_mut},
+        };
+        unsafe {
+            let class: Vec<u16> = "STATIC".encode_utf16().chain(Some(0)).collect();
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                WS_POPUP | WS_THICKFRAME,
+                100,
+                100,
+                1320,
+                800,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            let raw = RawWindowHandle::Win32(Win32WindowHandle::new(
+                NonZeroIsize::new(hwnd as isize).unwrap(),
+            ));
+            material(raw, false, false);
+            let normal = restored_size(raw).unwrap();
+            let region = CreateRectRgn(0, 0, 0, 0);
+            assert_ne!(GetWindowRgn(hwnd, region), 0);
+            assert_eq!(PtInRegion(region, 0, 0), 0);
+            assert_ne!(PtInRegion(region, 100, 100), 0);
+            ShowWindow(hwnd, SW_MAXIMIZE);
+            assert!(restored_size(raw).is_none());
+            assert_eq!(GetWindowRgn(hwnd, region), 0);
+            ShowWindow(hwnd, SW_RESTORE);
+            assert_eq!(restored_size(raw), Some(normal));
+            assert_ne!(GetWindowRgn(hwnd, region), 0);
+            ShowWindow(hwnd, SW_MINIMIZE);
+            assert!(restored_size(raw).is_none());
+            ShowWindow(hwnd, SW_RESTORE);
+            assert_eq!(restored_size(raw), Some(normal));
+            DeleteObject(region);
+            DestroyWindow(hwnd);
         }
     }
 }

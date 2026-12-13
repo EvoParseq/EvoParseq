@@ -6,6 +6,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 pub const CAPTION_HEIGHT: f32 = 70.;
+pub const WINDOW_RADIUS: f32 = 22.;
 pub const WINDOW_BUTTON_COLORS: [[u8; 3]; 3] = [[255, 96, 88], [255, 191, 47], [40, 201, 65]];
 pub fn caption_button(point: (f32, f32)) -> Option<usize> {
     [26., 50., 74.]
@@ -15,6 +16,34 @@ pub fn caption_button(point: (f32, f32)) -> Option<usize> {
 pub const FONT_FAMILY: &str = "Segoe UI";
 pub const WIDTH: f32 = 1240.0;
 pub const HEIGHT: f32 = 520.0;
+/// Restored client-area size in logical pixels; maximized/minimized bounds
+/// never replace this preference.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WindowSize {
+    pub width: f32,
+    pub height: f32,
+}
+impl Default for WindowSize {
+    fn default() -> Self {
+        Self {
+            width: WIDTH,
+            height: HEIGHT,
+        }
+    }
+}
+impl WindowSize {
+    pub fn validate(self) -> Result<Self> {
+        ensure!(
+            self.width.is_finite()
+                && self.height.is_finite()
+                && (1000. ..=16384.).contains(&self.width)
+                && (460. ..=16384.).contains(&self.height),
+            "Invalid saved window size"
+        );
+        Ok(self)
+    }
+}
 pub const SIDEBAR: f32 = 240.0;
 pub const BODY: f32 = 15.0;
 pub const HEADING: f32 = 34.0;
@@ -51,7 +80,30 @@ pub enum Page {
 }
 pub const NAVIGATION: [(Page, &str); 2] = [(Page::Hosts, "Hosts"), (Page::Settings, "Settings")];
 pub const INPUTS: [&str; 3] = ["Off", "Windows absolute", "Alluno VHID relative"];
-pub const DISPLAYS: [&str; 3] = ["Physical", "Virtual 720p", "Virtual stream size"];
+pub const DISPLAYS: [&str; 4] = [
+    "Automatic",
+    "Virtual 720p",
+    "Virtual stream size",
+    "Physical",
+];
+pub fn gpu_label(gpu: &crate::connection_settings::GpuPreference) -> String {
+    format!("{} · {:016X}", gpu.name, gpu.luid)
+}
+pub fn encoder_choices(host: &Host) -> (Vec<String>, String) {
+    let mut choices = vec!["Automatic".to_string()];
+    choices.extend(host.gpus.iter().map(gpu_label));
+    let selected = host.encoder.as_ref().map_or_else(
+        || "Automatic".into(),
+        |gpu| {
+            gpu.match_index(&host.gpus)
+                .map_or_else(|| gpu_label(gpu), |i| gpu_label(&host.gpus[i]))
+        },
+    );
+    if !choices.contains(&selected) {
+        choices.push(selected.clone());
+    }
+    (choices, selected)
+}
 pub const ROUTES: [&str; 4] = network::Route::LABELS;
 pub const RESOLUTIONS: [&str; 5] = [
     "1280 × 720",
@@ -144,22 +196,26 @@ impl VideoDraft {
     }
 }
 pub struct Editor {
+    pub defaults: evoparseq_host::control::SessionDefaults,
     pub page: Page,
     pub selected: Option<usize>,
     pub name: String,
     pub key: String,
     pub video: VideoDraft,
+    pub slice_rows: u32,
     pub network: network::Draft,
     pub error: Option<String>,
 }
 impl Editor {
     pub fn new(book: &Book) -> Self {
         Self {
+            defaults: book.defaults,
             page: Page::Hosts,
             selected: None,
             name: String::new(),
             key: String::new(),
             video: VideoDraft::new(book),
+            slice_rows: book.slice_rows,
             network: network::Draft::new(&book.network),
             error: None,
         }
@@ -185,6 +241,8 @@ impl Editor {
     ) -> Result<Book> {
         let mut next = book.clone();
         next.video = self.video.video()?;
+        next.slice_rows = self.slice_rows;
+        next.defaults = self.defaults;
         let draft = std::mem::replace(&mut self.network, network::Draft::new(&book.network));
         next.network = book.network.updated(draft, protect)?;
         next.validate()?;

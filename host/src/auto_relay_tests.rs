@@ -383,7 +383,7 @@ async fn stale_signed_instance_recovers_once_without_extending_the_offer_deadlin
             Body::Connect {
                 host_instance: session_id().unwrap(),
                 route: 0,
-                video: crate::config::Video::default(),
+                stream: crate::config::Video::default().into(),
             },
         )
         .unwrap(),

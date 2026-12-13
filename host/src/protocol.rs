@@ -48,6 +48,7 @@ impl Header {
         );
         ensure!(
             matches!(self.channel, Channel::Video | Channel::Parity)
+                || (self.channel == Channel::Audio && !self.keyframe && self.parts <= 16)
                 || (!self.keyframe && self.parts == 1 && self.part == 0),
             "non-video fragmentation or keyframe flag"
         );

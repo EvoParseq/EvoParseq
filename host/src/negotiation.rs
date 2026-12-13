@@ -12,6 +12,8 @@ pub const FEATURE_TRICKLE: u16 = 3;
 pub const FEATURE_SESSION_CHANNELS: u16 = 4;
 pub const FEATURE_ABSOLUTE: u16 = 5;
 pub const FEATURE_CURSOR: u16 = 6;
+pub const FEATURE_VIDEO_CONFIGURATION: u16 = 7;
+pub const FEATURE_TIMED_AUDIO: u16 = 8;
 const MAX_ITEMS: usize = 32;
 const MAX_HELLO: usize = 1024;
 
@@ -40,7 +42,7 @@ impl Hello {
     pub fn implemented() -> Self {
         Self {
             major: 1,
-            minor: 5,
+            minor: 7,
             codecs: vec![H264],
             features: vec![
                 Feature {
@@ -61,6 +63,14 @@ impl Hello {
                 },
                 Feature {
                     id: FEATURE_CURSOR,
+                    required: true,
+                },
+                Feature {
+                    id: FEATURE_VIDEO_CONFIGURATION,
+                    required: true,
+                },
+                Feature {
+                    id: FEATURE_TIMED_AUDIO,
                     required: true,
                 },
             ],
@@ -246,7 +256,9 @@ mod tests {
                     FEATURE_TRICKLE,
                     FEATURE_SESSION_CHANNELS,
                     FEATURE_ABSOLUTE,
-                    FEATURE_CURSOR
+                    FEATURE_CURSOR,
+                    FEATURE_VIDEO_CONFIGURATION,
+                    FEATURE_TIMED_AUDIO
                 ],
                 max_datagram: 1100
             }
@@ -271,6 +283,8 @@ mod tests {
                 FEATURE_SESSION_CHANNELS,
                 FEATURE_ABSOLUTE,
                 FEATURE_CURSOR,
+                FEATURE_VIDEO_CONFIGURATION,
+                FEATURE_TIMED_AUDIO,
                 700
             ]
         );
@@ -282,7 +296,7 @@ mod tests {
         let wire = h.encode().unwrap();
         assert_eq!(Hello::decode(&wire).unwrap(), h);
         for length in 0..wire.len() {
-            if matches!(length, 14 | 21 | 28 | 35 | 42) {
+            if matches!(length, 14 | 21 | 28 | 35 | 42 | 49 | 56) {
                 let prefix = Hello::decode(&wire[..length]).unwrap();
                 assert!(h.negotiate(&prefix, H264).is_err());
             } else {

@@ -10,6 +10,7 @@ pub const OVERHEAD: usize = 3;
 pub const GROUP: u16 = 10;
 
 pub struct Sending {
+    pub queued_at_us: u64,
     pub bytes: Vec<u8>,
     pub header: Header,
     pub offset: usize,
@@ -17,8 +18,7 @@ pub struct Sending {
 }
 impl Sending {
     fn expires(&self) -> u64 {
-        self.header
-            .timestamp_us
+        self.queued_at_us
             .saturating_add(u64::from(self.header.budget_10ms) * 10_000)
     }
     fn part(&self, i: u16, limit: usize) -> &[u8] {
@@ -156,6 +156,7 @@ mod tests {
             budget_10ms: 10,
         };
         let s = Sending {
+            queued_at_us: 0,
             bytes: b"abcdefg".to_vec(),
             header: h,
             offset: 7,

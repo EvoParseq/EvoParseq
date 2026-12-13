@@ -307,6 +307,8 @@ impl Snapshot {
 }
 
 pub struct Frame {
+    /// Optional local playout target. Existing transports leave this unset.
+    pub present_at: Option<Instant>,
     pub picture: bool,
     /// Clockwise display quarter-turns, carried with compressed-frame identity.
     pub rotation: u8,
@@ -431,9 +433,37 @@ impl Queue {
 
     /// Read-only at every output/retry point. History advances only in pop().
     pub fn should_skip_display(&self) -> bool {
-        skip_display_for_backlog(self.frames.len())
+        let now = Instant::now();
+        let ready = self
+            .frames
+            .iter()
+            .filter(|f| f.present_at.is_none_or(|at| at <= now))
+            .count();
+        skip_display_for_backlog(ready)
             || (self.display_catch_up.aggressive
-                && self.frames.front().is_some_and(|next| next.picture))
+                && self
+                    .frames
+                    .front()
+                    .is_some_and(|next| next.picture && next.present_at.is_none_or(|at| at <= now)))
+    }
+    pub fn schedule_last(&mut self, present_at: Option<Instant>) {
+        if let Some(frame) = self.frames.back_mut() {
+            frame.present_at = present_at;
+        }
+    }
+    pub fn decode_wait(&self, now: Instant) -> Option<Duration> {
+        let deadline = self.frames.front()?.present_at?;
+        // Start decoding shortly before the audio-queue target. This reuses the
+        // existing compressed queue and wakeup, without holding decoded frames.
+        let measured = &self.report.local_timing.decoder_residence;
+        let lead = if measured.count > 0 {
+            measured.average_ms.clamp(0., 9.) + 1.
+        } else {
+            2.
+        };
+        deadline
+            .checked_sub(Duration::from_secs_f64(lead / 1000.))?
+            .checked_duration_since(now)
     }
 
     #[cfg(test)]
@@ -554,6 +584,7 @@ impl Queue {
         self.report.codec = Some(codec);
         self.report.queue_bytes += bytes.len();
         self.frames.push_back(Frame {
+            present_at: None,
             picture: false,
             rotation: 0,
             queued_at: Instant::now(),
@@ -576,7 +607,7 @@ impl Queue {
     }
 
     pub fn pop(&mut self) -> Option<Frame> {
-        if self.frames.is_empty() {
+        if self.frames.is_empty() || self.decode_wait(Instant::now()).is_some() {
             return None;
         }
         self.pop_at(Instant::now())
@@ -808,6 +839,31 @@ impl Queue {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn audio_playout_wait_uses_the_existing_queue_and_future_frames_are_not_backlog() {
+        use super::*;
+        let mut queue = Queue::default();
+        let now = Instant::now();
+        for i in 0..3 {
+            assert!(queue.submit(&[1, 2, 3], i == 0, false, i));
+            queue.schedule_last(Some(now + Duration::from_millis(80 + i as u64 * 16)));
+        }
+        assert!(queue.decode_wait(now).unwrap() >= Duration::from_millis(75));
+        assert!(queue.pop().is_none());
+        assert!(!queue.should_skip_display());
+        assert_eq!(queue.report.queue_depth, 3);
+        assert!(queue.decode_wait(now + Duration::from_millis(90)).is_none());
+        let frame = queue.pop_at(now + Duration::from_millis(90)).unwrap();
+        assert!(frame.idr);
+        assert_eq!(frame.timestamp_100ns, 0);
+        assert_eq!(frame.bytes, [1, 2, 3]);
+        for queued in &mut queue.frames {
+            queued.present_at = None;
+        }
+        assert!(queue.should_skip_display());
+        assert_eq!(queue.pop().unwrap().timestamp_100ns, 1);
+        assert_eq!(queue.pop().unwrap().timestamp_100ns, 2);
+    }
     use super::*;
     #[test]
     fn opening_on_headers_does_not_rearm_ingress_after_a_queued_idr() {

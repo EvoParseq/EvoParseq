@@ -1,5 +1,5 @@
 //! Nostr is an untrusted mailbox, never an authorization service or media relay.
-use crate::{config::Video, negotiation::Hello};
+use crate::{config::Stream, negotiation::Hello};
 use anyhow::{bail, ensure, Result};
 use futures_util::{
     stream::{BoxStream, SelectAll, SplitSink},
@@ -38,6 +38,8 @@ pub fn session_id() -> Result<String> {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Description {
+    #[serde(default)]
+    pub gpus: Option<Vec<crate::connection_settings::GpuPreference>>,
     pub ufrag: String,
     pub password: String,
     pub candidates: Vec<String>,
@@ -46,6 +48,16 @@ pub struct Description {
 }
 impl Description {
     pub fn validate(&self) -> Result<()> {
+        if let Some(gpus) = &self.gpus {
+            ensure!(gpus.len() <= 64, "too many host GPUs");
+            for gpu in gpus {
+                Stream {
+                    encoder: Some(gpu.clone()),
+                    ..Default::default()
+                }
+                .validate()?;
+            }
+        }
         ensure!(
             (4..=256).contains(&self.ufrag.len()) && (22..=256).contains(&self.password.len()),
             "invalid ICE credentials"
@@ -73,7 +85,7 @@ pub enum Body {
     Connect {
         host_instance: String,
         route: u8,
-        video: Video,
+        stream: Stream,
     },
     Offer {
         description: Description,
@@ -104,7 +116,7 @@ impl Signal {
     pub fn new(session: String, body: Body) -> Result<Self> {
         Ok(Self {
             protocol: "evoparseq".into(),
-            version: 4,
+            version: 5,
             session,
             expires: unix_seconds()?.saturating_add(60),
             body,
@@ -112,7 +124,7 @@ impl Signal {
     }
     pub fn validate(&self, now: u64) -> Result<()> {
         ensure!(
-            self.protocol == "evoparseq" && self.version == 4,
+            self.protocol == "evoparseq" && self.version == 5,
             "foreign signaling protocol"
         );
         ensure!(
@@ -127,11 +139,11 @@ impl Signal {
             Body::Connect {
                 host_instance,
                 route,
-                video,
+                stream,
             } => {
                 validate_instance(host_instance)?;
                 ensure!(*route <= 3, "unknown route");
-                video.validate()?;
+                stream.validate()?;
             }
             Body::Offer { description } => {
                 description.validate()?;
@@ -672,7 +684,7 @@ mod tests {
             Body::Connect {
                 host_instance: session_id().unwrap(),
                 route: 0,
-                video: Video::default(),
+                stream: crate::config::Video::default().into(),
             },
         )
         .unwrap();
@@ -690,7 +702,7 @@ mod tests {
                 ..s.clone()
             },
             Signal {
-                version: 5,
+                version: 99,
                 ..s.clone()
             },
             Signal {
@@ -701,7 +713,7 @@ mod tests {
                 body: Body::Connect {
                     host_instance: session_id().unwrap(),
                     route: 4,
-                    video: Video::default(),
+                    stream: crate::config::Video::default().into(),
                 },
                 ..s.clone()
             },

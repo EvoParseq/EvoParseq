@@ -83,6 +83,16 @@ impl Controller {
     pub fn bitrate(&self) -> u32 {
         self.rate
     }
+    pub fn set_cap(&mut self, cap: u32) -> Result<()> {
+        ensure!(
+            (100_000..=200_000_000).contains(&cap),
+            "invalid congestion bitrate cap"
+        );
+        self.cap = cap;
+        self.min = (cap / 20).max(100_000);
+        self.rate = self.rate.clamp(self.min, self.cap);
+        Ok(())
+    }
     pub fn wire_budget(&self) -> u64 {
         u64::from(self.rate) * 12 / 10
     }

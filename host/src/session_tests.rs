@@ -10,6 +10,8 @@ use std::{
 #[tokio::test]
 async fn cancelled_receiver_never_opens_identity_or_network() {
     let settings = Settings {
+        defaults: Default::default(),
+        encoder: None,
         slice_rows: 0,
         permissions: Default::default(),
         identity: "missing-isolated-identity.dpapi".into(),
@@ -364,7 +366,7 @@ async fn authenticated_feedback_reaches_source_and_invalid_feedback_stops_sessio
         width: 0,
         ..Video::default()
     };
-    assert!(send_worker(&ac, invalid, 1100, capture(invalid, 0))
+    assert!(send_worker(&ac, invalid, 1100, capture(invalid.into()))
         .await
         .is_err());
     let (worker, _, _) = fixture(vec![]);

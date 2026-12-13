@@ -225,6 +225,7 @@ unsafe fn media_type(video: Video, subtype: &GUID) -> Result<IMFMediaType> {
 }
 
 struct Encoder {
+    slice_rows: u32,
     transform: IMFTransform,
     activation: IMFActivate,
     input: u32,
@@ -467,6 +468,7 @@ impl Encoder {
             sync_step("mft_event_generator", || Ok(transform.cast()?))?;
         let events = EventPump::new(generator);
         let encoder = Self {
+            slice_rows: rows,
             transform,
             activation: activation.clone(),
             input: input_id[0],
@@ -485,7 +487,7 @@ impl Encoder {
         })?;
         Ok(encoder)
     }
-    unsafe fn output(&self) -> Result<Vec<u8>> {
+    unsafe fn output(&self) -> Result<(Vec<u8>, u64)> {
         let info = self.transform.GetOutputStreamInfo(self.output)?;
         let sample = output_sample(info)?;
         let mut output = [MFT_OUTPUT_DATA_BUFFER {
@@ -499,7 +501,12 @@ impl Encoder {
         drop(ManuallyDrop::take(&mut output[0].pEvents));
         result?;
         let sample = sample.ok_or_else(|| anyhow!("encoder returned no sample"))?;
-        encoded_bytes(&sample)
+        let timestamp = sample.GetSampleTime()?;
+        ensure!(
+            timestamp > 0,
+            "encoder returned an invalid capture timestamp"
+        );
+        Ok((encoded_bytes(&sample)?, timestamp as u64 / 10))
     }
 }
 
@@ -530,7 +537,7 @@ pub struct Capture {
     video: Video,
     frames: u64,
     refresh: std::cell::Cell<bool>,
-    started: Instant,
+    timestamp_us: Option<u64>,
     next_frame: Instant,
     input_ready: bool,
     bitrate_reported: bool,
@@ -540,6 +547,12 @@ pub struct Capture {
     _runtime: Runtime,
 }
 impl crate::media::Source for Capture {
+    fn timestamp_us(&self) -> Option<u64> {
+        self.timestamp_us
+    }
+    fn slice_rows(&self) -> u32 {
+        self.encoder.slice_rows
+    }
     fn poll(&mut self) -> Result<Option<Vec<u8>>> {
         self.poll_access_unit()
     }
@@ -586,33 +599,59 @@ impl Capture {
         let video = video.validate()?;
         unsafe {
             let runtime = Runtime::start()?;
-            let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
-            let adapter = factory.EnumAdapters1(0)?;
-            let adapter_desc = adapter.GetDesc1()?;
-            ensure!(
-                adapter_desc.Flags
-                    & (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32
-                    == 0,
-                "capture adapter is software or remote; a hardware GPU is required"
-            );
-            if log::log_enabled!(target:crate::diagnostics::TARGET,log::Level::Info) {
-                log::info!(target:crate::diagnostics::TARGET,"capture_adapter=0 vendor_id=0x{:04X} device_id=0x{:04X}",adapter_desc.VendorId,adapter_desc.DeviceId);
-            }
-            let mut index = 0;
-            let output: IDXGIOutput1 = loop {
-                let out = adapter.EnumOutputs(index)?;
-                let desc = out.GetDesc()?;
-                if name.is_none_or(|n| {
-                    desc.DeviceName
-                        .iter()
-                        .copied()
-                        .take_while(|v| *v != 0)
-                        .eq(n.encode_utf16())
-                }) {
-                    break out.cast()?;
-                }
-                index += 1;
+            let adapters = crate::gpu_windows::enumerate()?;
+            let identities: Vec<_> = adapters.iter().map(|a| a.preference.clone()).collect();
+            let selected = if let Some(preferred) = &meters.encoder {
+                Some(
+                    preferred
+                        .match_index(&identities)
+                        .context("selected encoder GPU is unavailable or ambiguous")?,
+                )
+            } else {
+                None
             };
+            let mut found = None;
+            for (index, candidate) in adapters.into_iter().enumerate() {
+                if selected.is_some_and(|wanted| wanted != index) {
+                    continue;
+                }
+                let description = candidate.handle.GetDesc1()?;
+                if description.Flags & DXGI_ADAPTER_FLAG_REMOTE.0 as u32 != 0 {
+                    continue;
+                }
+                for output_index in 0..64 {
+                    let output = match candidate.handle.EnumOutputs(output_index) {
+                        Ok(output) => output,
+                        Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+                        Err(error) => return Err(error.into()),
+                    };
+                    let description = output.GetDesc()?;
+                    if !description.AttachedToDesktop.as_bool() {
+                        continue;
+                    }
+                    if name.is_none_or(|n| {
+                        description
+                            .DeviceName
+                            .iter()
+                            .copied()
+                            .take_while(|v| *v != 0)
+                            .eq(n.encode_utf16())
+                    }) {
+                        found = Some((
+                            candidate.handle.clone(),
+                            output.cast::<IDXGIOutput1>()?,
+                            candidate.preference.clone(),
+                        ));
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            let (adapter, output, identity) = found.context("no attached capture output on the selected hardware GPU; use a display rendered by that GPU")?;
+            let adapter_desc = adapter.GetDesc1()?;
+            log::info!(target:crate::diagnostics::TARGET,"capture_gpu={} vendor_id=0x{:04X} device_id=0x{:04X} adapter_transfer=none", identity.name, identity.vendor_id, identity.device_id);
             // GetDesc may return DPI-virtualized bounds. Match the physical
             // duplication surface and SetPhysicalCursorPos, restoring the
             // caller's thread context before propagating a DXGI error.
@@ -730,8 +769,13 @@ impl Capture {
                 &attributes,
                 &media_type(video, &MFVideoFormat_NV12)?,
             )?;
-            let encoder =
-                Encoder::create(video, &manager, adapter_desc.AdapterLuid, meters.slice_rows)?;
+            let encoder = Encoder::create(
+                video,
+                &manager,
+                adapter_desc.AdapterLuid,
+                meters.slice_rows.load(std::sync::atomic::Ordering::Relaxed),
+            )?;
+            *meters.active_gpu.lock().unwrap() = Some(identity.luid);
             *meters.output.lock().unwrap() = Some([rect.left, rect.top, rect.right, rect.bottom]);
             Ok(Self {
                 meters,
@@ -746,7 +790,7 @@ impl Capture {
                 video,
                 frames: 0,
                 refresh: std::cell::Cell::new(true),
-                started: Instant::now(),
+                timestamp_us: None,
                 next_frame: Instant::now(),
                 input_ready: false,
                 bitrate_reported: false,
@@ -796,7 +840,7 @@ impl Capture {
                         // Static-screen repetition is deliberately not synthesized here.
                         match self
                             .duplication
-                            .AcquireNextFrame(1000, &mut info, &mut desktop)
+                            .AcquireNextFrame(100, &mut info, &mut desktop)
                         {
                             Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                                 return Ok(None)
@@ -857,9 +901,12 @@ impl Capture {
                         );
                         drop(ManuallyDrop::take(&mut stream.pInputSurface));
                         converted?;
-                        sample.SetSampleTime(
-                            (self.started.elapsed().as_nanos() / 100).min(i64::MAX as u128) as i64,
-                        )?;
+                        let captured_at = if info.LastPresentTime > 0 {
+                            crate::clock::from_ticks(info.LastPresentTime)?
+                        } else {
+                            crate::clock::now_100ns()?
+                        };
+                        sample.SetSampleTime(i64::try_from(captured_at)?)?;
                         sample.SetSampleDuration(self.video.duration_100ns())?;
                         self.encoder
                             .transform
@@ -875,7 +922,8 @@ impl Capture {
                         self.frames += 1;
                     }
                     event if event == METransformHaveOutput.0 as u32 => {
-                        let bytes = self.encoder.output()?;
+                        let (bytes, timestamp) = self.encoder.output()?;
+                        self.timestamp_us = Some(timestamp);
                         if let Some(submitted) = self.submitted.pop_front() {
                             self.meters.encode.store(
                                 submitted.elapsed().as_micros().max(1) as u32,

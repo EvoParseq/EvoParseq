@@ -15,6 +15,7 @@ pub struct State {
     pub input: u8,
     pub display: u8,
     pub audio: bool,
+    pub codec: crate::audio::Codec,
     pub buttons: u8,
     pub keys: [u8; 32],
     pub x: u16,
@@ -22,6 +23,126 @@ pub struct State {
     pub wheel: i16,
 }
 pub const ABSOLUTE: u8 = 3;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SessionDefaults {
+    pub input: u8,
+    pub display: u8,
+    pub audio: bool,
+    pub codec: crate::audio::Codec,
+}
+impl Default for SessionDefaults {
+    fn default() -> Self {
+        Self {
+            input: ABSOLUTE,
+            display: 0,
+            audio: false,
+            codec: Default::default(),
+        }
+    }
+}
+impl SessionDefaults {
+    pub fn state(self) -> State {
+        State {
+            input: self.input,
+            display: self.display,
+            audio: self.audio,
+            codec: self.codec,
+            ..Default::default()
+        }
+    }
+    pub fn validate(self) -> Result<()> {
+        State::decode(&self.state().encode())?;
+        Ok(())
+    }
+}
+/// A separate, versioned control message keeps pointer snapshots small. The
+/// selected GPU is fixed for the session and is negotiated during Connect.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "[u32; 5]", into = "[u32; 5]")]
+pub struct LiveVideo {
+    pub video: crate::config::Video,
+    pub slice_rows: u32,
+}
+impl From<LiveVideo> for [u32; 5] {
+    fn from(v: LiveVideo) -> Self {
+        [
+            v.video.width,
+            v.video.height,
+            v.video.fps,
+            v.video.bitrate,
+            v.slice_rows,
+        ]
+    }
+}
+impl TryFrom<[u32; 5]> for LiveVideo {
+    type Error = anyhow::Error;
+    fn try_from(v: [u32; 5]) -> Result<Self> {
+        Self {
+            video: crate::config::Video {
+                width: v[0],
+                height: v[1],
+                fps: v[2],
+                bitrate: v[3],
+            },
+            slice_rows: v[4],
+        }
+        .validate()
+    }
+}
+impl LiveVideo {
+    pub fn validate(self) -> Result<Self> {
+        self.video.validate()?;
+        ensure!(
+            self.slice_rows <= self.video.height.div_ceil(16),
+            "too many macroblock rows"
+        );
+        Ok(self)
+    }
+    pub fn encode(self) -> Result<[u8; 24]> {
+        self.validate()?;
+        let mut bytes = [0; 24];
+        bytes[..4].copy_from_slice(b"ECF1");
+        for (i, value) in [
+            self.video.width,
+            self.video.height,
+            self.video.fps,
+            self.video.bitrate,
+            self.slice_rows,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            bytes[4 + i * 4..8 + i * 4].copy_from_slice(&value.to_be_bytes());
+        }
+        Ok(bytes)
+    }
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            bytes.len() == 24 && &bytes[..4] == b"ECF1",
+            "invalid video configuration message"
+        );
+        let n = |i| u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap());
+        Self {
+            video: crate::config::Video {
+                width: n(4),
+                height: n(8),
+                fps: n(12),
+                bitrate: n(16),
+            },
+            slice_rows: n(20),
+        }
+        .validate()
+    }
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VideoStatus {
+    pub requested: Option<LiveVideo>,
+    pub applied: Option<LiveVideo>,
+    pub rejected: bool,
+    pub pending: bool,
+}
 impl State {
     pub fn release(&mut self) {
         if self.input == ABSOLUTE {
@@ -47,7 +168,12 @@ impl State {
     }
     pub fn encode(self) -> [u8; 42] {
         let mut b = [0; 42];
-        b[..4].copy_from_slice(&[self.input, self.display, u8::from(self.audio), self.buttons]);
+        b[..4].copy_from_slice(&[
+            self.input,
+            self.display,
+            u8::from(self.audio) | ((self.codec as u8) << 1),
+            self.buttons,
+        ]);
         b[4..36].copy_from_slice(&self.keys);
         b[36..38].copy_from_slice(&self.x.to_be_bytes());
         b[38..40].copy_from_slice(&self.y.to_be_bytes());
@@ -56,7 +182,7 @@ impl State {
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
         ensure!(
-            b.len() == 42 && b[0] <= ABSOLUTE && b[1] <= 2 && b[2] <= 1 && b[3] < 8,
+            b.len() == 42 && matches!(b[0], 0 | 2 | ABSOLUTE) && b[1] <= 3 && b[2] <= 3 && b[3] < 8,
             "invalid controls"
         );
         let x = u16::from_be_bytes(b[36..38].try_into()?);
@@ -70,7 +196,8 @@ impl State {
         Ok(Self {
             input: b[0],
             display: b[1],
-            audio: b[2] != 0,
+            audio: b[2] & 1 != 0,
+            codec: crate::audio::Codec::from_id(b[2] >> 1)?,
             buttons: b[3],
             keys: b[4..36].try_into()?,
             x,
@@ -95,25 +222,129 @@ impl State {
         self
     }
 }
-#[derive(Default, Debug, Clone, Serialize, Deserialize)]
+#[derive(Default, Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct InputHealth {
+    pub failures: u64,
+    pub recoveries: u64,
+}
+#[cfg(any(feature = "devices", test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InputEvent {
+    None,
+    OpenFailed,
+    SyncFailed,
+    Recovered,
+}
+#[cfg(any(feature = "devices", test))]
+pub(crate) struct InputSession<D> {
+    pub device: Option<D>,
+    mode: u8,
+    retry_at: u64,
+    failed: bool,
+}
+#[cfg(any(feature = "devices", test))]
+impl<D> Default for InputSession<D> {
+    fn default() -> Self {
+        Self {
+            device: None,
+            mode: 0,
+            retry_at: 0,
+            failed: false,
+        }
+    }
+}
+#[cfg(any(feature = "devices", test))]
+impl<D> InputSession<D> {
+    pub fn apply(
+        &mut self,
+        state: State,
+        now: u64,
+        open: impl FnOnce(State) -> Result<D>,
+        sync: impl FnOnce(&mut D, State) -> Result<()>,
+    ) -> InputEvent {
+        if state.input != self.mode {
+            self.device.take();
+            self.mode = state.input;
+            self.retry_at = now;
+            self.failed = false;
+        }
+        if self.mode == 0 {
+            return InputEvent::None;
+        }
+        if self.device.is_none() {
+            if now < self.retry_at {
+                return InputEvent::None;
+            }
+            match open(state) {
+                Ok(device) => self.device = Some(device),
+                Err(_) => {
+                    self.retry_at = now.saturating_add(250_000);
+                    self.failed = true;
+                    return InputEvent::OpenFailed;
+                }
+            }
+        }
+        if sync(self.device.as_mut().unwrap(), state).is_err() {
+            self.device.take();
+            self.retry_at = now.saturating_add(250_000);
+            self.failed = true;
+            return InputEvent::SyncFailed;
+        }
+        if self.failed {
+            self.failed = false;
+            InputEvent::Recovered
+        } else {
+            InputEvent::None
+        }
+    }
+}
+#[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct Stats {
     #[serde(default)]
+    #[serde(rename = "ac")]
+    pub audio_codec: Option<crate::audio::Codec>,
+    #[serde(default)]
+    #[serde(rename = "v")]
+    pub video: Option<VideoStatus>,
+    #[serde(default)]
+    #[serde(rename = "g")]
+    pub encoder: Option<u64>,
+    #[serde(default)]
+    #[serde(rename = "k")]
     pub cursor: Option<u8>,
+    #[serde(default)]
+    #[serde(rename = "h")]
+    pub input_health: Option<InputHealth>,
+    #[serde(rename = "b")]
     pub bitrate: u32,
+    #[serde(rename = "r")]
     pub rtt_us: Option<u64>,
+    #[serde(rename = "j")]
     pub jitter_us: Option<u64>,
+    #[serde(rename = "c")]
     pub capture_us: Option<u64>,
+    #[serde(rename = "e")]
     pub encode_us: Option<u64>,
+    #[serde(rename = "p")]
     pub parity: u64,
+    #[serde(rename = "t")]
     pub retries: u64,
+    #[serde(rename = "i")]
     pub input: u8,
+    #[serde(rename = "d")]
     pub display: u8,
+    #[serde(rename = "a")]
     pub audio: bool,
+    #[serde(rename = "q")]
     pub permissions: [bool; 3],
 }
 #[derive(Default)]
 pub struct Panel {
+    pub synchronizing: std::sync::atomic::AtomicBool,
+    pub playout: Mutex<crate::audio::Playout>,
+    pub video: Mutex<Option<LiveVideo>>,
+    pub gpus: Mutex<Option<Vec<crate::connection_settings::GpuPreference>>>,
     pub absolute: std::sync::atomic::AtomicBool,
     inner: Mutex<(State, VecDeque<State>)>,
     wheel_remainder: Mutex<i32>,
@@ -124,6 +355,12 @@ pub struct Panel {
     pub playback: std::sync::atomic::AtomicBool,
 }
 impl Panel {
+    pub fn configure(&self, value: LiveVideo) -> Result<()> {
+        value.validate()?;
+        *self.video.lock().unwrap() = Some(value);
+        self.wake.notify_one();
+        Ok(())
+    }
     pub fn state(&self) -> State {
         self.inner.lock().unwrap().0
     }
@@ -177,6 +414,186 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn telemetry_fits_minimum_datagrams_and_unknown_optional_fields_are_ignored() {
+        let live = LiveVideo {
+            video: crate::config::Video::MAXIMUM,
+            slice_rows: 270,
+        };
+        let report = Stats {
+            audio_codec: Some(crate::audio::Codec::Aac),
+            video: Some(VideoStatus {
+                requested: Some(live),
+                applied: Some(live),
+                rejected: false,
+                pending: false,
+            }),
+            encoder: Some(u64::MAX),
+            cursor: Some(4),
+            input_health: Some(InputHealth {
+                failures: u64::MAX,
+                recoveries: u64::MAX,
+            }),
+            bitrate: 200_000_000,
+            rtt_us: Some(u64::MAX),
+            jitter_us: Some(u64::MAX),
+            capture_us: Some(u64::MAX),
+            encode_us: Some(u64::MAX),
+            parity: u64::MAX,
+            retries: u64::MAX,
+            input: 3,
+            display: 2,
+            audio: true,
+            permissions: [true; 3],
+        };
+        let bytes = serde_json::to_vec(&report).unwrap();
+        assert!(bytes.len() <= 544, "{} telemetry bytes", bytes.len());
+        let mut future = serde_json::to_value(&report).unwrap();
+        future["optional_future_counter"] = serde_json::json!(42);
+        let parsed: Stats = serde_json::from_value(future).unwrap();
+        assert_eq!(parsed.video.unwrap().applied, Some(live));
+        assert_eq!(parsed.encoder, Some(u64::MAX));
+        for codec in [crate::audio::Codec::Pcm, crate::audio::Codec::Aac] {
+            let state = SessionDefaults {
+                codec,
+                audio: true,
+                ..Default::default()
+            }
+            .state();
+            assert_eq!(State::decode(&state.encode()).unwrap(), state);
+        }
+    }
+    #[test]
+    fn live_video_wire_and_report_validation_are_bounded() {
+        let value = LiveVideo {
+            video: crate::config::Video::MAXIMUM,
+            slice_rows: 270,
+        };
+        let bytes = value.encode().unwrap();
+        assert_eq!(LiveVideo::decode(&bytes).unwrap(), value);
+        assert_eq!(
+            serde_json::from_slice::<LiveVideo>(&serde_json::to_vec(&value).unwrap()).unwrap(),
+            value
+        );
+        for n in 0..bytes.len() {
+            assert!(LiveVideo::decode(&bytes[..n]).is_err());
+        }
+        let mut bad = bytes;
+        bad[3] = b'2';
+        assert!(LiveVideo::decode(&bad).is_err());
+        let invalid = LiveVideo {
+            slice_rows: 271,
+            ..value
+        };
+        assert!(invalid.encode().is_err());
+        assert!(serde_json::from_str::<LiveVideo>("[1921,1080,60,20000000,0]").is_err());
+        let panel = Panel::default();
+        panel.configure(value).unwrap();
+        assert!(panel.configure(invalid).is_err());
+        assert_eq!(*panel.video.lock().unwrap(), Some(value));
+        for display in 0..=3 {
+            let state = State {
+                display,
+                ..Default::default()
+            };
+            assert_eq!(State::decode(&state.encode()).unwrap(), state);
+        }
+        assert!(State::decode(
+            &State {
+                display: 4,
+                ..Default::default()
+            }
+            .encode()
+        )
+        .is_err());
+    }
+    #[test]
+    fn input_device_failures_retry_with_fresh_state_and_release_before_reopen() {
+        use std::{cell::Cell, rc::Rc};
+        struct Device(Rc<Cell<u32>>);
+        impl Drop for Device {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let releases = Rc::new(Cell::new(0));
+        let mut session = InputSession::default();
+        let state = State {
+            input: ABSOLUTE,
+            buttons: 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            session.apply(
+                state,
+                0,
+                |_| Ok(Device(releases.clone())),
+                |_, _| anyhow::bail!("synthetic sync failure")
+            ),
+            InputEvent::SyncFailed
+        );
+        assert_eq!(releases.get(), 1);
+        assert_eq!(
+            session.apply(state, 249999, |_| panic!("backoff"), |_, _| Ok(())),
+            InputEvent::None
+        );
+        let fresh = State {
+            buttons: 0,
+            ..state
+        };
+        assert_eq!(
+            session.apply(
+                fresh,
+                250000,
+                |s| {
+                    assert_eq!(s.buttons, 0);
+                    Ok(Device(releases.clone()))
+                },
+                |_, s| {
+                    assert_eq!(s, fresh);
+                    Ok(())
+                }
+            ),
+            InputEvent::Recovered
+        );
+        assert_eq!(
+            session.apply(
+                State::default(),
+                250001,
+                |_| panic!("disabled"),
+                |_, _| panic!("disabled")
+            ),
+            InputEvent::None
+        );
+        assert_eq!(releases.get(), 2);
+        assert_eq!(
+            session.apply(
+                state,
+                250002,
+                |_| anyhow::bail!("synthetic open failure"),
+                |_, _| Ok(())
+            ),
+            InputEvent::OpenFailed
+        );
+        assert_eq!(
+            session.apply(
+                State::default(),
+                250003,
+                |_| panic!("disabled"),
+                |_, _| Ok(())
+            ),
+            InputEvent::None
+        );
+        assert_eq!(
+            session.apply(
+                State::default(),
+                999999,
+                |_| panic!("no autonomous reopen"),
+                |_, _| Ok(())
+            ),
+            InputEvent::None
+        );
+    }
     #[test]
     fn smooth_scroll_preserves_signed_remainder_until_focus_loss() {
         let panel = Panel::default();
@@ -240,6 +657,10 @@ mod tests {
         absolute.buttons = 1;
         assert!(State::decode(&absolute.encode()).is_err());
         assert!(State::decode(&[0; 25]).is_err());
-        assert!(State::decode(&[3; 42]).is_err());
+        assert!(State::decode(&[4; 42]).is_err());
+        assert_eq!(
+            State::decode(&[3; 42]).unwrap().codec,
+            crate::audio::Codec::Aac
+        );
     }
 }

@@ -47,8 +47,12 @@ pub struct Window {
 }
 impl Window {
     pub fn create_native() -> Result<Arc<Self>> {
+        // State::default remains the fail-safe released/off state. Only a new
+        // product session requests input; host authorization still gates use.
+        let panel = Arc::new(evoparseq_host::control::Panel::default());
+        panel.change(|s| s.input = evoparseq_host::control::ABSOLUTE);
         let window = Arc::new(Self {
-            panel: Default::default(),
+            panel,
             local: Default::default(),
             overlay_collapsed: AtomicBool::new(false),
             caption_dark: AtomicBool::new(true),
@@ -228,6 +232,7 @@ impl Window {
         self.closing.store(true, Ordering::Release);
         unsafe {
             if GetCurrentThreadId() == self.thread {
+                super::platform::detach_owner(self);
                 DestroyWindow(self.handle());
             } else {
                 PostMessageW(self.handle(), DESTROY, 0, 0);
@@ -558,6 +563,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return 0;
             }
             DESTROY => {
+                super::platform::detach_owner(window);
                 DestroyWindow(hwnd);
                 return 0;
             }

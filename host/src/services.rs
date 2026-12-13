@@ -36,11 +36,65 @@ pub async fn controls(conn: &DTLSConn, panel: Option<Arc<Panel>>) -> Result<()> 
         return std::future::pending().await;
     };
     let mut seq = 0u32;
+    let mut last_configuration: Option<(crate::control::LiveVideo, std::time::Instant)> = None;
     loop {
         let state = panel.next().await;
         send(conn, Channel::Control, seq, &state.encode()).await?;
         seq = seq.wrapping_add(1);
+        let wanted = *panel.video.lock().unwrap();
+        let status = panel.stats.lock().unwrap().as_ref().and_then(|s| s.video);
+        if let Some(wanted) = wanted {
+            let acknowledged = status.is_some_and(|s| {
+                s.requested == Some(wanted) && (s.applied.is_some() || s.rejected)
+            });
+            if !acknowledged
+                && last_configuration.is_none_or(|(last, at)| {
+                    last != wanted || at.elapsed() >= Duration::from_millis(150)
+                })
+            {
+                send(conn, Channel::Control, seq, &wanted.encode()?).await?;
+                seq = seq.wrapping_add(1);
+                last_configuration = Some((wanted, std::time::Instant::now()));
+            }
+        }
     }
+}
+pub async fn send_audio(
+    conn: &DTLSConn,
+    audio: &crate::audio::Packet,
+    datagram: u16,
+    frame: u32,
+    sequence: &mut u32,
+) -> Result<()> {
+    audio.validate()?;
+    if crate::clock::now_100ns()? / 10 > audio.timestamp_us.saturating_add(150_000) {
+        return Ok(());
+    }
+    ensure!(
+        (576..=1100).contains(&datagram),
+        "invalid audio datagram limit"
+    );
+    let limit = usize::from(datagram) - crate::protocol::HEADER;
+    let parts = audio.bytes.len().div_ceil(limit);
+    ensure!(parts <= 16, "too many audio fragments");
+    let mut packet = Vec::with_capacity(usize::from(datagram));
+    for (part, bytes) in audio.bytes.chunks(limit).enumerate() {
+        Header {
+            channel: Channel::Audio,
+            keyframe: false,
+            sequence: *sequence,
+            frame,
+            part: part as u16,
+            parts: parts as u16,
+            timestamp_us: audio.timestamp_us,
+            generation: audio.codec as u32,
+            budget_10ms: 0,
+        }
+        .encode(bytes, &mut packet)?;
+        conn.write(&packet, Some(Duration::from_secs(2))).await?;
+        *sequence = sequence.wrapping_add(1);
+    }
+    Ok(())
 }
 #[derive(Default)]
 pub struct Host {
@@ -51,6 +105,7 @@ pub struct Host {
     #[cfg(feature = "devices")]
     input: Option<crate::devices::InputWorker>,
     audio: Option<sound::Task>,
+    audio_codec: crate::audio::Codec,
 }
 impl Host {
     pub fn apply(
@@ -58,9 +113,16 @@ impl Host {
         worker: &Worker,
         seq: u32,
         bytes: &[u8],
-        tx: &tokio::sync::mpsc::Sender<Vec<u8>>,
+        tx: &tokio::sync::mpsc::Sender<crate::audio::Packet>,
     ) -> Result<()> {
         if self.last.is_some_and(|last| !newer(seq, last)) {
+            return Ok(());
+        }
+        if bytes.len() == 24 {
+            worker
+                .configuration
+                .request(crate::control::LiveVideo::decode(bytes)?)?;
+            self.last = Some(seq);
             return Ok(());
         }
         let s = State::decode(bytes)?.allowed(worker.permissions);
@@ -72,9 +134,13 @@ impl Host {
                 .send(s);
         }
         worker.meters.desired.store(s.display, Ordering::Relaxed);
+        if self.audio_codec != s.codec {
+            self.audio = None;
+            self.audio_codec = s.codec;
+        }
         if s.audio {
             self.audio
-                .get_or_insert_with(|| sound::Task::capture(tx.clone()));
+                .get_or_insert_with(|| sound::Task::capture(tx.clone(), s.codec));
         } else {
             self.audio = None;
         }
@@ -97,15 +163,24 @@ impl Host {
         let sample = |n: u32| (n > 0).then_some(u64::from(n));
         let p = worker.permissions;
         #[cfg(feature = "devices")]
-        let input = self
-            .input
-            .as_ref()
-            .map_or(0, |i| i.mode.load(Ordering::Relaxed));
+        let input = self.input.as_ref().map_or(0, |i| i.mode());
         #[cfg(not(feature = "devices"))]
         let input = 0;
+        #[cfg(feature = "devices")]
+        let input_health = self.input.as_ref().map(|i| i.health());
+        #[cfg(not(feature = "devices"))]
+        let input_health = None;
         Some((
             seq,
             Stats {
+                audio_codec: self
+                    .audio
+                    .as_ref()
+                    .filter(|a| a.live.load(Ordering::Relaxed))
+                    .map(|_| self.audio_codec),
+                video: Some(worker.configuration.status()),
+                encoder: *worker.meters.active_gpu.lock().unwrap(),
+                input_health,
                 cursor,
                 input,
                 display: worker.meters.active.load(Ordering::Relaxed),
@@ -131,6 +206,8 @@ pub struct Receiver {
     playback: Option<sound::Playback>,
     last: Option<u32>,
     audio_seq: Option<u32>,
+    audio_assembly: crate::audio::Assembly,
+    started: Option<std::time::Instant>,
 }
 impl Receiver {
     pub fn receive(&mut self, h: Header, payload: &[u8]) -> Result<()> {
@@ -145,7 +222,7 @@ impl Receiver {
                     if !report.audio || !panel.state().audio {
                         self.playback = None;
                     }
-                    log::info!(target:crate::diagnostics::TARGET,"host_stats bitrate={} capture_us={:?} encode_us={:?} rtt_us={:?} jitter_us={:?} retries={} parity={} input={} audio={} display={} requested_input={} input_allowed={}",report.bitrate,report.capture_us,report.encode_us,report.rtt_us,report.jitter_us,report.retries,report.parity,report.input,report.audio,report.display,panel.state().input,report.permissions[0]);
+                    log::info!(target:crate::diagnostics::TARGET,"host_stats bitrate={} capture_us={:?} encode_us={:?} rtt_us={:?} jitter_us={:?} retries={} parity={} input={} audio={} display={} requested_input={} input_allowed={} input_failures={:?} input_recoveries={:?}",report.bitrate,report.capture_us,report.encode_us,report.rtt_us,report.jitter_us,report.retries,report.parity,report.input,report.audio,report.display,panel.state().input,report.permissions[0],report.input_health.map(|h|h.failures),report.input_health.map(|h|h.recoveries));
                     panel.playback.store(
                         self.playback
                             .as_ref()
@@ -156,12 +233,21 @@ impl Receiver {
                 }
             }
             Channel::Audio => {
-                ensure!(sound::valid(payload), "invalid PCM packet");
-                if panel.state().audio && self.audio_seq.is_none_or(|seq| newer(h.sequence, seq)) {
-                    self.audio_seq = Some(h.sequence);
-                    self.playback
-                        .get_or_insert_with(sound::Playback::open)
-                        .submit(payload);
+                let now = self
+                    .started
+                    .get_or_insert_with(std::time::Instant::now)
+                    .elapsed()
+                    .as_micros() as u64;
+                if let Some(packet) = self.audio_assembly.push(h, payload, now)? {
+                    if panel.state().audio
+                        && panel.state().codec == packet.codec
+                        && self.audio_seq.is_none_or(|seq| newer(h.frame, seq))
+                    {
+                        self.audio_seq = Some(h.frame);
+                        self.playback
+                            .get_or_insert_with(|| sound::Playback::open(panel.clone()))
+                            .submit(packet);
+                    }
                 }
             }
             _ => anyhow::bail!("unexpected service channel"),

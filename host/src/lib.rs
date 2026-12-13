@@ -1,12 +1,22 @@
 //! Independent experimental host. No dependency on the existing client runtime.
+#[cfg(windows)]
+mod aac;
+pub mod audio;
 pub mod candidate_exchange;
+#[cfg(windows)]
+pub mod clock;
 pub mod config;
 pub mod congestion;
+#[path = "../../src-native/src/presentation_settings.rs"]
+pub mod connection_settings;
 pub mod control;
 pub mod cursor;
 #[cfg(all(windows, feature = "devices"))]
 mod devices;
 pub mod diagnostics;
+#[cfg(windows)]
+#[path = "../../src-native/src/gpu_windows.rs"]
+pub mod gpu_windows;
 pub mod h264;
 #[cfg(windows)]
 pub mod identity;

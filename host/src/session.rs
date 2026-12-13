@@ -78,10 +78,18 @@ pub async fn receive(settings: &Settings, output: &Path) -> Result<()> {
 /// A complete encoded access unit, borrowed until submission finishes. Native
 /// clients feed their existing decoder; no decoded pixels cross this boundary.
 pub trait VideoSink {
+    fn configuration_changed(&mut self) {}
     fn panel(&self) -> Option<std::sync::Arc<crate::control::Panel>> {
         None
     }
     fn frame(&mut self, bytes: &[u8]) -> impl std::future::Future<Output = Result<bool>>;
+    fn frame_timed(
+        &mut self,
+        bytes: &[u8],
+        _timestamp_us: u64,
+    ) -> impl std::future::Future<Output = Result<bool>> {
+        self.frame(bytes)
+    }
     fn request_idr(&mut self) -> bool {
         false
     }
@@ -108,9 +116,10 @@ pub(crate) async fn request_offer(
     mailbox: &mut Inbox,
     id: &str,
     attempt: Attempt,
-    video: Video,
+    stream: impl Into<crate::config::Stream>,
     provider: &mut impl TurnProvider,
 ) -> Result<(Signal, Option<Turn>)> {
+    let stream = stream.into();
     let turn = if attempt == Attempt::Direct {
         None
     } else {
@@ -118,12 +127,12 @@ pub(crate) async fn request_offer(
     };
     step(
         "nostr_connect_request",
-        mailbox.request(id, route_id(attempt), video),
+        mailbox.request(id, route_id(attempt), stream.clone()),
     )
     .await?;
     let offer = step(
         "nostr_offer_wait",
-        mailbox.offer(id, route_id(attempt), video),
+        mailbox.offer(id, route_id(attempt), stream),
     )
     .await?;
     Ok((offer, turn))
@@ -142,7 +151,7 @@ pub async fn receive_into_with_turn(
         let id = session_id()?;
         log::info!(target:crate::diagnostics::TARGET,"connect_request=started trace={}",crate::diagnostics::trace(&id));
         let (offer, turn) = tokio::select! {result=&mut stop=>return result,
-        result=request_offer(&mut mailbox,&id,attempt,settings.video,provider)=>result?};
+        result=request_offer(&mut mailbox,&id,attempt,settings.stream(),provider)=>result?};
         if matches!(offer.body, Body::Unavailable) {
             log::warn!(target:crate::diagnostics::TARGET,"host_reported_route_unavailable=true");
             plan.failed(Failure::Unreachable);
@@ -151,6 +160,9 @@ pub async fn receive_into_with_turn(
         let Body::Offer { description } = offer.body else {
             bail!("host rejected the connection attempt");
         };
+        if let Some(panel) = sink.panel() {
+            *panel.gpus.lock().unwrap() = description.gpus.clone();
+        }
         let mut endpoint = tokio::select! { result=&mut stop=>return result,
         result=step("ice_agent_create",Endpoint::new(attempt,turn.as_ref(),false))=>result?};
         endpoint.secure(mailbox.protection())?;
@@ -217,11 +229,11 @@ pub(crate) async fn await_request(mailbox: &mut Inbox) -> Result<Signal> {
 }
 pub async fn serve(settings: &Settings) -> Result<()> {
     serve_sessions(
-        settings.video,
+        Video::MAXIMUM,
         mailbox(settings).await?,
         false,
-        |video| {
-            let mut worker = capture(video, settings.slice_rows);
+        |stream| {
+            let mut worker = capture(stream);
             worker.permissions = settings.permissions;
             worker
         },
@@ -231,16 +243,29 @@ pub async fn serve(settings: &Settings) -> Result<()> {
     .await
 }
 
-fn capture(video: Video, slice_rows: u32) -> Worker {
+fn capture(stream: crate::config::Stream) -> Worker {
+    let video = stream.video;
+    let initial = crate::control::LiveVideo {
+        video,
+        slice_rows: stream.slice_rows,
+    };
     let meters = std::sync::Arc::new(crate::media::Meters {
-        slice_rows,
+        slice_rows: stream.slice_rows.into(),
+        encoder: stream.encoder,
+        desired: stream.display.into(),
         ..Default::default()
     });
     let data = meters.clone();
     #[cfg(feature = "devices")]
-    let mut worker = Worker::spawn(move || crate::devices::Desktop::open(video, data));
+    let mut worker = Worker::spawn_config(
+        move || crate::devices::Desktop::open(video, data),
+        Some(initial),
+    );
     #[cfg(not(feature = "devices"))]
-    let mut worker = Worker::spawn(move || crate::windows::Capture::target(video, None, data));
+    let mut worker = Worker::spawn_config(
+        move || crate::windows::Capture::target(video, None, data),
+        Some(initial),
+    );
     worker.meters = meters;
     worker
 }
@@ -249,7 +274,7 @@ pub(crate) async fn serve_sessions<F: std::future::Future<Output = Result<Inbox>
     limit: Video,
     mut inbox: Inbox,
     loopback: bool,
-    start: impl Fn(Video) -> Worker,
+    start: impl Fn(crate::config::Stream) -> Worker,
     stop: impl std::future::Future<Output = Result<()>>,
     reopen: impl Fn() -> F,
 ) -> Result<()> {
@@ -314,17 +339,18 @@ impl HostSession {
         request: Signal,
         limit: Video,
         loopback: bool,
-        start: &impl Fn(Video) -> Worker,
+        start: &impl Fn(crate::config::Stream) -> Worker,
     ) -> Result<()> {
         let Body::Connect {
             route: requested,
-            video,
+            stream,
             ..
         } = request.body
         else {
             bail!("expected connection request")
         };
         let attempt = route(requested)?;
+        let video = stream.video;
         if video.width > limit.width
             || video.height > limit.height
             || video.fps > limit.fps
@@ -340,16 +366,20 @@ impl HostSession {
         let endpoint = &*self.transport.insert(transport);
         let failed = ice_failure(endpoint);
         let mut gathering = endpoint.start_gathering()?;
-        let description = match step("ice_initial_candidates", gathering.initial(endpoint)).await {
-            Ok(description) => description,
-            Err(error) if error.is::<Unreachable>() => {
-                mailbox
-                    .send(&Signal::new(request.session.clone(), Body::Unavailable)?)
-                    .await?;
-                return Err(error);
-            }
-            Err(error) => return Err(error),
-        };
+        let mut description =
+            match step("ice_initial_candidates", gathering.initial(endpoint)).await {
+                Ok(description) => description,
+                Err(error) if error.is::<Unreachable>() => {
+                    mailbox
+                        .send(&Signal::new(request.session.clone(), Body::Unavailable)?)
+                        .await?;
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
+        description.gpus = crate::gpu_windows::enumerate()
+            .ok()
+            .map(|gpus| gpus.into_iter().map(|g| g.preference).collect());
         let local_candidates = description.candidates.clone();
         step(
             "nostr_offer_publish",
@@ -395,7 +425,7 @@ impl HostSession {
             crate::route::host_route_evidence(endpoint.selected_route(), attempt)
         );
         tokio::select! {
-            result=send_worker(connection,video,datagram,start(video))=>result,
+            result=send_worker(connection,video,datagram,start(stream))=>result,
             _=&mut control=>bail!("candidate driver stopped"),
             _=failed.notified()=>bail!("ICE connection failed"),
         }
@@ -422,7 +452,7 @@ fn ice_failure(endpoint: &Endpoint) -> std::sync::Arc<tokio::sync::Notify> {
 
 async fn send_worker(
     connection: &DTLSConn,
-    video: Video,
+    mut video: Video,
     datagram: u16,
     mut worker: Worker,
 ) -> Result<()> {
@@ -443,8 +473,9 @@ async fn send_worker(
     let mut repair = Repair::default();
     let mut extra = Vec::with_capacity(1100);
     let mut services = crate::services::Host::default();
-    let (audio_tx, mut audio_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(12);
+    let (audio_tx, mut audio_rx) = tokio::sync::mpsc::channel::<crate::audio::Packet>(2);
     let mut audio_seq = 0u32;
+    let mut audio_frame = 0u32;
     let mut pending: Option<Sending> = None;
     let mut wake = Instant::now();
     let mut need_idr = false;
@@ -466,11 +497,21 @@ async fn send_worker(
         let tick = controller.next_tick_us();
         tokio::select! {
             Some(audio)=audio_rx.recv()=>{
-                crate::services::send(connection,Channel::Audio,audio_seq,&audio).await?;
-                audio_seq=audio_seq.wrapping_add(1);
+                crate::services::send_audio(connection,&audio,datagram,audio_frame,&mut audio_seq).await?;
+                audio_frame=audio_frame.wrapping_add(1);
             }
             next=worker.frames.recv(),if pending.is_none()=>{
-                let bytes=next.ok_or_else(||anyhow!("capture worker stopped"))??;
+                let encoded=next.ok_or_else(||anyhow!("capture worker stopped"))??;
+                if let Some(configuration)=encoded.configuration {
+                    if configuration.video.bitrate != video.bitrate {
+                        controller.set_cap(configuration.video.bitrate)?;
+                        worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);
+                        pacer.set_bitrate(controller.wire_budget())?;
+                    }
+                    video=configuration.video;
+                }
+                let generation=encoded.generation;
+                let bytes=encoded.bytes;
                 let (keyframe,ends)=crate::h264::layout(&bytes,payload_limit)?;
                 if first_encoded {
                     log::info!(target:crate::diagnostics::TARGET,"first_encoded_frame bytes={} keyframe={keyframe} slice_aligned={}",bytes.len(),!ends.is_empty());
@@ -479,12 +520,13 @@ async fn send_worker(
                 if need_idr && !keyframe {continue;}
                 if keyframe {need_idr=false;}
                 let parts=if ends.is_empty(){bytes.len().div_ceil(payload_limit)}else{ends.len()};ensure!(bytes.len()<=MAX_FRAME && parts<=crate::protocol::MAX_PARTS,"encoded frame exceeds negotiated fragment budget");
-                let timestamp_us=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                let queued_at_us=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                let timestamp_us=encoded.timestamp_us.unwrap_or(queued_at_us);
                 let charged=bytes.len()+(parts-bytes.len().div_ceil(payload_limit))*96;
                 let Some(budget_10ms)=adaptive_frame_budget(charged,payload_limit,controller.wire_budget(),u64::from(video.bitrate)*12/10,controller.rtt_us().unwrap_or(50_000))? else {
                     need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;
                 };
-                pending=Some(Sending {bytes,ends,header:Header {channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:0,budget_10ms},offset:0});
+                pending=Some(Sending {queued_at_us,bytes,ends,header:Header {channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation,budget_10ms},offset:0});
                 wake=Instant::now();
                 frame=frame.wrapping_add(1);
             }
@@ -494,7 +536,7 @@ async fn send_worker(
             _=async {if wake>Instant::now(){tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;}},if pending.is_some()=>{
                 let sending=pending.as_mut().unwrap();
                 let now=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
-                if now.saturating_sub(sending.header.timestamp_us)>u64::from(sending.header.budget_10ms)*10_000 {
+                if now.saturating_sub(sending.queued_at_us)>u64::from(sending.header.budget_10ms)*10_000 {
                     if first_expired {
                         log::warn!(target:crate::diagnostics::TARGET,"first_send_deadline_expired bytes={} sent_bytes={} budget_ms={}",sending.bytes.len(),sending.offset,u64::from(sending.header.budget_10ms)*10);
                         first_expired=false;
@@ -582,6 +624,7 @@ async fn receive_frames(
     let mut last_request = 0u64;
     let mut first_packet = true;
     let mut first_frame = true;
+    let mut generation = None;
     loop {
         let next = cadence
             .due()
@@ -648,7 +691,9 @@ async fn receive_frames(
             start.elapsed().as_micros().min(u64::MAX as u128) as u64,
         )? {
             if !want_idr || header.keyframe {
-            let accepted=sink.frame(&frame).await?;
+            if generation.is_some_and(|previous|previous!=header.generation) {sink.configuration_changed();}
+            generation=Some(header.generation);
+            let accepted=sink.frame_timed(&frame,header.timestamp_us).await?;
             if first_frame {
                 log::info!(target:crate::diagnostics::TARGET,"first_assembled_frame bytes={} keyframe={} sink_accepted={accepted}",frame.len(),header.keyframe);
                 first_frame=false;

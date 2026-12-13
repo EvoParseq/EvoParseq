@@ -27,9 +27,9 @@ async fn main() -> Result<()> {
             for _ in 0..frames {file.write_all(&capture.next_access_unit()?)?;}
             println!("Captured {} submitted frames using a hardware-enumerated H.264 MFT; GPU BGRA-to-NV12 processing",capture.submitted_frames());
         }
-        [command,config] if command=="serve"=>session::serve(&Settings::read(Path::new(config))?).await?,
+        [command,config] if command=="serve"=>session::serve(&Settings::read_host(Path::new(config))?).await?,
         [command,config,output] if command=="receive"=>session::receive(&Settings::read(Path::new(config))?,Path::new(output)).await?,
-        []=>println!("Experimental EvoParseq host\n  init <identity.dpapi>\n  capture <new-output.h264> <1..600 frames>\n  serve <host-settings.json>\n  receive <host-settings.json> <new-output.h264> (video-only recording)\n  --version\nAppend --diagnostics for controlled setup/MFT metadata on stderr.\nHost input, display and audio require explicit permissions."),
+        []=>println!("Experimental EvoParseq host\n  init <identity.dpapi>\n  capture <new-output.h264> <1..600 frames>\n  serve <host-settings.json>\n  receive <host-settings.json> <new-output.h264> (video-only recording)\n  --version\nAppend --diagnostics for controlled setup/MFT metadata on stderr.\nHost configuration contains identity and permitted peer only. Media and device settings are controlled by that authenticated client."),
         _=>bail!("invalid arguments; run without arguments for usage"),
     }
     Ok(())

@@ -43,7 +43,7 @@ alluno-input-core = { git = "https://github.com/alluno-io/alluno-input", rev = "
 alluno-input-windows = { git = "https://github.com/alluno-io/alluno-input", rev = "a125fc1c9a9781160e06cb0b0ccd87ac0bd5bf8f", optional = true }
 alluno-vdd = { git = "https://github.com/alluno-io/alluno-vdd", rev = "dc256235047e30b685ce652f52edc06ff7fb8ebe", optional = true }
 windows-core = "=0.62.2"
-windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D10", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Media_MediaFoundation", "Win32_Media_Audio", "Win32_Media_Multimedia", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Variant", "Win32_Security_Cryptography", "Win32_System_Memory"] }
+windows = { version = "=0.62.2", features = ["Wdk_Graphics_Direct3D", "Win32_Devices_Display", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D10", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Media_MediaFoundation", "Win32_Media_Audio", "Win32_Media_Multimedia", "Win32_System_Performance", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Variant", "Win32_Security_Cryptography", "Win32_System_Memory"] }
 
 # Existing reviewed standard-protocol patches, never the Parsec/Phaze adapters.
 [patch.crates-io]

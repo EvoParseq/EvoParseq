@@ -11,7 +11,7 @@ use alluno_vdd::{AddResult, AllunoVdd};
 use anyhow::{ensure, Result};
 use std::{
     sync::{
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicU64, AtomicU8, Ordering},
         Arc, Condvar, Mutex,
     },
     thread,
@@ -62,7 +62,7 @@ impl Seat {
     fn open(state: State) -> Result<Self> {
         let host = Input::open(Default::default())?;
         let (keyboard, mouse) = match state.input {
-            1 | ABSOLUTE => (host.user_keyboard()?, host.user_mouse()?),
+            ABSOLUTE => (host.user_keyboard()?, host.user_mouse()?),
             2 => (host.bus_keyboard()?, host.bus_mouse()?),
             _ => anyhow::bail!("unknown input mode"),
         };
@@ -185,35 +185,51 @@ impl Pending {
     }
 }
 
+#[derive(Default)]
+struct InputStatus {
+    mode: AtomicU8,
+    failures: AtomicU64,
+    recoveries: AtomicU64,
+}
 pub struct InputWorker {
     sender: Arc<Pending>,
     thread: Option<thread::JoinHandle<()>>,
-    pub mode: Arc<AtomicU8>,
+    status: Arc<InputStatus>,
 }
 impl InputWorker {
     pub fn spawn(meters: Arc<Meters>) -> Self {
         let tx = Arc::new(Pending::new());
         let rx = tx.clone();
-        let mode = Arc::new(AtomicU8::new(0));
-        let active = mode.clone();
+        let status = Arc::new(InputStatus::default());
+        let active = status.clone();
         let thread = thread::spawn(move || {
-            let mut seat = None;
-            let mut requested = 0;
-            while let Some(s) = rx.next(Duration::from_millis(750)) {
-                if s.input != requested {
-                    drop(seat.take());
-                    requested = s.input;
-                    if requested != 0 {
-                        seat = Seat::open(s).ok();
+            use crate::control::{InputEvent, InputSession};
+            let mut session = InputSession::default();
+            let start = Instant::now();
+            while let Some(state) = rx.next(Duration::from_millis(750)) {
+                let event = session.apply(
+                    state,
+                    start.elapsed().as_micros().min(u64::MAX as u128) as u64,
+                    Seat::open,
+                    |device, s| device.sync(s, &meters),
+                );
+                match event {
+                    InputEvent::OpenFailed | InputEvent::SyncFailed => {
+                        active.failures.fetch_add(1, Ordering::Relaxed);
+                        log::warn!(target:crate::diagnostics::TARGET,"input_device state=unavailable operation={} retry_ms=250",if event==InputEvent::OpenFailed{"open"}else{"sync"});
                     }
-                }
-                if let Some(device) = seat.as_mut() {
-                    if device.sync(s, &meters).is_err() {
-                        seat = None;
+                    InputEvent::Recovered => {
+                        active.recoveries.fetch_add(1, Ordering::Relaxed);
+                        log::info!(target:crate::diagnostics::TARGET,"input_device state=recovered");
                     }
+                    InputEvent::None => {}
                 }
-                active.store(
-                    if seat.is_some() { requested } else { 0 },
+                active.mode.store(
+                    if session.device.is_some() {
+                        state.input
+                    } else {
+                        0
+                    },
                     Ordering::Relaxed,
                 );
             }
@@ -221,7 +237,16 @@ impl InputWorker {
         Self {
             sender: tx,
             thread: Some(thread),
-            mode,
+            status,
+        }
+    }
+    pub fn mode(&self) -> u8 {
+        self.status.mode.load(Ordering::Relaxed)
+    }
+    pub fn health(&self) -> crate::control::InputHealth {
+        crate::control::InputHealth {
+            failures: self.status.failures.load(Ordering::Relaxed),
+            recoveries: self.status.recoveries.load(Ordering::Relaxed),
         }
     }
     pub fn send(&self, s: State) {
@@ -242,9 +267,36 @@ struct Monitor {
     last_ping: Instant,
 }
 impl Monitor {
-    fn open(video: Video, mode: u8) -> Result<Self> {
+    fn open(
+        video: Video,
+        mode: u8,
+        preferred: Option<&crate::connection_settings::GpuPreference>,
+    ) -> Result<Self> {
         let driver = AllunoVdd::new()?;
         ensure!(driver.is_compatible()?, "incompatible AllunoVDD");
+        // Adapter and watchdog controls are driver-global. Never rebind or
+        // change crash cleanup underneath another application's monitors.
+        ensure!(
+            driver.list_displays()?.is_empty(),
+            "AllunoVDD is already in use; refusing to change another display's render adapter"
+        );
+        let adapters = crate::gpu_windows::enumerate()?;
+        let identities: Vec<_> = adapters.iter().map(|a| a.preference.clone()).collect();
+        let index = if let Some(preferred) = preferred {
+            preferred.match_index(&identities).ok_or_else(|| {
+                anyhow::anyhow!("selected VDD render GPU is unavailable or ambiguous")
+            })?
+        } else {
+            0
+        };
+        let gpu = identities
+            .get(index)
+            .ok_or_else(|| anyhow::anyhow!("no hardware render GPU"))?;
+        driver.set_render_adapter(gpu.luid as i64)?;
+        let watchdog = driver.get_watchdog()?;
+        if watchdog.timeout_ms == 0 {
+            log::warn!(target:crate::diagnostics::TARGET,"vdd_watchdog=disabled crash_cleanup=unavailable");
+        }
         let (w, h, hz) = dimensions(video, mode);
         let added = driver.add_display(w, h, hz, "EvoParseq", 8, 0)?;
         Ok(Self {
@@ -284,13 +336,16 @@ pub struct Desktop {
 }
 impl Desktop {
     pub fn open(video: Video, meters: Arc<Meters>) -> Result<Self> {
-        Ok(Self {
-            capture: Some(Capture::target(video, None, meters.clone())?),
+        let mode = meters.desired.load(Ordering::Relaxed);
+        let mut desktop = Self {
+            capture: None,
             monitor: None,
             video,
             meters,
             requested: 0,
-        })
+        };
+        desktop.switch(mode)?;
+        Ok(desktop)
     }
     fn switch(&mut self, mode: u8) -> Result<()> {
         self.requested = mode;
@@ -298,17 +353,44 @@ impl Desktop {
         *self.meters.output.lock().unwrap() = None;
         self.capture.take();
         self.monitor.take();
-        if mode != 0 {
-            self.monitor = Some(Monitor::open(self.video, mode)?);
+        let physical = if mode == 0 || mode == 3 {
+            physical_output(self.meters.encoder.as_ref())?
+        } else {
+            None
+        };
+        let effective = if mode == 0 {
+            if physical.is_some() {
+                0
+            } else {
+                2
+            }
+        } else if mode == 3 {
+            0
+        } else {
+            mode
+        };
+        if mode == 3 {
+            ensure!(physical.is_some(), "no connected physical display");
+        }
+        if effective != 0 {
+            self.monitor = Some(Monitor::open(
+                self.video,
+                effective,
+                self.meters.encoder.as_ref(),
+            )?);
         }
         for _ in 0..20 {
-            let name = self.monitor.as_ref().and_then(Monitor::output);
-            if mode == 0 || name.is_some() {
+            let name = if effective == 0 {
+                physical.clone()
+            } else {
+                self.monitor.as_ref().and_then(Monitor::output)
+            };
+            if name.is_some() {
                 if let Ok(capture) =
                     Capture::target(self.video, name.as_deref(), self.meters.clone())
                 {
                     self.capture = Some(capture);
-                    self.meters.active.store(mode, Ordering::Relaxed);
+                    self.meters.active.store(effective, Ordering::Relaxed);
                     return Ok(());
                 }
             }
@@ -317,17 +399,192 @@ impl Desktop {
         anyhow::bail!("requested display is not available on the physical capture GPU")
     }
 }
+/// A failed/unknown topology query is not evidence that the host is headless.
+fn physical_technology(
+    value: windows::Win32::Devices::Display::DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY,
+) -> Option<bool> {
+    use windows::Win32::Devices::Display::*;
+    match value {
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL => Some(false),
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15
+        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SVIDEO
+        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPOSITE_VIDEO
+        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPONENT_VIDEO
+        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI
+        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI
+        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS
+        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_D_JPN
+        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SDI
+        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL
+        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
+        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EXTERNAL
+        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED
+        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SDTVDONGLE
+        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL
+        | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL => Some(true),
+        _ => None,
+    }
+}
+fn physical_output(
+    preferred: Option<&crate::connection_settings::GpuPreference>,
+) -> Result<Option<String>> {
+    let selected = if let Some(preferred) = preferred {
+        let adapters = crate::gpu_windows::enumerate()?;
+        let identities: Vec<_> = adapters.into_iter().map(|a| a.preference).collect();
+        Some(
+            identities[preferred.match_index(&identities).ok_or_else(|| {
+                anyhow::anyhow!("selected capture GPU is unavailable or ambiguous")
+            })?]
+            .luid,
+        )
+    } else {
+        None
+    };
+    use windows::Win32::{Devices::Display::*, Foundation::ERROR_INSUFFICIENT_BUFFER};
+    unsafe {
+        for _ in 0..3 {
+            let (mut path_count, mut mode_count) = (0, 0);
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+                .ok()?;
+            ensure!(
+                path_count <= 1024 && mode_count <= 4096,
+                "display topology exceeds bounds"
+            );
+            if path_count == 0 {
+                return Ok(None);
+            }
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); path_count as usize];
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); mode_count as usize];
+            let status = QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            );
+            if status == ERROR_INSUFFICIENT_BUFFER {
+                continue;
+            }
+            status.ok()?;
+            let mut unknown = false;
+            let mut other_physical = false;
+            for path in &paths[..path_count as usize] {
+                let technology = path.targetInfo.outputTechnology;
+                match physical_technology(technology) {
+                    Some(false) => continue,
+                    None => {
+                        unknown = true;
+                        continue;
+                    }
+                    Some(true) => {}
+                }
+                let luid = (u64::from(path.sourceInfo.adapterId.HighPart as u32) << 32)
+                    | u64::from(path.sourceInfo.adapterId.LowPart);
+                if selected.is_some_and(|wanted| wanted != luid) {
+                    other_physical = true;
+                    continue;
+                }
+                let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+                name.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: std::mem::size_of_val(&name) as u32,
+                    adapterId: path.sourceInfo.adapterId,
+                    id: path.sourceInfo.id,
+                };
+                ensure!(
+                    DisplayConfigGetDeviceInfo(&mut name.header) == 0,
+                    "cannot resolve physical display name"
+                );
+                return Ok(Some(
+                    String::from_utf16_lossy(&name.viewGdiDeviceName)
+                        .trim_end_matches('\0')
+                        .into(),
+                ));
+            }
+            ensure!(!other_physical, "physical displays belong to another GPU; select a virtual display to use this encoder without an application cross-adapter copy");
+            ensure!(!unknown, "physical display availability is unknown");
+            return Ok(None);
+        }
+    }
+    anyhow::bail!("display topology changed repeatedly")
+}
 impl Source for Desktop {
+    fn timestamp_us(&self) -> Option<u64> {
+        self.capture.as_ref().and_then(Source::timestamp_us)
+    }
+    fn slice_rows(&self) -> u32 {
+        self.capture.as_ref().map_or(0, Source::slice_rows)
+    }
+    fn configure(&mut self, next: crate::control::LiveVideo) -> Result<()> {
+        next.validate()?;
+        let previous = crate::control::LiveVideo {
+            video: self.video,
+            slice_rows: self.meters.slice_rows.load(Ordering::Relaxed),
+        };
+        if (
+            previous.video.width,
+            previous.video.height,
+            previous.video.fps,
+            previous.slice_rows,
+        ) == (
+            next.video.width,
+            next.video.height,
+            next.video.fps,
+            next.slice_rows,
+        ) {
+            return self.set_bitrate(next.video.bitrate);
+        }
+        self.capture.take();
+        let mut reopen = |value: crate::control::LiveVideo| -> Result<()> {
+            self.video = value.video;
+            self.meters
+                .slice_rows
+                .store(value.slice_rows, Ordering::Relaxed);
+            if let Some(monitor) = &mut self.monitor {
+                let mode = self.meters.active.load(Ordering::Relaxed);
+                let (w, h, hz) = dimensions(value.video, mode);
+                monitor.driver.ping()?;
+                monitor
+                    .driver
+                    .update_mode(&monitor.added.monitor_guid, w, h, hz, 8, 0)?;
+                monitor.last_ping = Instant::now();
+            }
+            for _ in 0..20 {
+                let name = if let Some(monitor) = &self.monitor {
+                    monitor.driver.ping()?;
+                    monitor.output()
+                } else {
+                    physical_output(self.meters.encoder.as_ref())?
+                };
+                if let Some(name) = name {
+                    if let Ok(capture) =
+                        Capture::target(value.video, Some(&name), self.meters.clone())
+                    {
+                        self.capture = Some(capture);
+                        return Ok(());
+                    }
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+            anyhow::bail!("requested video mode is unavailable")
+        };
+        if let Err(error) = reopen(next) {
+            if reopen(previous).is_err() {
+                return Err(crate::media::ReconfigurationLost.into());
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
     fn poll(&mut self) -> Result<Option<Vec<u8>>> {
         let desired = self.meters.desired.load(Ordering::Relaxed);
         if desired != self.requested {
-            if let Err(e) = self.switch(desired) {
-                self.monitor.take();
+            let previous = self.requested;
+            if self.switch(desired).is_err() {
                 log::warn!(target:crate::diagnostics::TARGET,"vdd_switch=failed");
-                if desired == 0 {
-                    return Err(e);
-                }
-                self.capture = Some(Capture::target(self.video, None, self.meters.clone())?);
+                self.switch(previous)?;
+                self.requested = desired;
             }
         }
         if let Some(m) = &mut self.monitor {
@@ -350,6 +607,29 @@ impl Source for Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn physical_connector_evidence_never_turns_unknown_indirect_outputs_into_headless() {
+        use windows::Win32::Devices::Display::*;
+        for value in [
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL,
+        ] {
+            assert_eq!(physical_technology(value), Some(true));
+        }
+        assert_eq!(
+            physical_technology(DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL),
+            Some(false)
+        );
+        for value in [
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST,
+            DISPLAYCONFIG_VIDEO_OUTPUT_TECHNOLOGY(999),
+        ] {
+            assert_eq!(physical_technology(value), None);
+        }
+    }
     #[test]
     fn absolute_position_respects_capture_origin_and_both_edges() {
         let r = [-1920, 200, 0, 1280];

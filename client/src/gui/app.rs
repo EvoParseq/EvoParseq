@@ -11,6 +11,8 @@ use zeroize::Zeroizing;
 pub struct App {
     pub book: Book,
     pub edit: Editor,
+    pub live_video: desktop::VideoDraft,
+    pub live_slice_rows: u32,
     pub public: String,
     identity: PathBuf,
     path: PathBuf,
@@ -26,6 +28,8 @@ pub struct App {
     peer: Option<String>,
     overlay_handle: Option<usize>,
     flyout_handle: Option<usize>,
+    size_changed: Option<std::time::Instant>,
+    learned_gpus: bool,
 }
 #[derive(Clone)]
 pub enum Message {
@@ -69,6 +73,19 @@ pub enum Message {
     Bitrate(String),
     OverlayHandle(window::Id, usize),
     Manage(usize),
+    Resized(window::Id),
+    RememberSize(Option<desktop::WindowSize>),
+    Encoder(String),
+    LiveResolution(String),
+    LiveFps(String),
+    LiveBitrate(String),
+    SliceRows(String),
+    LiveSliceRows(String),
+    DefaultInput(String),
+    DefaultDisplay(String),
+    DefaultAudio(bool),
+    DefaultCodec(String),
+    AudioCodec(String),
 }
 impl std::fmt::Debug for Message {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -110,7 +127,7 @@ pub fn run() -> Result<()> {
     let book = Book::load(&path)?;
     let boot = move || {
         let (main, open) = window::open(window::Settings {
-            size: iced::Size::new(desktop::WIDTH, desktop::HEIGHT),
+            size: iced::Size::new(book.window_size.width, book.window_size.height),
             min_size: Some(iced::Size::new(1000., 460.)),
             resizable: true,
             decorations: false,
@@ -120,6 +137,8 @@ pub fn run() -> Result<()> {
         });
         let app = App {
             edit: Editor::new(&book),
+            live_video: desktop::VideoDraft::new(&book),
+            live_slice_rows: book.slice_rows,
             book: book.clone(),
             public: public.clone(),
             identity: identity.clone(),
@@ -136,6 +155,8 @@ pub fn run() -> Result<()> {
             peer: None,
             overlay_handle: None,
             flyout_handle: None,
+            size_changed: None,
+            learned_gpus: false,
         };
         (app, open.map(Message::Opened))
     };
@@ -164,6 +185,8 @@ impl App {
     pub(super) fn fixture(directory: PathBuf, book: Book, main: window::Id) -> Self {
         Self {
             edit: Editor::new(&book),
+            live_video: desktop::VideoDraft::new(&book),
+            live_slice_rows: book.slice_rows,
             book,
             public: evoparseq_host::secure::Identity::generate()
                 .public
@@ -182,6 +205,8 @@ impl App {
             peer: None,
             overlay_handle: None,
             flyout_handle: None,
+            size_changed: None,
+            learned_gpus: false,
         }
     }
     pub fn busy(&self) -> bool {
@@ -252,13 +277,15 @@ impl App {
             .get(self.edit.selected.context("Select a saved computer")?)
             .context("Computer is no longer available")?;
         let settings = evoparseq_host::config::Settings {
+            defaults: self.book.defaults,
+            encoder: host.encoder.clone(),
             identity: self.identity.clone(),
             peer: host.public_key.clone(),
             relays: None,
             video: self.book.video,
             route: self.book.network.route.mode().into(),
             permissions: Default::default(),
-            slice_rows: 0,
+            slice_rows: self.book.slice_rows,
         };
         settings.validate()?;
         self.book.network.validate()?;
@@ -281,7 +308,37 @@ impl App {
         ))
     }
     fn tick(&mut self) -> Task<Message> {
+        if self
+            .size_changed
+            .is_some_and(|t| t.elapsed() >= Duration::from_millis(500))
+        {
+            self.save_size();
+        }
         if let Some(active) = &mut self.active {
+            if !self.learned_gpus {
+                let gpus = active.window.panel.gpus.lock().unwrap().clone();
+                if let Some(gpus) = gpus {
+                    self.learned_gpus = true;
+                    if let Some(i) = self
+                        .book
+                        .hosts
+                        .iter()
+                        .position(|h| self.peer.as_deref() == Some(&h.public_key))
+                    {
+                        let gpus: Vec<_> = gpus.into_iter().take(16).collect();
+                        if self.book.hosts[i].gpus != gpus {
+                            let mut next = self.book.clone();
+                            next.hosts[i].gpus = gpus;
+                            // The list is public host metadata, not a local-GPU guess.
+                            if let Err(error) = next.save(&self.path) {
+                                self.edit.error = Some(error.to_string());
+                            } else {
+                                self.book = next;
+                            }
+                        }
+                    }
+                }
+            }
             if let Some(result) = active.finished() {
                 self.active = None;
                 self.peer = None;
@@ -312,6 +369,124 @@ impl App {
     }
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::DefaultCodec(value) => {
+                if let Some(i) = evoparseq_host::audio::Codec::LABELS
+                    .iter()
+                    .position(|v| *v == value)
+                {
+                    self.edit.defaults.codec =
+                        evoparseq_host::audio::Codec::from_id(i as u8).unwrap();
+                }
+            }
+            Message::AudioCodec(value) => {
+                if let Some(panel) = self.panel() {
+                    if panel
+                        .stats
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|s| s.permissions[1])
+                    {
+                        if let Some(i) = evoparseq_host::audio::Codec::LABELS
+                            .iter()
+                            .position(|v| *v == value)
+                        {
+                            panel.change(|s| {
+                                s.codec = evoparseq_host::audio::Codec::from_id(i as u8).unwrap()
+                            });
+                            panel.playout.lock().unwrap().clear();
+                        }
+                    }
+                }
+            }
+            Message::DefaultInput(value) => {
+                if let Some(mode) = desktop::INPUTS
+                    .iter()
+                    .position(|v| *v == value)
+                    .and_then(crate::presentation::input_mode)
+                {
+                    self.edit.defaults.input = mode;
+                }
+            }
+            Message::DefaultDisplay(value) => {
+                if let Some(mode) = desktop::DISPLAYS.iter().position(|v| *v == value) {
+                    self.edit.defaults.display = mode as u8;
+                }
+            }
+            Message::DefaultAudio(value) => self.edit.defaults.audio = value,
+            Message::LiveResolution(value) => {
+                if let Err(error) = self
+                    .live_video
+                    .select_resolution(&value)
+                    .and_then(|_| self.apply_video())
+                {
+                    self.error(error);
+                }
+            }
+            Message::LiveFps(value) => {
+                self.live_video.fps = value;
+                if let Err(error) = self.apply_video() {
+                    self.error(error);
+                }
+            }
+            Message::LiveBitrate(value) => {
+                self.live_video.bitrate = value;
+                if let Err(error) = self.apply_video() {
+                    self.error(error);
+                }
+            }
+            Message::LiveSliceRows(value) => {
+                if let Ok(rows) = value.parse() {
+                    self.live_slice_rows = rows;
+                    if let Err(error) = self.apply_video() {
+                        self.error(error);
+                    }
+                }
+            }
+            Message::SliceRows(value) => {
+                if let Ok(rows) = value.parse::<u32>() {
+                    if rows <= self.edit.video.video().map_or(0, |v| v.height.div_ceil(16)) {
+                        self.edit.slice_rows = rows;
+                    }
+                }
+            }
+            Message::Encoder(label) => {
+                if let Some(i) = self.edit.selected.filter(|i| *i < self.book.hosts.len()) {
+                    let encoder = if label == "Automatic" {
+                        Some(None)
+                    } else {
+                        self.book.hosts[i]
+                            .gpus
+                            .iter()
+                            .find(|g| desktop::gpu_label(g) == label)
+                            .cloned()
+                            .map(Some)
+                    };
+                    if let Some(encoder) = encoder {
+                        let mut next = self.book.clone();
+                        next.hosts[i].encoder = encoder;
+                        if let Err(error) = self.persist(next) {
+                            self.error(error);
+                        }
+                    }
+                }
+            }
+            Message::Resized(id) if id == self.main => {
+                return window::run(id, |w| {
+                    w.window_handle()
+                        .ok()
+                        .and_then(|h| platform::restored_size(h.as_raw()))
+                })
+                .map(Message::RememberSize);
+            }
+            Message::Resized(_) => {}
+            Message::RememberSize(Some(size)) => {
+                if size.validate().is_ok() && size != self.book.window_size {
+                    self.book.window_size = size;
+                    self.size_changed = Some(std::time::Instant::now());
+                }
+            }
+            Message::RememberSize(None) => {}
             Message::Ignore => {}
             Message::Opened(id) => {
                 let material = self.native_material(id);
@@ -348,6 +523,7 @@ impl App {
                     return self.resize_overlay();
                 }
                 self.quitting = true;
+                self.save_size();
                 self.disconnect();
                 if !self.busy() {
                     return iced::exit();
@@ -454,6 +630,9 @@ impl App {
                 if let Some(result) = result.lock().unwrap().take() {
                     match result {
                         Ok(session) => {
+                            self.learned_gpus = false;
+                            self.live_video = desktop::VideoDraft::new(&self.book);
+                            self.live_slice_rows = self.book.slice_rows;
                             if self.quitting {
                                 session.window.request_stop()
                             }
@@ -612,8 +791,11 @@ impl App {
         Task::none()
     }
     pub(super) fn subscription(&self) -> Subscription<Message> {
-        let windows = window::close_requests().map(Message::Close);
-        if self.busy() || self.quitting {
+        let windows = Subscription::batch([
+            window::close_requests().map(Message::Close),
+            window::resize_events().map(|(id, _)| Message::Resized(id)),
+        ]);
+        if self.busy() || self.quitting || self.size_changed.is_some() {
             Subscription::batch([
                 windows,
                 iced::time::every(Duration::from_millis(100)).map(|_| Message::Tick),
@@ -621,6 +803,22 @@ impl App {
         } else {
             windows
         }
+    }
+    fn save_size(&mut self) {
+        if self.size_changed.take().is_some() {
+            if let Err(error) = self.book.save(&self.path) {
+                self.error(error);
+            }
+        }
+    }
+    fn apply_video(&self) -> Result<()> {
+        if let Some(panel) = self.panel() {
+            panel.configure(evoparseq_host::control::LiveVideo {
+                video: self.live_video.video()?,
+                slice_rows: self.live_slice_rows,
+            })?;
+        }
+        Ok(())
     }
 }
 #[cfg(test)]
@@ -634,6 +832,132 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let app = App::fixture(dir.clone(), Book::default(), window::Id::unique());
         (app, dir)
+    }
+    #[test]
+    fn restored_size_is_validated_debounced_and_flushed_on_close() {
+        let (mut app, dir) = fixture();
+        let size = desktop::WindowSize {
+            width: 1420.,
+            height: 880.,
+        };
+        let _ = app.update(Message::RememberSize(Some(size)));
+        assert_eq!(app.book.window_size, size);
+        assert!(app.size_changed.is_some());
+        assert!(!app.path.exists());
+        let _ = app.update(Message::RememberSize(None));
+        for width in [f32::NAN, f32::INFINITY, 0., 999., 16385.] {
+            let _ = app.update(Message::RememberSize(Some(desktop::WindowSize {
+                width,
+                ..size
+            })));
+        }
+        for height in [f32::NEG_INFINITY, 459., 16385.] {
+            assert!(desktop::WindowSize { height, ..size }.validate().is_err());
+        }
+        assert_eq!(app.book.window_size, size);
+        app.size_changed = Some(std::time::Instant::now() - Duration::from_secs(1));
+        let _ = app.update(Message::Tick);
+        assert_eq!(Book::load(&app.path).unwrap().window_size, size);
+        assert!(app.size_changed.is_none());
+        let next = desktop::WindowSize {
+            width: 1500.,
+            ..size
+        };
+        let _ = app.update(Message::RememberSize(Some(next)));
+        let _ = app.update(Message::Close(app.main));
+        assert_eq!(Book::load(&app.path).unwrap().window_size, next);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn saved_defaults_host_gpu_and_live_video_are_separate_and_audio_is_permission_gated() {
+        let (mut app, dir) = fixture();
+        let peer = evoparseq_host::secure::Identity::generate()
+            .public
+            .to_string();
+        let host = crate::model::Host::new("Synthetic host", &peer).unwrap();
+        app.book.add(host).unwrap();
+        app.edit.selected = Some(0);
+        let gpu = crate::connection_settings::GpuPreference {
+            name: "Synthetic NVIDIA".into(),
+            vendor_id: 0x10de,
+            device_id: 1,
+            subsystem_id: 2,
+            revision: 3,
+            luid: 99,
+        };
+        app.book.hosts[0].gpus = vec![gpu.clone()];
+        let _ = app.update(Message::Encoder(desktop::gpu_label(&gpu)));
+        assert_eq!(
+            Book::load(&app.path).unwrap().hosts[0].encoder,
+            Some(gpu.clone())
+        );
+        let _ = app.update(Message::Encoder("not a host GPU".into()));
+        assert_eq!(app.book.hosts[0].encoder, Some(gpu.clone()));
+        for event in [
+            Message::DefaultDisplay("Virtual stream size".into()),
+            Message::DefaultInput("Windows absolute".into()),
+            Message::DefaultAudio(true),
+            Message::DefaultCodec("PCM16".into()),
+            Message::SliceRows("2".into()),
+            Message::Save,
+        ] {
+            let _ = app.update(event);
+        }
+        let saved = Book::load(&app.path).unwrap();
+        assert_eq!(saved.defaults.display, 2);
+        assert!(saved.defaults.audio);
+        assert_eq!(saved.defaults.codec, evoparseq_host::audio::Codec::Pcm);
+        assert_eq!(saved.slice_rows, 2);
+        let window = super::super::video_window::Window::create_native().unwrap();
+        app.peer = Some(peer);
+        let _ = app.update(Message::Started(Arc::new(std::sync::Mutex::new(Some(Ok(
+            platform::Session::fixture(window.clone()),
+        ))))));
+        *window.panel.gpus.lock().unwrap() = Some(vec![gpu.clone()]);
+        app.book.hosts[0].gpus.clear();
+        let _ = app.update(Message::Tick);
+        assert!(app.learned_gpus);
+        assert_eq!(
+            Book::load(&app.path).unwrap().hosts[0].gpus,
+            vec![gpu.clone()]
+        );
+        let _ = app.update(Message::AudioCodec("PCM16".into()));
+        assert_eq!(
+            window.panel.state().codec,
+            evoparseq_host::audio::Codec::Aac
+        );
+        *window.panel.stats.lock().unwrap() = Some(evoparseq_host::control::Stats {
+            permissions: [true; 3],
+            ..Default::default()
+        });
+        let _ = app.update(Message::AudioCodec("PCM16".into()));
+        assert_eq!(
+            window.panel.state().codec,
+            evoparseq_host::audio::Codec::Pcm
+        );
+        let _ = app.update(Message::LiveResolution("1280 × 720".into()));
+        let _ = app.update(Message::LiveFps("120".into()));
+        let _ = app.update(Message::LiveBitrate("10".into()));
+        let _ = app.update(Message::LiveSliceRows("1".into()));
+        let live = window.panel.video.lock().unwrap().unwrap();
+        assert_eq!(
+            (
+                live.video.width,
+                live.video.height,
+                live.video.fps,
+                live.video.bitrate,
+                live.slice_rows
+            ),
+            (1280, 720, 120, 10_000_000, 1)
+        );
+        assert_eq!(app.book.video, saved.video);
+        assert_eq!(app.book.slice_rows, 2);
+        let _ = app.update(Message::LiveFps("invalid".into()));
+        assert_eq!(*window.panel.video.lock().unwrap(), Some(live));
+        assert!(app.edit.error.is_some());
+        window.close();
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn settings_events_persist_theme_and_keep_tokens_out_of_debug() {
@@ -703,7 +1027,12 @@ mod tests {
         let _ = app.update(Message::Input("Windows absolute".into()));
         let _ = app.update(Message::Audio(true));
         let _ = app.update(Message::Display("Virtual 720p".into()));
-        assert_eq!(handle.panel.state(), Default::default());
+        assert_eq!(
+            handle.panel.state().input,
+            evoparseq_host::control::ABSOLUTE
+        );
+        assert!(!handle.panel.state().audio);
+        assert_eq!(handle.panel.state().display, 0);
         *handle.panel.stats.lock().unwrap() = Some(evoparseq_host::control::Stats {
             permissions: [true; 3],
             ..Default::default()

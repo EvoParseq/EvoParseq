@@ -9,6 +9,8 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub struct Settings {
     #[serde(default)]
+    pub defaults: crate::control::SessionDefaults,
+    #[serde(default)]
     pub slice_rows: u32,
     #[serde(default)]
     pub permissions: crate::control::Permissions,
@@ -18,6 +20,8 @@ pub struct Settings {
     pub relays: Option<Vec<String>>,
     #[serde(default)]
     pub video: Video,
+    #[serde(default)]
+    pub encoder: Option<crate::connection_settings::GpuPreference>,
     #[serde(default = "default_route")]
     pub route: String,
 }
@@ -25,13 +29,54 @@ fn default_route() -> String {
     "automatic".into()
 }
 impl Settings {
+    pub fn stream(&self) -> Stream {
+        Stream {
+            display: self.defaults.display,
+            video: self.video,
+            slice_rows: self.slice_rows,
+            encoder: self.encoder.clone(),
+        }
+    }
     pub fn read(path: &Path) -> Result<Self> {
+        Self::read_kind(path, false)
+    }
+    /// Persistent host configuration contains authorization only. Operational
+    /// settings come from the authenticated client's saved Settings page.
+    pub fn read_host(path: &Path) -> Result<Self> {
+        Self::read_kind(path, true)
+    }
+    fn read_kind(path: &Path, host: bool) -> Result<Self> {
         let mut bytes = Vec::new();
         std::fs::File::open(path)?
             .take(16 * 1024 + 1)
             .read_to_end(&mut bytes)?;
         ensure!(bytes.len() <= 16 * 1024, "settings file too large");
-        let settings: Self = serde_json::from_slice(&bytes)?;
+        let settings: Self = if host {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Authorization {
+                identity: PathBuf,
+                peer: String,
+            }
+            let auth: Authorization = serde_json::from_slice(&bytes)?;
+            Self {
+                defaults: Default::default(),
+                identity: auth.identity,
+                peer: auth.peer,
+                relays: None,
+                permissions: crate::control::Permissions {
+                    input: true,
+                    audio: true,
+                    display: true,
+                },
+                slice_rows: 0,
+                encoder: None,
+                video: Video::default(),
+                route: default_route(),
+            }
+        } else {
+            serde_json::from_slice(&bytes)?
+        };
         settings.validate()?;
         if settings.relays.is_none() {
             let cache = settings.cache_path();
@@ -50,11 +95,8 @@ impl Settings {
         Ok(settings)
     }
     pub fn validate(&self) -> Result<()> {
-        self.video.validate()?;
-        ensure!(
-            self.slice_rows <= self.video.height.div_ceil(16),
-            "too many macroblock rows"
-        );
+        self.defaults.validate()?;
+        self.stream().validate()?;
         self.mode()?;
         crate::secure::nostr_address(&self.peer)?;
         if let Some(relays) = &self.relays {
@@ -91,6 +133,44 @@ impl Settings {
     }
 }
 
+/// Client-requested media settings. Encoder identity is applied at connection
+/// establishment; geometry, rate and slice settings can change in-session.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Stream {
+    pub display: u8,
+    pub video: Video,
+    pub slice_rows: u32,
+    pub encoder: Option<crate::connection_settings::GpuPreference>,
+}
+impl From<Video> for Stream {
+    fn from(video: Video) -> Self {
+        Self {
+            video,
+            ..Self::default()
+        }
+    }
+}
+impl Stream {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.display <= 3, "invalid initial display mode");
+        self.video.validate()?;
+        ensure!(
+            self.slice_rows <= self.video.height.div_ceil(16),
+            "too many macroblock rows"
+        );
+        if let Some(gpu) = &self.encoder {
+            ensure!(
+                !gpu.name.is_empty()
+                    && gpu.name.len() <= 256
+                    && !gpu.name.chars().any(char::is_control),
+                "invalid encoder identity"
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Encoding policy is shared; Windows only translates it to documented APIs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -101,14 +181,26 @@ pub struct Video {
     pub bitrate: u32,
 }
 impl Video {
+    pub const MAXIMUM: Self = Self {
+        width: 7680,
+        height: 4320,
+        fps: 240,
+        bitrate: 200_000_000,
+    };
     pub fn validate(self) -> Result<Self> {
-        if self.width < 64 || self.height < 64 || self.width > 7680 || self.height > 4320 {
+        if self.width < 64
+            || self.height < 64
+            || self.width > Self::MAXIMUM.width
+            || self.height > Self::MAXIMUM.height
+        {
             bail!("video size outside 64..7680 x 64..4320");
         }
         if !self.width.is_multiple_of(2) || !self.height.is_multiple_of(2) {
             bail!("H.264 NV12 dimensions must be even");
         }
-        if !(1..=240).contains(&self.fps) || !(100_000..=200_000_000).contains(&self.bitrate) {
+        if !(1..=Self::MAXIMUM.fps).contains(&self.fps)
+            || !(100_000..=Self::MAXIMUM.bitrate).contains(&self.bitrate)
+        {
             bail!("invalid frame rate or bitrate");
         }
         Ok(self)
@@ -131,6 +223,40 @@ impl Default for Video {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn host_file_contains_authorization_only_and_protocol_limits_are_not_defaults() {
+        let directory = std::env::temp_dir().join(format!(
+            "evo-host-config-{}",
+            crate::signaling::session_id().unwrap()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("host.json");
+        let auth = serde_json::json!({"identity":directory.join("host.dpapi"),"peer":nostr::prelude::Keys::generate().public_key().to_hex()});
+        std::fs::write(&path, serde_json::to_vec(&auth).unwrap()).unwrap();
+        let settings = Settings::read_host(&path).unwrap();
+        assert!(
+            settings.permissions.input
+                && settings.permissions.audio
+                && settings.permissions.display
+        );
+        assert_eq!(settings.mode().unwrap(), crate::route::Mode::Automatic);
+        assert!(Video::MAXIMUM.validate().is_ok());
+        assert_ne!(settings.video, Video::MAXIMUM);
+        for field in [
+            "permissions",
+            "video",
+            "slice_rows",
+            "route",
+            "encoder",
+            "relays",
+        ] {
+            let mut invalid = auth.clone();
+            invalid[field] = serde_json::Value::Null;
+            std::fs::write(&path, serde_json::to_vec(&invalid).unwrap()).unwrap();
+            assert!(Settings::read_host(&path).is_err());
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
     #[test]
     fn settings_validate_routes_peers_relays_and_bounded_files_without_secrets() {
         use nostr::prelude::*;

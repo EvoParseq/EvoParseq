@@ -1,19 +1,77 @@
 //! One bounded handoff between a thread-affine platform source and the network.
 //! Static dispatch keeps policy testable without a second queue or runtime.
+use crate::control::{LiveVideo, VideoStatus};
 use anyhow::Result;
+#[derive(Debug)]
+pub struct ReconfigurationLost;
+impl std::fmt::Display for ReconfigurationLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("video configuration failed and previous capture could not be restored")
+    }
+}
+impl std::error::Error for ReconfigurationLost {}
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, Ordering},
     Arc,
 };
 
 pub trait Source {
+    fn timestamp_us(&self) -> Option<u64> {
+        None
+    }
     fn poll(&mut self) -> Result<Option<Vec<u8>>>;
     fn request_keyframe(&self) -> Result<()>;
     fn set_bitrate(&mut self, bitrate: u32) -> Result<()>;
+    fn configure(&mut self, _: LiveVideo) -> Result<()> {
+        anyhow::bail!("live video configuration unsupported")
+    }
+    fn slice_rows(&self) -> u32 {
+        0
+    }
+}
+#[derive(Debug)]
+pub struct Frame {
+    pub timestamp_us: Option<u64>,
+    pub bytes: Vec<u8>,
+    pub configuration: Option<LiveVideo>,
+    pub generation: u32,
+}
+#[derive(Default)]
+pub struct Configuration {
+    desired: std::sync::Mutex<VideoStatus>,
+    dirty: AtomicBool,
+}
+impl Configuration {
+    pub fn request(&self, value: LiveVideo) -> Result<()> {
+        value.validate()?;
+        let mut state = self.desired.lock().unwrap();
+        if state.requested != Some(value) {
+            state.requested = Some(value);
+            state.rejected = false;
+            state.pending = true;
+            self.dirty.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+    pub fn status(&self) -> VideoStatus {
+        *self.desired.lock().unwrap()
+    }
+    fn complete(&self, requested: LiveVideo, applied: Option<LiveVideo>) {
+        let mut status = self.desired.lock().unwrap();
+        if let Some(applied) = applied {
+            status.applied = Some(applied);
+        }
+        if status.requested == Some(requested) {
+            status.rejected = applied.is_none();
+            status.pending = false;
+        }
+    }
 }
 #[derive(Default)]
 pub struct Meters {
-    pub slice_rows: u32,
+    pub slice_rows: AtomicU32,
+    pub encoder: Option<crate::connection_settings::GpuPreference>,
+    pub active_gpu: std::sync::Mutex<Option<u64>>,
     pub output: std::sync::Mutex<Option<[i32; 4]>>,
     pub desired: std::sync::atomic::AtomicU8,
     pub active: std::sync::atomic::AtomicU8,
@@ -23,7 +81,8 @@ pub struct Meters {
 pub struct Worker {
     pub permissions: crate::control::Permissions,
     pub meters: Arc<Meters>,
-    pub frames: tokio::sync::mpsc::Receiver<Result<Vec<u8>>>,
+    pub frames: tokio::sync::mpsc::Receiver<Result<Frame>>,
+    pub configuration: Arc<Configuration>,
     pub force: Arc<AtomicBool>,
     pub bitrate: Arc<AtomicU32>,
     stop: Arc<AtomicBool>,
@@ -31,6 +90,12 @@ pub struct Worker {
 }
 impl Worker {
     pub fn spawn<S: Source + 'static>(open: impl FnOnce() -> Result<S> + Send + 'static) -> Self {
+        Self::spawn_config(open, None)
+    }
+    pub fn spawn_config<S: Source + 'static>(
+        open: impl FnOnce() -> Result<S> + Send + 'static,
+        initial: Option<LiveVideo>,
+    ) -> Self {
         let (tx, frames) = tokio::sync::mpsc::channel(1);
         let stop = Arc::new(AtomicBool::new(false));
         let force = Arc::new(AtomicBool::new(false));
@@ -38,12 +103,65 @@ impl Worker {
         let worker_bitrate = bitrate.clone();
         let worker_stop = stop.clone();
         let worker_force = force.clone();
+        let configuration = Arc::new(Configuration::default());
+        let requested = configuration.clone();
         let thread = std::thread::spawn(move || {
             let result = (|| -> Result<()> {
                 // Construction and destruction both occur on the media thread;
                 // the source itself does not need Send or an unsafe Send impl.
                 let mut source = open()?;
+                let mut current = initial.map(|mut value| {
+                    value.slice_rows = source.slice_rows();
+                    value
+                });
+                let mut generation = 0u32;
+                if let Some(initial) = initial {
+                    let mut status = requested.desired.lock().unwrap();
+                    status.requested.get_or_insert(initial);
+                    status.applied = current;
+                    status.rejected = false;
+                }
                 while !worker_stop.load(Ordering::Relaxed) {
+                    if requested.dirty.swap(false, Ordering::Acquire) {
+                        if let Some(next) = requested.status().requested {
+                            if current != Some(next) {
+                                match source.configure(next) {
+                                    Ok(()) => {
+                                        if current.is_none_or(|old| {
+                                            (
+                                                old.video.width,
+                                                old.video.height,
+                                                old.video.fps,
+                                                old.slice_rows,
+                                            ) != (
+                                                next.video.width,
+                                                next.video.height,
+                                                next.video.fps,
+                                                next.slice_rows,
+                                            )
+                                        }) {
+                                            generation = generation.wrapping_add(1);
+                                            source.request_keyframe()?;
+                                        }
+                                        current = Some(LiveVideo {
+                                            slice_rows: source.slice_rows(),
+                                            ..next
+                                        });
+                                        requested.complete(next, current);
+                                    }
+                                    Err(error) => {
+                                        if error.is::<ReconfigurationLost>() {
+                                            return Err(error);
+                                        }
+                                        requested.complete(next, None);
+                                        log::warn!(target:crate::diagnostics::TARGET,"video_configuration=rejected previous_stream=retained");
+                                    }
+                                }
+                            } else {
+                                requested.complete(next, current);
+                            }
+                        }
+                    }
                     let rate = worker_bitrate.swap(0, Ordering::Relaxed);
                     if rate > 0 {
                         source.set_bitrate(rate)?;
@@ -52,7 +170,15 @@ impl Worker {
                         source.request_keyframe()?;
                     }
                     if let Some(bytes) = source.poll()? {
-                        if tx.blocking_send(Ok(bytes)).is_err() {
+                        if tx
+                            .blocking_send(Ok(Frame {
+                                timestamp_us: source.timestamp_us(),
+                                bytes,
+                                configuration: current,
+                                generation,
+                            }))
+                            .is_err()
+                        {
                             break;
                         }
                     }
@@ -67,6 +193,7 @@ impl Worker {
             permissions: Default::default(),
             meters: Default::default(),
             frames,
+            configuration,
             force,
             bitrate,
             stop,
@@ -89,6 +216,140 @@ impl Drop for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    struct Configurable {
+        frames: std::sync::mpsc::Receiver<Vec<u8>>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        dropped: Arc<AtomicBool>,
+        rows: u32,
+    }
+    impl Drop for Configurable {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::Relaxed);
+        }
+    }
+    impl Source for Configurable {
+        fn poll(&mut self) -> Result<Option<Vec<u8>>> {
+            Ok(self
+                .frames
+                .recv_timeout(std::time::Duration::from_millis(5))
+                .ok())
+        }
+        fn request_keyframe(&self) -> Result<()> {
+            Ok(())
+        }
+        fn set_bitrate(&mut self, _: u32) -> Result<()> {
+            Ok(())
+        }
+        fn slice_rows(&self) -> u32 {
+            self.rows
+        }
+        fn configure(&mut self, value: LiveVideo) -> Result<()> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            if value.video.width == 1280 {
+                anyhow::bail!("synthetic rejected mode");
+            }
+            if value.video.width == 2560 {
+                return Err(ReconfigurationLost.into());
+            }
+            self.rows = value.slice_rows.min(2);
+            Ok(())
+        }
+    }
+    async fn wait_status(worker: &Worker, done: impl Fn(VideoStatus) -> bool) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !done(worker.configuration.status()) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    #[tokio::test]
+    async fn early_configuration_format_generations_rejection_and_fatal_cleanup() {
+        let (ready, begin) = std::sync::mpsc::channel();
+        let (tx, frames) = std::sync::mpsc::channel();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let source = Configurable {
+            frames,
+            calls: calls.clone(),
+            dropped: dropped.clone(),
+            rows: 0,
+        };
+        let initial = LiveVideo::default();
+        let mut worker = Worker::spawn_config(
+            move || {
+                begin.recv()?;
+                Ok(source)
+            },
+            Some(initial),
+        );
+        let next = LiveVideo {
+            video: crate::config::Video {
+                fps: 30,
+                ..initial.video
+            },
+            slice_rows: 4,
+        };
+        worker.configuration.request(next).unwrap();
+        ready.send(()).unwrap();
+        let applied = LiveVideo {
+            slice_rows: 2,
+            ..next
+        };
+        wait_status(&worker, |s| s.applied == Some(applied)).await;
+        tx.send(vec![1]).unwrap();
+        let frame = worker.frames.recv().await.unwrap().unwrap();
+        assert_eq!(frame.configuration, Some(applied));
+        assert_eq!(frame.generation, 1);
+        // Repeated packets are idempotent even when the MFT reports a different
+        // accepted slice size. A settings ACK must not trigger encoder loops.
+        worker.configuration.request(next).unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let rate = LiveVideo {
+            video: crate::config::Video {
+                bitrate: 10_000_000,
+                ..applied.video
+            },
+            ..applied
+        };
+        worker.configuration.request(rate).unwrap();
+        wait_status(&worker, |s| s.applied == Some(rate)).await;
+        tx.send(vec![2]).unwrap();
+        let frame = worker.frames.recv().await.unwrap().unwrap();
+        assert_eq!(frame.generation, 1);
+        assert_eq!(frame.configuration, Some(rate));
+        let reject = LiveVideo {
+            video: crate::config::Video {
+                width: 1280,
+                ..rate.video
+            },
+            ..rate
+        };
+        worker.configuration.request(reject).unwrap();
+        wait_status(&worker, |s| s.rejected).await;
+        tx.send(vec![3]).unwrap();
+        let frame = worker.frames.recv().await.unwrap().unwrap();
+        assert_eq!(frame.configuration, Some(rate));
+        assert_eq!(frame.generation, 1);
+        let fatal = LiveVideo {
+            video: crate::config::Video {
+                width: 2560,
+                ..rate.video
+            },
+            ..rate
+        };
+        worker.configuration.request(fatal).unwrap();
+        assert!(worker
+            .frames
+            .recv()
+            .await
+            .unwrap()
+            .unwrap_err()
+            .is::<ReconfigurationLost>());
+        drop(worker);
+        assert!(dropped.load(Ordering::Relaxed));
+    }
     struct Saturating {
         produced: Arc<std::sync::atomic::AtomicUsize>,
         dropped: Arc<AtomicBool>,

@@ -91,8 +91,9 @@ impl Inbox {
         &mut self,
         id: &str,
         route: u8,
-        video: crate::config::Video,
+        stream: impl Into<crate::config::Stream>,
     ) -> Result<()> {
+        let stream = stream.into();
         match self {
             Self::Automatic(mailbox) => {
                 let destinations = mailbox.destinations().await?;
@@ -110,7 +111,7 @@ impl Inbox {
                             Body::Connect {
                                 host_instance: instance,
                                 route,
-                                video,
+                                stream,
                             },
                         )?,
                     )
@@ -130,7 +131,7 @@ impl Inbox {
                         Body::Connect {
                             host_instance,
                             route,
-                            video,
+                            stream,
                         },
                     )?)
                     .await
@@ -141,8 +142,9 @@ impl Inbox {
         &mut self,
         id: &str,
         route: u8,
-        video: crate::config::Video,
+        stream: impl Into<crate::config::Stream>,
     ) -> Result<Signal> {
+        let stream = stream.into();
         tokio::time::timeout(Duration::from_secs(30), async {
             let first = if matches!(self, Self::Automatic(_)) {
                 match tokio::time::timeout(Duration::from_millis(750), self.receive(Some(id))).await
@@ -167,7 +169,7 @@ impl Inbox {
                     Body::Connect {
                         host_instance,
                         route,
-                        video,
+                        stream,
                     },
                 )?)
                 .await?;

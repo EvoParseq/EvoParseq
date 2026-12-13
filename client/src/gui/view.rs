@@ -76,6 +76,60 @@ fn choice<'a>(
         .width(Length::Fill)
         .into()
 }
+fn video_settings<'a>(
+    draft: &desktop::VideoDraft,
+    rows: u32,
+    events: [fn(String) -> Message; 4],
+    enabled: bool,
+    p: Palette,
+) -> Element<'a, Message> {
+    let resolution = draft.resolution();
+    let limit = draft.video().map_or(0, |v| v.height.div_ceil(16));
+    let choices = [0, 1, 2, 4, 8, 16, 32]
+        .into_iter()
+        .filter(|v| *v <= limit)
+        .map(|v| v.to_string())
+        .collect();
+    column![
+        row![
+            choice(
+                "Resolution",
+                desktop::choices(&desktop::RESOLUTIONS, &resolution),
+                resolution,
+                events[0],
+                enabled,
+                p
+            ),
+            choice(
+                "FPS",
+                desktop::choices(&desktop::FRAME_RATES, &draft.fps),
+                draft.fps.clone(),
+                events[1],
+                enabled,
+                p
+            ),
+            choice(
+                "Mbps",
+                desktop::choices(&desktop::BITRATES, &draft.bitrate),
+                draft.bitrate.clone(),
+                events[2],
+                enabled,
+                p
+            )
+        ]
+        .spacing(12),
+        choice(
+            "H.264 slice rows · 0 = encoder default",
+            choices,
+            rows.to_string(),
+            events[3],
+            enabled,
+            p
+        )
+    ]
+    .spacing(14)
+    .into()
+}
 fn subtitle<'a>(value: impl Into<String>, p: Palette) -> iced::widget::Text<'a> {
     text(value.into()).size(13).color(p.muted)
 }
@@ -288,12 +342,7 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
         column![
             container(caption).style(move |_| {
                 let mut s = p.glass();
-                s.border.radius = iced::border::Radius {
-                    top_left: 22.,
-                    top_right: 22.,
-                    bottom_left: 0.,
-                    bottom_right: 0.,
-                };
+                s.border.radius = 0.into();
                 s.shadow = Default::default();
                 s
             }),
@@ -307,7 +356,7 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
     .style(move |_| {
         let mut s = p.card();
         s.background = Some(p.bg.into());
-        s.border.radius = 22.into();
+        s.border.radius = 0.into();
         s
     })
     .into()
@@ -323,16 +372,22 @@ fn host_details(app: &App, p: Palette) -> Element<'_, Message> {
     let Some(host) = app.edit.selected.and_then(|i| app.book.hosts.get(i)) else {
         return text("Select a saved computer").into();
     };
+    let (gpu_choices, gpu) = desktop::encoder_choices(host);
     column![
         title("Computer details", desktop::HEADING),
         subtitle(host.name.clone(), p),
         card(
             column![
                 subtitle(crate::model::HOST_LABEL, p),
-                text(&host.public_key).size(15),
+                text(desktop::short_key(&host.public_key)).size(15),
+                subtitle("Encoder GPU · applies on next connection", p),
+                choice("Host GPU", gpu_choices, gpu, Message::Encoder, true, p),
                 row![
                     action("Back", Some(Message::Navigate(Page::Hosts)), p, false),
-                    action("Copy key", Some(Message::CopyHost), p, false),
+                    button(row![icon(Kind::Copy, p.fg), text("Copy key")].spacing(8))
+                        .padding([10, 14])
+                        .style(p.neutral_button())
+                        .on_press(Message::CopyHost),
                     Space::new().width(Length::Fill),
                     action(
                         "Remove computer",
@@ -365,13 +420,10 @@ fn hosts(app: &App, p: Palette) -> Element<'_, Message> {
     .align_y(Alignment::Center);
     let mut list = column![].spacing(14);
     for (index, host) in app.book.hosts.iter().enumerate() {
-        let selected = app.edit.selected == Some(index);
         let color = if index % 2 == 0 {
             p.accent
-        } else if app.book.appearance == Appearance::Light {
-            iced::Color::from_rgb8(123, 105, 203)
         } else {
-            p.muted
+            iced::Color::from_rgb8(123, 105, 203)
         };
         let glyph = container(icon(Kind::Computer, color))
             .center_x(56)
@@ -393,15 +445,7 @@ fn hosts(app: &App, p: Palette) -> Element<'_, Message> {
             )
         ]
         .spacing(7);
-        let identity = if app.book.appearance == Appearance::Dark {
-            column![
-                title(host.name.clone(), 20),
-                subtitle(desktop::short_key(&host.public_key), p)
-            ]
-        } else {
-            name
-        };
-        let select = button(row![glyph, identity].spacing(16).align_y(Alignment::Center))
+        let select = button(row![glyph, name].spacing(16).align_y(Alignment::Center))
             .padding(0)
             .width(Length::Fill)
             .style(p.button(false, false))
@@ -412,7 +456,7 @@ fn hosts(app: &App, p: Palette) -> Element<'_, Message> {
             p,
             true,
         );
-        let body: Element<'_, Message> = if app.book.appearance == Appearance::Light {
+        let body: Element<'_, Message> = {
             row![
                 container(select).width(Length::FillPortion(3)),
                 container(
@@ -432,24 +476,12 @@ fn hosts(app: &App, p: Palette) -> Element<'_, Message> {
             .spacing(16)
             .align_y(Alignment::Center)
             .into()
-        } else {
-            row![select, connect]
-                .spacing(16)
-                .align_y(Alignment::Center)
-                .into()
         };
         list = list.push(
             container(body)
                 .padding(18)
                 .width(Length::Fill)
-                .style(move |_| {
-                    let mut s = p.card();
-                    if selected && p.appearance == Appearance::Dark {
-                        s.border.color = p.accent;
-                        s.border.width = 1.2;
-                    }
-                    s
-                }),
+                .style(move |_| p.card()),
         );
     }
     if app.book.hosts.is_empty() {
@@ -469,84 +501,7 @@ fn hosts(app: &App, p: Palette) -> Element<'_, Message> {
             p,
         ));
     }
-    let body: Element<'_, Message> = if app.book.appearance == Appearance::Dark {
-        let detail = if let Some((index, host)) = app
-            .edit
-            .selected
-            .and_then(|i| app.book.hosts.get(i).map(|h| (i, h)))
-        {
-            card(
-                column![
-                    row![
-                        icon(Kind::Computer, p.muted),
-                        column![
-                            title(host.name.clone(), 22),
-                            subtitle(
-                                if app.is_active_host(&host.public_key) {
-                                    status(app)
-                                } else {
-                                    "Saved computer"
-                                },
-                                p
-                            )
-                        ]
-                        .spacing(7),
-                        Space::new().width(Length::Fill),
-                        host_menu(index, p)
-                    ]
-                    .spacing(10)
-                    .align_y(Alignment::Center),
-                    Space::new().height(10),
-                    subtitle(crate::model::HOST_LABEL, p),
-                    container(
-                        row![
-                            text(desktop::short_key(&host.public_key)).size(13),
-                            Space::new().width(Length::Fill),
-                            button(icon(Kind::Copy, p.muted))
-                                .padding(0)
-                                .style(p.button(false, false))
-                                .on_press(Message::CopyHost)
-                        ]
-                        .spacing(8)
-                        .align_y(Alignment::Center)
-                    )
-                    .padding([10, 12])
-                    .style(move |_| p.well()),
-                    button(
-                        row![
-                            icon(Kind::Computer, iced::Color::WHITE),
-                            text("Connect").size(15)
-                        ]
-                        .spacing(10)
-                        .align_y(Alignment::Center)
-                    )
-                    .padding(11)
-                    .width(Length::Fill)
-                    .style(p.button(true, false))
-                    .on_press_maybe((!app.busy()).then_some(Message::Connect))
-                ]
-                .spacing(18),
-                p,
-            )
-        } else {
-            card(
-                column![
-                    title("Choose a computer", 22),
-                    subtitle("Select a saved host to see its key and connect.", p)
-                ]
-                .spacing(16),
-                p,
-            )
-        };
-        row![
-            container(list).width(Length::Fill),
-            container(detail).width(310)
-        ]
-        .spacing(22)
-        .into()
-    } else {
-        list.into()
-    };
+    let body: Element<'_, Message> = list.into();
     column![header, Space::new().height(10), body]
         .spacing(16)
         .width(Length::Fill)
@@ -607,34 +562,18 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
         .menu_style(|theme| Palette::for_theme(theme).menu())
     ]
     .align_y(Alignment::Center);
-    let resolution = app.edit.video.resolution();
-    let stream = row![
-        choice(
-            "Resolution",
-            desktop::choices(&desktop::RESOLUTIONS, &resolution),
-            resolution,
+    let stream = video_settings(
+        &app.edit.video,
+        app.edit.slice_rows,
+        [
             Message::Resolution,
-            enabled,
-            p
-        ),
-        choice(
-            "FPS",
-            desktop::choices(&desktop::FRAME_RATES, &app.edit.video.fps),
-            app.edit.video.fps.clone(),
             Message::Fps,
-            enabled,
-            p
-        ),
-        choice(
-            "Bitrate · Mbps",
-            desktop::choices(&desktop::BITRATES, &app.edit.video.bitrate),
-            app.edit.video.bitrate.clone(),
             Message::Bitrate,
-            enabled,
-            p
-        )
-    ]
-    .spacing(14);
+            Message::SliceRows,
+        ],
+        enabled,
+        p,
+    );
     let route = desktop::ROUTES[draft.route.index()];
     let route_control: Element<'_, Message> = if enabled {
         pick_list(desktop::ROUTES, Some(route), |s| Message::Route(s.into()))
@@ -700,10 +639,68 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
         .spacing(18),
     ]
     .spacing(18);
-    column![title("Settings",desktop::HEADING),subtitle("Choose your appearance and the stream requested on your next connection.",p),
-        card(appearance,p),card(column![title("Stream",21),stream,subtitle("Session display controls change the host's active monitor after it grants permission.",p)].spacing(18),p),
-        card(network,p),row![Space::new().width(Length::Fill),action("Save settings",enabled.then_some(Message::Save),p,true)]
-    ].spacing(22).into()
+    column![
+        title("Settings", desktop::HEADING),
+        subtitle(
+            "Choose your appearance and the stream requested on your next connection.",
+            p
+        ),
+        card(appearance, p),
+        card(
+            column![
+                title("Stream", 21),
+                stream,
+                choice(
+                    "Keyboard and mouse",
+                    desktop::INPUTS.iter().map(|s| s.to_string()).collect(),
+                    desktop::INPUTS
+                        .iter()
+                        .enumerate()
+                        .find(|(i, _)| crate::presentation::input_mode(*i)
+                            == Some(app.edit.defaults.input))
+                        .map_or("Off", |(_, s)| *s)
+                        .into(),
+                    Message::DefaultInput,
+                    enabled,
+                    p
+                ),
+                choice(
+                    "Display",
+                    desktop::DISPLAYS.iter().map(|s| s.to_string()).collect(),
+                    desktop::DISPLAYS
+                        .get(app.edit.defaults.display as usize)
+                        .unwrap_or(&"Automatic")
+                        .to_string(),
+                    Message::DefaultDisplay,
+                    enabled,
+                    p
+                ),
+                choice(
+                    "Audio codec",
+                    evoparseq_host::audio::Codec::LABELS
+                        .iter()
+                        .map(|s| s.to_string())
+                        .collect(),
+                    app.edit.defaults.codec.label().into(),
+                    Message::DefaultCodec,
+                    enabled,
+                    p
+                ),
+                toggler(app.edit.defaults.audio)
+                    .label("Host audio")
+                    .on_toggle_maybe(enabled.then_some(Message::DefaultAudio))
+            ]
+            .spacing(18),
+            p
+        ),
+        card(network, p),
+        row![
+            Space::new().width(Length::Fill),
+            action("Save settings", enabled.then_some(Message::Save), p, true)
+        ]
+    ]
+    .spacing(22)
+    .into()
 }
 fn device<'a>(
     label: &'static str,
@@ -848,21 +845,48 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
             };
             let audio =
                 toggler(state.audio).on_toggle_maybe(permissions[1].then_some(Message::Audio));
-            let metrics = stats
-                .as_ref()
-                .map(crate::presentation::host_metrics)
-                .unwrap_or_else(|| "Host telemetry N/A".into());
             body = body.push(
                 container(
-                    column![
-                        title("Session controls", 18),
-                        device("Keyboard and mouse", input_control),
-                        device("Host audio", audio.into()),
-                        device("Display", display_control),
-                        rule::horizontal(1),
-                        subtitle(metrics, p),
-                    ]
-                    .spacing(17),
+                    scrollable(
+                        container(
+                            column![
+                                title("Session controls", 18),
+                                video_settings(
+                                    &app.live_video,
+                                    app.live_slice_rows,
+                                    [
+                                        Message::LiveResolution,
+                                        Message::LiveFps,
+                                        Message::LiveBitrate,
+                                        Message::LiveSliceRows
+                                    ],
+                                    true,
+                                    p
+                                ),
+                                device("Keyboard and mouse", input_control),
+                                device("Host audio", audio.into()),
+                                choice(
+                                    "Audio codec",
+                                    evoparseq_host::audio::Codec::LABELS
+                                        .iter()
+                                        .map(|s| s.to_string())
+                                        .collect(),
+                                    state.codec.label().into(),
+                                    Message::AudioCodec,
+                                    permissions[1],
+                                    p
+                                ),
+                                device("Display", display_control),
+                            ]
+                            .spacing(17),
+                        )
+                        .padding(iced::Padding {
+                            right: desktop::SCROLL_GUTTER,
+                            ..iced::Padding::ZERO
+                        }),
+                    )
+                    .style(|theme, status| Palette::for_theme(theme).scroll(theme, status))
+                    .height(Length::Fill),
                 )
                 .padding(22)
                 .width(Length::Fill)
@@ -873,21 +897,46 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
     } else if app.stats {
         if let Some(panel) = app.panel() {
             let stats = panel.stats.lock().unwrap();
-            let local = app
+            let client = app
                 .active
                 .as_ref()
-                .unwrap()
-                .window
-                .local
-                .lock()
-                .unwrap()
-                .clone();
-            let metrics = crate::presentation::connection_stats(panel, stats.as_ref(), &local);
+                .and_then(|s| s.window.video_report.lock().unwrap().clone());
+            let groups = crate::presentation::stats_groups(panel, stats.as_ref(), client.as_ref());
+            let mut cards = column![title("Connection stats", 18)].spacing(14);
+            for group in groups {
+                let mut values = column![subtitle(group.title, p)].spacing(10);
+                for metric in group.values {
+                    let unit = if metric.value == "N/A" {
+                        ""
+                    } else {
+                        metric.unit
+                    };
+                    values = values.push(
+                        row![
+                            text(metric.label).size(13).color(p.muted),
+                            Space::new().width(Length::Fill),
+                            title(metric.value, 15),
+                            text(unit).size(11).color(p.muted),
+                        ]
+                        .spacing(7)
+                        .align_y(Alignment::Center),
+                    );
+                }
+                cards = cards.push(
+                    container(values)
+                        .padding(14)
+                        .width(Length::Fill)
+                        .style(move |_| p.well()),
+                );
+            }
             body = body.push(
                 container(
-                    scrollable(text(metrics).size(13))
-                        .style(|theme, status| Palette::for_theme(theme).scroll(theme, status))
-                        .height(300),
+                    scrollable(container(cards).padding(iced::Padding {
+                        right: desktop::SCROLL_GUTTER,
+                        ..iced::Padding::ZERO
+                    }))
+                    .style(|theme, status| Palette::for_theme(theme).scroll(theme, status))
+                    .height(300),
                 )
                 .padding(20)
                 .width(Length::Fill)

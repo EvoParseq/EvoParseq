@@ -526,6 +526,23 @@ impl Pipeline {
         info: crate::video_stream::PacketInfo,
         _rotation: u8,
     ) -> bool {
+        self.submit_scheduled(bytes, info, _rotation, None)
+    }
+    pub fn submit_at(
+        &self,
+        bytes: &[u8],
+        info: crate::video_stream::PacketInfo,
+        at: Option<Instant>,
+    ) -> bool {
+        self.submit_scheduled(bytes, info, 0, at)
+    }
+    fn submit_scheduled(
+        &self,
+        bytes: &[u8],
+        info: crate::video_stream::PacketInfo,
+        _rotation: u8,
+        at: Option<Instant>,
+    ) -> bool {
         let now = Instant::now();
         let timestamp =
             i64::try_from(now.duration_since(self.started).as_nanos() / 100).unwrap_or(i64::MAX);
@@ -551,6 +568,7 @@ impl Pipeline {
 
                 if accepted {
                     q.set_last_packet(_rotation, info.picture);
+                    q.schedule_last(at);
                 }
                 accepted
             }
@@ -675,12 +693,26 @@ fn run(
         let retry_display = session.as_ref().is_some_and(Session::has_pending_display);
         let (next_generation, next_stream, frame) = {
             let mut q = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-            while q.report.queue_depth == 0
+            while (q.report.queue_depth == 0 || q.decode_wait(Instant::now()).is_some())
                 && !q.stopped
                 && q.report.failure_stage.is_none()
                 && q.reset_generation == generation
                 && !window.closing.load(std::sync::atomic::Ordering::Acquire)
             {
+                if let Some(wait) = q.decode_wait(Instant::now()) {
+                    q = shared
+                        .1
+                        .wait_timeout(
+                            q,
+                            wait.min(Duration::from_millis(if retry_display { 2 } else { 100 })),
+                        )
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                    if retry_display {
+                        break;
+                    }
+                    continue;
+                }
                 let display_wait = session.as_ref().and_then(Session::pending_wait_handle);
                 if let (Some(display), Some(wake)) = (display_wait, &shared.2) {
                     // Reset while holding the queue lock, then release it before
@@ -787,6 +819,7 @@ fn run(
                     .ok_or_else(|| unavailable("video-recovery-codec-missing"))?;
                 header_bytes = bytes.len();
                 headers.push(Frame {
+                    present_at: None,
                     rotation: 0,
                     queued_at: Instant::now(),
                     codec,
@@ -890,6 +923,7 @@ fn run(
                         if let Some(bytes) = parameters.bytes() {
                             header_bytes = bytes.len();
                             headers.push(Frame {
+                                present_at: None,
                                 rotation: frame.rotation,
                                 queued_at: Instant::now(),
                                 codec: frame.codec,
@@ -2893,7 +2927,10 @@ impl Renderer {
             if skip {
                 q.report.display_updates_skipped += 1;
             }
-            (skip, q.report.queue_depth > 0)
+            (
+                skip,
+                q.report.queue_depth > 0 && q.decode_wait(Instant::now()).is_none(),
+            )
         };
         // Reference decoding continues. No conversion/output write for stale
         // display updates; no waiting for a monitor on the decoder worker.

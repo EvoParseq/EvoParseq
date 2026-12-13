@@ -53,6 +53,10 @@ impl Options {
 pub struct Host {
     pub name: String,
     pub public_key: String,
+    #[serde(default)]
+    pub encoder: Option<crate::connection_settings::GpuPreference>,
+    #[serde(default)]
+    pub gpus: Vec<crate::connection_settings::GpuPreference>,
 }
 impl Host {
     pub fn new(name: &str, key: &str) -> Result<Self> {
@@ -76,43 +80,82 @@ impl Host {
             name.chars().count() <= 64 && !name.chars().any(char::is_control),
             "Host name must contain at most 64 printable characters"
         );
-        Ok(Self { name, public_key })
+        Ok(Self {
+            name,
+            public_key,
+            encoder: None,
+            gpus: Vec::new(),
+        })
+    }
+    pub fn validate(&self) -> Result<()> {
+        let canonical = Self::new(&self.name, &self.public_key)?;
+        ensure!(
+            canonical.name == self.name
+                && canonical.public_key == self.public_key
+                && self.gpus.len() <= 16,
+            "Invalid saved host"
+        );
+        for encoder in self.encoder.iter().chain(&self.gpus) {
+            evoparseq_host::config::Stream {
+                encoder: Some(encoder.clone()),
+                ..Default::default()
+            }
+            .validate()?;
+        }
+        Ok(())
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Book {
+    #[serde(default)]
+    pub defaults: evoparseq_host::control::SessionDefaults,
     pub version: u8,
+    #[serde(default)]
+    pub window_size: crate::desktop::WindowSize,
     #[serde(default)]
     pub appearance: crate::desktop::Appearance,
     pub hosts: Vec<Host>,
     pub video: evoparseq_host::config::Video,
+    #[serde(default)]
+    pub slice_rows: u32,
     #[serde(default)]
     pub network: crate::network::Settings,
 }
 impl Default for Book {
     fn default() -> Self {
         Self {
+            defaults: Default::default(),
             version: 1,
+            window_size: Default::default(),
             appearance: Default::default(),
             hosts: Vec::new(),
             video: Default::default(),
+            slice_rows: 0,
             network: Default::default(),
         }
     }
 }
 impl Book {
     pub fn validate(&self) -> Result<()> {
+        self.defaults.validate()?;
         ensure!(
             self.version == 1 && self.hosts.len() <= MAX_HOSTS,
             "Unsupported or oversized host list"
         );
         self.video.validate()?;
+        evoparseq_host::control::LiveVideo {
+            video: self.video,
+            slice_rows: self.slice_rows,
+        }
+        .validate()?;
+        self.window_size.validate()?;
         self.network.validate()?;
         let mut keys = std::collections::BTreeSet::new();
         for host in &self.hosts {
+            host.validate()?;
             ensure!(
-                Host::new(&host.name, &host.public_key)? == *host && keys.insert(&host.public_key),
+                keys.insert(&host.public_key),
                 "Invalid or duplicate saved host"
             );
         }
@@ -124,10 +167,7 @@ impl Book {
             !self.hosts.iter().any(|h| h.public_key == host.public_key),
             "This host is already saved"
         );
-        ensure!(
-            Host::new(&host.name, &host.public_key)? == host,
-            "Invalid host"
-        );
+        host.validate()?;
         self.hosts.push(host);
         Ok(())
     }

@@ -13,13 +13,16 @@ account-client commands below describe a separate retained adapter.
 ## Runtime and graphics
 
 An independent Rust executable, with no GUI toolkit, browser, Parsec/Phaze
-account, full lowlat host/SDK, decoder or RTP/SCTP engine. Tokio
+account, full lowlat host/SDK, video decoder or RTP/SCTP engine. Tokio
 uses its single-thread runtime. A single capture worker owns COM and graphics
 resources; a one-slot compressed-frame handoff bounds capture/network backlog.
 The Media Foundation allocator has a fixed two-sample texture pool. No service,
 driver, administrator permission or public signaling listener is installed.
 
-DXGI Desktop Duplication supplies the first output of the primary adapter.
+DXGI Desktop Duplication supplies an attached output of the selected physical GPU.
+The paired client receives host GPU identities through protected signaling and
+can save a per-host encoder choice for the next connection. The capture device
+and encoder share that adapter; cross-adapter pixel readback is not introduced.
 D3D11 video processing converts/scales BGRA to studio-range BT.709 NV12, then
 passes allocator-managed GPU samples to an asynchronous hardware-enumerated
 Media Foundation H.264 encoder. MFTEnum2 binds hardware-only enumeration to the
@@ -33,7 +36,8 @@ are necessary, so this is **GPU-resident processing**, not Zero copy mode.
 Only compressed H.264 is copied into CPU memory. Property acceptance and hardware
 enumeration are not measurements of latency or proof of internal driver work.
 
-Current defaults: 1920x1080, 60 FPS maximum, 20 Mbit/s H.264 High (Baseline when
+Initial stream settings come from the client Settings page, not host configuration.
+A new client starts with 1920x1080, 60 FPS, 20 Mbit/s H.264 High (Baseline when
 the driver's zero-B-frame property is unavailable), 8-bit 4:2:0.
 Desktop changes drive capture; unchanged frames are not duplicated. Rotated
 outputs, HDR, display hotplug recovery, pointer composition and multiple outputs
@@ -48,8 +52,8 @@ contract: independent channels, selective acknowledgments, bounded recovery
 windows, explicit frame generations and avoiding indefinite video retransmission.
 See [the project's provenance record](../docs/NATIVE_REFERENCES.md).
 
-Video datagrams retain major version 1. Capability negotiation is now 1.2,
-with Trickle ICE required; encrypted signaling uses schema version 4. A matching
+Video datagrams retain major version 1. Capability negotiation is now 1.7,
+with Trickle ICE, live video configuration and timed audio required; encrypted signaling uses schema version 5. A matching
 new host and client are required. Initial candidates start ICE immediately;
 ordered cumulative updates and end-of-candidates travel over authenticated
 Nostr messages while gathering continues. Duplicate/reordered updates are
@@ -166,7 +170,7 @@ evoparseq-host init host-identity-p384.dpapi
 # Explicit local desktop recording; never overwrites an existing file.
 evoparseq-host capture diagnostic.h264 120
 
-# Fill in peer public key, protected identity path and reviewed WSS relay URLs.
+# Fill in the permitted client public key and protected host identity path.
 evoparseq-host serve host-settings.json
 
 # On the paired diagnostic receiver, use its own identity and the host's public key.
@@ -189,18 +193,16 @@ or decoder-surface copy is added by this adapter. This does not establish zero
 copy or hardware execution on an untested device. It uses the same experimental
 Nostr pairing, ICE/DTLS implementation and explicit routing policy as the host's
 diagnostic receiver, rather than duplicating protocol logic. Closing the window
-cancels signaling/media and closes the active DTLS/ICE connection. The GUI starts in
-view-only mode. See [optional host devices](#optional-host-devices) to
-allow per-session control, system playback capture and virtual displays.
+cancels signaling/media and closes the active DTLS/ICE connection. The GUI requests Windows absolute input by default. Only the pinned paired
+client is authorized; that client controls input, system playback capture and
+virtual displays. See [optional host devices](#optional-host-devices).
 
 Settings (no secrets):
 
 ```json
 {
   "identity": "host-identity-p384.dpapi",
-  "peer": "REPLACE_WITH_COMPLETE_EPQ1_PAIRING_BUNDLE",
-  "video": {"width": 1920, "height": 1080, "fps": 60, "bitrate": 20000000},
-  "route": "automatic"
+  "peer": "REPLACE_WITH_COMPLETE_EPQ1_PAIRING_BUNDLE"
 }
 ```
 
@@ -355,58 +357,70 @@ Signaling v4 no longer carries TURN credentials. Matching new builds are require
 
 ## Optional host devices
 
-Install compatible signed AllunoVHID and AllunoVDD drivers independently if
-needed. The host links their pinned user-mode Rust APIs. It does not install
-drivers, change the primary display, move windows or remove other monitors.
-It still runs in the interactive desktop session. Windows service operation
-and remote changes to the stream FPS or encoded resolution remain future work.
+Install compatible signed AllunoVHID and AllunoVDD drivers independently when
+needed. The host uses pinned Rust user-mode APIs and never installs a driver,
+changes the primary display, moves windows, or removes unrelated monitors.
+It still runs in the interactive desktop session; Windows service hosting is
+future work.
 
-All permissions default to false. Merge the following top-level properties
-into host settings only for a trusted paired client, then restart the host.
+Production `serve` settings contain only `identity` and the explicitly permitted
+`peer` pairing bundle. The authenticated paired client is trusted to control
+input, audio and display. Old operational fields such as `video`, `permissions`,
+`route` and `slice_rows` are rejected in the host file. The client Settings page
+stores defaults for the next connection. Overlay controls change the current
+session without replacing those saved defaults. No input or live session-control snapshots travel through Nostr; protected
+signaling includes initial media/GPU
+selection, while live controls use DTLS.
 
-```json
-{
-  "permissions": { "input": true, "audio": true, "display": true },
-  "slice_rows": 0
-}
-```
+Live resolution/FPS changes rebuild capture/encoding on the existing media
+thread. Bitrate-only requests use ICodecAPI. Generation-tagged encoded frames
+retain their original configuration across the one-slot handoff. The congestion
+cap changes without discarding ACK history. Rejected changes attempt to restore
+the previous capture; a failed restoration ends the session explicitly.
+Requested, pending, applied/adjusted and rejected settings are separate telemetry.
 
-The client must also enable each device in the session panel. Leave individual
-permissions false to deny those operations. No input, PCM or display commands
-travel through Nostr. Settings and input snapshots use the authenticated DTLS
-session, sequence filtering and a bounded queue. Snapshots repeat every
-150 ms when idle. At capacity the host keeps the latest complete state.
-A lost or superseded transition may miss a very short tap. Focus loss
-clears held keys and buttons. A 750 ms input timeout drops the virtual seat.
-The desktop mode negotiates optional feature 5 (Windows absolute).
-Feature 6 is required for standard cursor telemetry. Update host and client
-together. The host samples the documented GetCursorInfo API. Standard system
-cursor identities and visibility are sent in the authenticated control report.
-Custom bitmap shapes remain unknown and use the local arrow fallback. Each axis
-uses 1–65535 across the captured output, with (0,0) reserved for no position.
-Keyboard, three mouse buttons, vertical wheel and relative motion remain
-available. Hardware pointer-only DXGI updates skip encoding when no initial
-sample, pending encoder work or recovery frame requires it. No global keyboard hooks or controller forwarding.
+Windows absolute is the default desktop input. Focus loss releases keys/buttons;
+the 750 ms input timeout remains active. A failed input device is released and
+can reopen on fresh snapshots after a bounded retry delay. Failure/recovery
+counters are reported. This does not turn best-effort snapshots into reliable
+delivery of every short tap. Windows relative is not a selectable input mode;
+Alluno VHID relative retains its desktop-coordinate limitation.
 
-Virtual profiles request one monitor up to 1280×720 at 60 Hz or the current
-stream dimensions and rate. The output must appear on the existing physical
-DXGI capture adapter with the exact GDI name resolved from the driver's LUID
-and target. The host recreates capture and the hardware encoder at the same
-encoded size. If unavailable, it attempts to restore physical capture and
-reports the active mode. This is not a headless startup path.
+Automatic display selection prefers an active physical connector. Confirmed
+headless operation can create one session VDD. Unknown/failed topology queries
+are not treated as headless. A selected encoder must own the physical output;
+otherwise choose a virtual display rendered by that GPU. GPU selection applies
+on reconnect. Session-owned VDD monitors are removed by GUID when the source
+drops on disconnect, cancellation or error. Global `remove_all` is never used.
+Runtime VDD mode changes use the driver's documented API; the pinned driver
+internally recreates its monitor, so duplication is reacquired.
 
-Optional `slice_rows` sets the number of H.264 macroblock rows per slice.
-Zero keeps encoder defaults. For example, try 17 at 1080p. A failed
-ICodecAPI setup retries the hardware MFT with defaults. The packetizer
-aligns subsequent coded slices on datagram boundaries when present.
-The current MFT returns complete access units. Transmission before encoder
-completion, partial decode/presentation and HEVC are not established.
+The Alluno render-adapter setting and watchdog are global. Existing VDD use is
+checked before changing the render adapter; conflicting use is rejected.
+Watchdog timeout is inspected, not silently changed. A disabled watchdog cannot
+provide crash cleanup. See the [API and GPU-path audit](../docs/EVOPARSEQ_MEDIA_VDD_AUDIT.md)
+for version checks, global ownership limits and required AMD/NVIDIA validation.
 
-The host reports its bitrate target, actual active modes, capture processing
-(acquired desktop to input submission), submission-to-encoded-output time
-in FIFO order, RTT, RTT variation and repair counters. Times are local CPU
-observations. They exclude monitor scanout and do not measure GPU execution
-or synchronized one-way latency. See the [client](../client/README.md).
+The client controls H.264 macroblock rows per slice; zero requests encoder
+defaults. An unsupported slice setting may fall back to encoder defaults and the
+effective value is reported. The packetizer aligns coded slices when present.
+The current MFT returns complete access units: partial-frame encoding/decoding
+and HEVC are not implemented.
+
+Audio offers PCM16 or AAC-LC, 48 kHz stereo. AAC-LC uses the documented Media
+Foundation encoder/decoder and raw access units, at 128 kbps. Its 1024-sample
+coding block alone spans 21.33 ms. Audio is bounded best effort without
+retransmission; capture includes other playback on the default render endpoint.
+Capture timestamps use the same host QPC domain as video. Audio fragmentation
+fits negotiated datagram bounds. The client's audio-render queue anchors local
+video scheduling in the existing compressed queue; no decoded-frame copy or
+extra video queue is added. Queue-based A/V alignment is an estimate, not a
+speaker/display scanout measurement. Late audio is dropped rather than queued
+without bound. PCM remains an explicit alternative if AAC is unavailable.
+
+Stats reports capture/encode, RTT/jitter, repair counters, actual device modes,
+decoder/presentation timing and audio status. Missing samples remain N/A.
+Separate CPU-stage durations are not summed into a glass-to-glass latency claim.
 
 ## Validation and release boundary
 

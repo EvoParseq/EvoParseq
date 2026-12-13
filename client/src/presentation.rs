@@ -57,7 +57,222 @@ pub fn host_metrics(stats: &evoparseq_host::control::Stats) -> String {
             |n| format!("{:.2} ms", n as f64 / 1000.0),
         )
     };
-    format!("Capture {} | Encode {}\r\nRTT {} | Jitter {}\r\n{:.1} Mbps | Retries {} | Parity {}\r\nInput {} | Audio {} | Display {}",ms(stats.capture_us),ms(stats.encode_us),ms(stats.rtt_us),ms(stats.jitter_us),stats.bitrate as f64/1e6,stats.retries,stats.parity,["off","N/A","HID","absolute"].get(stats.input as usize).unwrap_or(&"N/A"),if stats.audio{"on"}else{"off"},if stats.display==0{"physical"}else{"virtual"})
+    let health = stats.input_health.map_or_else(
+        || "N/A".into(),
+        |h| format!("{} failures | {} recoveries", h.failures, h.recoveries),
+    );
+    format!("Capture {} | Encode {}\r\nRTT {} | Jitter {}\r\n{:.1} Mbps | Retries {} | Parity {}\r\nInput {} | Audio {} | Display {}\r\nInput device: {health}",ms(stats.capture_us),ms(stats.encode_us),ms(stats.rtt_us),ms(stats.jitter_us),stats.bitrate as f64/1e6,stats.retries,stats.parity,["off","N/A","HID","absolute"].get(stats.input as usize).unwrap_or(&"N/A"),if stats.audio{"on"}else{"off"},if stats.display==0{"physical"}else{"virtual"})
+}
+pub struct Metric {
+    pub label: &'static str,
+    pub value: String,
+    pub unit: &'static str,
+}
+pub struct MetricGroup {
+    pub title: &'static str,
+    pub values: Vec<Metric>,
+}
+pub fn stats_groups(
+    panel: &evoparseq_host::control::Panel,
+    host: Option<&evoparseq_host::control::Stats>,
+    client: Option<&crate::video_output::Snapshot>,
+) -> Vec<MetricGroup> {
+    use std::sync::atomic::Ordering;
+    let metric = |label, value: Option<String>, unit| Metric {
+        label,
+        value: value.unwrap_or_else(|| "N/A".into()),
+        unit,
+    };
+    let ms = |value: Option<u64>| value.map(|v| format!("{:.2}", v as f64 / 1000.));
+    let timing = |value: Option<&crate::video_output::Timing>| {
+        value
+            .filter(|v| v.count > 0)
+            .map(|v| format!("{:.2}", v.latest_ms))
+    };
+    let route = panel.route.lock().unwrap().clone();
+    let gpu = host.and_then(|h| h.encoder).and_then(|luid| {
+        panel
+            .gpus
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|gpus| gpus.iter().find(|g| g.luid == luid).map(|g| g.name.clone()))
+    });
+    let applied = host.and_then(|h| h.video).and_then(|v| v.applied);
+    let health = host.and_then(|h| h.input_health);
+    let input = |value: u8| {
+        ["Off", "N/A", "Alluno VHID relative", "Windows absolute"]
+            .get(value as usize)
+            .unwrap_or(&"N/A")
+            .to_string()
+    };
+    vec![
+        MetricGroup {
+            title: "Connection",
+            values: vec![
+                metric("Route", (!route.is_empty()).then_some(route), ""),
+                metric(
+                    "Target bitrate",
+                    host.map(|h| format!("{:.1}", h.bitrate as f64 / 1e6)),
+                    "Mbps",
+                ),
+                metric("Round trip", ms(host.and_then(|h| h.rtt_us)), "ms"),
+                metric("Jitter", ms(host.and_then(|h| h.jitter_us)), "ms"),
+                metric(
+                    "Recovered",
+                    host.map(|_| panel.recovered.load(Ordering::Relaxed).to_string()),
+                    "packets",
+                ),
+                metric(
+                    "Retransmitted",
+                    host.map(|h| h.retries.to_string()),
+                    "packets",
+                ),
+                metric("Parity", host.map(|h| h.parity.to_string()), "packets"),
+            ],
+        },
+        MetricGroup {
+            title: "Host video",
+            values: vec![
+                metric("Encoder GPU", gpu, ""),
+                metric(
+                    "Resolution",
+                    applied.map(|v| format!("{} × {}", v.video.width, v.video.height)),
+                    "px",
+                ),
+                metric(
+                    "Frame rate",
+                    applied.map(|v| v.video.fps.to_string()),
+                    "FPS",
+                ),
+                metric(
+                    "Bitrate limit",
+                    applied.map(|v| format!("{:.1}", v.video.bitrate as f64 / 1e6)),
+                    "Mbps",
+                ),
+                metric(
+                    "Slice rows",
+                    applied.map(|v| {
+                        if v.slice_rows == 0 {
+                            "Encoder default".into()
+                        } else {
+                            v.slice_rows.to_string()
+                        }
+                    }),
+                    "",
+                ),
+                metric(
+                    "Settings",
+                    host.and_then(|h| h.video).map(|v| {
+                        if v.rejected {
+                            "Rejected"
+                        } else if v.pending {
+                            "Pending"
+                        } else if v.applied.is_none() {
+                            "N/A"
+                        } else if v.applied != v.requested {
+                            "Adjusted"
+                        } else {
+                            "Applied"
+                        }
+                        .into()
+                    }),
+                    "",
+                ),
+                metric("Capture", ms(host.and_then(|h| h.capture_us)), "ms"),
+                metric("Encode", ms(host.and_then(|h| h.encode_us)), "ms"),
+            ],
+        },
+        MetricGroup {
+            title: "Client video",
+            values: vec![
+                metric("GPU", client.and_then(|c| c.adapter.clone()), ""),
+                metric(
+                    "Decode",
+                    timing(client.map(|c| &c.local_timing.decoder_residence)),
+                    "ms",
+                ),
+                metric(
+                    "Present call",
+                    timing(client.map(|c| &c.local_timing.present_call)),
+                    "ms",
+                ),
+                metric(
+                    "Submission interval",
+                    timing(client.map(|c| &c.local_timing.present_interval)),
+                    "ms",
+                ),
+                metric(
+                    "Dropped",
+                    client.map(|c| c.frames_dropped.to_string()),
+                    "frames",
+                ),
+                metric("Queue", client.map(|c| c.queue_depth.to_string()), "frames"),
+            ],
+        },
+        MetricGroup {
+            title: "Audio",
+            values: vec![
+                metric(
+                    "A/V alignment",
+                    (panel.state().audio && panel.synchronizing.load(Ordering::Relaxed))
+                        .then_some("Audio queue estimate".into()),
+                    "",
+                ),
+                metric(
+                    "Codec",
+                    host.and_then(|h| h.audio_codec).map(|c| c.label().into()),
+                    "",
+                ),
+                metric(
+                    "Host capture",
+                    host.map(|h| if h.audio { "Running" } else { "Inactive" }.into()),
+                    "",
+                ),
+                metric(
+                    "Playback",
+                    host.map(|_| {
+                        if panel.playback.load(Ordering::Relaxed) {
+                            "Running"
+                        } else {
+                            "Inactive"
+                        }
+                        .into()
+                    }),
+                    "",
+                ),
+            ],
+        },
+        MetricGroup {
+            title: "Input and display",
+            values: vec![
+                metric("Requested input", Some(input(panel.state().input)), ""),
+                metric("Active input", host.map(|h| input(h.input)), ""),
+                metric(
+                    "Device failures",
+                    health.map(|h| h.failures.to_string()),
+                    "",
+                ),
+                metric(
+                    "Device recoveries",
+                    health.map(|h| h.recoveries.to_string()),
+                    "",
+                ),
+                metric(
+                    "Display",
+                    host.map(|h| {
+                        if h.display == 0 {
+                            "Physical"
+                        } else {
+                            "Virtual"
+                        }
+                        .into()
+                    }),
+                    "",
+                ),
+            ],
+        },
+    ]
 }
 /// Use the same letterbox as the GPU. Zero is reserved for no pointer.
 pub fn absolute_pointer(
@@ -80,6 +295,71 @@ pub fn absolute_pointer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn card_metrics_keep_unknowns_units_and_requested_vs_effective_status() {
+        let panel = evoparseq_host::control::Panel::default();
+        let groups = stats_groups(&panel, None, None);
+        assert_eq!(groups.len(), 5);
+        assert!(groups
+            .iter()
+            .flat_map(|g| &g.values)
+            .filter(|m| m.label != "Requested input")
+            .all(|m| m.value == "N/A"));
+        let mut host = evoparseq_host::control::Stats {
+            audio_codec: Some(evoparseq_host::audio::Codec::Aac),
+            capture_us: Some(725),
+            rtt_us: Some(12_500),
+            input: 3,
+            input_health: Some(evoparseq_host::control::InputHealth {
+                failures: 2,
+                recoveries: 1,
+            }),
+            ..Default::default()
+        };
+        let live = evoparseq_host::control::LiveVideo::default();
+        host.video = Some(evoparseq_host::control::VideoStatus {
+            requested: Some(live),
+            applied: Some(live),
+            rejected: false,
+            pending: false,
+        });
+        let mut client = crate::video_output::Snapshot::default();
+        client
+            .local_timing
+            .decoder_residence
+            .record(std::time::Duration::from_micros(450));
+        let metric = |groups: Vec<MetricGroup>, label| {
+            groups
+                .into_iter()
+                .flat_map(|g| g.values)
+                .find(|m| m.label == label)
+                .unwrap()
+        };
+        assert_eq!(
+            metric(stats_groups(&panel, Some(&host), Some(&client)), "Decode").value,
+            "0.45"
+        );
+        let capture = metric(stats_groups(&panel, Some(&host), None), "Capture");
+        assert_eq!((capture.value, capture.unit), ("0.72".into(), "ms"));
+        assert_eq!(
+            metric(stats_groups(&panel, Some(&host), None), "Settings").value,
+            "Applied"
+        );
+        assert_eq!(
+            metric(stats_groups(&panel, Some(&host), None), "Codec").value,
+            "AAC-LC"
+        );
+        host.video.as_mut().unwrap().pending = true;
+        assert_eq!(
+            metric(stats_groups(&panel, Some(&host), None), "Settings").value,
+            "Pending"
+        );
+        host.video.as_mut().unwrap().rejected = true;
+        assert_eq!(
+            metric(stats_groups(&panel, Some(&host), None), "Settings").value,
+            "Rejected"
+        );
+    }
     #[test]
     fn desktop_choice_prioritizes_absolute_and_keeps_wire_values() {
         assert_eq!(input_mode(1), Some(evoparseq_host::control::ABSOLUTE));
@@ -119,6 +399,12 @@ mod tests {
         assert!(STATS.contains("N/A"));
         let mut stats = evoparseq_host::control::Stats::default();
         assert!(host_metrics(&stats).contains("RTT N/A"));
+        assert!(host_metrics(&stats).contains("Input device: N/A"));
+        stats.input_health = Some(evoparseq_host::control::InputHealth {
+            failures: 2,
+            recoveries: 1,
+        });
+        assert!(host_metrics(&stats).contains("2 failures | 1 recoveries"));
         stats.rtt_us = Some(4250);
         assert!(host_metrics(&stats).contains("4.25 ms"));
         let p = evoparseq_host::control::Panel::default();

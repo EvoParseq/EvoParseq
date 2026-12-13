@@ -9,26 +9,47 @@ use std::{
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
-struct Video<S, R> {
+struct Video<S, R, B> {
     submit: S,
     request: R,
+    rebuild: B,
     inspector: Inspector,
     panel: Option<Arc<evoparseq_host::control::Panel>>,
 }
-impl<S, R> VideoSink for Video<S, R>
+impl<S, R, B> VideoSink for Video<S, R, B>
 where
-    S: FnMut(&[u8], crate::video_stream::PacketInfo) -> bool,
+    S: FnMut(&[u8], crate::video_stream::PacketInfo, Option<Instant>) -> bool,
     R: FnMut() -> bool,
+    B: FnMut(),
 {
+    fn configuration_changed(&mut self) {
+        (self.rebuild)();
+    }
     fn panel(&self) -> Option<Arc<evoparseq_host::control::Panel>> {
         self.panel.clone()
     }
     async fn frame(&mut self, bytes: &[u8]) -> Result<bool> {
+        self.frame_timed(bytes, 0).await
+    }
+    async fn frame_timed(&mut self, bytes: &[u8], timestamp_us: u64) -> Result<bool> {
         let info = self
             .inspector
             .receive(bytes)
             .context("Invalid EvoParseq H.264 access unit")?;
-        Ok((self.submit)(bytes, info))
+        let at = self
+            .panel
+            .as_ref()
+            .filter(|p| p.state().audio && timestamp_us > 0)
+            .and_then(|p| {
+                p.playout
+                    .lock()
+                    .unwrap()
+                    .target(timestamp_us, Instant::now())
+            });
+        if let Some(panel) = &self.panel {
+            panel.synchronizing.store(at.is_some(), Ordering::Relaxed);
+        }
+        Ok((self.submit)(bytes, info, at))
     }
     fn request_idr(&mut self) -> bool {
         (self.request)()
@@ -52,7 +73,7 @@ pub fn run(
     );
     let start = Instant::now();
     let result=runtime.block_on(async {
-        let mut video=Video{submit:|bytes:&[u8],info|pipeline.submit(bytes,info),request:||pipeline.take_keyframe_request().is_some(),inspector:Inspector::default(),panel:Some(window.panel.clone())};
+        let mut video=Video{submit:|bytes:&[u8],info,at|pipeline.submit_at(bytes,info,at),request:||pipeline.take_keyframe_request().is_some(),rebuild:||pipeline.encoder_rebuilt(),inspector:Inspector::default(),panel:Some(window.panel.clone())};
         let stop=async {
             if window.closing.load(Ordering::Acquire){return Ok(())}
             let mut tick=tokio::time::interval(Duration::from_millis(50));let mut reported=false;let mut last=Instant::now();let mut cursor=None;
@@ -97,11 +118,12 @@ mod tests {
         let mut frames = Vec::new();
         {
             let mut video = Video {
-                submit: |bytes: &[u8], info: crate::video_stream::PacketInfo| {
+                submit: |bytes: &[u8], info: crate::video_stream::PacketInfo, _at| {
                     frames.push((bytes.to_vec(), info.idr));
                     frames.len() == 1
                 },
                 request: || true,
+                rebuild: || (),
                 inspector: Inspector::default(),
                 panel: None,
             };
@@ -123,6 +145,8 @@ mod tests {
         let window = Window::create_native().unwrap();
         window.closing.store(true, Ordering::Release);
         let settings = Settings {
+            defaults: Default::default(),
+            encoder: None,
             slice_rows: 0,
             permissions: Default::default(),
             identity: "absent-isolated-fixture.dpapi".into(),

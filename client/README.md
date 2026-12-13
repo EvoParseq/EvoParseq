@@ -41,32 +41,44 @@ required session channels.
 
 ## Live session controls
 
-Enable the desired [host permissions](../host/README.md#optional-host-devices)
-and restart the host. Connect and choose Settings on the floating session
-bar, then choose Keyboard and mouse, Host audio or Display.
-The controls remain disabled until the host grants the matching permission.
-Changes apply immediately to this session. The telemetry below the controls
-shows effective host state, which may differ from the requested state.
+The paired client's **Settings** page stores defaults for the next connection:
+resolution, FPS, bitrate, H.264 slice rows, input, display and audio codec.
+A new client starts at 1920×1080, 60 FPS and 20 Mbps. The production host file
+contains only its identity and permitted client key; it has no separate
+operational media or permission settings. The pinned client is trusted to control
+these devices.
 
-* For desktop work select **Windows absolute** (the first Windows choice). This optional mode maps the
-  displayed video to the captured monitor, including nonzero origins. Clicks
-  in black bars are ignored. Drags clamp to the nearest video edge.
-  The host reports standard cursor identities, including resize, text, hand
-  and busy shapes. Custom cursor bitmaps remain unsupported and use the local
-  arrow. Visibility is reported separately from unknown shape.
-* Alluno VHID relative requires
-  a compatible signed bus driver. Relative motion uses window coordinates
-  and stops at desktop edges. F11 and Escape stay local.
-* Stereo PCM relays the host default render endpoint via WASAPI loopback.
-  It includes other applications playing on that endpoint. The format is
-  48 kHz, stereo, 16-bit, about 1.54 Mbps before transport overhead. Audio
-  is best effort with bounded queues and no retransmission. No microphone.
-* Virtual modes require AllunoVDD. Choosing Physical releases the session
-  monitor. Virtual mode failure may return to physical capture.
-* Connection stats shows selected-route evidence, host values and the
-  client's latest decoder residence, Present call time and dropped frames.
-  Missing timing samples remain N/A. These samples are asynchronous.
-  Do not sum them as a glass-to-glass measurement.
+The floating **Settings** panel changes only the running session. Resolution,
+FPS, bitrate and slice choices apply without reconnect; changing encoder GPU
+requires reconnect. **Computer details → Host GPU** lists physical GPUs learned
+from that paired host (first connect once to populate it), and saves a per-host
+preference. A selected GPU needs an attached capture output or a compatible
+session virtual display rendered by it. No CPU readback is added for arbitrary
+cross-GPU desktop transfers.
+
+* **Windows absolute** is the default input. Video letterboxing and capture
+  origins determine coordinates; black-bar clicks are ignored and drags clamp
+  to the video. Standard cursor identities include resize, text and hand.
+* **Alluno VHID relative** requires its signed bus driver. Game camera capture
+  beyond desktop edges remains future work; Windows relative is not offered.
+* **Automatic** display prefers a connected physical display; confirmed
+  headless startup may create one Alluno VDD. Explicit physical/virtual choices
+  are also available. Session-created displays are removed on disconnect/error.
+  A VDD driver must already be installed. Global watchdog/render-adapter limits
+  are documented in the [Alluno audit](../docs/EVOPARSEQ_MEDIA_VDD_AUDIT.md).
+* Audio can use **AAC-LC** (default codec, 128 kbps) or **PCM16** (about 1.54 Mbps),
+  both 48 kHz stereo. Host audio itself is initially off. WASAPI loopback captures
+  playback on the host's default render endpoint, including other applications;
+  there is no microphone path. AAC adds an unavoidable 1024-sample coding block
+  (21.33 ms), plus backend/queue/network latency. Unsupported AAC is reported
+  inactive; choosing PCM is explicit.
+* Host video and audio carry common QPC capture timestamps. Video scheduling uses
+  the client's audio-render queue estimate, preserving GPU surfaces and the
+  existing video queue. This is application A/V alignment, not a measurement of
+  speaker/DAC or display scanout latency. Both audio queues are bounded.
+* **Stats** uses themed cards for connection, host video, client video, audio,
+  input and display. Settings contains controls only. Requested/applied/rejected
+  state and missing N/A measurements remain distinct.
 
 For controlled, bounded diagnostics (disabled by default):
 
@@ -84,7 +96,7 @@ Startup reuses the Nostr probe/inbox sockets for subscriptions, signed relay-lis
 lookups and primary publication ACKs. At most eight authenticated early messages
 are retained. Full Trickle ICE starts connectivity checks with initial candidates
 and continues gathering during connection/video; a slow STUN response no longer
-forces LAN setup to wait for complete gathering. Signaling v4 and the required
+forces LAN setup to wait for complete gathering. Signaling v5 and the required
 Trickle capability require a matching new host/client build. Older experimental
 builds are intentionally incompatible.
 
@@ -164,8 +176,9 @@ isolated regression tests exercise authenticated UDP/TCP/TLS relay traffic.
 Choose Light or Dark in Settings → Appearance or use the sun/moon button in the
 title bar. Theme definitions, text sizes and controls live in shared Rust.
 The light host view follows the full-width cards of the selected light concept,
-and the dark view includes its selected-host detail card.
-The main window supports native edge/corner resize cursors and caption
+and the dark view uses the same full-width layout.
+The main window remembers its restored logical size, without saving maximized
+or minimized bounds. It supports native edge/corner resize cursors and caption
 double-click maximize/restore. Stream resolution, FPS and Mbps use preset
 dropdowns; saved custom values remain visible. Diagnostics live in the session
 Stats panel. The form reserves a separate lane for its themed scrollbar.
@@ -177,11 +190,10 @@ The borderless Iced toolbar opens a separate, narrower Iced window for session
 controls or statistics. The panel follows the toolbar while dragging. The
 space outside these two small windows remains available to the video. It follows
 the video window from native move/size events and a coalesced native UI wakeup, hides when the video is minimized,
-and is draggable by its left status area. Switching to another application does
-not hide it. Its eye button folds it into a small clickable menu; it never disappears
+and is draggable by its left status area. Normal Win32 ownership keeps the toolbar/panel above their stream, while other
+applications cover the stream and overlay together. Its eye button folds it into a small clickable menu; it never disappears
 completely. Click the small menu, press Ctrl+Shift+O over the video, or use the
-main window's session-control action to expand it. Input controls remain gated by the
-host's explicit permissions. Desired and actual host states can differ.
+main window's session-control action to expand it. Input controls remain gated by authenticated host capability/authorization reports. Desired and actual host states can differ.
 
 The overlay has no outer padding and disables the extended DWM backdrop on
 its own windows. The native rounded region matches the painted bounds.
