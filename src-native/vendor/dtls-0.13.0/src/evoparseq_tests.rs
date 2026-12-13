@@ -107,6 +107,10 @@ fn suite_negotiation_and_p384_signing() {
         b"abc"
     );
     let cert = Certificate::from_p384_secret(&[1; 48], vec!["fixture.invalid".into()]).unwrap();
+    assert_eq!(
+        format!("{:?}", cert.private_key),
+        "CryptoPrivateKey([REDACTED])"
+    );
     let public = p384_certificate_public(cert.certificate[0].as_ref()).unwrap();
     assert_eq!(public.len(), 97);
     assert_eq!(cert.private_key.clone(), cert.private_key);

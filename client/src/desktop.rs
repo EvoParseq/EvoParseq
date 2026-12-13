@@ -191,6 +191,20 @@ impl Editor {
         Ok(next)
     }
 }
+/// Keep the clickable overlay origin inside the current video client bounds.
+pub fn overlay_position(
+    bounds: (i32, i32, i32, i32),
+    size: (i32, i32),
+    requested: (i32, i32),
+) -> (i32, i32) {
+    let (left, top, width, height) = bounds;
+    let right = left.saturating_add(width.saturating_sub(size.0).max(0));
+    let bottom = top.saturating_add(height.saturating_sub(size.1).max(0));
+    (
+        requested.0.clamp(left, right),
+        requested.1.clamp(top, bottom),
+    )
+}
 pub fn compact_key(key: &str) -> String {
     if key.chars().count() <= 13 {
         return key.into();
@@ -241,6 +255,25 @@ pub fn overlay_size(expanded: bool) -> (f32, f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn overlay_origins_remain_reachable_after_folding_dragging_and_resize() {
+        assert_eq!(
+            overlay_position((-500, 100, 1200, 700), (744, 50), (-900, 999)),
+            (-500, 750)
+        );
+        assert_eq!(
+            overlay_position((-500, 100, 1200, 700), (64, 50), (900, -100)),
+            (636, 100)
+        );
+        assert_eq!(
+            overlay_position((0, 0, 300, 200), (744, 50), (-222, 18)),
+            (0, 18)
+        );
+        assert_eq!(
+            overlay_position((0, 0, 1200, 700), (744, 50), (0, 18)),
+            (0, 18)
+        );
+    }
     #[test]
     fn themes_geometry_and_unknown_key_are_shared() {
         assert_eq!(renderer_default(false), Some("dx12"));

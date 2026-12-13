@@ -150,7 +150,6 @@ pub enum CryptoPrivateKeyKind {
 }
 
 /// Private key.
-#[derive(Debug)]
 pub struct CryptoPrivateKey {
     /// Keypair.
     pub kind: CryptoPrivateKeyKind,
@@ -158,6 +157,11 @@ pub struct CryptoPrivateKey {
     pub serialized_der: Vec<u8>,
 }
 
+impl std::fmt::Debug for CryptoPrivateKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CryptoPrivateKey([REDACTED])")
+    }
+}
 impl Drop for CryptoPrivateKey {
     fn drop(&mut self) {
         use zeroize::Zeroize;

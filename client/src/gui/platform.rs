@@ -245,13 +245,8 @@ pub fn follow(window: &Window) {
     if state.dragging {
         return;
     }
-    let Some(base) = anchor(window, false, state.bar, state.flyout) else {
+    let Some(target) = anchor(window, false, state.offset) else {
         return;
-    };
-    let target = Anchor {
-        x: base.x + state.offset.0,
-        y: base.y + state.offset.1,
-        ..base
     };
     {
         let mut current = window.overlay_tracking.lock().unwrap();
@@ -320,14 +315,18 @@ unsafe extern "system" fn follow_proc(
             let raw = RawWindowHandle::Win32(raw_window_handle::Win32WindowHandle::new(
                 std::num::NonZeroIsize::new(hwnd as isize).unwrap(),
             ));
-            if let (Some(actual), Some(base)) = (bounds(raw), anchor(window, false, None, None)) {
+            if let (Some(actual), Some(base)) = (bounds(raw), anchor(window, false, (0, 0))) {
                 let mut state = window.overlay_tracking.lock().unwrap();
                 state.offset = (actual.x - base.x, actual.y - base.y);
                 state.target = Some(actual);
                 let panel = state.flyout;
                 drop(state);
                 if let Some(panel) = panel {
-                    position_hwnd(panel as HWND, flyout_anchor(actual));
+                    let mut target = flyout_anchor(actual);
+                    target.visible &= !window
+                        .overlay_collapsed
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    position_hwnd(panel as HWND, target);
                 }
             }
         }
@@ -374,12 +373,7 @@ pub struct Anchor {
     pub height: i32,
     pub visible: bool,
 }
-pub fn anchor(
-    window: &Window,
-    expanded: bool,
-    _overlay: Option<usize>,
-    _flyout: Option<usize>,
-) -> Option<Anchor> {
+pub fn anchor(window: &Window, expanded: bool, offset: (i32, i32)) -> Option<Anchor> {
     unsafe {
         let hwnd = window.handle();
         if hwnd.is_null() || IsWindow(hwnd) == 0 {
@@ -407,9 +401,20 @@ pub fn anchor(
         };
         let w = (width * dpi).round() as i32;
         let h = (height * dpi).round() as i32;
+        // Use the full toolbar's origin for both modes: folding must not
+        // change the coordinate system of a native user drag.
+        let full_width = (crate::desktop::OVERLAY_WIDTH * dpi).round() as i32;
+        let (x, y) = crate::desktop::overlay_position(
+            (p.x, p.y, r.right, r.bottom),
+            (w, h),
+            (
+                p.x + (r.right - full_width) / 2 + offset.0,
+                p.y + (18. * dpi) as i32 + offset.1,
+            ),
+        );
         Some(Anchor {
-            x: p.x + (r.right - w) / 2,
-            y: p.y + (18. * dpi) as i32,
+            x,
+            y,
             width: w,
             height: h,
             visible: IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0,
@@ -718,8 +723,31 @@ mod tests {
                 actual.right - actual.left,
                 crate::desktop::OVERLAY_MINI as i32
             );
+            let mut client_origin = POINT::default();
+            ClientToScreen(video.handle(), &mut client_origin);
+            SendMessageW(bar, WM_ENTERSIZEMOVE, 0, 0);
+            SetWindowPos(
+                bar,
+                null_mut(),
+                client_origin.x,
+                actual.top,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            assert_eq!(
+                IsWindowVisible(panel),
+                0,
+                "collapsed drag must not reveal a tiny flyout"
+            );
+            SendMessageW(bar, WM_EXITSIZEMOVE, 0, 0);
             video.toggle_overlay();
             follow(&video);
+            GetWindowRect(bar, &mut actual);
+            assert_eq!(
+                actual.left, client_origin.x,
+                "expanding must preserve the dragged left edge"
+            );
             assert_ne!(IsWindowVisible(bar), 0);
             ShowWindow(video.handle(), SW_MINIMIZE);
             follow(&video);
