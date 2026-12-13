@@ -7,7 +7,7 @@ struct Writer;
 static WRITER: Writer = Writer;
 
 fn allowed(metadata: &Metadata<'_>) -> bool {
-    metadata.target() == evoparseq_host::diagnostics::TARGET && metadata.level() <= Level::Info
+    metadata.target() == evoparseq_core::diagnostics::TARGET && metadata.level() <= Level::Info
 }
 fn entry(record: &Record<'_>) -> Option<serde_json::Value> {
     allowed(record.metadata()).then(|| serde_json::json!({"message":record.args().to_string()}))
@@ -51,7 +51,7 @@ mod tests {
                 .build()
                 .unwrap();
             let error = runtime
-                .block_on(evoparseq_host::diagnostics::step::<()>(
+                .block_on(evoparseq_core::diagnostics::step::<()>(
                     "synthetic_stage",
                     async { Err(anyhow!("never-copy-private-fixture")) },
                 ))
@@ -113,7 +113,7 @@ mod tests {
         }
         for level in [Level::Error, Level::Warn, Level::Info] {
             let record = Record::builder()
-                .target(evoparseq_host::diagnostics::TARGET)
+                .target(evoparseq_core::diagnostics::TARGET)
                 .level(level)
                 .args(format_args!("stage=ice_connect state=started"))
                 .build();
@@ -126,7 +126,7 @@ mod tests {
         }
         for level in [Level::Debug, Level::Trace] {
             let record = Record::builder()
-                .target(evoparseq_host::diagnostics::TARGET)
+                .target(evoparseq_core::diagnostics::TARGET)
                 .level(level)
                 .args(format_args!("unused verbose fixture"))
                 .build();

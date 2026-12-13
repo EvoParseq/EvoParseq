@@ -60,7 +60,8 @@ For **Physical** display, choose the GPU to which that monitor is connected;
 the Computer details page states this restriction. For a virtual display the
 selected physical GPU is used for both rendering and encoding. NVIDIA uses the
 documented direct NVENC D3D11 backend (driver API 13.0 required), avoiding the
-secondary-GPU Media Foundation activation path; AMD retains hardware MFT.
+secondary-GPU Media Foundation activation path. AMD uses native AMF and Intel uses
+Quick Sync/oneVPL; see the [host runtime requirements](../host/README.md#capture-and-hardware-encoding).
 Both combinations still need validation on the actual host's installed drivers.
 
 * **Windows absolute** is the default input. Video letterboxing and capture
@@ -140,11 +141,7 @@ and deadlines are unchanged.
 Diagnostics include a shortened hash of the attempt ID as `trace` to correlate
 the two logs without logging public keys, ICE/TURN credentials or payloads.
 
-Build with Rust 1.98.1 and the Windows SDK:
-
-```powershell
-cargo build --locked --release --manifest-path client/Cargo.toml
-```
+Builds, compiled tests and Clippy run only in GitHub CI; do not compile locally.
 
 CI publishes `EvoParseq-native-client-win64`. Shared Rust contains host validation,
 storage decisions, presentation copy, bounds and protocol policy. Iced 0.14 owns
@@ -169,7 +166,7 @@ For a forced video test choose **TURN test: UDP**, **TURN test: TCP** or
 only its selected relay carrier, with no silent direct or carrier fallback.
 The selected authenticated ICE connection must have a local relay candidate.
 UDP uses port 3478, TCP 3478 and TLS 443. Client and host must both be updated
-for signaling v4. Leave the host running between tests.
+together. Leave the host running between tests.
 No separate diagnostic receiver or host-side Cloudflare setup is needed.
 
 Credentials are requested lazily only for a TURN attempt. Direct connection
@@ -225,12 +222,11 @@ claim a memory or latency improvement. It adds no decoded-frame CPU readback or
 application-side decoded-frame copy for the UI.
 
 For isolated UI screenshots with synthetic hosts and no network or profile
-access, build the opt-in diagnostic example. It writes eight BMP screenshots
+access, CI can build the opt-in diagnostic example. It writes eight BMP screenshots
 and COMPLETE.txt in the explicitly supplied output directory.
 
-```powershell
-cargo run --locked --manifest-path client/Cargo.toml --features ui-preview --example desktop_preview -- .host-tools/iced-preview
-```
+The `desktop_preview` example is an opt-in GitHub CI diagnostic; it must not
+access real profiles, credentials or the network.
 The Windows GUI defaults to wgpu Direct3D 12, with Iced's software fallback.
 This avoids probing unrelated GPU backends during ordinary startup. The
 publicly documented WGPU_BACKEND override is respected. This is a requested
@@ -242,9 +238,7 @@ exercises the actual Iced toolbar and panel windows without connecting to a
 host. It checks edge alignment after dragging, panel switching, theme changes
 and teardown. It writes PASS.txt only after all steps succeed.
 
-```powershell
-cargo run --locked --manifest-path client/Cargo.toml --features ui-preview --example overlay_smoke -- .host-tools/iced-overlay-smoke
-```
+Run the `overlay_smoke` example only through the isolated GitHub CI fixture.
 Security/latency research and the isolated Rust cost probe are documented in
 [the investigation](../docs/evoparseq-security-and-latency.md). No PQ mode is enabled.
 The strong classical build requires a complete `epq1:...` host public bundle.

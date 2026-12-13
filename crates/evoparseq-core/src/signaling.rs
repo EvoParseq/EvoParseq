@@ -156,6 +156,7 @@ impl Signal {
         }
         Ok(())
     }
+    #[cfg(any(feature = "host-capture", test))]
     pub(crate) fn targets_host(&self, instance: &str) -> bool {
         matches!(&self.body,Body::Connect{host_instance,..} if host_instance==instance)
     }

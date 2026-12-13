@@ -54,6 +54,7 @@ impl Driver<'_> {
         }
     }
 }
+#[cfg(any(feature = "host-capture", test))]
 pub(crate) async fn answer(
     mailbox: &mut Inbox,
     id: &str,

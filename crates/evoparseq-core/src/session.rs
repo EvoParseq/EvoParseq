@@ -447,11 +447,13 @@ impl HostSession {
         }
     }
 }
+#[cfg(any(feature = "host-capture", test))]
 enum Control {
     Stop(Result<()>),
     Session(Result<()>),
 }
 
+#[cfg(any(feature = "host-capture", test))]
 fn ice_failure(endpoint: &Endpoint) -> std::sync::Arc<tokio::sync::Notify> {
     let failed = std::sync::Arc::new(tokio::sync::Notify::new());
     let signal = failed.clone();

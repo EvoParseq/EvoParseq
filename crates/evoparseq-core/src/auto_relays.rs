@@ -77,6 +77,7 @@ impl Inbox {
         }
     }
 
+    #[cfg(any(feature = "host-capture", test))]
     pub(crate) fn instance(&self) -> Result<&str> {
         let mailbox = match self {
             Self::Manual(mailbox) => mailbox,

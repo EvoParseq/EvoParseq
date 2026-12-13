@@ -362,13 +362,16 @@ async fn authenticated_feedback_reaches_source_and_invalid_feedback_stops_sessio
     let (result, ()) = tokio::join!(send_worker(&ac, Video::default(), 1100, worker), peer);
     assert!(result.is_err());
     assert_eq!(requested.load(Ordering::Relaxed), 1);
-    let invalid = Video {
-        width: 0,
-        ..Video::default()
-    };
-    assert!(send_worker(&ac, invalid, 1100, capture(invalid.into()))
-        .await
-        .is_err());
+    #[cfg(feature = "host-capture")]
+    {
+        let invalid = Video {
+            width: 0,
+            ..Video::default()
+        };
+        assert!(send_worker(&ac, invalid, 1100, capture(invalid.into()))
+            .await
+            .is_err());
+    }
     let (worker, _, _) = fixture(vec![]);
     assert!(send_worker(&ac, Video::default(), 0, worker).await.is_err());
     let _ = ac.close().await;
