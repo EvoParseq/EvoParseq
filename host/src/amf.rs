@@ -109,10 +109,12 @@ fn settings(video: Video, rows: u32) -> Vec<(PCWSTR, AMFVariantStruct)> {
         (w!("TargetBitrate"), integer(video.bitrate as i64)),
         (
             w!("VBVBufferSize"),
-            integer(video.bitrate.div_ceil(video.fps) as i64),
+            integer(video.bitrate.div_ceil(video.fps).max(1000) as i64),
         ),
         (w!("InitialVBVBufferFullness"), integer(64)),
-        (w!("IDRPeriod"), integer(i32::MAX as i64)),
+        // AMF documents 0..1000; 0 disables periodic IDRs and enables
+        // per-surface ForcePictureType, used for the first frame/recovery.
+        (w!("IDRPeriod"), integer(0)),
         (
             w!("SlicesPerFrame"),
             integer(if rows == 0 {
@@ -242,6 +244,7 @@ impl Encoder {
             call!(self.component.0, SetProperty, name.as_ptr(), value),
             "set_property",
         )
+        .with_context(|| format!("AMF property {}", name.to_string().unwrap_or_default()))
     }
     pub fn slice_rows(&self) -> u32 {
         self.rows
@@ -259,6 +262,10 @@ impl Encoder {
             // SAFETY: component and scalar variants live through each call.
             unsafe {
                 self.set(w!("TargetBitrate"), integer(bitrate as i64))?;
+                self.set(
+                    w!("VBVBufferSize"),
+                    integer(bitrate.div_ceil(self.video.fps).max(1000) as i64),
+                )?;
             }
             self.video.bitrate = bitrate;
         }
@@ -444,8 +451,16 @@ mod tests {
     unsafe extern "C" fn property(
         _: *mut AMFComponent,
         key: *const u16,
-        _: AMFVariantStruct,
+        value: AMFVariantStruct,
     ) -> AMF_RESULT {
+        let name = PCWSTR(key).to_string().unwrap();
+        if name == "IDRPeriod" {
+            assert_eq!(value.type_, AMF_VARIANT_INT64);
+            assert_eq!(value.__bindgen_anon_1.int64Value, 0);
+        }
+        if name == "VBVBufferSize" {
+            assert!((1000..=100_000_000).contains(&value.__bindgen_anon_1.int64Value));
+        }
         TRACE.with(|t| {
             t.borrow_mut()
                 .properties
@@ -712,6 +727,11 @@ mod tests {
                     encoder.set_bitrate(10_000_000).unwrap();
                     assert_eq!(encoder.video.bitrate, 10_000_000);
                     assert!(encoder.set_bitrate(0).is_err());
+                    TRACE.with(|t| t.borrow_mut().fail = "property");
+                    let error = encoder.set_bitrate(9_000_000).unwrap_err();
+                    assert!(error.to_string().contains("TargetBitrate"));
+                    assert_eq!(encoder.video.bitrate, 10_000_000);
+                    TRACE.with(|t| t.borrow_mut().fail = "");
                     encoder.request_keyframe();
                     assert!(encoder.idr.get());
                     encoder.encode(&sample, &texture, 900_321).unwrap();
