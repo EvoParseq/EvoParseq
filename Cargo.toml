@@ -5,13 +5,13 @@ resolver = "2"
 members = [
     "crates/evoparseq-core",
     "crates/faster-hex-compat",
-    "crates/native-encode-sys",
     "crates/socket-qos",
     "crates/video",
 ]
 default-members = ["crates/evoparseq-core"]
 exclude = [
     "client", "host", "src-native", "linux", "android-tv/native",
+    "crates/native-encode-sys",
     "src-native/crates/lowlat", "src-native/crates/host-interop",
     "src-native/tests/turn-integration", "ci-tests/wayland-input",
     "tools/qos-latency", "tools/pq-probe",

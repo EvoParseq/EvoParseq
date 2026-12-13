@@ -125,3 +125,9 @@ Metadata validation creates no local target directory. The offline retained
 platform fixture includes the root manifests and vendors both locked graphs.
 The product graph guard now rejects multi-member product workspaces as well
 as leaked host features, with a dedicated malformed-membership regression.
+
+The SDK ABI generator remains a separate locked dependency rather than a
+primary handwritten-library Clippy target. Its Rust declarations are generated
+unchanged from pinned vendor headers. The host job explicitly runs all generated
+ABI layout tests; the handwritten encoder facade retains strict Clippy and its
+fake-driver regressions. No new lint allowance or Sonar exclusion is added.

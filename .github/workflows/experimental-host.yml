@@ -25,11 +25,14 @@ jobs:
           workspaces: |
             host
             .
+            crates/native-encode-sys
           cache-on-failure: true
       - name: Check standalone host
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          cargo test --locked --manifest-path crates/native-encode-sys/Cargo.toml --lib
+          if ($LASTEXITCODE -ne 0) { throw 'Generated native encoder ABI layout tests failed' }
           cargo fmt --manifest-path crates/evoparseq-core/Cargo.toml -- --check
           if ($LASTEXITCODE -ne 0) { throw 'Core formatting failed' }
           cargo clippy --locked --manifest-path crates/evoparseq-core/Cargo.toml --all-targets --features devices,nvenc,native-encoders --no-deps -- -D warnings
