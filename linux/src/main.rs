@@ -126,7 +126,7 @@ pub mod video_output;
 mod video_planes;
 mod video_probe;
 mod video_profile;
-#[path = "../../shared/src/video_stream.rs"]
+#[path = "../../src-native/src/video_stream.rs"]
 pub mod video_stream;
 mod video_vulkan;
 #[path = "../../shared/src/viewport.rs"]

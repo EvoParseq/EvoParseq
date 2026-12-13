@@ -22,5 +22,6 @@ does not add an abstraction, event queue, buffer, thread or runtime dependency.
 
 Moving source is not proof of changed latency or GPU behavior. Preserve the
 decoder texture path, release ordering, capture/focus behavior and all codec
-capabilities during subsequent cleanup. Legacy protocol framing is audited
-separately from Annex B parsing and decoder functionality.
+capabilities during subsequent cleanup. `video_stream.rs` handles codec syntax
+only; the earlier application fixtures keep their metadata adapter in their
+own source tree until retirement. The product imports no such adapter.

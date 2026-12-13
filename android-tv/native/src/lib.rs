@@ -46,7 +46,7 @@ pub mod stream_loading;
 pub mod transport;
 #[path = "../../../shared/src/video_output.rs"]
 pub mod video_output;
-#[path = "../../../shared/src/video_stream.rs"]
+#[path = "../../../src-native/src/video_stream.rs"]
 pub mod video_stream;
 
 #[cfg(target_os = "android")]

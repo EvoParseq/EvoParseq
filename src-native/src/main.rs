@@ -131,7 +131,6 @@ mod video_color;
 mod video_format;
 #[path = "../../shared/src/video_output.rs"]
 mod video_output;
-#[path = "../../shared/src/video_stream.rs"]
 mod video_stream;
 #[cfg(windows)]
 #[path = "../../shared/src/video_upscale.rs"]

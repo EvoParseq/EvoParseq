@@ -86,3 +86,12 @@ tests successfully. The thin host then identified a hex-fixture ownership
 error: the integration test still belonged to the executable after its helper
 dependency moved to the core. The fixture is moved intact to the core tests;
 this is not a disabled test. Final-head CI/Sonar validation remains required.
+
+The shared Annex B inspector now contains codec syntax/statistics only. The
+old application's metadata parser and its four regression tests are isolated
+in that application's source; they are not compiled into the independent
+client. A new codec-only regression verifies observed keyframe/statistics
+behavior and the absence of transport-specific metadata fields. Existing
+H.264/HEVC geometry, parameter-cache, format and recovery tests remain.
+This temporary fixture adapter is retired with the old applications; it is not
+a compatibility mode of the EvoParseq product or a new protocol layer.
