@@ -22,7 +22,7 @@ fn executable_dispatch_is_bounded_and_does_not_replace_identity_or_recordings() 
     assert!(!run(&["unknown"]).status.success());
     let root = std::env::temp_dir().join(format!(
         "evoparseq-cli-fixture-{}",
-        evoparseq_host::signaling::session_id().unwrap()
+        evoparseq_core::signaling::session_id().unwrap()
     ));
     std::fs::create_dir(&root).unwrap();
     let identity = root.join("synthetic.dpapi");

@@ -133,6 +133,10 @@ jobs:
           # reqwest is now the deliberate async Cloudflare credential adapter;
           # it does not bring the legacy streaming/account runtimes below.
           if ($tree | Select-String '^(webrtc |lowlat-|evoparseq-(lowlat|host-interop|video) |libopus_sys |eframe |egui )') { throw 'Legacy protocol/account/SDK runtime leaked into the EvoParseq client' }
+          cargo metadata --locked --manifest-path client/Cargo.toml --filter-platform x86_64-pc-windows-msvc --format-version 1 | Set-Content client-graph.json -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { throw 'Client graph resolution failed' }
+          python ci-tests/product_graph.py client client-graph.json
+          if ($LASTEXITCODE -ne 0) { throw 'Client product graph isolation failed' }
           $httpFeatures = cargo tree --locked --manifest-path client/Cargo.toml --edges features --invert reqwest
           if ($LASTEXITCODE -ne 0) { throw 'Cloudflare HTTP feature audit failed' }
           if ($httpFeatures | Select-String 'reqwest feature "blocking"') { throw 'Blocking HTTP runtime leaked into the EvoParseq client' }

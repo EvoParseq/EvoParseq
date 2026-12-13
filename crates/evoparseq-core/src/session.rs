@@ -6,14 +6,19 @@ pub(crate) mod candidates;
 mod tests;
 use crate::{
     config::{Settings, Video},
-    congestion::{adaptive_frame_budget, Controller, Feedback},
+    congestion::Feedback,
     diagnostics::step,
-    media::Worker,
     protocol::{Assembly, Channel, Header, MAX_FRAME},
-    recovery::{Ack, AckCadence, Pacer},
+    recovery::{Ack, AckCadence},
     route::{Attempt, Failure, Plan},
     signaling::{session_id, Body, Inbox, Signal},
     transport::{Endpoint, EnvironmentTurn, Turn, TurnProvider, Unreachable},
+};
+#[cfg(any(feature = "host-capture", test))]
+use crate::{
+    congestion::{adaptive_frame_budget, Controller},
+    media::Worker,
+    recovery::Pacer,
 };
 use anyhow::{anyhow, bail, ensure, Result};
 use dtls::conn::DTLSConn;
@@ -48,6 +53,7 @@ fn route_id(attempt: Attempt) -> u8 {
         Attempt::TurnTls => 3,
     }
 }
+#[cfg(any(feature = "host-capture", test))]
 fn route(value: u8) -> Result<Attempt> {
     match value {
         0 => Ok(Attempt::Direct),
@@ -203,6 +209,7 @@ pub async fn receive_into_with_turn(
 }
 /// No ICE resources or offer wait are created until the request targets this
 /// process instance. Historical gift wraps remain encrypted but harmless.
+#[cfg(any(feature = "host-capture", test))]
 pub(crate) async fn await_request(mailbox: &mut Inbox) -> Result<Signal> {
     let instance = mailbox.instance()?.to_string();
     loop {
@@ -227,6 +234,7 @@ pub(crate) async fn await_request(mailbox: &mut Inbox) -> Result<Signal> {
         }
     }
 }
+#[cfg(feature = "host-capture")]
 pub async fn serve(settings: &Settings) -> Result<()> {
     serve_sessions(
         Video::MAXIMUM,
@@ -243,6 +251,7 @@ pub async fn serve(settings: &Settings) -> Result<()> {
     .await
 }
 
+#[cfg(feature = "host-capture")]
 fn capture(stream: crate::config::Stream) -> Worker {
     let video = stream.video;
     let initial = crate::control::LiveVideo {
@@ -270,6 +279,7 @@ fn capture(stream: crate::config::Stream) -> Worker {
     worker
 }
 
+#[cfg(any(feature = "host-capture", test))]
 pub(crate) async fn serve_sessions<F: std::future::Future<Output = Result<Inbox>>>(
     limit: Video,
     mut inbox: Inbox,
@@ -450,6 +460,7 @@ fn ice_failure(endpoint: &Endpoint) -> std::sync::Arc<tokio::sync::Notify> {
     failed
 }
 
+#[cfg(any(feature = "host-capture", test))]
 async fn send_worker(
     connection: &DTLSConn,
     mut video: Video,

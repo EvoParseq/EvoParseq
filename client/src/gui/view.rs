@@ -681,7 +681,7 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                 ),
                 choice(
                     "Audio codec",
-                    evoparseq_host::audio::Codec::LABELS
+                    evoparseq_core::audio::Codec::LABELS
                         .iter()
                         .map(|s| s.to_string())
                         .collect(),
@@ -871,7 +871,7 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
                                 device("Host audio", audio.into()),
                                 choice(
                                     "Audio codec",
-                                    evoparseq_host::audio::Codec::LABELS
+                                    evoparseq_core::audio::Codec::LABELS
                                         .iter()
                                         .map(|s| s.to_string())
                                         .collect(),

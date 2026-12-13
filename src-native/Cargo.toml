@@ -12,7 +12,7 @@ default = ["native-core", "vendor-video"]
 vendor-video = ["dep:evoparseq-video"]
 lowlat = ["dep:evoparseq-lowlat"]
 native-core = ["windows-sys/Win32_System_SystemServices", "lowlat", "evoparseq-lowlat/native-core", "dep:zeroize"]
-experimental-host = ["native-core", "dep:evoparseq-host", "dep:log"]
+experimental-host = ["native-core", "dep:evoparseq-core", "dep:log"]
 
 [dependencies]
 evoparseq-socket-qos = { path = "crates/socket-qos" }
@@ -50,7 +50,7 @@ opt-level = "s"
 rtrb = "=0.4.1"
 
 [target.'cfg(windows)'.dependencies]
-evoparseq-host = { path = "../host", optional = true, default-features = false }
+evoparseq-core = { path = "../crates/evoparseq-core", optional = true, default-features = false }
 rustls-native-certs = "0.8"
 evoparseq-host-interop = { path = "crates/host-interop" }
 # Required by windows::core::implement(IMMNotificationClient) macro expansion.
@@ -61,7 +61,7 @@ windows-sys = { version = "0.61", features = [ "Win32_Foundation", "Win32_Device
 
 # Isolated DTLS curve upgrade and SCTP-only corrections; preserve upstream RTP behavior.
 [patch.crates-io]
-faster-hex = { path = "../host/crates/faster-hex-compat" }
+faster-hex = { path = "../crates/faster-hex-compat" }
 webrtc-util = { path = "vendor/webrtc-util-0.12.0" }
 dtls = { path = "vendor/dtls-0.13.0" }
 webrtc = { path = "vendor/webrtc-0.14.0" }

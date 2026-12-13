@@ -607,7 +607,7 @@ impl Session {
     }
 
     pub fn start(
-        settings: evoparseq_host::config::Settings,
+        settings: evoparseq_core::config::Settings,
         network: crate::network::Settings,
         turn: crate::network::Service,
     ) -> anyhow::Result<Self> {
@@ -621,7 +621,7 @@ impl Session {
                     || -> anyhow::Result<()> {
                         let window = Window::create_native()?;
                         window.panel.change(|s| *s = settings.defaults.state());
-                        window.panel.configure(evoparseq_host::control::LiveVideo {
+                        window.panel.configure(evoparseq_core::control::LiveVideo {
                             video: settings.video,
                             slice_rows: settings.slice_rows,
                         })?;

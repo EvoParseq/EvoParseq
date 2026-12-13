@@ -1,6 +1,6 @@
 //! Client-owned TURN policy and credential lifecycle. No widgets or media frames.
 use anyhow::{bail, ensure, Context, Result};
-use evoparseq_host::{
+use evoparseq_core::{
     route::Attempt,
     transport::{Turn, TurnProvider},
 };
@@ -271,7 +271,7 @@ impl TurnProvider for Provider {
             "Configure Cloudflare TURN in Settings / Network"
         );
         let url = carrier_url(attempt)?;
-        let now = evoparseq_host::signaling::unix_seconds()?;
+        let now = evoparseq_core::signaling::unix_seconds()?;
         if self.settings.cache_credentials {
             let cache = self.service.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(cache) = cache.as_ref().filter(|cache| {
@@ -300,7 +300,7 @@ impl TurnProvider for Provider {
             &raw,
             url,
             now + u64::from(self.settings.ttl),
-            evoparseq_host::signaling::unix_seconds()?,
+            evoparseq_core::signaling::unix_seconds()?,
         )?;
         if self.settings.cache_credentials {
             *self.service.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(Cached {
@@ -318,7 +318,7 @@ impl TurnProvider for Provider {
 fn unprotect_token(raw: &[u8]) -> Result<Zeroizing<String>> {
     #[cfg(windows)]
     {
-        let bytes = evoparseq_host::identity::unprotect_secret(raw)?;
+        let bytes = evoparseq_core::identity::unprotect_secret(raw)?;
         Ok(Zeroizing::new(
             std::str::from_utf8(&bytes)
                 .map_err(|_| anyhow::anyhow!("Cannot read saved TURN token"))?
@@ -372,7 +372,7 @@ mod tests {
         let settings = Settings {
             enabled: true,
             turn_key_id: "fixture-key".into(),
-            protected_api_token: evoparseq_host::identity::protect_secret(b"synthetic-api-token")
+            protected_api_token: evoparseq_core::identity::protect_secret(b"synthetic-api-token")
                 .unwrap()
                 .to_vec(),
             ..Default::default()
@@ -468,7 +468,7 @@ mod tests {
     }
     #[test]
     fn credential_response_requires_the_exact_carrier_and_bounded_credentials() {
-        let now = evoparseq_host::signaling::unix_seconds().unwrap();
+        let now = evoparseq_core::signaling::unix_seconds().unwrap();
         let urls: Vec<_> = [Attempt::TurnUdp, Attempt::TurnTcp, Attempt::TurnTls]
             .into_iter()
             .map(|attempt| carrier_url(attempt).unwrap())

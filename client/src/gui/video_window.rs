@@ -28,7 +28,7 @@ const APPEARANCE_CHANGED: u32 = WM_APP + 15;
 const OVERLAY_CHANGED: u32 = WM_APP + 14;
 const DESTROY: u32 = WM_APP + 11;
 pub struct Window {
-    pub panel: Arc<evoparseq_host::control::Panel>,
+    pub panel: Arc<evoparseq_core::control::Panel>,
     pub local: Mutex<String>,
     pub overlay_collapsed: AtomicBool,
     pub caption_dark: AtomicBool,
@@ -49,8 +49,8 @@ impl Window {
     pub fn create_native() -> Result<Arc<Self>> {
         // State::default remains the fail-safe released/off state. Only a new
         // product session requests input; host authorization still gates use.
-        let panel = Arc::new(evoparseq_host::control::Panel::default());
-        panel.change(|s| s.input = evoparseq_host::control::ABSOLUTE);
+        let panel = Arc::new(evoparseq_core::control::Panel::default());
+        panel.change(|s| s.input = evoparseq_core::control::ABSOLUTE);
         let window = Arc::new(Self {
             panel,
             local: Default::default(),
@@ -173,7 +173,7 @@ impl Window {
         let id = if self.panel.state().input == 0 {
             Some(32512)
         } else {
-            evoparseq_host::cursor::resource(shape)
+            evoparseq_core::cursor::resource(shape)
         };
         let cursor = id.map_or(null_mut(), |n| {
             LoadCursorW(null_mut(), n as usize as *const u16)
@@ -527,7 +527,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     GetCapture, ReleaseCapture, SetCapture, SetFocus,
                 };
                 let state = window.panel.state();
-                let absolute = state.input == evoparseq_host::control::ABSOLUTE;
+                let absolute = state.input == evoparseq_core::control::ABSOLUTE;
                 let down = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
                 let mut buttons = (wp as u8 & 3) | ((wp as u8 & 16) >> 2);
                 if absolute {
@@ -737,14 +737,14 @@ mod tests {
             let saved_cursor = GetCursor();
             window
                 .panel
-                .change(|s| s.input = evoparseq_host::control::ABSOLUTE);
+                .change(|s| s.input = evoparseq_core::control::ABSOLUTE);
             for shape in [Some(0), Some(8), Some(9), None] {
-                *window.panel.stats.lock().unwrap() = Some(evoparseq_host::control::Stats {
+                *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
                     cursor: shape,
                     ..Default::default()
                 });
                 window.select_cursor();
-                let expected = evoparseq_host::cursor::resource(shape).map_or(null_mut(), |n| {
+                let expected = evoparseq_core::cursor::resource(shape).map_or(null_mut(), |n| {
                     LoadCursorW(null_mut(), n as usize as *const u16)
                 });
                 assert_eq!(GetCursor(), expected);

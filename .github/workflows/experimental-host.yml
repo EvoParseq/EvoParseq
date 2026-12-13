@@ -27,6 +27,16 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          cargo fmt --manifest-path crates/evoparseq-core/Cargo.toml -- --check
+          if ($LASTEXITCODE -ne 0) { throw 'Core formatting failed' }
+          cargo clippy --locked --manifest-path crates/evoparseq-core/Cargo.toml --all-targets --features devices,nvenc,native-encoders --no-deps -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'Core host adapter Clippy failed' }
+          cargo test --locked --manifest-path crates/evoparseq-core/Cargo.toml --features devices,nvenc,native-encoders
+          if ($LASTEXITCODE -ne 0) { throw 'Core host regressions failed' }
+          cargo clippy --locked --manifest-path crates/evoparseq-core/Cargo.toml --all-targets --no-deps -- -D warnings
+          if ($LASTEXITCODE -ne 0) { throw 'Core receiver Clippy failed' }
+          cargo test --locked --manifest-path crates/evoparseq-core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw 'Core receiver regressions failed' }
           cargo fmt --manifest-path host/Cargo.toml -- --check
           if ($LASTEXITCODE -ne 0) { throw 'Host formatting failed' }
           cargo clippy --locked --manifest-path host/Cargo.toml --all-targets --no-deps -- -D warnings
@@ -36,6 +46,10 @@ jobs:
           $tree = cargo tree --locked --manifest-path host/Cargo.toml --edges normal --prefix none
           if ($LASTEXITCODE -ne 0) { throw 'Host dependency audit failed' }
           if ($tree | Select-String '^(webrtc |lowlat-|evoparseq-(host-interop|video|lowlat) |egui |eframe |libopus_sys |image )') { throw 'Client/SDK dependency leaked into standalone host' }
+          cargo metadata --locked --manifest-path host/Cargo.toml --filter-platform x86_64-pc-windows-msvc --format-version 1 | Set-Content host-graph.json -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { throw 'Host graph resolution failed' }
+          python ci-tests/product_graph.py host host-graph.json
+          if ($LASTEXITCODE -ne 0) { throw 'Host product graph isolation failed' }
           cargo build --locked --release --manifest-path host/Cargo.toml
           if ($LASTEXITCODE -ne 0) { throw 'Host release build failed' }
           & ./host/target/x86_64-pc-windows-msvc/release/evoparseq-host.exe --version

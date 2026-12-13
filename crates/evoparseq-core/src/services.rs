@@ -1,10 +1,9 @@
 //! Side channels share only the authenticated DTLS session with video.
+#[cfg(any(feature = "host-capture", test))]
+use crate::{congestion::Controller, control::State, media::Worker, repair::Repair};
 use crate::{
-    congestion::Controller,
-    control::{Panel, State, Stats},
-    media::Worker,
+    control::{Panel, Stats},
     protocol::{newer, Channel, Header},
-    repair::Repair,
     sound,
 };
 use anyhow::{ensure, Result};
@@ -59,6 +58,7 @@ pub async fn controls(conn: &DTLSConn, panel: Option<Arc<Panel>>) -> Result<()> 
         }
     }
 }
+#[cfg(any(feature = "host-capture", test))]
 pub async fn send_audio(
     conn: &DTLSConn,
     audio: &crate::audio::Packet,
@@ -97,6 +97,7 @@ pub async fn send_audio(
     Ok(())
 }
 #[derive(Default)]
+#[cfg(any(feature = "host-capture", test))]
 pub struct Host {
     last: Option<u32>,
     next_stats: u64,
@@ -107,6 +108,7 @@ pub struct Host {
     audio: Option<sound::Task>,
     audio_codec: crate::audio::Codec,
 }
+#[cfg(any(feature = "host-capture", test))]
 impl Host {
     pub fn apply(
         &mut self,
@@ -258,11 +260,22 @@ impl Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    struct NoFrames;
+    impl crate::media::Source for NoFrames {
+        fn poll(&mut self) -> Result<Option<Vec<u8>>> {
+            Ok(None)
+        }
+        fn request_keyframe(&self) -> Result<()> {
+            Ok(())
+        }
+        fn set_bitrate(&mut self, _: u32) -> Result<()> {
+            Ok(())
+        }
+    }
     #[test]
     fn denied_controls_do_not_open_devices_or_override_newer_state() {
         let mut host = Host::default();
-        let worker =
-            Worker::spawn(|| -> Result<crate::windows::Capture> { anyhow::bail!("synthetic") });
+        let worker = Worker::spawn(|| -> Result<NoFrames> { anyhow::bail!("synthetic") });
         let (tx, _) = tokio::sync::mpsc::channel(1);
         let c = Controller::new(1_000_000, 0).unwrap();
         let r = Repair::default();

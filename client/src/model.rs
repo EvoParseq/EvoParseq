@@ -64,8 +64,8 @@ impl Host {
             !key.trim().is_empty() && key.len() <= 512,
             "Enter a valid host public key"
         );
-        let public_key = if key.trim().starts_with(evoparseq_host::secure::KEY_PREFIX) {
-            evoparseq_host::secure::Peer::parse(key.trim())?.to_string()
+        let public_key = if key.trim().starts_with(evoparseq_core::secure::KEY_PREFIX) {
+            evoparseq_core::secure::Peer::parse(key.trim())?.to_string()
         } else {
             PublicKey::parse(key.trim())
                 .context("Enter a valid host public key")?
@@ -96,7 +96,7 @@ impl Host {
             "Invalid saved host"
         );
         for encoder in self.encoder.iter().chain(&self.gpus) {
-            evoparseq_host::config::Stream {
+            evoparseq_core::config::Stream {
                 encoder: Some(encoder.clone()),
                 ..Default::default()
             }
@@ -109,14 +109,14 @@ impl Host {
 #[serde(deny_unknown_fields)]
 pub struct Book {
     #[serde(default)]
-    pub defaults: evoparseq_host::control::SessionDefaults,
+    pub defaults: evoparseq_core::control::SessionDefaults,
     pub version: u8,
     #[serde(default)]
     pub window_size: crate::desktop::WindowSize,
     #[serde(default)]
     pub appearance: crate::desktop::Appearance,
     pub hosts: Vec<Host>,
-    pub video: evoparseq_host::config::Video,
+    pub video: evoparseq_core::config::Video,
     #[serde(default)]
     pub slice_rows: u32,
     #[serde(default)]
@@ -144,7 +144,7 @@ impl Book {
             "Unsupported or oversized host list"
         );
         self.video.validate()?;
-        evoparseq_host::control::LiveVideo {
+        evoparseq_core::control::LiveVideo {
             video: self.video,
             slice_rows: self.slice_rows,
         }
@@ -196,7 +196,7 @@ impl Book {
         let bytes = serde_json::to_vec_pretty(self)?;
         ensure!(bytes.len() <= MAX_FILE, "Saved host list is too large");
         let mut name = path.as_os_str().to_os_string();
-        name.push(format!(".{}.tmp", evoparseq_host::signaling::session_id()?));
+        name.push(format!(".{}.tmp", evoparseq_core::signaling::session_id()?));
         let temporary = PathBuf::from(name);
         let mut file = std::fs::OpenOptions::new()
             .create_new(true)
@@ -280,7 +280,7 @@ mod tests {
         fn new() -> Self {
             let p = std::env::temp_dir().join(format!(
                 "evo-client-fixture-{}",
-                evoparseq_host::signaling::session_id().unwrap()
+                evoparseq_core::signaling::session_id().unwrap()
             ));
             std::fs::create_dir(&p).unwrap();
             Self(p)
@@ -293,7 +293,7 @@ mod tests {
     }
     #[test]
     fn strong_pairing_bundle_roundtrips_without_truncating_the_pin() {
-        let identity = evoparseq_host::secure::Identity::generate();
+        let identity = evoparseq_core::secure::Identity::generate();
         let key = identity.public.to_string();
         assert_eq!(key.len(), 459);
         let host = Host::new("Studio", &key).unwrap();

@@ -867,7 +867,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "bytes",
- "evoparseq-host",
+ "evoparseq-core",
  "evoparseq-host-interop",
  "evoparseq-lowlat",
  "evoparseq-socket-qos",
@@ -897,7 +897,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "evoparseq-host"
+name = "evoparseq-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",

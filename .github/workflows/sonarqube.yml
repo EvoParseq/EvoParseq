@@ -74,7 +74,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Merged Rust coverage export failed' }
           cargo llvm-cov --locked --manifest-path src-native/crates/host-interop/Cargo.toml --target x86_64-pc-windows-msvc --lcov --output-path coverage/host-interop-raw.info -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'Host interoperability coverage failed' }
-          cargo llvm-cov --locked --manifest-path host/Cargo.toml --target x86_64-pc-windows-msvc --lcov --output-path coverage/experimental-host-raw.info -- --test-threads=1
+          cargo llvm-cov --locked --manifest-path crates/evoparseq-core/Cargo.toml --features devices,nvenc,native-encoders --target x86_64-pc-windows-msvc --lcov --output-path coverage/experimental-host-raw.info -- --test-threads=1
+          if ($LASTEXITCODE -ne 0) { throw 'Shared core and host adapter coverage failed' }
+          cargo llvm-cov --locked --manifest-path host/Cargo.toml --target x86_64-pc-windows-msvc --lcov --output-path coverage/host-cli-raw.info -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'Experimental host coverage failed' }
           if ($LASTEXITCODE -ne 0) { throw 'Instrumented experimental host tests failed' }
           cargo llvm-cov --locked --manifest-path client/Cargo.toml --target x86_64-pc-windows-msvc --lcov --output-path coverage/client-raw.info -- --test-threads=1
@@ -163,7 +165,8 @@ jobs:
 
           normalize_lcov('coverage/rust-raw.info', 'coverage/rust.info', 'src-native/src/')
           normalize_lcov('coverage/host-interop-raw.info', 'coverage/host-interop.info', 'src-native/crates/host-interop/src/')
-          normalize_lcov('coverage/experimental-host-raw.info', 'coverage/experimental-host.info', 'host/src/')
+          normalize_lcov('coverage/experimental-host-raw.info', 'coverage/experimental-host.info', 'crates/evoparseq-core/src/')
+          normalize_lcov('coverage/host-cli-raw.info', 'coverage/host-cli.info', 'host/src/')
           normalize_lcov('coverage/client-raw.info', 'coverage/client.info', 'client/src/')
           normalize_lcov('coverage/dtls-raw.info', 'coverage/dtls.info', 'src-native/vendor/dtls-0.13.0/src/')
           '@ | python -
@@ -412,7 +415,7 @@ jobs:
             -Dsonar.qualitygate.wait=true
             -Dsonar.qualitygate.timeout=600
             -Dsonar.coverageReportPaths=coverage/powershell.xml
-            -Dsonar.rust.lcov.reportPaths=coverage/client.info,coverage/rust.info,coverage/host-interop.info,coverage/experimental-host.info,coverage/dtls.info,coverage/linux.info,coverage/lowlat-Windows.info,coverage/lowlat-Linux.info
+            -Dsonar.rust.lcov.reportPaths=coverage/client.info,coverage/rust.info,coverage/host-interop.info,coverage/experimental-host.info,coverage/host-cli.info,coverage/dtls.info,coverage/linux.info,coverage/lowlat-Windows.info,coverage/lowlat-Linux.info
             -Dsonar.python.coverage.reportPaths=coverage/python.xml
             -Dsonar.tests=ci-tests,linux/tests
             -Dsonar.exclusions=ci-tests/**,linux/tests/**,coverage/**

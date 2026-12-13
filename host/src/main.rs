@@ -3,7 +3,7 @@ use anyhow::{bail, ensure, Result};
 #[cfg(windows)]
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
-    use evoparseq_host::{
+    use evoparseq_core::{
         config::{Settings, Video},
         identity, session,
         windows::Capture,
@@ -12,7 +12,7 @@ async fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let diagnostics = args.last().is_some_and(|arg| arg == "--diagnostics");
     let args = if diagnostics {
-        evoparseq_host::diagnostics::enable_console()?;
+        evoparseq_core::diagnostics::enable_console()?;
         &args[..args.len() - 1]
     } else {
         &args[..]

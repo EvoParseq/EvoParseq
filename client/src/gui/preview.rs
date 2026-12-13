@@ -26,7 +26,7 @@ fn sample(directory: PathBuf, main: window::Id) -> App {
         book.add(
             Host::new(
                 name,
-                &evoparseq_host::secure::Identity::generate()
+                &evoparseq_core::secure::Identity::generate()
                     .public
                     .to_string(),
             )
@@ -56,7 +56,7 @@ pub fn smoke_app(
 ) -> (App, std::sync::Arc<Window>, Task<Message>) {
     let mut app = sample(directory, id);
     let window = Window::create_native().expect("isolated video window");
-    *window.panel.stats.lock().unwrap() = Some(evoparseq_host::control::Stats {
+    *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
         permissions: [true; 3],
         ..Default::default()
     });
@@ -172,7 +172,7 @@ impl Preview {
                             );
                         }
                         *window.panel.stats.lock().unwrap() =
-                            Some(evoparseq_host::control::Stats {
+                            Some(evoparseq_core::control::Stats {
                                 permissions: [true; 3],
                                 ..Default::default()
                             });
@@ -250,7 +250,7 @@ mod tests {
     fn preview_writes_only_isolated_ui_frames_and_exits_after_all_states() {
         let directory = std::env::temp_dir().join(format!(
             "evo-iced-preview-test-{}",
-            evoparseq_host::signaling::session_id().unwrap()
+            evoparseq_core::signaling::session_id().unwrap()
         ));
         std::fs::create_dir(&directory).unwrap();
         let app = sample(directory.clone(), window::Id::unique());
@@ -281,7 +281,7 @@ mod tests {
     fn both_themes_all_pages_and_overlay_views_construct_without_profiles() {
         let directory = std::env::temp_dir().join(format!(
             "evo-iced-test-{}",
-            evoparseq_host::signaling::session_id().unwrap()
+            evoparseq_core::signaling::session_id().unwrap()
         ));
         std::fs::create_dir(&directory).unwrap();
         let mut app = sample(directory.clone(), window::Id::unique());

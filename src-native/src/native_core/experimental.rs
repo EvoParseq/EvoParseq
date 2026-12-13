@@ -2,7 +2,7 @@
 //! with the experimental host; the existing native decoder owns every pixel.
 use crate::{video_stream::Inspector, video_windows::Pipeline, window::Window};
 use anyhow::{Context, Result};
-use evoparseq_host::{
+use evoparseq_core::{
     config::Settings,
     session::{self, VideoSink},
 };
@@ -69,14 +69,14 @@ pub(super) fn run(path: &Path) -> Result<()> {
                 // five records. No per-frame work or additional timer/thread.
                 diagnostics.sample(
                     std::time::Instant::now(),
-                    log::log_enabled!(target:evoparseq_host::diagnostics::TARGET, log::Level::Info),
+                    log::log_enabled!(target:evoparseq_core::diagnostics::TARGET, log::Level::Info),
                     || pipeline.snapshot(),
                 );
                 pipeline.failure()
             }),
         ));
     pipeline.stop();
-    if log::log_enabled!(target:evoparseq_host::diagnostics::TARGET, log::Level::Info) {
+    if log::log_enabled!(target:evoparseq_core::diagnostics::TARGET, log::Level::Info) {
         record_video_progress(&pipeline.snapshot());
     }
     result
@@ -106,7 +106,7 @@ impl VideoDiagnostics {
     }
 }
 fn record_video_progress(report: &crate::video_output::Snapshot) {
-    log::info!(target:evoparseq_host::diagnostics::TARGET,
+    log::info!(target:evoparseq_core::diagnostics::TARGET,
         "video_progress queued={} submitted={} decoded={} presented={} dropped={} waiting_for_idr={} decoder_initialized={} worker_finished={} failure_stage={}",
         report.frames_queued, report.frames_submitted, report.frames_decoded,
         report.frames_presented, report.frames_dropped, report.waiting_for_idr,

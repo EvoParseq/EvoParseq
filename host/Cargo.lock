@@ -822,7 +822,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "evoparseq-host"
+name = "evoparseq-core"
 version = "0.1.0"
 dependencies = [
  "alluno-input-core",
@@ -832,7 +832,6 @@ dependencies = [
  "base64",
  "dtls",
  "evoparseq-native-encode-sys",
- "faster-hex 0.10.99",
  "futures-util",
  "getrandom 0.3.4",
  "hpke",
@@ -841,21 +840,27 @@ dependencies = [
  "mini-nvcodec",
  "nostr",
  "rand 0.10.5",
- "rcgen",
  "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
- "tokio-rustls",
  "tokio-tungstenite",
- "turn",
  "url",
  "webrtc-ice",
  "webrtc-util",
  "windows",
  "windows-core",
  "zeroize",
+]
+
+[[package]]
+name = "evoparseq-host"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "evoparseq-core",
+ "tokio",
 ]
 
 [[package]]

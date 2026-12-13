@@ -1,7 +1,7 @@
 //! Encoded access units go directly into the shared GPU decoder pipeline.
 use crate::{video_stream::Inspector, video_windows::Pipeline, window::Window};
 use anyhow::{Context, Result};
-use evoparseq_host::{
+use evoparseq_core::{
     config::Settings,
     session::{self, VideoSink},
 };
@@ -14,7 +14,7 @@ struct Video<S, R, B> {
     request: R,
     rebuild: B,
     inspector: Inspector,
-    panel: Option<Arc<evoparseq_host::control::Panel>>,
+    panel: Option<Arc<evoparseq_core::control::Panel>>,
 }
 impl<S, R, B> VideoSink for Video<S, R, B>
 where
@@ -25,7 +25,7 @@ where
     fn configuration_changed(&mut self) {
         (self.rebuild)();
     }
-    fn panel(&self) -> Option<Arc<evoparseq_host::control::Panel>> {
+    fn panel(&self) -> Option<Arc<evoparseq_core::control::Panel>> {
         self.panel.clone()
     }
     async fn frame(&mut self, bytes: &[u8]) -> Result<bool> {
@@ -85,11 +85,11 @@ pub fn run(
                 if last.elapsed()>=Duration::from_secs(1){
                     let snapshot=pipeline.snapshot();
                     let text=crate::presentation::local_metrics(&snapshot);
-                    log::info!(target:evoparseq_host::diagnostics::TARGET,"client_timing {text}");
+                    log::info!(target:evoparseq_core::diagnostics::TARGET,"client_timing {text}");
                     *window.local.lock().unwrap()=text;
                     last=Instant::now();
                 }
-                if !reported && window.ready(){reported=true;log::info!(target:evoparseq_host::diagnostics::TARGET,"first_presentation_elapsed_ms={}",start.elapsed().as_millis());}
+                if !reported && window.ready(){reported=true;log::info!(target:evoparseq_core::diagnostics::TARGET,"first_presentation_elapsed_ms={}",start.elapsed().as_millis());}
             }
         };
         session::receive_into_with_turn(&settings,&mut video,stop,&mut provider).await

@@ -1,4 +1,4 @@
-//! Independent experimental host. No dependency on the existing client runtime.
+//! Shared EvoParseq protocol/session services with explicit Windows adapters.
 #[cfg(windows)]
 mod aac;
 #[cfg(all(windows, feature = "native-encoders"))]
@@ -9,7 +9,7 @@ pub mod candidate_exchange;
 pub mod clock;
 pub mod config;
 pub mod congestion;
-#[path = "../../shared/src/connection_settings.rs"]
+#[path = "../../../shared/src/connection_settings.rs"]
 pub mod connection_settings;
 pub mod control;
 pub mod cursor;
@@ -19,7 +19,7 @@ pub mod diagnostics;
 #[cfg(all(test, windows, feature = "native-encoders"))]
 mod encoder_test;
 #[cfg(windows)]
-#[path = "../../shared/src/gpu_windows.rs"]
+#[path = "../../../shared/src/gpu_windows.rs"]
 pub mod gpu_windows;
 pub mod h264;
 #[cfg(windows)]
@@ -44,5 +44,5 @@ pub mod signaling;
 #[cfg(windows)]
 pub mod sound;
 pub mod transport;
-#[cfg(windows)]
+#[cfg(all(windows, feature = "host-capture"))]
 pub mod windows;

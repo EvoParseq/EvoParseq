@@ -105,11 +105,11 @@ pub fn run() -> Result<()> {
     match std::fs::metadata(&identity) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            evoparseq_host::identity::create(&identity)?;
+            evoparseq_core::identity::create(&identity)?;
         }
         Err(e) => return Err(e.into()),
     };
-    let public = evoparseq_host::identity::public_pairing_key(&identity)?;
+    let public = evoparseq_core::identity::public_pairing_key(&identity)?;
     let _guard = if let Some(log) = options.log {
         if let Ok(existing) = std::fs::canonicalize(&log) {
             anyhow::ensure!(
@@ -188,7 +188,7 @@ impl App {
             live_video: desktop::VideoDraft::new(&book),
             live_slice_rows: book.slice_rows,
             book,
-            public: evoparseq_host::secure::Identity::generate()
+            public: evoparseq_core::secure::Identity::generate()
                 .public
                 .to_string(),
             identity: directory.join("unused.dpapi"),
@@ -215,7 +215,7 @@ impl App {
     pub fn is_active_host(&self, key: &str) -> bool {
         self.busy() && self.peer.as_deref() == Some(key)
     }
-    pub fn panel(&self) -> Option<&evoparseq_host::control::Panel> {
+    pub fn panel(&self) -> Option<&evoparseq_core::control::Panel> {
         self.active.as_ref().map(|s| &*s.window.panel)
     }
     fn persist(&mut self, next: Book) -> Result<()> {
@@ -276,7 +276,7 @@ impl App {
             .hosts
             .get(self.edit.selected.context("Select a saved computer")?)
             .context("Computer is no longer available")?;
-        let settings = evoparseq_host::config::Settings {
+        let settings = evoparseq_core::config::Settings {
             defaults: self.book.defaults,
             encoder: host.encoder.clone(),
             identity: self.identity.clone(),
@@ -370,12 +370,12 @@ impl App {
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::DefaultCodec(value) => {
-                if let Some(i) = evoparseq_host::audio::Codec::LABELS
+                if let Some(i) = evoparseq_core::audio::Codec::LABELS
                     .iter()
                     .position(|v| *v == value)
                 {
                     self.edit.defaults.codec =
-                        evoparseq_host::audio::Codec::from_id(i as u8).unwrap();
+                        evoparseq_core::audio::Codec::from_id(i as u8).unwrap();
                 }
             }
             Message::AudioCodec(value) => {
@@ -387,12 +387,12 @@ impl App {
                         .as_ref()
                         .is_some_and(|s| s.permissions[1])
                     {
-                        if let Some(i) = evoparseq_host::audio::Codec::LABELS
+                        if let Some(i) = evoparseq_core::audio::Codec::LABELS
                             .iter()
                             .position(|v| *v == value)
                         {
                             panel.change(|s| {
-                                s.codec = evoparseq_host::audio::Codec::from_id(i as u8).unwrap()
+                                s.codec = evoparseq_core::audio::Codec::from_id(i as u8).unwrap()
                             });
                             panel.playout.lock().unwrap().clear();
                         }
@@ -572,7 +572,7 @@ impl App {
             Message::Save => {
                 if !self.busy() {
                     let next = self.edit.settings(&self.book, |bytes| {
-                        Ok(evoparseq_host::identity::protect_secret(bytes)?.to_vec())
+                        Ok(evoparseq_core::identity::protect_secret(bytes)?.to_vec())
                     });
                     match next.and_then(|next| self.persist(next)) {
                         Ok(()) => {
@@ -813,7 +813,7 @@ impl App {
     }
     fn apply_video(&self) -> Result<()> {
         if let Some(panel) = self.panel() {
-            panel.configure(evoparseq_host::control::LiveVideo {
+            panel.configure(evoparseq_core::control::LiveVideo {
                 video: self.live_video.video()?,
                 slice_rows: self.live_slice_rows,
             })?;
@@ -827,7 +827,7 @@ mod tests {
     fn fixture() -> (App, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "evo-iced-controller-{}",
-            evoparseq_host::signaling::session_id().unwrap()
+            evoparseq_core::signaling::session_id().unwrap()
         ));
         std::fs::create_dir(&dir).unwrap();
         let app = App::fixture(dir.clone(), Book::default(), window::Id::unique());
@@ -871,7 +871,7 @@ mod tests {
     #[test]
     fn saved_defaults_host_gpu_and_live_video_are_separate_and_audio_is_permission_gated() {
         let (mut app, dir) = fixture();
-        let peer = evoparseq_host::secure::Identity::generate()
+        let peer = evoparseq_core::secure::Identity::generate()
             .public
             .to_string();
         let host = crate::model::Host::new("Synthetic host", &peer).unwrap();
@@ -906,7 +906,7 @@ mod tests {
         let saved = Book::load(&app.path).unwrap();
         assert_eq!(saved.defaults.display, 2);
         assert!(saved.defaults.audio);
-        assert_eq!(saved.defaults.codec, evoparseq_host::audio::Codec::Pcm);
+        assert_eq!(saved.defaults.codec, evoparseq_core::audio::Codec::Pcm);
         assert_eq!(saved.slice_rows, 2);
         let window = super::super::video_window::Window::create_native().unwrap();
         app.peer = Some(peer);
@@ -924,16 +924,16 @@ mod tests {
         let _ = app.update(Message::AudioCodec("PCM16".into()));
         assert_eq!(
             window.panel.state().codec,
-            evoparseq_host::audio::Codec::Aac
+            evoparseq_core::audio::Codec::Aac
         );
-        *window.panel.stats.lock().unwrap() = Some(evoparseq_host::control::Stats {
+        *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
             permissions: [true; 3],
             ..Default::default()
         });
         let _ = app.update(Message::AudioCodec("PCM16".into()));
         assert_eq!(
             window.panel.state().codec,
-            evoparseq_host::audio::Codec::Pcm
+            evoparseq_core::audio::Codec::Pcm
         );
         let _ = app.update(Message::LiveResolution("1280 × 720".into()));
         let _ = app.update(Message::LiveFps("120".into()));
@@ -1029,11 +1029,11 @@ mod tests {
         let _ = app.update(Message::Display("Virtual 720p".into()));
         assert_eq!(
             handle.panel.state().input,
-            evoparseq_host::control::ABSOLUTE
+            evoparseq_core::control::ABSOLUTE
         );
         assert!(!handle.panel.state().audio);
         assert_eq!(handle.panel.state().display, 0);
-        *handle.panel.stats.lock().unwrap() = Some(evoparseq_host::control::Stats {
+        *handle.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
             permissions: [true; 3],
             ..Default::default()
         });

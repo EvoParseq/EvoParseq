@@ -172,8 +172,8 @@ impl VideoDraft {
         self.height = height.into();
         Ok(())
     }
-    pub fn video(&self) -> Result<evoparseq_host::config::Video> {
-        evoparseq_host::config::Video {
+    pub fn video(&self) -> Result<evoparseq_core::config::Video> {
+        evoparseq_core::config::Video {
             width: self
                 .width
                 .trim()
@@ -197,7 +197,7 @@ impl VideoDraft {
     }
 }
 pub struct Editor {
-    pub defaults: evoparseq_host::control::SessionDefaults,
+    pub defaults: evoparseq_core::control::SessionDefaults,
     pub page: Page,
     pub selected: Option<usize>,
     pub name: String,

@@ -1105,7 +1105,7 @@ name = "evoparseq-client"
 version = "0.9.9-dev.5"
 dependencies = [
  "anyhow",
- "evoparseq-host",
+ "evoparseq-core",
  "iced",
  "log",
  "nostr",
@@ -1121,7 +1121,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "evoparseq-host"
+name = "evoparseq-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",

@@ -6,7 +6,7 @@ pub mod branding;
 mod cloudflare_api;
 #[path = "../../shared/src/codec_initialization.rs"]
 pub mod codec_initialization;
-pub use evoparseq_host::connection_settings;
+pub use evoparseq_core::connection_settings;
 pub mod desktop;
 #[path = "../../shared/src/event_log.rs"]
 pub mod event_log;

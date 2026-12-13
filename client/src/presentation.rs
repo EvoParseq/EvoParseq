@@ -2,7 +2,7 @@
 pub const SESSION_METRICS: &str = "Decode N/A | Encode N/A | RTT N/A";
 pub const STATS: &str = "Network N/A\nVideo N/A\nAudio N/A";
 pub fn input_mode(index: usize) -> Option<u8> {
-    [0, evoparseq_host::control::ABSOLUTE, 2]
+    [0, evoparseq_core::control::ABSOLUTE, 2]
         .get(index)
         .copied()
 }
@@ -34,8 +34,8 @@ pub fn local_metrics(snapshot: &crate::video_output::Snapshot) -> String {
     )
 }
 pub fn connection_stats(
-    panel: &evoparseq_host::control::Panel,
-    report: Option<&evoparseq_host::control::Stats>,
+    panel: &evoparseq_core::control::Panel,
+    report: Option<&evoparseq_core::control::Stats>,
     local: &str,
 ) -> String {
     use std::sync::atomic::Ordering;
@@ -50,7 +50,7 @@ pub fn connection_stats(
     };
     format!("NETWORK\r\nRoute: {route}\r\nRecovered: {}\r\n\r\nHOST\r\n{}\r\n\r\nCLIENT\r\n{}\r\nAudio playback: {}",panel.recovered.load(Ordering::Relaxed),host_metrics(report),if local.is_empty(){SESSION_METRICS}else{local},if panel.playback.load(Ordering::Relaxed){"running"}else{"inactive"})
 }
-pub fn host_metrics(stats: &evoparseq_host::control::Stats) -> String {
+pub fn host_metrics(stats: &evoparseq_core::control::Stats) -> String {
     let ms = |v: Option<u64>| {
         v.map_or_else(
             || "N/A".to_string(),
@@ -73,8 +73,8 @@ pub struct MetricGroup {
     pub values: Vec<Metric>,
 }
 pub fn stats_groups(
-    panel: &evoparseq_host::control::Panel,
-    host: Option<&evoparseq_host::control::Stats>,
+    panel: &evoparseq_core::control::Panel,
+    host: Option<&evoparseq_core::control::Stats>,
     client: Option<&crate::video_output::Snapshot>,
 ) -> Vec<MetricGroup> {
     use std::sync::atomic::Ordering;
@@ -297,7 +297,7 @@ mod tests {
     use super::*;
     #[test]
     fn card_metrics_keep_unknowns_units_and_requested_vs_effective_status() {
-        let panel = evoparseq_host::control::Panel::default();
+        let panel = evoparseq_core::control::Panel::default();
         let groups = stats_groups(&panel, None, None);
         assert_eq!(groups.len(), 5);
         assert!(groups
@@ -305,19 +305,19 @@ mod tests {
             .flat_map(|g| &g.values)
             .filter(|m| m.label != "Requested input")
             .all(|m| m.value == "N/A"));
-        let mut host = evoparseq_host::control::Stats {
-            audio_codec: Some(evoparseq_host::audio::Codec::Aac),
+        let mut host = evoparseq_core::control::Stats {
+            audio_codec: Some(evoparseq_core::audio::Codec::Aac),
             capture_us: Some(725),
             rtt_us: Some(12_500),
             input: 3,
-            input_health: Some(evoparseq_host::control::InputHealth {
+            input_health: Some(evoparseq_core::control::InputHealth {
                 failures: 2,
                 recoveries: 1,
             }),
             ..Default::default()
         };
-        let live = evoparseq_host::control::LiveVideo::default();
-        host.video = Some(evoparseq_host::control::VideoStatus {
+        let live = evoparseq_core::control::LiveVideo::default();
+        host.video = Some(evoparseq_core::control::VideoStatus {
             requested: Some(live),
             applied: Some(live),
             rejected: false,
@@ -362,7 +362,7 @@ mod tests {
     }
     #[test]
     fn desktop_choice_prioritizes_absolute_and_keeps_wire_values() {
-        assert_eq!(input_mode(1), Some(evoparseq_host::control::ABSOLUTE));
+        assert_eq!(input_mode(1), Some(evoparseq_core::control::ABSOLUTE));
         assert_eq!(
             (0..3).map(input_mode).collect::<Vec<_>>(),
             vec![Some(0), Some(3), Some(2)]
@@ -397,17 +397,17 @@ mod tests {
     #[test]
     fn product_descriptors_are_protocol_specific_and_unknown_metrics_stay_unknown() {
         assert!(STATS.contains("N/A"));
-        let mut stats = evoparseq_host::control::Stats::default();
+        let mut stats = evoparseq_core::control::Stats::default();
         assert!(host_metrics(&stats).contains("RTT N/A"));
         assert!(host_metrics(&stats).contains("Input device: N/A"));
-        stats.input_health = Some(evoparseq_host::control::InputHealth {
+        stats.input_health = Some(evoparseq_core::control::InputHealth {
             failures: 2,
             recoveries: 1,
         });
         assert!(host_metrics(&stats).contains("2 failures | 1 recoveries"));
         stats.rtt_us = Some(4250);
         assert!(host_metrics(&stats).contains("4.25 ms"));
-        let p = evoparseq_host::control::Panel::default();
+        let p = evoparseq_core::control::Panel::default();
         assert_eq!(connection_stats(&p, None, ""), STATS);
         assert!(connection_stats(&p, Some(&stats), "").contains("Route: N/A"));
         *p.route.lock().unwrap() = "TURN".into();

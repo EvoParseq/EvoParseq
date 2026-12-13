@@ -1,0 +1,66 @@
+[package]
+name = "evoparseq-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.98"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+host-capture = []
+devices = ["host-capture", "dep:alluno-input-core", "dep:alluno-input-windows", "dep:alluno-vdd"]
+nvenc = ["host-capture", "dep:mini-nvcodec", "dep:libloading"]
+native-encoders = ["host-capture", "dep:evoparseq-native-encode-sys", "dep:libloading"]
+
+[dependencies]
+anyhow = "1"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+getrandom = "0.3"
+sha2 = "0.10"
+hpke = { version = "=0.15.2", default-features = false, features = ["alloc", "nistp", "aes"] }
+rand = "0.10"
+base64 = "0.22"
+tokio = { version = "1", features = ["rt", "macros", "net", "time", "sync", "signal", "fs", "io-util"] }
+futures-util = { version = "0.3", features = ["sink"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
+nostr = { version = "=0.45.10", default-features = false, features = ["std", "os-rng", "nip59"] }
+webrtc-ice = "=0.14.0"
+webrtc-util = { version = "=0.12.0", default-features = false, features = ["conn"] }
+dtls = "=0.13.0"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+url = "2"
+zeroize = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+faster-hex = { path = "../faster-hex-compat" }
+tokio = { version = "1", features = ["test-util"] }
+rcgen = "0.13"
+turn = "=0.11.0"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+[target.'cfg(windows)'.dependencies]
+evoparseq-native-encode-sys = { path = "../native-encode-sys", optional = true }
+mini-nvcodec = { version = "=0.2.0", optional = true }
+libloading = { version = "=0.9.1", optional = true }
+alluno-input-core = { git = "https://github.com/alluno-io/alluno-input", rev = "a125fc1c9a9781160e06cb0b0ccd87ac0bd5bf8f", optional = true }
+alluno-input-windows = { git = "https://github.com/alluno-io/alluno-input", rev = "a125fc1c9a9781160e06cb0b0ccd87ac0bd5bf8f", optional = true }
+alluno-vdd = { git = "https://github.com/alluno-io/alluno-vdd", rev = "dc256235047e30b685ce652f52edc06ff7fb8ebe", optional = true }
+windows-core = "=0.62.2"
+windows = { version = "=0.62.2", features = ["Wdk_Graphics_Direct3D", "Win32_Devices_Display", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D10", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Media_MediaFoundation", "Win32_Media_Audio", "Win32_Media_Multimedia", "Win32_System_Performance", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Variant", "Win32_Security_Cryptography", "Win32_System_Memory"] }
+
+# Existing reviewed standard-protocol patches, never the Parsec/Phaze adapters.
+[patch.crates-io]
+faster-hex = { path = "../faster-hex-compat" }
+webrtc-util = { path = "../../src-native/vendor/webrtc-util-0.12.0" }
+webrtc-ice = { path = "../../src-native/vendor/webrtc-ice-0.14.0" }
+turn = { path = "../../src-native/vendor/turn-0.11.0" }
+dtls = { path = "../../src-native/vendor/dtls-0.13.0" }
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 1
+opt-level = "s"
