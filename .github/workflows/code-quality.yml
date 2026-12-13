@@ -50,7 +50,7 @@ jobs:
           workspaces: |
             src-native
             src-native/crates/lowlat
-            src-native/crates/video
+            crates/video
             tools/qos-latency
             src-native/tests/turn-integration
       - name: Check application, adapters, tools and test targets
@@ -61,7 +61,7 @@ jobs:
           foreach ($manifest in @(
             'src-native/Cargo.toml',
             'src-native/crates/lowlat/Cargo.toml',
-            'src-native/crates/video/Cargo.toml',
+            'crates/video/Cargo.toml',
             'tools/qos-latency/Cargo.toml',
             'src-native/tests/turn-integration/Cargo.toml'
           )) {
@@ -92,7 +92,7 @@ jobs:
         run: |
           set -euo pipefail
           failed=0
-          for manifest in src-native/Cargo.toml host/Cargo.toml src-native/crates/lowlat/Cargo.toml src-native/crates/video/Cargo.toml tools/qos-latency/Cargo.toml src-native/tests/turn-integration/Cargo.toml; do
+          for manifest in src-native/Cargo.toml host/Cargo.toml src-native/crates/lowlat/Cargo.toml crates/video/Cargo.toml tools/qos-latency/Cargo.toml src-native/tests/turn-integration/Cargo.toml; do
             cargo deny --manifest-path "$manifest" --config deny.toml --locked check || failed=1
           done
           exit "$failed"

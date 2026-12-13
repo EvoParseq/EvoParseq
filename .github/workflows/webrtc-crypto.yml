@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [dev]
-    paths: ['src-native/vendor/dtls-0.13.0/**', 'src-native/Cargo.lock', 'src-native/tests/turn-integration/**', '.github/workflows/webrtc-crypto.yml']
+    paths: ['vendor/dtls-0.13.0/**', 'src-native/Cargo.lock', 'src-native/tests/turn-integration/**', '.github/workflows/webrtc-crypto.yml']
 permissions:
   contents: read
 concurrency:
@@ -23,7 +23,7 @@ jobs:
       - name: Verify DTLS dependency boundary and crypto tests
         run: |
           set -euo pipefail
-          cargo fmt --manifest-path src-native/vendor/dtls-0.13.0/Cargo.toml -- --check
+          cargo fmt --manifest-path vendor/dtls-0.13.0/Cargo.toml -- --check
           # The harness reaches DTLS through a dev dependency; excluding that
           # root edge would produce an empty tree and silently skip the guard.
           tree=$(cargo tree --locked --manifest-path src-native/tests/turn-integration/Cargo.toml --target x86_64-unknown-linux-gnu -p dtls --edges normal,dev --prefix none)

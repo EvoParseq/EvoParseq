@@ -145,6 +145,8 @@ does not mean that the protocol currently advertises that streaming mode.
 - `crates/evoparseq-core/`: shared protocol, discovery, security, session models
   and explicitly enabled host backends. The client does not depend on the host
   executable or its capture/encoder/device features.
+- `crates/video/`: retained optional GPU decoder capabilities for future integration.
+- `vendor/`: reviewed standard connectivity/security patches and optional codec bindings.
 - `shared/`: common media, presentation, validation and platform source used
   directly by the relevant adapters.
 

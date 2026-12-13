@@ -83,4 +83,4 @@ Keep copyright and license notices with upstream data. Keep vendor executables,
 disassembly output, raw session captures, credentials and user media out of
 the repository and release packages. Document any new fixture's origin beside
 the file. [Linux test media](../linux/tests/data/README.md)
-· [Windows HEVC test media](../src-native/crates/video/fixtures/README.md)
+· [Windows HEVC test media](../crates/video/fixtures/README.md)

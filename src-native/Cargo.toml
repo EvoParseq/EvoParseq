@@ -15,7 +15,7 @@ native-core = ["windows-sys/Win32_System_SystemServices", "lowlat", "evoparseq-l
 experimental-host = ["native-core", "dep:evoparseq-core", "dep:log"]
 
 [dependencies]
-evoparseq-socket-qos = { path = "crates/socket-qos" }
+evoparseq-socket-qos = { path = "../crates/socket-qos" }
 anyhow = "1"
 log = { version = "0.4", optional = true }
 serde = { version = "1.0.230", features = ["derive"] }
@@ -62,17 +62,17 @@ windows-sys = { version = "0.61", features = [ "Win32_Foundation", "Win32_Device
 # Isolated DTLS curve upgrade and SCTP-only corrections; preserve upstream RTP behavior.
 [patch.crates-io]
 faster-hex = { path = "../crates/faster-hex-compat" }
-webrtc-util = { path = "vendor/webrtc-util-0.12.0" }
-dtls = { path = "vendor/dtls-0.13.0" }
+webrtc-util = { path = "../vendor/webrtc-util-0.12.0" }
+dtls = { path = "../vendor/dtls-0.13.0" }
 webrtc = { path = "vendor/webrtc-0.14.0" }
-webrtc-ice = { path = "vendor/webrtc-ice-0.14.0" }
-turn = { path = "vendor/turn-0.11.0" }
+webrtc-ice = { path = "../vendor/webrtc-ice-0.14.0" }
+turn = { path = "../vendor/turn-0.11.0" }
 
 [patch."https://github.com/nomi-san/lowlat"]
-lowlat-drivers = { path = "vendor/lowlat-drivers" }
+lowlat-drivers = { path = "../vendor/lowlat-drivers" }
 lowlat-core = { path = "crates/lowlat/vendor/lowlat-core" }
 lowlat-crypto = { path = "crates/lowlat/vendor/lowlat-crypto" }
 
 [target.'cfg(windows)'.dependencies.evoparseq-video]
-path = "crates/video"
+path = "../crates/video"
 optional = true

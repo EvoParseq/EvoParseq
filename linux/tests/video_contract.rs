@@ -937,7 +937,7 @@ fn linux_main10_metadata_preserves_depth_and_profile_without_allowing_444() {
 
 #[test]
 fn linux_hevc_444_native_sps_keeps_full_chroma_profile_depth_and_crop() {
-    let bytes = include_bytes!("../../src-native/crates/video/fixtures/hevc-444-10.sps");
+    let bytes = include_bytes!("../../crates/video/fixtures/hevc-444-10.sps");
     let nal = lowlat_decode::nal::Units::new(bytes).next().unwrap();
     let sps = lowlat_decode::hevc::sps::parse(&nal.bytes[2..]).unwrap();
     assert_eq!(sps.profile_idc, 4);

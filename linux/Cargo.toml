@@ -17,7 +17,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("vendor-vi
 
 [dependencies]
 evoparseq-host-interop = { path = "../src-native/crates/host-interop" }
-evoparseq-socket-qos = { path = "../src-native/crates/socket-qos" }
+evoparseq-socket-qos = { path = "../crates/socket-qos" }
 libc = "0.2"
 image = { version = "0.25", default-features = false, features = ["png"] }
 log = "=0.4.35"
@@ -59,18 +59,18 @@ lto = "thin"
 [patch.crates-io]
 smithay-clipboard = { path = "vendor/smithay-clipboard" }
 wgpu-hal = { path = "vendor/wgpu-hal" }
-webrtc-util = { path = "../src-native/vendor/webrtc-util-0.12.0" }
+webrtc-util = { path = "../vendor/webrtc-util-0.12.0" }
 egui-winit = { path = "vendor/egui-winit" }
 egui-wgpu = { path = "vendor/egui-wgpu" }
-dtls = { path = "../src-native/vendor/dtls-0.13.0" }
+dtls = { path = "../vendor/dtls-0.13.0" }
 webrtc = { path = "../src-native/vendor/webrtc-0.14.0" }
-webrtc-ice = { path = "../src-native/vendor/webrtc-ice-0.14.0" }
-turn = { path = "../src-native/vendor/turn-0.11.0" }
+webrtc-ice = { path = "../vendor/webrtc-ice-0.14.0" }
+turn = { path = "../vendor/turn-0.11.0" }
 [patch."https://github.com/nomi-san/lowlat"]
 lowlat-core = { path = "../src-native/crates/lowlat/vendor/lowlat-core" }
 lowlat-crypto = { path = "../src-native/crates/lowlat/vendor/lowlat-crypto" }
 
-lowlat-drivers = { path = "../src-native/vendor/lowlat-drivers" }
+lowlat-drivers = { path = "../vendor/lowlat-drivers" }
 
 [dev-dependencies]
 naga = { version = "=27.0.3", features = ["wgsl-in"] }

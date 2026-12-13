@@ -168,7 +168,7 @@ jobs:
           normalize_lcov('coverage/experimental-host-raw.info', 'coverage/experimental-host.info', 'crates/evoparseq-core/src/')
           normalize_lcov('coverage/host-cli-raw.info', 'coverage/host-cli.info', 'host/src/')
           normalize_lcov('coverage/client-raw.info', 'coverage/client.info', 'client/src/')
-          normalize_lcov('coverage/dtls-raw.info', 'coverage/dtls.info', 'src-native/vendor/dtls-0.13.0/src/')
+          normalize_lcov('coverage/dtls-raw.info', 'coverage/dtls.info', 'vendor/dtls-0.13.0/src/')
           '@ | python -
           if ($LASTEXITCODE -ne 0) { throw 'Measured coverage conversion failed' }
       - name: Measure release scanner offline tests

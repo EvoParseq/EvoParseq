@@ -32,7 +32,7 @@ Future support for other range tools requires compatible documented bindings.
 
 Shared tests enumerate supported/rejected profile, chroma and depth combinations
 and capability/request combinations. Linux tests adapt the existing MIT lowlat
-4:4:4 SPS fixture (see `src-native/crates/video/fixtures/README.md`), preserve
+4:4:4 SPS fixture (see `crates/video/fixtures/README.md`), preserve
 native profile/chroma/depth and reject malformed metadata.
 
 Isolated Vulkan dispatch fixtures exercise the production capability query for

@@ -57,5 +57,5 @@ windows-sys = { version = "0.61", features = [
 
 
 [dependencies.evoparseq-socket-qos]
-path = "../../../socket-qos"
+path = "../../../../../crates/socket-qos"
 optional = true
