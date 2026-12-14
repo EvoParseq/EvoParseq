@@ -131,14 +131,16 @@ $deferred=3074; $rollback=$deferred+256; $commit=$deferred+512
 foreach($action in @(@('RollbackProfile',$rollback,'installer rollback'),@('PrepareProfile',$deferred,'installer prepare [UserSID]'),@('ConfigureHost',$deferred,'installer configure'),@('RemoveHostRule',$deferred,'installer remove-rule'),@('CommitProfile',$commit,'installer commit'),@('PurgeProfile',$commit,'installer purge'))) {
   Add-Row CustomAction @($action[0],$action[1],'InstallerActions',$action[2])
 }
+# Upgrade removal follows InstallExecute, inside the rollback transaction.
+# Keep component GUIDs/key paths stable for unchanged installed resources.
 $execute=@(
   @('FindRelatedProducts',$null,25),@('LaunchConditions',$null,100),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('MigrateFeatureStates',$null,1200),
   @('InstallValidate',$null,1400),@('InstallInitialize',$null,1500),@('RollbackProfile','NOT UPGRADINGPRODUCTCODE',1501),@('PrepareProfile','NOT UPGRADINGPRODUCTCODE',1502),
-  @('RemoveExistingProducts',$null,1510),@('ProcessComponents',$null,1600),@('UnpublishFeatures',$null,1800),@('StopServices',$null,1900),
+  @('ProcessComponents',$null,1600),@('UnpublishFeatures',$null,1800),@('StopServices',$null,1900),
   @('RemoveHostRule','REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE',1910),@('DeleteServices',$null,2000),@('RemoveShortcuts',$null,3200),@('RemoveFiles',$null,3500),
   @('InstallFiles',$null,4000),@('CreateShortcuts',$null,4500),@('InstallServices',$null,5800),@('ConfigureHost','NOT REMOVE~="ALL"',5801),@('StartServices',$null,5900),
   @('RegisterUser',$null,6000),@('RegisterProduct',$null,6100),@('PublishFeatures',$null,6300),@('PublishProduct',$null,6400),
-  @('PurgeProfile','REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE',6500),@('CommitProfile','NOT REMOVE~="ALL"',6510),@('InstallFinalize',$null,6600)
+  @('PurgeProfile','REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE',6500),@('CommitProfile','NOT REMOVE~="ALL"',6510),@('InstallExecute',$null,6540),@('RemoveExistingProducts',$null,6550),@('InstallFinalize',$null,6600)
 )
 foreach($action in $execute) { Add-Row InstallExecuteSequence $action }
 foreach($action in @(@('FindRelatedProducts',$null,25),@('LaunchConditions',$null,100),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('MigrateFeatureStates',$null,1200),@('MaintenanceDialog','Installed',1250),@('SetupDialog','NOT Installed',1260),@('ExecuteAction',$null,1300),@('CompleteDialog',$null,-1))) { Add-Row InstallUISequence $action }

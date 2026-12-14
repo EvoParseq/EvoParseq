@@ -49,6 +49,8 @@ failed-upgrade rollback and final removal on disposable Windows runners.
 The package uses documented [MSI tables](https://learn.microsoft.com/en-us/windows/win32/msi/database-tables),
 [Automation](https://learn.microsoft.com/en-us/windows/win32/msi/installer-object)
 and [transactional major upgrades](https://learn.microsoft.com/en-us/windows/win32/msi/removeexistingproducts-action).
+Upgrade removal is scheduled after InstallExecute and before InstallFinalize;
+keep component GUIDs and key paths stable when updating the same resources.
 
 ## Pair and run
 

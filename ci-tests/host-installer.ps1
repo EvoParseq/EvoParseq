@@ -18,6 +18,10 @@ function Install-Msi([string]$Path, [string]$Mode, [int]$Expected = 0) {
   foreach ($arg in @("/$Mode",$Path,'/qn','/norestart','/L*v',$log)) { $start.ArgumentList.Add($arg) }
   $process = [Diagnostics.Process]::Start($start)
   if (-not $process.WaitForExit(120000)) { throw 'MSI lifecycle timed out' }
+  if ($Expected -eq 1603 -and -not (Select-String -LiteralPath $log -SimpleMatch 'CustomAction TestFailure returned actual error code 1' -Quiet)) {
+    Get-Content -LiteralPath $log -Tail 160
+    throw 'The test MSI failed before reaching its controlled rollback hook'
+  }
   if ($process.ExitCode -ne $Expected) {
     Get-Content -LiteralPath $log -Tail 100
     throw "MSI $Mode returned $($process.ExitCode), expected $Expected"
@@ -57,7 +61,7 @@ $installer = New-Object -ComObject WindowsInstaller.Installer
 $db = $installer.OpenDatabase($bad, 1)
 foreach ($sql in @(
   "INSERT INTO CustomAction (Action, Type, Source, Target) VALUES ('TestFailure', 3074, 'InstallerActions', 'installer invalid-ci-fixture')",
-  "INSERT INTO InstallExecuteSequence (Action, Condition, Sequence) VALUES ('TestFailure', 'NOT REMOVE', 5901)"
+  "INSERT INTO InstallExecuteSequence (Action, Condition, Sequence) VALUES ('TestFailure', 'NOT REMOVE', 6570)"
 )) {
   $view=$db.OpenView($sql)
   try { $view.Execute(); $view.Close() }
@@ -73,6 +77,7 @@ if (Get-NetFirewallRule -DisplayName 'EvoParseq Host - installed UDP' -ErrorActi
 # Adopt the existing manual installation, including its DPAPI key and preferences.
 & $hostExe install $sid
 if ($LASTEXITCODE -ne 0) { throw 'Manual migration fixture failed' }
+(Get-Service EvoParseqHost).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
 Stop-Service EvoParseqHost
 Set-Service EvoParseqHost -StartupType Manual
 $policyPath=Join-Path $hostProfilePath 'control.json'
