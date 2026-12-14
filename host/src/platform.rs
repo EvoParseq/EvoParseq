@@ -250,51 +250,6 @@ pub fn atomic_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
     }
     result
 }
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use windows_sys::Win32::System::Threading::*;
-    #[test]
-    fn owned_events_and_known_folders_do_not_require_capture_profiles_or_elevation() {
-        assert!(known_folder(&FOLDERID_ProgramFiles).unwrap().is_absolute());
-        assert!(system_profile().unwrap().root.is_absolute());
-        assert_eq!(
-            wide("EvoParseq"),
-            "EvoParseq\0".encode_utf16().collect::<Vec<_>>()
-        );
-        assert!(Handle::new(null_mut()).is_err());
-        assert!(Handle::new(INVALID_HANDLE_VALUE).is_err());
-        assert!(check(0).is_err());
-        let descriptor = Descriptor::new("D:P(A;;GA;;;SY)(A;;0x00100000;;;AU)").unwrap();
-        assert_eq!(descriptor.attributes().bInheritHandle, 0);
-        let event =
-            Handle::new(unsafe { CreateEventW(&descriptor.attributes(), 1, 0, null()) }).unwrap();
-        assert_eq!(unsafe { WaitForSingleObject(event.0, 0) }, WAIT_TIMEOUT);
-        check(unsafe { SetEvent(event.0) }).unwrap();
-        assert_eq!(unsafe { WaitForSingleObject(event.0, 0) }, WAIT_OBJECT_0);
-        assert!(Descriptor::new("bad descriptor").is_err());
-        assert_eq!(
-            installed_executable().unwrap().file_name().unwrap(),
-            "evoparseq-host.exe"
-        );
-        let root = std::env::temp_dir().join(format!(
-            "evo-atomic-state-{}",
-            evoparseq_core::signaling::session_id().unwrap()
-        ));
-        std::fs::create_dir(&root).unwrap();
-        let path = root.join("state.json");
-        atomic_json(&path, &serde_json::json!({"fixture":1})).unwrap();
-        atomic_json(&path, &serde_json::json!({"fixture":2})).unwrap();
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap()
-                ["fixture"],
-            2
-        );
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_dir(root).unwrap();
-    }
-}
-
 fn existing_directory_is_protected(handle: HANDLE) -> Result<()> {
     unsafe {
         let (mut owner, mut dacl, mut descriptor) = (null_mut(), null_mut(), null_mut());
@@ -356,6 +311,51 @@ fn existing_directory_is_protected(handle: HANDLE) -> Result<()> {
             ensure!(administrator || ace.Mask&write==0,"Existing host directory is writable by non-administrators; refusing to trust its contents");
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Threading::*;
+    #[test]
+    fn owned_events_and_known_folders_do_not_require_capture_profiles_or_elevation() {
+        assert!(known_folder(&FOLDERID_ProgramFiles).unwrap().is_absolute());
+        assert!(system_profile().unwrap().root.is_absolute());
+        assert_eq!(
+            wide("EvoParseq"),
+            "EvoParseq\0".encode_utf16().collect::<Vec<_>>()
+        );
+        assert!(Handle::new(null_mut()).is_err());
+        assert!(Handle::new(INVALID_HANDLE_VALUE).is_err());
+        assert!(check(0).is_err());
+        let descriptor = Descriptor::new("D:P(A;;GA;;;SY)(A;;0x00100000;;;AU)").unwrap();
+        assert_eq!(descriptor.attributes().bInheritHandle, 0);
+        let event =
+            Handle::new(unsafe { CreateEventW(&descriptor.attributes(), 1, 0, null()) }).unwrap();
+        assert_eq!(unsafe { WaitForSingleObject(event.0, 0) }, WAIT_TIMEOUT);
+        check(unsafe { SetEvent(event.0) }).unwrap();
+        assert_eq!(unsafe { WaitForSingleObject(event.0, 0) }, WAIT_OBJECT_0);
+        assert!(Descriptor::new("bad descriptor").is_err());
+        assert_eq!(
+            installed_executable().unwrap().file_name().unwrap(),
+            "evoparseq-host.exe"
+        );
+        let root = std::env::temp_dir().join(format!(
+            "evo-atomic-state-{}",
+            evoparseq_core::signaling::session_id().unwrap()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("state.json");
+        atomic_json(&path, &serde_json::json!({"fixture":1})).unwrap();
+        atomic_json(&path, &serde_json::json!({"fixture":2})).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&path).unwrap()).unwrap()
+                ["fixture"],
+            2
+        );
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 }
 

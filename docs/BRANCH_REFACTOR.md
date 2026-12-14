@@ -60,7 +60,7 @@ These relocations preserve implementation text and do not establish a speedup.
 
 The root README and client/host setup guides now describe the independent
 Windows products, public-key pairing, client-controlled settings and CI-only
-builds. They separate implemented behavior from future codecs/service hosting.
+builds. They separate implemented behavior from future codecs and hardware validation. Windows service hosting is documented in `host/README.md`.
 
 Application retirement and final packaging cleanup remain a separate step:
 the earlier application trees still support retained platform-validation

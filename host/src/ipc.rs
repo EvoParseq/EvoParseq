@@ -286,6 +286,44 @@ pub fn listen(
 ) -> Result<()> {
     listen_using(platform::PIPE, owner, shutdown, handle)
 }
+pub fn validate_owner(value: &str) -> Result<()> {
+    validate_sid(value)?;
+    unsafe {
+        let mut sid = null_mut();
+        check(ConvertStringSidToSidW(wide(value).as_ptr(), &mut sid))?;
+        let _owned = Local(sid);
+        let (mut name_len, mut domain_len, mut kind) = (0, 0, 0);
+        let _ = LookupAccountSidW(
+            null(),
+            sid,
+            null_mut(),
+            &mut name_len,
+            null_mut(),
+            &mut domain_len,
+            &mut kind,
+        );
+        ensure!(
+            name_len > 0 && name_len <= 1024 && domain_len <= 1024,
+            "Host owner must be a resolvable local/domain user"
+        );
+        let mut name = vec![0u16; name_len as usize];
+        let mut domain = vec![0u16; domain_len.max(1) as usize];
+        check(LookupAccountSidW(
+            null(),
+            sid,
+            name.as_mut_ptr(),
+            &mut name_len,
+            domain.as_mut_ptr(),
+            &mut domain_len,
+            &mut kind,
+        ))?;
+        ensure!(
+            kind == SidTypeUser,
+            "Host controller must be a user account, not a group or well-known identity"
+        );
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,43 +389,4 @@ mod tests {
         stop.store(true, Ordering::Release);
         server.join().unwrap().unwrap();
     }
-}
-
-pub fn validate_owner(value: &str) -> Result<()> {
-    validate_sid(value)?;
-    unsafe {
-        let mut sid = null_mut();
-        check(ConvertStringSidToSidW(wide(value).as_ptr(), &mut sid))?;
-        let _owned = Local(sid);
-        let (mut name_len, mut domain_len, mut kind) = (0, 0, 0);
-        let _ = LookupAccountSidW(
-            null(),
-            sid,
-            null_mut(),
-            &mut name_len,
-            null_mut(),
-            &mut domain_len,
-            &mut kind,
-        );
-        ensure!(
-            name_len > 0 && name_len <= 1024 && domain_len <= 1024,
-            "Host owner must be a resolvable local/domain user"
-        );
-        let mut name = vec![0u16; name_len as usize];
-        let mut domain = vec![0u16; domain_len.max(1) as usize];
-        check(LookupAccountSidW(
-            null(),
-            sid,
-            name.as_mut_ptr(),
-            &mut name_len,
-            domain.as_mut_ptr(),
-            &mut domain_len,
-            &mut kind,
-        ))?;
-        ensure!(
-            kind == SidTypeUser,
-            "Host controller must be a user account, not a group or well-known identity"
-        );
-    }
-    Ok(())
 }
