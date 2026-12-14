@@ -77,7 +77,7 @@ impl Seat {
             keyboard,
             mouse,
             previous,
-            desktop,
+            desktop: Some(desktop),
         })
     }
     fn sync(&mut self, mut state: State, meters: &Meters) -> Result<()> {
