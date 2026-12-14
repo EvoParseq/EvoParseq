@@ -70,8 +70,8 @@ jobs:
           dotnet tool install wix --version 7.0.1 --tool-path $tools --allow-roll-forward
           if ($LASTEXITCODE -ne 0) { throw 'Pinned WiX tool installation failed' }
           $wix = Join-Path $tools 'wix.exe'
-          & $wix extension add -g WixToolset.UI.wixext/7.0.1
-          if ($LASTEXITCODE -ne 0) { throw 'Pinned installer UI extension installation failed' }
+          git rev-parse HEAD | Set-Content host/SOURCE.txt -Encoding utf8
+          if ($LASTEXITCODE -ne 0) { throw 'Host source revision lookup failed' }
           ./ci-tests/host-installer.ps1 -Wix $wix -BuildNumber ([int]$env:INSTALLER_BUILD_NUMBER)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
@@ -80,6 +80,7 @@ jobs:
             host/target/x86_64-pc-windows-msvc/release/evoparseq-host.exe
             host/target/x86_64-pc-windows-msvc/release/evoparseq-host-tray.exe
             host/EvoParseqHost-win64.msi
+            host/SOURCE.txt
             host/README.md
             host/THIRD_PARTY_NOTICES.md
           if-no-files-found: error

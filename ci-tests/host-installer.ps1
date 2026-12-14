@@ -26,6 +26,9 @@ function Install-Msi([string]$Path, [string]$Mode, [int]$Expected = 0) {
 }
 function Assert-Installed {
   (Get-Service EvoParseqHost).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+  foreach ($name in 'evoparseq-host.exe','evoparseq-host-tray.exe') {
+    if ((Get-FileHash (Join-Path $program $name)).Hash -ne (Get-FileHash (Join-Path $root "host/target/x86_64-pc-windows-msvc/release/$name")).Hash) { throw 'Installed binary differs from the CI release build' }
+  }
   $registration = @(Get-ChildItem 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall' | Get-ItemProperty | Where-Object DisplayName -eq 'EvoParseq Host')
   if ($registration.Count -ne 1) { throw 'Expected one Windows Installed apps entry' }
   if ((Get-Service EvoParseqHost).Status -ne 'Running') { throw 'Service not running' }
@@ -84,7 +87,9 @@ Assert-Preserved
 Install-Msi $first 'fa'
 Assert-Installed
 Assert-Preserved
+[IO.File]::AppendAllText((Join-Path $program 'README.md'), 'CI update replacement fixture')
 Install-Msi $output 'i'
+if ((Get-FileHash (Join-Path $program 'README.md')).Hash -ne (Get-FileHash (Join-Path $root 'host/README.md')).Hash) { throw 'Upgrade did not replace an outdated installed payload' }
 Assert-Installed
 Assert-Preserved
 # A failed update must restore the prior MSI, service, firewall and profile.

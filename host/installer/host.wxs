@@ -1,4 +1,4 @@
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="EvoParseq Host" Manufacturer="EvoParseq" Version="$(var.ProductVersion)" UpgradeCode="14CE465F-A411-482A-BC73-162678C98A82" Scope="perMachine" InstallerVersion="500" Compressed="yes">
     <SummaryInformation Description="EvoParseq Windows host service" />
     <!-- Removal is inside the MSI transaction: failure rolls back the old install. -->
@@ -8,8 +8,49 @@
     <Property Id="ARPNOMODIFY" Value="1" />
     <Property Id="REINSTALLMODE" Value="amus" />
     <Launch Condition="Installed OR VersionNT64" Message="EvoParseq Host requires 64-bit Windows 10 or later." />
-    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
-    <ui:WixUI Id="WixUI_Minimal" />
+    <!-- Native MSI dialogs authored here: no third-party executable UI payload. -->
+    <UI>
+      <TextStyle Id="DefaultFont" FaceName="Segoe UI" Size="9" />
+      <Property Id="DefaultUIFont" Value="DefaultFont" />
+      <Dialog Id="SetupDialog" Width="370" Height="160" Title="EvoParseq Host" NoMinimize="yes">
+        <Control Id="Title" Type="Text" X="20" Y="15" Width="330" Height="20" Text="Install EvoParseq Host" />
+        <Control Id="Details" Type="Text" X="20" Y="45" Width="330" Height="60" Text="Installs the host service and tray controller. Updating preserves existing keys, settings and logs. Administrator approval is required." />
+        <Control Id="Install" Type="PushButton" X="205" Y="125" Width="70" Height="20" Default="yes" Text="Install">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="285" Y="125" Width="65" Height="20" Cancel="yes" Text="Cancel">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+      <Dialog Id="MaintenanceDialog" Width="370" Height="170" Title="EvoParseq Host" NoMinimize="yes">
+        <Control Id="Title" Type="Text" X="20" Y="15" Width="330" Height="20" Text="Maintain EvoParseq Host" />
+        <Control Id="Details" Type="Text" X="20" Y="45" Width="330" Height="65" Text="Repair preserves pairing and settings. Remove deletes the host service, its firewall rule, program files, keys, settings and logs." />
+        <Control Id="Repair" Type="PushButton" X="125" Y="135" Width="70" Height="20" Default="yes" Text="Repair">
+          <Publish Property="REMOVE" Value="{}" Order="1" />
+          <Publish Property="REINSTALLMODE" Value="amus" Order="2" />
+          <Publish Property="REINSTALL" Value="ALL" Order="3" />
+          <Publish Event="EndDialog" Value="Return" Order="4" />
+        </Control>
+        <Control Id="Remove" Type="PushButton" X="205" Y="135" Width="70" Height="20" Text="Remove">
+          <Publish Property="REMOVE" Value="ALL" Order="1" />
+          <Publish Event="EndDialog" Value="Return" Order="2" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="285" Y="135" Width="65" Height="20" Cancel="yes" Text="Cancel">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
+      <Dialog Id="CompleteDialog" Width="370" Height="120" Title="EvoParseq Host" NoMinimize="yes">
+        <Control Id="Details" Type="Text" X="20" Y="20" Width="330" Height="45" Text="EvoParseq Host setup completed successfully." />
+        <Control Id="Close" Type="PushButton" X="280" Y="85" Width="70" Height="20" Default="yes" Cancel="yes" Text="Close">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
+      <InstallUISequence>
+        <Show Dialog="SetupDialog" Before="ExecuteAction" Condition="NOT Installed" />
+        <Show Dialog="MaintenanceDialog" Before="SetupDialog" Condition="Installed" />
+        <Show Dialog="CompleteDialog" OnExit="success" />
+      </InstallUISequence>
+    </UI>
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="EvoParseqHost">
         <Component Id="Host" Guid="A06887E8-D5B7-4396-AD94-9D150A45F350" Bitness="always64">
@@ -25,6 +66,7 @@
         <Component Id="Documentation" Guid="0162C246-1EDC-4996-A726-A32DF138A57D" Bitness="always64">
           <File Source="$(var.SourceDir)\host\README.md" KeyPath="yes" />
           <File Source="$(var.SourceDir)\host\THIRD_PARTY_NOTICES.md" />
+          <File Source="$(var.SourceDir)\LICENSE" />
         </Component>
       </Directory>
     </StandardDirectory>
