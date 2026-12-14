@@ -58,7 +58,11 @@ $db = $installer.OpenDatabase($bad, 1)
 foreach ($sql in @(
   "INSERT INTO CustomAction (Action, Type, Source, Target) VALUES ('TestFailure', 3074, 'InstallerActions', 'installer invalid-ci-fixture')",
   "INSERT INTO InstallExecuteSequence (Action, Condition, Sequence) VALUES ('TestFailure', 'NOT REMOVE', 5901)"
-)) { $view=$db.OpenView($sql); $view.Execute(); $view.Close() }
+)) {
+  $view=$db.OpenView($sql)
+  try { $view.Execute(); $view.Close() }
+  finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($view) }
+}
 $db.Commit()
 [Runtime.InteropServices.Marshal]::FinalReleaseComObject($db) | Out-Null
 [Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer) | Out-Null

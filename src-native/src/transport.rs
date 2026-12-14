@@ -352,6 +352,20 @@ mod diagnostics {
             // Close both peers even on negotiation failure or timeout. Do not rely
             // on process termination to release UDP sockets and async tasks.
             let closed = timeout(Duration::from_secs(5), async {
+                // This isolated probe owns both endpoints. Finish data-channel
+                // resets while SCTP is still established, before either peer
+                // starts transport shutdown. Keep every close error observable.
+                for channel in a.channels.iter().chain(&b.channels) {
+                    channel.close().await?;
+                }
+                while a
+                    .channels
+                    .iter()
+                    .chain(&b.channels)
+                    .any(|channel| channel.ready_state() != RTCDataChannelState::Closed)
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
                 let (a_close, b_close) = tokio::join!(a.connection.close(), b.connection.close());
                 a_close?;
                 b_close?;
