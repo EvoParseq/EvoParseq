@@ -615,7 +615,11 @@ impl App {
                 } else {
                     return Task::none();
                 }
-                return self.tick();
+                let tracked = self.tick();
+                if handle != 0 {
+                    return tracked.chain(window::set_mode(id, window::Mode::Windowed));
+                }
+                return tracked;
             }
             Message::Close(id) => {
                 if self.overlay == Some(id) || self.flyout == Some(id) {
@@ -741,6 +745,9 @@ impl App {
                             session
                                 .window
                                 .appearance(self.book.appearance == Appearance::Dark);
+                            if !self.quitting {
+                                platform::focus_stream_if_app_active(&session.window);
+                            }
                             self.active = Some(session);
                             self.expanded = false;
                             self.stats = false;

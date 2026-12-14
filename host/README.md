@@ -293,3 +293,20 @@ when capture bounds become available, independently of the first decoded client
 frame. It retains physical-coordinate positioning and sends mouse activity after
 each valid reposition.
 It does not add pointer acceleration or change HID relative-camera handling.
+
+
+### Cursor and failed-route observations
+
+Host cursor visibility and standard cursor shape are reported separately. Windows
+absolute desktop mode renders a local pointer even when a headless host reports
+its cursor hidden; known resize/text shapes still follow the host. HID/relative
+mode continues to honor explicit hiding. Unknown/custom shapes are not reported
+as recognized system shapes.
+
+Opt-in failed ICE diagnostics report the actual candidate-pair state and validated
+STUN response count, mapped to measured local/remote endpoint addresses. The pinned
+ICE getter does not measure its advertised request-send counter, so that value is
+explicitly N/A, not a reported zero. At most 32 pairs are logged, and snapshot
+collection has a 100 ms diagnostic-only budget. Disabled logging skips collection.
+These observations do not prove an active route or identify a firewall by themselves.
+The direct ICE deadline and TURN fallback policy remain unchanged.

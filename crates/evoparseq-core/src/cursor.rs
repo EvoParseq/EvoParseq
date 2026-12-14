@@ -10,13 +10,35 @@ pub fn resource(shape: Option<u8>) -> Option<u16> {
         None => Some(32512),
     }
 }
+/// Absolute desktop control retains a local pointer on headless hosts. Relative
+/// capture still obeys explicit host hiding for games/camera control.
+pub fn for_input(input: u8, code: Option<u8>, hint: Option<u8>) -> Option<u16> {
+    match input {
+        0 => Some(32512),
+        crate::control::ABSOLUTE => resource(hint.filter(|n| *n != 0).or(code.filter(|n| *n != 0))),
+        _ => resource(code),
+    }
+}
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sample {
+    pub code: Option<u8>,
+    pub shape: Option<u8>,
+}
+impl Sample {
+    pub fn new(visible: bool, shape: Option<u8>) -> Self {
+        Self {
+            code: if visible { shape } else { Some(0) },
+            shape,
+        }
+    }
+}
 #[derive(Default)]
 pub struct Poll {
     next: u64,
-    latest: Option<u8>,
+    latest: Sample,
 }
 impl Poll {
-    pub fn read(&mut self, now: u64, sample: impl FnOnce() -> Option<u8>) -> Option<u8> {
+    pub fn read(&mut self, now: u64, sample: impl FnOnce() -> Sample) -> Sample {
         if now >= self.next {
             self.next = now.saturating_add(50_000);
             self.latest = sample();
@@ -25,30 +47,29 @@ impl Poll {
     }
 }
 #[cfg(windows)]
-pub fn sample() -> Option<u8> {
+pub fn sample() -> Sample {
     use windows::Win32::UI::WindowsAndMessaging::*;
     unsafe {
         let mut info = CURSORINFO {
             cbSize: std::mem::size_of::<CURSORINFO>() as u32,
             ..Default::default()
         };
-        GetCursorInfo(&mut info).ok()?;
-        if info.flags != CURSOR_SHOWING {
-            return Some(0);
+        if GetCursorInfo(&mut info).is_err() {
+            return Sample::default();
         }
         for (i, id) in RESOURCES.iter().enumerate() {
             if LoadCursorW(None, windows::core::PCWSTR(usize::from(*id) as *const u16)).ok()
                 == Some(info.hCursor)
             {
-                return Some(i as u8 + 1);
+                return Sample::new(info.flags == CURSOR_SHOWING, Some(i as u8 + 1));
             }
         }
-        None
+        Sample::new(info.flags == CURSOR_SHOWING, None)
     }
 }
 #[cfg(not(windows))]
-pub fn sample() -> Option<u8> {
-    None
+pub fn sample() -> Sample {
+    Sample::default()
 }
 #[cfg(test)]
 mod tests {
@@ -56,20 +77,38 @@ mod tests {
     #[test]
     fn packet_bursts_sample_once_per_interval_and_preserve_unknown() {
         let mut poll = Poll::default();
-        assert_eq!(poll.read(0, || Some(8)), Some(8));
+        let shape = |id| Sample::new(true, Some(id));
+        assert_eq!(poll.read(0, || shape(8)), shape(8));
         for now in [0, 1, 100, 49_999] {
-            assert_eq!(poll.read(now, || panic!("polled during throttle")), Some(8));
+            assert_eq!(
+                poll.read(now, || panic!("polled during throttle")),
+                shape(8)
+            );
         }
-        assert_eq!(poll.read(50_000, || Some(9)), Some(9));
-        assert_eq!(poll.read(100_000, || None), None);
+        assert_eq!(poll.read(50_000, || shape(9)), shape(9));
+        assert_eq!(poll.read(100_000, Sample::default), Sample::default());
         assert_eq!(
             poll.read(100_001, || panic!("unknown must be cached")),
-            None
+            Sample::default()
         );
-        assert_eq!(poll.read(150_000, || Some(0)), Some(0));
+        let hidden = Sample::new(false, Some(8));
+        assert_eq!(poll.read(150_000, || hidden), hidden);
+        let resized = Sample::new(false, Some(9));
+        assert_eq!(resized.code, hidden.code);
+        assert_ne!(resized, hidden);
+        assert_eq!(poll.read(200_000, || resized), resized);
     }
     #[test]
     fn cursor_identities_preserve_visibility_resize_and_unknown_fallback() {
+        let hidden = Sample::new(false, Some(8));
+        assert_eq!(hidden.code, Some(0));
+        assert_eq!(for_input(3, hidden.code, hidden.shape), Some(32644));
+        assert_eq!(for_input(2, hidden.code, hidden.shape), None);
+        assert_eq!(for_input(3, Some(0), None), Some(32512));
+        assert_eq!(for_input(3, None, None), Some(32512));
+        assert_eq!(for_input(3, Some(0), Some(255)), Some(32512));
+        assert_eq!(for_input(0, Some(0), Some(8)), Some(32512));
+        assert_eq!(for_input(2, Some(8), None), Some(32644));
         assert_eq!(resource(Some(0)), None);
         for (i, id) in RESOURCES.iter().enumerate() {
             assert_eq!(resource(Some(i as u8 + 1)), Some(*id));

@@ -14,7 +14,7 @@ fn entry(record: &Record<'_>) -> Option<serde_json::Value> {
 }
 impl Log for Writer {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        allowed(metadata)
+        allowed(metadata) && crate::event_log::enabled()
     }
     fn log(&self, record: &Record<'_>) {
         if !crate::event_log::enabled() {
@@ -49,6 +49,11 @@ mod tests {
             crate::event_log::initialize(path.into(), true).unwrap();
             let _guard = crate::event_log::Guard;
             install().unwrap();
+            assert!(log::log_enabled!(target:evoparseq_core::diagnostics::TARGET, Level::Info));
+            crate::event_log::configure(false).unwrap();
+            assert!(!log::log_enabled!(target:evoparseq_core::diagnostics::TARGET, Level::Info));
+            crate::event_log::configure(true).unwrap();
+            assert!(log::log_enabled!(target:evoparseq_core::diagnostics::TARGET, Level::Info));
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -120,7 +125,11 @@ mod tests {
                 .level(level)
                 .args(format_args!("stage=ice_connect state=started"))
                 .build();
-            assert!(WRITER.enabled(record.metadata()));
+            assert!(allowed(record.metadata()));
+            assert_eq!(
+                WRITER.enabled(record.metadata()),
+                crate::event_log::enabled()
+            );
             assert_eq!(
                 entry(&record).unwrap()["message"],
                 "stage=ice_connect state=started"

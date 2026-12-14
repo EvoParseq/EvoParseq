@@ -16,6 +16,21 @@ pub fn configure_renderer() {
         std::env::set_var("WGPU_BACKEND", backend);
     }
 }
+/// A user-started stream may take foreground from this application only.
+/// Do not steal focus if the user switched to another process during startup.
+pub fn focus_stream_if_app_active(window: &Window) {
+    unsafe {
+        let mut pid = 0;
+        let foreground = GetForegroundWindow();
+        GetWindowThreadProcessId(foreground, &mut pid);
+        if pid == windows_sys::Win32::System::Threading::GetCurrentProcessId()
+            && IsWindow(window.handle()) != 0
+            && !window.closing.load(std::sync::atomic::Ordering::Acquire)
+        {
+            SetForegroundWindow(window.handle());
+        }
+    }
+}
 pub fn restored_size(raw: RawWindowHandle) -> Option<crate::desktop::WindowSize> {
     let RawWindowHandle::Win32(raw) = raw else {
         return None;
@@ -360,7 +375,8 @@ pub fn track(window: &Arc<Window>, bar: Option<usize>, flyout: Option<usize>) {
         return;
     }
     if changed {
-        window.refresh_overlay();
+        // Install position/visibility on the Iced owner thread before its first draw.
+        follow(window);
     }
 }
 /// Native movement events use this directly, independently of telemetry polling.
@@ -578,20 +594,29 @@ pub fn bounds(raw: RawWindowHandle) -> Option<Anchor> {
         })
     }
 }
+fn may_raise_overlay(owner: HWND, foreground_root: HWND) -> bool {
+    !owner.is_null() && owner == foreground_root
+}
 fn position_hwnd(hwnd: HWND, anchor: Anchor) {
     unsafe {
         if IsWindow(hwnd) == 0 {
             return;
         }
+        let raise = anchor.visible
+            && may_raise_overlay(
+                GetWindow(hwnd, GW_OWNER),
+                GetAncestor(GetForegroundWindow(), GA_ROOTOWNER),
+            );
         SetWindowPos(
             hwnd,
-            std::ptr::null_mut(),
+            HWND_TOP,
             anchor.x,
             anchor.y,
             anchor.width,
             anchor.height,
             SWP_NOACTIVATE
-                | SWP_NOZORDER
+                | SWP_NOOWNERZORDER
+                | if raise { 0 } else { SWP_NOZORDER }
                 | if anchor.visible {
                     SWP_SHOWWINDOW
                 } else {
@@ -714,6 +739,16 @@ impl Drop for Session {
 mod tests {
     use super::*;
     #[test]
+    fn overlay_promotion_is_limited_to_the_foreground_owned_group() {
+        let owner = 1usize as HWND;
+        assert!(may_raise_overlay(owner, owner));
+        assert!(!may_raise_overlay(owner, 2usize as HWND));
+        assert!(!may_raise_overlay(
+            std::ptr::null_mut(),
+            std::ptr::null_mut()
+        ));
+    }
+    #[test]
     fn cross_thread_owner_is_detached_before_video_destruction_and_releases_its_arc() {
         use std::{
             ptr::{null, null_mut},
@@ -781,7 +816,7 @@ mod tests {
                 0,
                 class.as_ptr(),
                 null(),
-                WS_POPUP | WS_VISIBLE,
+                WS_POPUP,
                 100,
                 100,
                 760,
@@ -847,6 +882,11 @@ mod tests {
             let references = Arc::strong_count(&video);
             track(&video, Some(bar as usize), Some(panel as usize));
             assert_eq!(Arc::strong_count(&video), references + 1);
+            assert_ne!(
+                IsWindowVisible(bar),
+                0,
+                "first registration must show the overlay without a focus round trip"
+            );
             for popup in [bar, panel] {
                 assert_eq!(GetWindow(popup, GW_OWNER), video.handle());
                 let style = GetWindowLongPtrW(popup, GWL_EXSTYLE);

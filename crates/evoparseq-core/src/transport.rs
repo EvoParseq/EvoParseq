@@ -13,7 +13,11 @@ use sha2::{Digest, Sha256};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{mpsc, oneshot, watch};
 use webrtc_ice::{
-    agent::{agent_config::AgentConfig, Agent},
+    agent::{
+        agent_config::AgentConfig,
+        agent_stats::{CandidatePairStats, CandidateStats},
+        Agent,
+    },
     candidate::{candidate_base::unmarshal_candidate, CandidateType},
     network_type::NetworkType,
     url::Url,
@@ -23,6 +27,28 @@ use zeroize::ZeroizeOnDrop;
 #[path = "turn_tests.rs"]
 mod turn_tests;
 
+fn ice_pair_note(
+    pair: &CandidatePairStats,
+    local: &[CandidateStats],
+    remote: &[CandidateStats],
+) -> String {
+    let endpoint = |id: &str, candidates: &[CandidateStats]| {
+        candidates
+            .iter()
+            .find(|c| c.id == id)
+            .and_then(|c| {
+                c.ip.parse::<std::net::IpAddr>()
+                    .ok()
+                    .map(|ip| std::net::SocketAddr::new(ip, c.port).to_string())
+            })
+            .unwrap_or_else(|| "N/A".into())
+    };
+    // The pinned ICE getter does not populate requests_sent. Its default zero
+    // is not a measurement; never report it as evidence that no check was sent.
+    format!("ice_check_pair local={} remote={} state={:?} nominated={} validated_responses={} requests_sent=N/A",
+        endpoint(&pair.local_candidate_id, local), endpoint(&pair.remote_candidate_id, remote),
+        pair.state, pair.nominated, pair.responses_received)
+}
 #[derive(Clone, Serialize, Deserialize, ZeroizeOnDrop)]
 #[serde(deny_unknown_fields)]
 pub struct Turn {
@@ -257,6 +283,28 @@ impl Endpoint {
         self.prepare_remote(remote)?;
         self.establish_prepared(remote, client).await
     }
+    async fn failed_ice_diagnostics(&self) {
+        if !log::log_enabled!(target:crate::diagnostics::TARGET, log::Level::Info) {
+            return;
+        }
+        let snapshot = async {
+            tokio::join!(
+                self.agent.get_candidate_pairs_stats(),
+                self.agent.get_local_candidates_stats(),
+                self.agent.get_remote_candidates_stats()
+            )
+        };
+        // Optional observation cannot indefinitely delay the normal fallback.
+        match tokio::time::timeout(Duration::from_millis(100), snapshot).await {
+            Ok((pairs, local, remote)) => {
+                log::info!(target:crate::diagnostics::TARGET,"ice_check_pairs={} logged={}",pairs.len(),pairs.len().min(32));
+                for pair in pairs.iter().take(32) {
+                    log::info!(target:crate::diagnostics::TARGET,"{}",ice_pair_note(pair,&local,&remote));
+                }
+            }
+            Err(_) => log::warn!(target:crate::diagnostics::TARGET,"ice_check_pairs=unavailable"),
+        }
+    }
     pub(crate) fn prepare_remote(&self, remote: &Description) -> Result<()> {
         remote.validate()?;
         Hello::implemented().negotiate(&Hello::decode(&remote.hello)?, crate::negotiation::H264)?;
@@ -278,7 +326,7 @@ impl Endpoint {
     ) -> Result<DTLSConn> {
         let (_cancel, rx) = mpsc::channel(1);
         log::info!(target:crate::diagnostics::TARGET,"remote_candidates={}",remote.candidates.len());
-        let raw: Arc<dyn webrtc_util::Conn + Send + Sync> = step("ice_connect", async {
+        let outcome = step("ice_connect", async {
             let raw: Arc<dyn webrtc_util::Conn + Send + Sync> = if client {
                 tokio::time::timeout(
                     Duration::from_secs(8),
@@ -298,7 +346,11 @@ impl Endpoint {
             };
             Ok(raw)
         })
-        .await?;
+        .await;
+        if outcome.is_err() {
+            self.failed_ice_diagnostics().await;
+        }
+        let raw = outcome?;
         ensure!(
             self.agent.get_selected_candidate_pair().is_some(),
             "ICE completed without selected-pair evidence"
@@ -376,6 +428,38 @@ impl Endpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn failed_pair_diagnostics_preserve_unknown_counters_and_resolve_only_measured_endpoints() {
+        let pair = CandidatePairStats {
+            local_candidate_id: "local".into(),
+            remote_candidate_id: "remote".into(),
+            responses_received: 3,
+            ..Default::default()
+        };
+        let local = [CandidateStats {
+            id: "local".into(),
+            ip: "192.0.2.10".into(),
+            port: 50000,
+            ..Default::default()
+        }];
+        let remote = [CandidateStats {
+            id: "remote".into(),
+            ip: "2001:db8::1".into(),
+            port: 50001,
+            ..Default::default()
+        }];
+        let note = ice_pair_note(&pair, &local, &remote);
+        assert!(note.contains("local=192.0.2.10:50000"));
+        assert!(note.contains("remote=[2001:db8::1]:50001"));
+        assert!(note.contains("validated_responses=3 requests_sent=N/A"));
+        let unknown = ice_pair_note(&pair, &[], &[]);
+        assert!(unknown.contains("local=N/A remote=N/A"));
+        let invalid = [CandidateStats {
+            ip: "not an IP".into(),
+            ..local[0].clone()
+        }];
+        assert!(ice_pair_note(&pair, &invalid, &remote).contains("local=N/A"));
+    }
     #[tokio::test]
     async fn real_ice_dtls_connects_before_an_unresponsive_stun_gather_finishes() {
         let blackhole = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();

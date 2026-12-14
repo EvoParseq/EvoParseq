@@ -330,6 +330,8 @@ pub struct Stats {
     #[serde(default)]
     #[serde(rename = "k")]
     pub cursor: Option<u8>,
+    #[serde(default, rename = "cs")]
+    pub cursor_shape: Option<u8>,
     #[serde(default)]
     #[serde(rename = "h")]
     pub input_health: Option<InputHealth>,
@@ -451,6 +453,7 @@ mod tests {
             }),
             encoder: Some(u64::MAX),
             cursor: Some(4),
+            cursor_shape: Some(14),
             input_health: Some(InputHealth {
                 failures: u64::MAX,
                 recoveries: u64::MAX,
@@ -474,9 +477,15 @@ mod tests {
         let parsed: Stats = serde_json::from_value(future).unwrap();
         assert_eq!(parsed.video.unwrap().applied, Some(live));
         assert_eq!(parsed.encoder, Some(u64::MAX));
+        assert_eq!(parsed.cursor_shape, Some(14));
         assert_eq!(parsed.capture_health, report.capture_health);
         let mut legacy = serde_json::to_value(&report).unwrap();
         legacy.as_object_mut().unwrap().remove("ch");
+        legacy.as_object_mut().unwrap().remove("cs");
+        assert!(serde_json::from_value::<Stats>(legacy.clone())
+            .unwrap()
+            .cursor_shape
+            .is_none());
         assert!(serde_json::from_value::<Stats>(legacy)
             .unwrap()
             .capture_health

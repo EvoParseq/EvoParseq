@@ -163,18 +163,15 @@ impl Window {
         }
     }
     unsafe fn select_cursor(&self) {
-        let shape = self
+        let cursor = self
             .panel
             .stats
             .lock()
             .unwrap()
             .as_ref()
-            .and_then(|s| s.cursor);
-        let id = if self.panel.state().input == 0 {
-            Some(32512)
-        } else {
-            evoparseq_core::cursor::resource(shape)
-        };
+            .map(|s| (s.cursor, s.cursor_shape))
+            .unwrap_or_default();
+        let id = evoparseq_core::cursor::for_input(self.panel.state().input, cursor.0, cursor.1);
         let cursor = id.map_or(null_mut(), |n| {
             LoadCursorW(null_mut(), n as usize as *const u16)
         });
@@ -744,11 +741,29 @@ mod tests {
                     ..Default::default()
                 });
                 window.select_cursor();
-                let expected = evoparseq_core::cursor::resource(shape).map_or(null_mut(), |n| {
+                let expected = evoparseq_core::cursor::for_input(
+                    evoparseq_core::control::ABSOLUTE,
+                    shape,
+                    None,
+                )
+                .map_or(null_mut(), |n| {
                     LoadCursorW(null_mut(), n as usize as *const u16)
                 });
                 assert_eq!(GetCursor(), expected);
             }
+            *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
+                cursor: Some(0),
+                cursor_shape: Some(8),
+                ..Default::default()
+            });
+            window.select_cursor();
+            assert_eq!(
+                GetCursor(),
+                LoadCursorW(null_mut(), 32644usize as *const u16)
+            );
+            window.panel.change(|s| s.input = 2);
+            window.select_cursor();
+            assert!(GetCursor().is_null());
             window.panel.change(|s| s.input = 0);
             window.select_cursor();
             assert_eq!(GetCursor(), LoadCursorW(null_mut(), IDC_ARROW));
