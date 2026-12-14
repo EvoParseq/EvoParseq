@@ -84,8 +84,10 @@ pub fn start() -> Result<()> {
     Ok(())
 }
 pub fn startup() -> Result<bool> {
+    startup_for(&open(SERVICE_QUERY_CONFIG)?)
+}
+fn startup_for(service: &Scm) -> Result<bool> {
     unsafe {
-        let service = open(SERVICE_QUERY_CONFIG)?;
         let mut size = 0;
         let _ = QueryServiceConfigW(service.0, null_mut(), 0, &mut size);
         ensure!(
@@ -99,7 +101,9 @@ pub fn startup() -> Result<bool> {
     }
 }
 fn set_startup(automatic: bool) -> Result<()> {
-    let service = open(SERVICE_CHANGE_CONFIG)?;
+    set_startup_for(&open(SERVICE_CHANGE_CONFIG)?, automatic)
+}
+fn set_startup_for(service: &Scm, automatic: bool) -> Result<()> {
     check(unsafe {
         ChangeServiceConfigW(
             service.0,
@@ -722,13 +726,14 @@ mod observation_tests {
         let observed = shutdown.clone();
         let exited = Arc::new(AtomicBool::new(false));
         let result = exited.clone();
-        let thread = std::thread::spawn(move || {
-            while !observed.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            result.store(true, Ordering::Release);
-        });
         let outcome = std::panic::catch_unwind(move || {
+            let thread = std::thread::spawn(move || {
+                while !observed.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                result.store(true, Ordering::Release);
+            });
+
             let _controller = ControllerThread {
                 shutdown,
                 thread: Some(thread),
@@ -737,5 +742,53 @@ mod observation_tests {
         });
         assert!(outcome.is_err());
         assert!(exited.load(Ordering::Acquire));
+    }
+    #[test]
+    fn isolated_scm_registration_measures_real_startup_policy_without_starting_a_worker() {
+        unsafe {
+            let manager = manager(SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT).unwrap();
+            let name = wide(format!(
+                "EvoParseq.Test.{}",
+                evoparseq_core::signaling::session_id().unwrap()
+            ));
+            // Deliberately nonexistent binary: the fixture is never started and
+            // cannot capture, connect, use credentials or launch a media worker.
+            let image =
+                wide(std::env::temp_dir().join("EvoParseq-nonexistent-service-fixture.exe"));
+            let raw = CreateServiceW(
+                manager.0,
+                name.as_ptr(),
+                name.as_ptr(),
+                SERVICE_ALL_ACCESS,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_DEMAND_START,
+                SERVICE_ERROR_NORMAL,
+                image.as_ptr(),
+                null(),
+                null_mut(),
+                null(),
+                null(),
+                null(),
+            );
+            struct Fixture(Scm);
+            impl Drop for Fixture {
+                fn drop(&mut self) {
+                    unsafe {
+                        DeleteService(self.0 .0);
+                    }
+                }
+            }
+            let fixture = Fixture(Scm::new(raw).unwrap());
+            assert_eq!(
+                status(fixture.0 .0).unwrap().dwCurrentState,
+                SERVICE_STOPPED
+            );
+            assert!(!startup_for(&fixture.0).unwrap());
+            set_startup_for(&fixture.0, true).unwrap();
+            assert!(startup_for(&fixture.0).unwrap());
+            set_startup_for(&fixture.0, false).unwrap();
+            assert!(!startup_for(&fixture.0).unwrap());
+            assert_eq!(status(fixture.0 .0).unwrap().dwProcessId, 0);
+        }
     }
 }

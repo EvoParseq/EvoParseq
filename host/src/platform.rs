@@ -178,18 +178,26 @@ pub fn protected_directory(directory: &Path, sddl: &str) -> Result<Handle> {
 pub fn install_binaries() -> Result<PathBuf> {
     let destination = installed_executable()?;
     let directory = destination.parent().context("Install directory missing")?;
+    let source = std::env::current_exe()?;
+    let source_directory = source.parent().context("Source directory missing")?;
+    install_bundle(source_directory, directory)?;
+    Ok(destination)
+}
+fn install_bundle(source_directory: &Path, directory: &Path) -> Result<()> {
+    const BINARIES: [&str; 2] = ["evoparseq-host.exe", "evoparseq-host-tray.exe"];
+    // Validate the complete bundle before changing the protected destination.
+    for name in BINARIES {
+        ensure!(
+            source_directory.join(name).is_file(),
+            "Extract both host executables before installing"
+        );
+    }
     let _pinned = protected_directory(
         directory,
         "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)",
     )?;
-    let source = std::env::current_exe()?;
-    let source_directory = source.parent().context("Source directory missing")?;
-    for name in ["evoparseq-host.exe", "evoparseq-host-tray.exe"] {
+    for name in BINARIES {
         let input = source_directory.join(name);
-        ensure!(
-            input.is_file(),
-            "Extract both host executables before installing"
-        );
         let temporary = directory.join(format!(
             "install-{}.exe",
             evoparseq_core::signaling::session_id()?
@@ -217,7 +225,7 @@ pub fn install_binaries() -> Result<PathBuf> {
         }
         result?;
     }
-    Ok(destination)
+    Ok(())
 }
 pub fn atomic_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
     use std::io::Write;
@@ -376,6 +384,50 @@ mod directory_tests {
             protected_directory(&root, PRIVATE_ACL).is_err(),
             "pre-existing writable data must never become trusted simply by fixing its ACL"
         );
+        std::fs::remove_dir(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod bundle_tests {
+    use super::*;
+    #[test]
+    fn complete_bundle_is_atomically_replaced_without_using_real_installation_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "evo-bundle-{}",
+            evoparseq_core::signaling::session_id().unwrap()
+        ));
+        let source = root.join("source");
+        let destination = root.join("protected-destination");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&source).unwrap();
+        assert!(install_bundle(&source, &destination).is_err());
+        assert!(!destination.exists());
+        let names = ["evoparseq-host.exe", "evoparseq-host-tray.exe"];
+        std::fs::write(source.join(names[0]), b"synthetic host, never executed").unwrap();
+        assert!(install_bundle(&source, &destination).is_err());
+        assert!(!destination.exists());
+        std::fs::write(source.join(names[1]), b"synthetic tray, never executed").unwrap();
+        install_bundle(&source, &destination).unwrap();
+        for name in names {
+            assert_eq!(
+                std::fs::read(source.join(name)).unwrap(),
+                std::fs::read(destination.join(name)).unwrap()
+            );
+        }
+        std::fs::write(source.join(names[0]), b"updated synthetic host").unwrap();
+        install_bundle(&source, &destination).unwrap();
+        assert_eq!(
+            std::fs::read(destination.join(names[0])).unwrap(),
+            b"updated synthetic host"
+        );
+        assert_eq!(std::fs::read_dir(&destination).unwrap().count(), 2);
+        for name in names {
+            std::fs::remove_file(source.join(name)).unwrap();
+            std::fs::remove_file(destination.join(name)).unwrap();
+        }
+        std::fs::remove_dir(source).unwrap();
+        std::fs::remove_dir(destination).unwrap();
         std::fs::remove_dir(root).unwrap();
     }
 }

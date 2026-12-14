@@ -344,10 +344,8 @@ unsafe extern "system" fn procedure(
                     }
                 }
                 WM_TIMER if wparam == TIMER => {
-                    if context.restore_icon.replace(false) {
-                        if state.notify(NIM_ADD).is_err() {
-                            context.restore_icon.set(true);
-                        }
+                    if context.restore_icon.replace(false) && state.notify(NIM_ADD).is_err() {
+                        context.restore_icon.set(true);
                     }
                     state.refresh();
                 }
