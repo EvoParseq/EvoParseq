@@ -235,6 +235,7 @@ mod tests {
         unsafe {
             rule.SetRemoteAddresses(&BSTR::from("127.0.0.1")).unwrap();
         }
+        let original_addresses = unsafe { rule.RemoteAddresses().unwrap() };
         *store.rule.borrow_mut() = Some(rule.clone());
         assert!(Installation::prepare(&store, EXE).is_err());
         unsafe {
@@ -246,7 +247,7 @@ mod tests {
         assert_eq!(store.removed.get(), 0);
         assert_eq!(
             unsafe { rule.RemoteAddresses().unwrap().to_string() },
-            "127.0.0.1"
+            original_addresses.to_string()
         );
     }
 }
