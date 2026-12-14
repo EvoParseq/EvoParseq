@@ -315,7 +315,9 @@ unsafe extern "system" fn procedure(
         }
         WM_QUERYENDSESSION => 1,
         WM_ENDSESSION => {
-            context.quit.set(true);
+            if wparam != 0 {
+                context.quit.set(true);
+            }
             0
         }
         WM_NCDESTROY => {
@@ -628,7 +630,13 @@ mod tests {
         unsafe {
             SendMessageW(hwnd, WM_CLOSE, 0, 0);
             SendMessageW(hwnd, WM_QUERYENDSESSION, 0, 0);
+            SendMessageW(hwnd, WM_ENDSESSION, 0, 0);
+            assert!(
+                !context.quit.get(),
+                "cancelled sign-out must preserve the tray"
+            );
             SendMessageW(hwnd, WM_ENDSESSION, 1, 0);
+            assert!(context.quit.get());
             DestroyWindow(hwnd);
             UnregisterClassW(class.as_ptr(), GetModuleHandleW(null()));
         }
