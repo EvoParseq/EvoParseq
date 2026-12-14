@@ -41,6 +41,14 @@ fn absolute_motion(
     mouse.move_rel(0, 0)?;
     Ok(())
 }
+/// Input-enabled absolute sessions must publish mouse activity before the first
+/// decoded frame supplies client pointer coordinates. Never activate HID/off.
+fn activate_mouse(input: u8, mouse: &mut dyn Mouse) -> Result<()> {
+    if input == ABSOLUTE {
+        mouse.move_rel(0, 0)?;
+    }
+    Ok(())
+}
 #[derive(Default)]
 struct PointerGuard {
     output: Option<[i32; 4]>,
@@ -79,11 +87,12 @@ impl Seat {
             crate::desktop_access::Binding::attach()?
         };
         let host = Input::open(Default::default())?;
-        let (keyboard, mouse) = match state.input {
+        let (keyboard, mut mouse) = match state.input {
             ABSOLUTE => (host.user_keyboard()?, host.user_mouse()?),
             2 => (host.bus_keyboard()?, host.bus_mouse()?),
             _ => anyhow::bail!("unknown input mode"),
         };
+        activate_mouse(state.input, &mut *mouse)?;
         let mut previous = state;
         previous.release();
         Ok(Self {
@@ -887,6 +896,13 @@ mod tests {
                 Ok(())
             }
         }
+        let initial = Fake::default();
+        for mode in [0, 2] {
+            activate_mouse(mode, &mut initial.clone()).unwrap();
+        }
+        assert!(initial.0.borrow().is_empty());
+        activate_mouse(ABSOLUTE, &mut initial.clone()).unwrap();
+        assert_eq!(*initial.0.borrow(), ["move 0 0"]);
         let activity = Fake::default();
         let mut mouse = activity.clone();
         absolute_motion(&mut mouse, (-30, 42), |x, y| {
