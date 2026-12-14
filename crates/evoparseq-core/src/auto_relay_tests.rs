@@ -1835,3 +1835,56 @@ async fn paired_presence_query_is_out_of_band_and_duplicate_queries_are_rate_lim
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn early_presence_flood_cannot_displace_a_correlated_session_reply() {
+    let f = Fixture::new(3).await;
+    let client = Keys::generate();
+    let host = Keys::generate();
+    let mut inbox = f
+        .inbox(client.clone(), host.public_key(), "presence-ack-buffer")
+        .await;
+    let now = unix_seconds().unwrap();
+    inbox.cache.peer = Some(policy::announce(&host, &[f.urls[0].clone()], now + 5).unwrap());
+    inbox.peer_observed = true;
+    let instance = session_id().unwrap();
+    let request = Signal::new(session_id().unwrap(), Body::Reject).unwrap();
+    let reply = Signal::new(request.session.clone(), Body::Unavailable).unwrap();
+    let mut early = Vec::new();
+    for sequence in 1..=12 {
+        let mut heartbeat = Signal::new(
+            session_id().unwrap(),
+            Body::Presence {
+                lease: crate::presence::Lease {
+                    host_instance: instance.clone(),
+                    status: crate::presence::State::Online,
+                    timestamp: now,
+                    expires: now + crate::presence::TTL,
+                    sequence,
+                },
+            },
+        )
+        .unwrap();
+        heartbeat.expires = now + crate::presence::TTL;
+        early.push(seal(&host, client.public_key(), &heartbeat).unwrap());
+    }
+    early.push(seal(&host, client.public_key(), &reply).unwrap());
+    f.stores[0].lock().unwrap().early_replies = early;
+    tokio::time::timeout(Duration::from_secs(2), inbox.send(&request))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        inbox.pending.len(),
+        1,
+        "presence exhausted the bounded offer/answer queue"
+    );
+    assert!(matches!(
+        inbox.receive(Some(&request.session)).await.unwrap().body,
+        Body::Unavailable
+    ));
+    inbox.buffer_signal(Box::new(
+        Signal::new(session_id().unwrap(), Body::PresenceQuery).unwrap(),
+    ));
+    assert!(inbox.pending.is_empty());
+}

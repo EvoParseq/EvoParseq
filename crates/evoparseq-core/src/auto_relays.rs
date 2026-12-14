@@ -1573,6 +1573,11 @@ impl AutoMailbox {
         self.save().await;
     }
     fn buffer_signal(&mut self, signal: Box<Signal>) {
+        // Presence has its own monitor/receiver. Historical heartbeats and
+        // queries must never evict a correlated offer/answer before its ACK.
+        if matches!(signal.body, Body::Presence { .. } | Body::PresenceQuery) {
+            return;
+        }
         if let Body::Candidates { snapshot: new } = &signal.body {
             if let Some(old) = self.pending.iter_mut().find(|old| {
                 old.session == signal.session && matches!(old.body, Body::Candidates { .. })
