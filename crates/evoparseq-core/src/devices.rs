@@ -57,9 +57,11 @@ struct PointerGuard {
 
 impl PointerGuard {
     // An interrupted drag must not turn into a fresh press on another display.
-    fn filter(&mut self, output: Option<[i32; 4]>, state: &mut State) {
+    fn filter(&mut self, output: Option<[i32; 4]>, state: &mut State) -> bool {
+        let changed = self.output != output;
+        let ready = changed && output.is_some();
         self.blocked &= state.buttons;
-        if output.is_none() || (self.output.is_some() && self.output != output) {
+        if output.is_none() || (self.output.is_some() && changed) {
             self.blocked |= state.buttons;
         }
         self.output = output;
@@ -68,6 +70,7 @@ impl PointerGuard {
             state.y = 0;
             state.buttons = 0;
         }
+        ready
     }
 }
 
@@ -87,12 +90,11 @@ impl Seat {
             crate::desktop_access::Binding::attach()?
         };
         let host = Input::open(Default::default())?;
-        let (keyboard, mut mouse) = match state.input {
+        let (keyboard, mouse) = match state.input {
             ABSOLUTE => (host.user_keyboard()?, host.user_mouse()?),
             2 => (host.bus_keyboard()?, host.bus_mouse()?),
             _ => anyhow::bail!("unknown input mode"),
         };
-        activate_mouse(state.input, &mut *mouse)?;
         let mut previous = state;
         previous.release();
         Ok(Self {
@@ -148,7 +150,11 @@ impl Seat {
         }
         if state.input == ABSOLUTE {
             let output = *meters.output.lock().unwrap();
-            self.guard.filter(output, &mut state);
+            if self.guard.filter(output, &mut state) {
+                // The VDD and capture bounds exist now; client video dimensions
+                // are not required to deliver this initial mouse activity.
+                activate_mouse(state.input, &mut *self.mouse)?;
+            }
             // Consume cumulative wheel updates without injecting them while
             // the pointer has no valid destination, including focus loss.
             if state.x == 0 {
@@ -709,6 +715,23 @@ impl Source for Desktop {
 mod tests {
     use super::*;
     #[test]
+    fn capture_arrival_wakes_once_without_waiting_for_client_video_coordinates() {
+        let mut guard = PointerGuard::default();
+        let mut state = State {
+            input: ABSOLUTE,
+            ..Default::default()
+        };
+        let first = Some([0, 0, 1920, 1080]);
+        assert!(!guard.filter(None, &mut state));
+        assert!(guard.filter(first, &mut state));
+        assert_eq!((state.x, state.y), (0, 0));
+        assert!(!guard.filter(first, &mut state));
+        assert!(!guard.filter(None, &mut state));
+        assert!(guard.filter(first, &mut state));
+        assert!(guard.filter(Some([-1920, 0, 0, 1080]), &mut state));
+        assert!(!guard.filter(Some([-1920, 0, 0, 1080]), &mut state));
+    }
+    #[test]
     fn capture_retries_only_transient_topology_and_preserves_encoder_failures() {
         use windows::{
             core::Error,
@@ -997,7 +1020,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(switching.previous.wheel, 55);
-        assert_eq!(*g.0.borrow(), ["Left false"]);
+        assert_eq!(*g.0.borrow(), ["Left false", "move 0 0"]);
         let idle = InputWorker::spawn(Default::default());
         idle.send(State::default());
         drop(idle);

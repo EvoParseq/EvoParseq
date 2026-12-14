@@ -288,6 +288,8 @@ cleared until the replacement output is ready. Encoder activation failures are
 not reclassified as desktop permission/mode failures. Persistent failure still
 ends the session with the original error. Live Winlogon/GPU validation is required.
 
-Windows absolute mode retains physical-coordinate positioning and sends a
-zero-displacement Alluno user-mode mouse input after each valid reposition.
+Windows absolute mode sends one zero-displacement Alluno user-mode mouse input
+when capture bounds become available, independently of the first decoded client
+frame. It retains physical-coordinate positioning and sends mouse activity after
+each valid reposition.
 It does not add pointer acceleration or change HID relative-camera handling.
