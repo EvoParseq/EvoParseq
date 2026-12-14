@@ -20,7 +20,7 @@ impl Profile {
         match std::fs::metadata(&identity) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                evoparseq_core::identity::create(&identity)?
+                evoparseq_core::identity::create(&identity)?;
             }
             Err(e) => return Err(e.into()),
         }

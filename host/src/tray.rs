@@ -2,7 +2,7 @@
 //! the authenticated local controller; this process never opens the host identity.
 use super::{
     controller::{Reply, Request},
-    platform::{self, check, wide, Handle},
+    platform::{check, wide, Handle},
 };
 use anyhow::{ensure, Result};
 use std::{
@@ -15,7 +15,11 @@ use windows_sys::Win32::{
     Graphics::Gdi::COLOR_WINDOW,
     Storage::FileSystem::SYNCHRONIZE,
     System::{LibraryLoader::GetModuleHandleW, Threading::*},
-    UI::{Shell::*, WindowsAndMessaging::*},
+    UI::{
+        Controls::{EM_SETLIMITTEXT, EM_SETSEL},
+        Shell::*,
+        WindowsAndMessaging::*,
+    },
 };
 const CALLBACK: u32 = WM_APP + 1;
 const TIMER: usize = 1;
@@ -91,7 +95,7 @@ impl State {
                 cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                 hWnd: self.hwnd,
                 uID: 1,
-                uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE,
+                uFlags: NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP,
                 uCallbackMessage: CALLBACK,
                 hIcon: LoadIconW(GetModuleHandleW(null()), 1usize as _),
                 ..Default::default()

@@ -1,6 +1,8 @@
 //! Bind only a capture/input thread to the currently receiving desktop. This
 //! never switches the visible desktop, edits its ACL or changes Windows policy.
-use anyhow::{ensure, Result};
+#[cfg(any(feature = "devices", test))]
+use anyhow::ensure;
+use anyhow::Result;
 use std::{marker::PhantomData, rc::Rc};
 #[cfg(any(feature = "devices", test))]
 use windows::Win32::Foundation::HANDLE;

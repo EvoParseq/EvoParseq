@@ -11,17 +11,18 @@ use evoparseq_core::host_status::Signaling;
 use std::{
     ptr::{null, null_mut},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::*,
-    Security::{Authorization::*, *},
+    Security::*,
+    Storage::FileSystem::DELETE,
     System::{RemoteDesktop::WTSGetActiveConsoleSessionId, Services::*, Threading::*},
 };
-static WAKE: AtomicUsize = AtomicUsize::new(0);
+static WAKE: Mutex<Option<usize>> = Mutex::new(None);
 static STOP: AtomicBool = AtomicBool::new(false);
 struct Scm(SC_HANDLE);
 impl Scm {
@@ -244,8 +245,12 @@ unsafe extern "system" fn control(
         SERVICE_CONTROL_SESSIONCHANGE | SERVICE_CONTROL_INTERROGATE => {}
         _ => return ERROR_CALL_NOT_IMPLEMENTED,
     }
-    let wake = WAKE.load(Ordering::Acquire);
-    if wake != 0 {
+    // Serialize the short SetEvent operation with clearing the borrowed handle.
+    // The broker never holds this lock while waiting for a worker or controller.
+    let wake = WAKE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(wake) = *wake {
         let _ = SetEvent(wake as HANDLE);
     }
     ERROR_SUCCESS
@@ -287,7 +292,9 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     } else {
         ERROR_GEN_FAILURE
     };
-    WAKE.store(0, Ordering::Release);
+    *WAKE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     let _ = report(handle, SERVICE_STOPPED, error);
 }
 struct Shared {
@@ -379,6 +386,23 @@ fn request(
     }
     reply
 }
+// Join the controller before its borrowed wake handle can close, including
+// unwinding paths. Dropping JoinHandle alone would detach a live pipe thread.
+struct ControllerThread {
+    shutdown: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for ControllerThread {
+    fn drop(&mut self) {
+        *WAKE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
 fn broker(handle: SERVICE_STATUS_HANDLE) -> Result<()> {
     ensure!(
         ipc::current_sid()? == "S-1-5-18",
@@ -404,7 +428,6 @@ fn broker(handle: SERVICE_STATUS_HANDLE) -> Result<()> {
         observation: None,
     }));
     let wake = Handle::new(unsafe { CreateEventW(null(), 0, 0, null()) })?;
-    WAKE.store(wake.0 as usize, Ordering::Release);
     STOP.store(false, Ordering::Release);
     let failed = Arc::new(AtomicBool::new(false));
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -430,6 +453,13 @@ fn broker(handle: SERVICE_STATUS_HANDLE) -> Result<()> {
                 }
             }
         })?;
+    let rpc = ControllerThread {
+        shutdown,
+        thread: Some(rpc),
+    };
+    *WAKE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(wake.0 as usize);
     let result: Result<()> = (|| {
         report(handle, SERVICE_RUNNING, ERROR_SUCCESS)?;
 
@@ -514,9 +544,10 @@ fn broker(handle: SERVICE_STATUS_HANDLE) -> Result<()> {
         tray.take();
         Ok(())
     })();
-    shutdown.store(true, Ordering::Release);
-    let _ = rpc.join();
-    WAKE.store(0, Ordering::Release);
+    drop(rpc);
+    *WAKE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     result
 }
 
@@ -684,5 +715,27 @@ mod observation_tests {
         std::fs::remove_file(profile.settings()).unwrap();
         std::fs::remove_file(profile.identity()).unwrap();
         std::fs::remove_dir(profile.root).unwrap();
+    }
+    #[test]
+    fn controller_thread_is_joined_during_unwind_before_borrowed_handles_close() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let observed = shutdown.clone();
+        let exited = Arc::new(AtomicBool::new(false));
+        let result = exited.clone();
+        let thread = std::thread::spawn(move || {
+            while !observed.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            result.store(true, Ordering::Release);
+        });
+        let outcome = std::panic::catch_unwind(move || {
+            let _controller = ControllerThread {
+                shutdown,
+                thread: Some(thread),
+            };
+            panic!("isolated cleanup fixture");
+        });
+        assert!(outcome.is_err());
+        assert!(exited.load(Ordering::Acquire));
     }
 }
