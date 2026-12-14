@@ -568,14 +568,13 @@ pub fn anchor(window: &Window, expanded: bool, offset: (i32, i32)) -> Option<Anc
         };
         let w = (width * dpi).round() as i32;
         let h = (height * dpi).round() as i32;
-        // Use the full toolbar's origin for both modes: folding must not
-        // change the coordinate system of a native user drag.
-        let full_width = (crate::desktop::OVERLAY_WIDTH * dpi).round() as i32;
+        // Both forms share a centred anchor; the same user drag offset is
+        // relative to that centre and is clamped inside the video client.
         let (x, y) = crate::desktop::overlay_position(
             (p.x, p.y, r.right, r.bottom),
             (w, h),
             (
-                p.x + (r.right - full_width) / 2 + offset.0,
+                p.x + (r.right - w) / 2 + offset.0,
                 p.y + (18. * dpi) as i32 + offset.1,
             ),
         );
@@ -1057,6 +1056,14 @@ mod tests {
             );
             let mut client_origin = POINT::default();
             ClientToScreen(video.handle(), &mut client_origin);
+            let mini = anchor(&video, false, (0, 0)).unwrap();
+            let mut client = RECT::default();
+            GetClientRect(video.handle(), &mut client);
+            assert_eq!(
+                mini.x,
+                client_origin.x + (client.right - mini.width) / 2,
+                "mini controls start centred"
+            );
             SendMessageW(bar, WM_ENTERSIZEMOVE, 0, 0);
             SetWindowPos(
                 bar,
@@ -1174,6 +1181,8 @@ mod tests {
             if native {
                 assert_eq!(GetWindowRgn(hwnd, region), 0);
             }
+            // Exercise the legacy adapter independently of the compositor path.
+            windows_sys::Win32::UI::Shell::SetWindowSubclass(hwnd, Some(resize_proc), 1, 0);
             main_shape(hwnd, true, false);
             assert_ne!(GetWindowRgn(hwnd, region), 0);
             assert_eq!(PtInRegion(region, 0, 0), 0);
@@ -1200,6 +1209,12 @@ mod tests {
                     "no rectangular Mica backing behind the application region"
                 );
             }
+            windows_sys::Win32::UI::Shell::SetWindowSubclass(
+                hwnd,
+                Some(resize_proc),
+                1,
+                usize::from(native),
+            );
             main_shape(hwnd, false, native);
             ShowWindow(hwnd, SW_MAXIMIZE);
             assert!(restored_size(raw).is_none());

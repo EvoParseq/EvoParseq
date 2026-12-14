@@ -365,6 +365,7 @@ struct Monitor {
     driver: AllunoVdd,
     added: AddResult,
     last_ping: Instant,
+    pending_mode: Option<(u32, u32, u32)>,
 }
 impl Monitor {
     fn open(
@@ -403,6 +404,7 @@ impl Monitor {
             driver,
             added,
             last_ping: Instant::now(),
+            pending_mode: Some((w, h, hz)),
         })
     }
     fn output(&self) -> Option<String> {
@@ -499,9 +501,16 @@ impl Desktop {
         *self.meters.output.lock().unwrap() = None;
         let capture = retry_capture(
             || {
-                let name = if let Some(monitor) = &self.monitor {
+                let name = if let Some(monitor) = &mut self.monitor {
                     monitor.driver.ping()?;
-                    monitor.output()
+                    let name = monitor.output();
+                    if let (Some(name), Some(requested)) = (&name, monitor.pending_mode) {
+                        if !crate::display_mode::apply(name, requested)? {
+                            return Ok(None);
+                        }
+                        monitor.pending_mode = None;
+                    }
+                    name
                 } else {
                     physical_output(self.meters.encoder.as_ref())?
                 };
@@ -690,6 +699,7 @@ impl Source for Desktop {
                     .driver
                     .update_mode(&monitor.added.monitor_guid, w, h, hz, 8, 0)?;
                 monitor.last_ping = Instant::now();
+                monitor.pending_mode = Some((w, h, hz));
             }
             self.reopen()
         };

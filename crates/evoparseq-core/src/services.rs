@@ -250,6 +250,9 @@ impl Receiver {
                         && self.audio_seq.is_none_or(|seq| newer(h.frame, seq))
                     {
                         self.audio_seq = Some(h.frame);
+                        panel
+                            .audio_received_bytes
+                            .fetch_add(packet.bytes.len() as u64, Ordering::Relaxed);
                         self.playback
                             .get_or_insert_with(|| sound::Playback::open(panel.clone()))
                             .submit(packet);

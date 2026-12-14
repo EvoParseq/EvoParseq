@@ -48,7 +48,7 @@ impl WindowSize {
 pub const SIDEBAR: f32 = 240.0;
 pub const BODY: f32 = 15.0;
 pub const HEADING: f32 = 34.0;
-pub const OVERLAY_MINI: f32 = 64.0;
+pub const OVERLAY_MINI: f32 = 156.0;
 pub const OVERLAY_WIDTH: f32 = 744.0;
 pub const OVERLAY_COLLAPSED: f32 = 44.0;
 pub const OVERLAY_EXPANDED: f32 = 354.0;

@@ -236,10 +236,40 @@ pub fn stats_groups(
             title: "Audio",
             values: vec![
                 metric(
-                    "A/V alignment",
-                    (panel.state().audio && panel.synchronizing.load(Ordering::Relaxed))
-                        .then_some("Audio queue estimate".into()),
-                    "",
+                    "A/V alignment (queue)",
+                    panel
+                        .state()
+                        .audio
+                        .then(|| {
+                            panel
+                                .playout
+                                .lock()
+                                .unwrap()
+                                .alignment_ms(std::time::Instant::now())
+                        })
+                        .flatten()
+                        .map(|ms| format!("{ms:+.2}")),
+                    "ms",
+                ),
+                metric(
+                    "Received bitrate",
+                    panel
+                        .state()
+                        .audio
+                        .then(|| {
+                            let bytes = panel.audio_received_bytes.load(Ordering::Relaxed);
+                            if bytes == 0 {
+                                return None;
+                            }
+                            panel
+                                .audio_rate
+                                .lock()
+                                .unwrap()
+                                .sample(std::time::Instant::now(), bytes)
+                        })
+                        .flatten()
+                        .map(|rate| format!("{rate:.1}")),
+                    "kb/s",
                 ),
                 metric(
                     "Codec",
@@ -317,6 +347,43 @@ pub fn absolute_pointer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn audio_metrics_report_received_payload_and_expire_unknown_alignment() {
+        use std::{
+            sync::atomic::Ordering,
+            time::{Duration, Instant},
+        };
+        let panel = evoparseq_core::control::Panel::default();
+        panel.change(|s| s.audio = true);
+        let value = |label| {
+            stats_groups(&panel, None, None)
+                .into_iter()
+                .flat_map(|group| group.values)
+                .find(|m| m.label == label)
+                .unwrap()
+                .value
+        };
+        assert_eq!(value("Received bitrate"), "N/A");
+        assert_eq!(value("A/V alignment (queue)"), "N/A");
+        let now = Instant::now();
+        panel
+            .audio_rate
+            .lock()
+            .unwrap()
+            .sample(now - Duration::from_secs(1), 0);
+        panel.audio_received_bytes.store(16000, Ordering::Relaxed);
+        assert_eq!(value("Received bitrate"), "128.0");
+        {
+            let mut audio = panel.playout.lock().unwrap();
+            audio.observe(1_000_000, now + Duration::from_millis(20), now);
+            audio.align(1_010_000, now);
+        }
+        assert_eq!(value("A/V alignment (queue)"), "+30.00");
+        panel.playout.lock().unwrap().clear();
+        assert_eq!(value("A/V alignment (queue)"), "N/A");
+        panel.change(|s| s.audio = false);
+        assert_eq!(value("Received bitrate"), "N/A");
+    }
     #[test]
     fn card_metrics_keep_unknowns_units_and_requested_vs_effective_status() {
         let panel = evoparseq_core::control::Panel::default();

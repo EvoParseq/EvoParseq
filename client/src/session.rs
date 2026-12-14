@@ -44,7 +44,7 @@ where
                 p.playout
                     .lock()
                     .unwrap()
-                    .target(timestamp_us, Instant::now())
+                    .align(timestamp_us, Instant::now())
             });
         if let Some(panel) = &self.panel {
             panel.synchronizing.store(at.is_some(), Ordering::Relaxed);

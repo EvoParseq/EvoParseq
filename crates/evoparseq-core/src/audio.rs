@@ -11,13 +11,34 @@ pub const MAX_ENCODED: usize = 8192;
 #[derive(Default)]
 pub struct Playout {
     anchor: Option<(u64, std::time::Instant, std::time::Instant)>,
+    aligned: Option<(i64, std::time::Instant)>,
 }
 impl Playout {
     pub fn clear(&mut self) {
         self.anchor = None;
+        self.aligned = None;
     }
     pub fn observe(&mut self, host_us: u64, play_at: std::time::Instant, now: std::time::Instant) {
         self.anchor = Some((host_us, play_at, now));
+    }
+    /// Signed video scheduling offset from the observed audio-render queue,
+    /// not physical speaker/display latency or measured scanout synchronization.
+    pub fn align(&mut self, host_us: u64, now: std::time::Instant) -> Option<std::time::Instant> {
+        let at = self.target(host_us, now);
+        self.aligned = at.map(|at| {
+            let us = if at >= now {
+                at.duration_since(now).as_micros() as i64
+            } else {
+                -(now.duration_since(at).as_micros() as i64)
+            };
+            (us, now)
+        });
+        at
+    }
+    pub fn alignment_ms(&self, now: std::time::Instant) -> Option<f64> {
+        let (us, at) = self.aligned?;
+        (now.saturating_duration_since(at) <= std::time::Duration::from_secs(1))
+            .then_some(us as f64 / 1000.)
     }
     pub fn target(&self, host_us: u64, now: std::time::Instant) -> Option<std::time::Instant> {
         use std::time::Duration;
@@ -36,6 +57,29 @@ impl Playout {
         // At the maximum supported 240 FPS, 100 ms uses 24 of the existing
         // 32 compressed-frame slots, leaving bounded room for a receive burst.
         (target <= now + Duration::from_millis(100)).then_some(target)
+    }
+}
+/// GUI-sampled received codec-payload bitrate; no timer on the media path.
+#[derive(Default)]
+pub struct ReceivedRate {
+    previous: Option<(std::time::Instant, u64)>,
+    latest: Option<f64>,
+}
+impl ReceivedRate {
+    pub fn sample(&mut self, now: std::time::Instant, bytes: u64) -> Option<f64> {
+        if let Some((at, before)) = self.previous {
+            if bytes < before {
+                self.latest = None;
+            } else {
+                let elapsed = now.saturating_duration_since(at);
+                if elapsed < std::time::Duration::from_secs(1) {
+                    return self.latest;
+                }
+                self.latest = Some((bytes - before) as f64 * 8. / elapsed.as_secs_f64() / 1000.);
+            }
+        }
+        self.previous = Some((now, bytes));
+        self.latest
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -379,5 +423,38 @@ mod tests {
         assert!(clock.target(u64::MAX, now).is_none());
         clock.clear();
         assert!(clock.target(1_000_000, now).is_none());
+    }
+}
+
+#[cfg(test)]
+mod measurement_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    #[test]
+    fn alignment_is_a_signed_queue_estimate_and_expires_or_clears() {
+        let now = Instant::now();
+        let mut playout = Playout::default();
+        assert!(playout.align(1, now).is_none());
+        assert!(playout.alignment_ms(now).is_none());
+        playout.observe(1_000_000, now + Duration::from_millis(20), now);
+        assert!(playout.align(1_010_000, now).is_some());
+        assert_eq!(playout.alignment_ms(now), Some(30.));
+        playout.align(970_000, now);
+        assert_eq!(playout.alignment_ms(now), Some(-10.));
+        assert!(playout.alignment_ms(now + Duration::from_secs(2)).is_none());
+        playout.clear();
+        assert!(playout.alignment_ms(now).is_none());
+        let mut rate = ReceivedRate::default();
+        assert!(rate.sample(now, 0).is_none());
+        assert!(rate
+            .sample(now + Duration::from_millis(500), 8000)
+            .is_none());
+        assert_eq!(rate.sample(now + Duration::from_secs(1), 16000), Some(128.));
+        assert_eq!(
+            rate.sample(now + Duration::from_millis(1500), 16000),
+            Some(128.)
+        );
+        assert_eq!(rate.sample(now + Duration::from_secs(2), 16000), Some(0.));
+        assert!(rate.sample(now + Duration::from_secs(3), 0).is_none());
     }
 }

@@ -372,6 +372,8 @@ pub struct Panel {
     pub route: Mutex<String>,
     pub recovered: std::sync::atomic::AtomicU64,
     pub playback: std::sync::atomic::AtomicBool,
+    pub audio_received_bytes: std::sync::atomic::AtomicU64,
+    pub audio_rate: Mutex<crate::audio::ReceivedRate>,
 }
 impl Panel {
     pub fn configure(&self, value: LiveVideo) -> Result<()> {

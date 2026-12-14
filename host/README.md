@@ -340,3 +340,19 @@ conditions (console validity, session/policy changes and measured exit code).
 It does not change session eligibility or restart timing. Media and client logs
 record controlled DTLS error categories and available Windows HRESULT values;
 arbitrary underlying error text remains excluded from these files.
+
+Owned VDD creation and live changes now advertise the requested driver mode,
+select its enumerated Windows timing, test/apply it only on that output, and wait
+for current-mode readback before reopening capture. Changes are temporary; no
+physical-output mode, primary monitor or persistent topology is changed. The
+existing rollback path restores the prior request after rejection. Driver and
+Winlogon mode changes still require live validation.
+
+Audio stats include received codec-payload bitrate (kb/s), excluding transport
+headers. A/V alignment (queue) is a signed video scheduling offset relative to
+the observed audio-render queue, with one-second expiry. It is an application
+queue estimate, not measured display scanout or speaker/DAC latency. Unavailable
+clocks/data remain N/A. No extra media timer or decoded-frame copy is added.
+
+Collapsed session controls have a centred default anchor, a drag handle and a
+separate expand button; dragging remains relative to the same centred anchor.

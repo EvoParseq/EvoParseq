@@ -775,16 +775,35 @@ fn overlay(app: &App, p: Palette) -> Element<'_, Message> {
             .overlay_collapsed
             .load(std::sync::atomic::Ordering::Acquire)
     }) {
-        return button(
-            row![compact_icon(Kind::Computer, p.fg), text("›").size(17)]
-                .spacing(4)
+        let handle = mouse_area(
+            container(
+                row![
+                    text("⋮").size(14).color(p.muted),
+                    compact_icon(Kind::Computer, p.fg),
+                    text("Stream").size(11)
+                ]
+                .spacing(7)
                 .align_y(Alignment::Center),
+            )
+            .center_y(Length::Fill)
+            .width(Length::Fill),
         )
-        .padding([2, 8])
+        .on_press(Message::Drag(id));
+        return container(
+            row![
+                handle,
+                button(text("⌄").size(18))
+                    .padding([2, 8])
+                    .style(p.button(false, false))
+                    .on_press(Message::ToggleOverlay)
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        )
+        .padding([0, 10])
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(p.neutral_button())
-        .on_press(Message::ToggleOverlay)
+        .style(move |_| p.glass())
         .into();
     }
     let control = |kind, label: &'static str, message, selected| {
