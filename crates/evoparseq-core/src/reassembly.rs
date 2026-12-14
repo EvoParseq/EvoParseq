@@ -1,9 +1,9 @@
-//! Four compressed access units, eight MiB aggregate encoded capacity.
+//! At most sixteen compressed access units, eight MiB aggregate encoded capacity.
 //! Complete units leave immediately in dependency order; no playout delay is added.
 use crate::protocol::{newer, Assembly, Channel, Header, MAX_FRAME};
 use anyhow::{ensure, Result};
 use std::collections::VecDeque;
-pub const FRAMES: usize = 4;
+pub const FRAMES: usize = 16;
 pub const ENCODED_BYTES: usize = 2 * MAX_FRAME;
 const PARITY_GROUPS: usize = 8;
 #[derive(Debug)]
@@ -131,7 +131,20 @@ impl Window {
         self.slots.clear();
     }
     pub fn next_deadline_us(&self) -> Option<u64> {
-        self.slots.iter().map(|s| s.deadline).min()
+        let frame = self.slots.iter().map(|s| s.deadline).min();
+        // If the expected frame was not observed at all, there is no honest
+        // sequence range to NACK. Allow bounded whole-frame reordering, then
+        // recover a reference instead of waiting a long WAN frame budget.
+        let gap = self
+            .slots
+            .front()
+            .filter(|s| Some(s.header.frame) != self.next)
+            .map(|s| {
+                s.started.saturating_add(
+                    (s.deadline.saturating_sub(s.started) / 4).clamp(10_000, 50_000),
+                )
+            });
+        frame.into_iter().chain(gap).min()
     }
     pub fn expire(&mut self, now: u64) -> bool {
         if self.next_deadline_us().is_some_and(|d| now >= d) {
@@ -425,7 +438,7 @@ mod tests {
         w.push(
             Header {
                 generation: 2,
-                ..h(6, 0, false)
+                ..h(20, 0, false)
             },
             b"far",
             2004,
@@ -435,7 +448,7 @@ mod tests {
         w.push(
             Header {
                 generation: 2,
-                ..h(7, 0, true)
+                ..h(21, 0, true)
             },
             b"a",
             2005,
@@ -446,7 +459,7 @@ mod tests {
                 Header {
                     generation: 2,
                     timestamp_us: 99,
-                    ..h(7, 1, true)
+                    ..h(21, 1, true)
                 },
                 b"bad",
                 2006
@@ -583,5 +596,52 @@ mod tests {
         .unwrap();
         assert_eq!(w.ready().unwrap().bytes, b"recover");
         assert!(!w.needs_keyframe());
+    }
+    #[test]
+    fn high_refresh_wan_reordering_uses_frame_slots_without_preallocating_frame_surfaces() {
+        let mut w = Window::new(200_000).unwrap();
+        w.push(h(0, 0, true), b"i", 0).unwrap();
+        for frame in 1..13 {
+            for part in 0..3 {
+                w.push(h(frame, part, false), b"p", u64::from(frame) * 1000)
+                    .unwrap();
+            }
+        }
+        assert!(w.ready().is_none());
+        assert!(!w.needs_keyframe());
+        assert!(w.storage() < 1000);
+        w.push(h(0, 1, true), b"d", 100_000).unwrap();
+        w.push(h(0, 2, true), b"r", 100_001).unwrap();
+        for frame in 0..13 {
+            assert_eq!(w.ready().unwrap().header.frame, frame);
+        }
+        assert_eq!(w.storage(), 0);
+    }
+    #[test]
+    fn an_entirely_unobserved_reference_has_a_short_bounded_gap_grace() {
+        let mut w = Window::new(200_000).unwrap();
+        w.push(
+            Header {
+                parts: 1,
+                ..h(0, 0, true)
+            },
+            b"i",
+            0,
+        )
+        .unwrap();
+        assert!(w.ready().is_some());
+        w.push(
+            Header {
+                parts: 1,
+                ..h(2, 0, false)
+            },
+            b"p",
+            1000,
+        )
+        .unwrap();
+        assert_eq!(w.next_deadline_us(), Some(51_000));
+        assert!(!w.expire(50_999));
+        assert!(w.expire(51_000));
+        assert!(w.needs_keyframe());
     }
 }

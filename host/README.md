@@ -388,12 +388,15 @@ and media header now require major version 2. Bounded reassembly, deadline-aware
 recovery, adaptive P/Q parity and congestion adaptation are always part of the
 media path. There are no additional GUI or configuration switches.
 
-The receiver retains at most four compressed access units, with an aggregate
+The receiver retains at most sixteen compressed access units, with an aggregate
 8 MiB encoded-capacity ceiling. Fragment metadata and at most eight cached parity
 groups per unit have separate fixed bounds. Out-of-order completion can require
 one temporary compressed-unit reorder buffer (at most 4 MiB), as in the previous
 single-unit assembler. No decoded-frame copy or CPU readback is introduced.
-Complete frames leave immediately in decoding dependency order. A lost reference
+Complete frames leave immediately in decoding dependency order. Slots do not
+allocate decoded surfaces or impose a fixed playout delay. An entirely unobserved
+reference gets a short 10–50 ms gap grace rather than waiting the full WAN budget.
+A lost reference
 or expired dependency requires a keyframe; arbitrary reference frames are never
 skipped. A new stream generation flushes previous-generation dependencies.
 
@@ -404,7 +407,7 @@ header field. A receiver can shorten, but never extend, an already observed
 frame deadline. Transit time is not inferred from unrelated machine clocks.
 Selective feedback includes at most eight observed holes, after reordering grace;
 these can request packets beyond the ACK bitmap. Sender repair history retains
-at most four units and 8 MiB of compressed capacity, plus the active unit. Expired
+at most sixteen units and 8 MiB of compressed capacity, plus the active unit. Expired
 or no-longer-useful repairs are omitted. An inline four-datagram repair outbox
 shares pacing with fresh video and audio; protection never increases the wire cap.
 

@@ -77,7 +77,7 @@ impl Repair {
     pub fn finish(&mut self, frame: Sending) {
         let now = frame.queued_at_us;
         self.history.retain(|f| f.expires() > now);
-        while self.history.len() >= 4
+        while self.history.len() >= crate::reassembly::FRAMES
             || self
                 .history
                 .iter()
@@ -442,9 +442,9 @@ mod tests {
                 &mut out
             )
             .unwrap());
-        for frame in 1..10 {
+        for frame in 1..20 {
             r.finish(sending(frame, 3));
-            assert!(r.history.len() <= 4);
+            assert!(r.history.len() <= crate::reassembly::FRAMES);
         }
         r.clear();
         assert!(r.history.is_empty());
