@@ -342,4 +342,13 @@ mod tests {
         }
         assert!(burst <= 60_000);
     }
+    #[test]
+    fn future_pacing_time_is_not_a_free_packet_reservation() {
+        let mut pacer = Pacer::new(1_000_000).unwrap();
+        assert_eq!(pacer.schedule(0, 1500).unwrap(), 0);
+        let at = pacer.schedule(0, 1500).unwrap();
+        assert!(at > 0);
+        assert_eq!(pacer.schedule(at, 1500).unwrap(), at);
+        assert!(pacer.schedule(at, 1500).unwrap() > at);
+    }
 }

@@ -126,7 +126,6 @@ impl Window {
         self.waiting_keyframe && self.next.is_none()
     }
     pub fn require_keyframe(&mut self) {
-        self.floor = self.next.or(self.floor);
         self.next = None;
         self.waiting_keyframe = true;
         self.slots.clear();
@@ -136,6 +135,7 @@ impl Window {
     }
     pub fn expire(&mut self, now: u64) -> bool {
         if self.next_deadline_us().is_some_and(|d| now >= d) {
+            self.floor = self.next.or(self.floor);
             self.require_keyframe();
             true
         } else {
@@ -559,6 +559,29 @@ mod tests {
             w.push(h(0, part, false), b"p", 1).unwrap();
         }
         assert_eq!(w.ready().unwrap().header.frame, 0);
+        assert!(!w.needs_keyframe());
+    }
+    #[test]
+    fn decoder_rejection_does_not_skip_the_immediately_following_idr() {
+        let mut w = Window::new(10_000).unwrap();
+        let first = Header {
+            parts: 1,
+            ..h(5, 0, true)
+        };
+        w.push(first, b"first", 0).unwrap();
+        assert_eq!(w.ready().unwrap().header.frame, 5);
+        w.require_keyframe();
+        assert!(w.needs_keyframe());
+        w.push(
+            Header {
+                parts: 1,
+                ..h(6, 0, true)
+            },
+            b"recover",
+            1,
+        )
+        .unwrap();
+        assert_eq!(w.ready().unwrap().bytes, b"recover");
         assert!(!w.needs_keyframe());
     }
 }

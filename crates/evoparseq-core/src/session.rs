@@ -592,7 +592,9 @@ async fn send_worker(
                 if old!=controller.bitrate(){worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);}
                 let charged=base+repair_wire;
                 let Some(budget_10ms)=adaptive_frame_budget(base,payload_limit,controller.wire_budget(),u64::from(video.bitrate)*12/10,controller.rtt_us().unwrap_or(50_000))?.and_then(|_|crate::congestion::frame_budget_10ms(charged,payload_limit,controller.wire_budget(),controller.rtt_us().unwrap_or(50_000)).ok()) else{need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;};
-                pending=Some(Sending{queued_at_us,bytes,ends,retry_bits:Vec::new(),header:Header{channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:encoded.generation,budget_10ms},offset:0});
+                let source_now=if encoded.timestamp_us.is_some(){crate::clock::now_100ns().ok().map(|now|now/10)}else{None};
+                let Some(budget_10ms)=crate::deadline::after_capture(budget_10ms,encoded.timestamp_us,source_now)else{need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;};
+                pending=Some(Sending{queued_at_us,bytes,ends,retry_bits:Vec::new(),parity_rows:controller.parity_rows(),header:Header{channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:encoded.generation,budget_10ms},offset:0});
                 wake=Instant::now();frame=frame.wrapping_add(1);
             }
             _=async{if wake>Instant::now(){tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;}},if pending.is_some()||!outbox.is_empty()=>{
@@ -626,7 +628,7 @@ async fn send_worker(
                 if !sent{pending=None;need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;}
                 sending.offset=end;sending.header.part+=1;
                 let now=start.elapsed().as_micros() as u64;
-                for row in 0..repair.rows(now){
+                for row in 0..repair.rows(now).min(sending.parity_rows){
                     if !outbox.is_full() && repair.parity_row(sending,payload_limit,now,row,&mut extra)?{outbox.push(&extra,sending.expires(),Kind::Parity)?;}
                 }
                 if end==sending.bytes.len(){

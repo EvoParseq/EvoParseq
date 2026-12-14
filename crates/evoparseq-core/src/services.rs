@@ -124,13 +124,18 @@ pub async fn send_audio(
             return Ok(());
         };
         let deadline = std::time::Instant::now() + left;
-        let at = pacer.schedule(start.elapsed().as_micros() as u64, packet.len() + 64)?;
-        let wake = start + Duration::from_micros(at);
-        if wake >= deadline {
-            return Ok(());
-        }
-        if wake > std::time::Instant::now() {
+        loop {
+            let now = start.elapsed().as_micros() as u64;
+            let at = pacer.schedule(now, packet.len() + 64)?;
+            if at <= now {
+                break;
+            }
+            let wake = start + Duration::from_micros(at);
+            if wake >= deadline {
+                return Ok(());
+            }
             tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;
+            // Recheck/consume the reservation after waking, just like video.
         }
         let sent = crate::deadline::send(conn, &packet, deadline).await?;
         *sequence = sequence.wrapping_add(1);

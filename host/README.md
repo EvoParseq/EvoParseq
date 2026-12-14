@@ -397,6 +397,8 @@ Complete frames leave immediately in decoding dependency order. A lost reference
 or expired dependency requires a keyframe; arbitrary reference frames are never
 skipped. A new stream generation flushes previous-generation dependencies.
 
+Known same-host capture age consumes the frame budget before transmission;
+missing source-clock observations retain the bounded queue-entry fallback.
 Each video packet carries the sender's remaining lifetime in the existing 10 ms
 header field. A receiver can shorten, but never extend, an already observed
 frame deadline. Transit time is not inferred from unrelated machine clocks.

@@ -11,6 +11,20 @@ pub fn remaining(now: u64, deadline: u64) -> Option<Duration> {
 pub fn budget(now: u64, deadline: u64) -> Option<u8> {
     remaining(now, deadline).map(|d| d.as_micros().div_ceil(10_000).min(100) as u8)
 }
+/// Capture timestamps are compared only to the same host's source clock.
+/// If that observation is unavailable, retain the bounded queue-entry policy;
+/// this does not establish a zero capture age or one-way network latency.
+pub fn after_capture(budget: u8, captured: Option<u64>, source_now: Option<u64>) -> Option<u8> {
+    let age = captured
+        .zip(source_now)
+        .and_then(|(capture, now)| now.checked_sub(capture));
+    let lifetime = u64::from(budget) * 10_000;
+    let remaining = match age {
+        Some(age) => lifetime.checked_sub(age)?,
+        None => lifetime,
+    };
+    (remaining > 0).then_some(remaining.div_ceil(10_000) as u8)
+}
 pub async fn send(conn: &DTLSConn, bytes: &[u8], deadline: Instant) -> Result<bool> {
     match conn
         .write_deadline(bytes, tokio::time::Instant::from_std(deadline))
@@ -98,5 +112,15 @@ mod tests {
         assert_eq!(&packet[..n], b"fresh");
         a.close().await.unwrap();
         b.close().await.unwrap();
+    }
+    #[test]
+    fn known_capture_age_consumes_the_same_budget_without_inventing_missing_clock_data() {
+        assert_eq!(after_capture(10, Some(1000), Some(21_000)), Some(8));
+        assert_eq!(after_capture(10, Some(1000), Some(101_000)), None);
+        assert_eq!(after_capture(10, Some(1000), Some(201_000)), None);
+        assert_eq!(after_capture(10, None, Some(21_000)), Some(10));
+        assert_eq!(after_capture(10, Some(1000), None), Some(10));
+        assert_eq!(after_capture(10, Some(1000), Some(999)), Some(10));
+        assert_eq!(after_capture(0, None, None), None);
     }
 }

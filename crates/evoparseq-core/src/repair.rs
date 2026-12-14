@@ -14,6 +14,7 @@ pub struct Sending {
     pub offset: usize,
     pub ends: Vec<usize>,
     pub retry_bits: Vec<u64>,
+    pub parity_rows: u8,
 }
 impl Sending {
     pub fn expires(&self) -> u64 {
@@ -109,7 +110,7 @@ impl Repair {
         out: &mut Vec<u8>,
     ) -> Result<bool> {
         let end = s.header.part;
-        if row >= self.rows(now)
+        if row >= self.rows(now).min(s.parity_rows)
             || now >= s.expires()
             || end == 0
             || (!end.is_multiple_of(GROUP) && end != s.header.parts)
@@ -332,6 +333,7 @@ mod tests {
             offset: 7,
             ends: vec![3, 6, 7],
             retry_bits: Vec::new(),
+            parity_rows: 2,
         };
         let mut r = Repair::default();
         let mut out = vec![];
