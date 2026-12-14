@@ -377,6 +377,7 @@ mod tests {
             offset: usize::from(parts) * 3,
             ends: Vec::new(),
             retry_bits: Vec::new(),
+            parity_rows: 2,
             header: Header {
                 channel: Channel::Video,
                 keyframe: true,
