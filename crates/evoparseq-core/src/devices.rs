@@ -62,7 +62,11 @@ struct Seat {
 }
 impl Seat {
     fn open(state: State) -> Result<Self> {
-        let desktop = crate::desktop_access::Binding::input()?;
+        let desktop = if state.input == ABSOLUTE {
+            crate::desktop_access::Binding::input()?
+        } else {
+            crate::desktop_access::Binding::attach()?
+        };
         let host = Input::open(Default::default())?;
         let (keyboard, mouse) = match state.input {
             ABSOLUTE => (host.user_keyboard()?, host.user_mouse()?),
