@@ -194,10 +194,7 @@ fn install_bundle(source_directory: &Path, directory: &Path) -> Result<()> {
             "Extract both host executables before installing"
         );
     }
-    let _pinned = protected_directory(
-        directory,
-        "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GRGX;;;BU)",
-    )?;
+    let _pinned = protected_directory(directory, super::installer::PROGRAM_ACL)?;
     for name in BINARIES {
         let input = source_directory.join(name);
         let temporary = directory.join(format!(

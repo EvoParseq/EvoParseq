@@ -4,6 +4,12 @@ use anyhow::{bail, ensure, Result};
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match &args[..] {
+        [command, action] if command == "installer" => {
+            return evoparseq_host::installer_action(action, None)
+        }
+        [command, action, owner] if command == "installer" => {
+            return evoparseq_host::installer_action(action, Some(owner))
+        }
         [command, mode] if command == "diagnostics" && matches!(mode.as_str(), "on" | "off") => {
             evoparseq_host::configure_diagnostics(mode == "on")?;
             println!("Service diagnostics {}. Reconnect from the tray or restart EvoParseqHost to apply. File: %ProgramData%\\EvoParseqHost\\host-connection.jsonl", mode);

@@ -60,12 +60,35 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Host release build failed' }
           & ./host/target/x86_64-pc-windows-msvc/release/evoparseq-host.exe --version
           if ($LASTEXITCODE -ne 0) { throw 'Host executable failed' }
+      - name: Package and exercise Windows installer lifecycle
+        shell: pwsh
+        env:
+          INSTALLER_BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tools = Join-Path $env:RUNNER_TEMP 'wix-tool'
+          dotnet tool install wix --version 7.0.1 --tool-path $tools --allow-roll-forward
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned WiX tool installation failed' }
+          $wix = Join-Path $tools 'wix.exe'
+          & $wix extension add -g WixToolset.UI.wixext/7.0.1
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned installer UI extension installation failed' }
+          ./ci-tests/host-installer.ps1 -Wix $wix -BuildNumber ([int]$env:INSTALLER_BUILD_NUMBER)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: EvoParseq-experimental-host-win64
           path: |
             host/target/x86_64-pc-windows-msvc/release/evoparseq-host.exe
             host/target/x86_64-pc-windows-msvc/release/evoparseq-host-tray.exe
+            host/EvoParseqHost-win64.msi
             host/README.md
             host/THIRD_PARTY_NOTICES.md
           if-no-files-found: error
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: failure()
+        with:
+          name: host-installer-failure-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/EvoParseq-host-*.log
+            host/EvoParseqHost-win64.*.log
+          if-no-files-found: ignore

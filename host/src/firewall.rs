@@ -162,6 +162,22 @@ impl<S: Store> Drop for Installation<S> {
         }
     }
 }
+pub(crate) fn installed(executable: &Path) -> Result<bool> {
+    let store = WindowsRules::open()?;
+    match store.find()? {
+        Some(rule) => {
+            ensure!(
+                owned(
+                    &rule,
+                    executable.to_str().context("Invalid executable path")?
+                )? && configured(&rule)?,
+                "Installer firewall rule conflicts with an existing rule"
+            );
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
 pub(crate) fn uninstall(executable: &Path) -> Result<()> {
     remove_owned(
         &WindowsRules::open()?,

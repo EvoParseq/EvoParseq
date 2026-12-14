@@ -1,0 +1,98 @@
+param(
+  [Parameter(Mandatory)][string]$Wix,
+  [Parameter(Mandatory)][ValidateRange(1,21844)][int]$BuildNumber
+)
+# Destructive lifecycle tests run only on a disposable GitHub Windows runner.
+$ErrorActionPreference = 'Stop'
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows') { throw 'Disposable GitHub Windows runner required' }
+$root = Split-Path $PSScriptRoot -Parent
+$profile = Join-Path $env:ProgramData 'EvoParseqHost'
+$program = Join-Path $env:ProgramFiles 'EvoParseqHost'
+$hostExe = Join-Path $root 'host/target/x86_64-pc-windows-msvc/release/evoparseq-host.exe'
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+if ((Get-Service EvoParseqHost -ErrorAction SilentlyContinue) -or (Test-Path $profile) -or (Test-Path $program)) { throw 'Expected a clean disposable runner' }
+function Install-Msi([string]$Path, [string]$Mode, [int]$Expected = 0) {
+  $log = [IO.Path]::ChangeExtension($Path, "$Mode.log")
+  $start = [Diagnostics.ProcessStartInfo]::new('msiexec.exe')
+  $start.UseShellExecute = $false
+  $start.CreateNoWindow = $true
+  foreach ($arg in @("/$Mode",$Path,'/qn','/norestart','/L*v',$log)) { $start.ArgumentList.Add($arg) }
+  $process = [Diagnostics.Process]::Start($start)
+  if (-not $process.WaitForExit(120000)) { throw 'MSI lifecycle timed out' }
+  if ($process.ExitCode -ne $Expected) {
+    Get-Content -LiteralPath $log -Tail 100
+    throw "MSI $Mode returned $($process.ExitCode), expected $Expected"
+  }
+}
+function Assert-Installed {
+  (Get-Service EvoParseqHost).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+  if ((Get-Service EvoParseqHost).Status -ne 'Running') { throw 'Service not running' }
+  if ((Get-CimInstance Win32_Service -Filter "Name='EvoParseqHost'").StartMode -ne 'Manual') { throw 'Update changed the existing startup policy' }
+  $rule = @(Get-NetFirewallRule -DisplayName 'EvoParseq Host - installed UDP' -ErrorAction Stop)
+  if ($rule.Count -ne 1 -or $rule[0].Direction -ne 'Inbound' -or $rule[0].Action -ne 'Allow') { throw 'Missing scoped host firewall rule' }
+  $application = $rule[0] | Get-NetFirewallApplicationFilter
+  if ($application.Program -ine (Join-Path $program 'evoparseq-host.exe')) { throw 'Wrong firewall executable scope' }
+  if (-not (Test-Path (Join-Path $env:ProgramData 'Microsoft/Windows/Start Menu/Programs/EvoParseq Host/EvoParseq Host.lnk'))) { throw 'Missing Start Menu shortcut' }
+}
+function Assert-Preserved {
+  foreach ($item in $script:snapshot) {
+    $bytes = [IO.File]::ReadAllBytes($item.Path)
+    if ($item.Log) {
+      if ($bytes.Length -lt $item.Bytes.Length -or ([Convert]::ToHexString($bytes,0,$item.Bytes.Length) -ne [Convert]::ToHexString($item.Bytes))) { throw 'Existing log prefix was not preserved' }
+    } elseif ((Get-FileHash -LiteralPath $item.Path).Hash -ne $item.Hash) { throw "Persistent data changed: $([IO.Path]::GetFileName($item.Path))" }
+  }
+}
+$first = Join-Path $env:RUNNER_TEMP 'EvoParseq-host-old.msi'
+$output = Join-Path $root 'host/EvoParseqHost-win64.msi'
+$bad = Join-Path $env:RUNNER_TEMP 'EvoParseq-host-rollback.msi'
+& (Join-Path $root 'scripts/package-host.ps1') -Wix $Wix -Version "0.1.$($BuildNumber*3)" -Output $first
+& (Join-Path $root 'scripts/package-host.ps1') -Wix $Wix -Version "0.1.$($BuildNumber*3+1)" -Output $output
+& (Join-Path $root 'scripts/package-host.ps1') -Wix $Wix -Version "0.1.$($BuildNumber*3+2)" -Output $bad
+# Inject a controlled failure only into a disposable test MSI, never the artifact.
+$installer = New-Object -ComObject WindowsInstaller.Installer
+$db = $installer.OpenDatabase($bad, 1)
+foreach ($sql in @(
+  "INSERT INTO CustomAction (Action, Type, Target) VALUES ('TestFailure', 19, 'Controlled rollback fixture')",
+  "INSERT INTO InstallExecuteSequence (Action, Condition, Sequence) VALUES ('TestFailure', 'NOT REMOVE', 5901)"
+)) { $view=$db.OpenView($sql); $view.Execute(); $view.Close() }
+$db.Commit()
+[Runtime.InteropServices.Marshal]::FinalReleaseComObject($db) | Out-Null
+[Runtime.InteropServices.Marshal]::FinalReleaseComObject($installer) | Out-Null
+# First-install failure must leave no service or owned rule.
+Install-Msi $bad 'i' 1603
+if (Get-Service EvoParseqHost -ErrorAction SilentlyContinue) { throw 'Rollback left a new service' }
+if (Get-NetFirewallRule -DisplayName 'EvoParseq Host - installed UDP' -ErrorAction SilentlyContinue) { throw 'Rollback left a new firewall rule' }
+# Adopt the existing manual installation, including its DPAPI key and preferences.
+& $hostExe install $sid
+if ($LASTEXITCODE -ne 0) { throw 'Manual migration fixture failed' }
+Stop-Service EvoParseqHost
+Set-Service EvoParseqHost -StartupType Manual
+$policyPath=Join-Path $profile 'control.json'
+$policy=Get-Content $policyPath -Raw | ConvertFrom-Json
+$policy.connect=$false
+$policy | ConvertTo-Json | Set-Content $policyPath
+[IO.File]::WriteAllText((Join-Path $profile 'host-settings.json'), '{"fixture":"preserve this configuration"}')
+[IO.File]::WriteAllText((Join-Path $profile 'host-connection.jsonl'), ('{"fixture":"preserve old log"}'+[Environment]::NewLine))
+$script:snapshot=@(Get-ChildItem $profile -File | ForEach-Object {
+  @{Path=$_.FullName;Hash=(Get-FileHash -LiteralPath $_.FullName).Hash;Bytes=[IO.File]::ReadAllBytes($_.FullName);Log=$_.Extension -eq '.jsonl'}
+})
+Install-Msi $first 'i'
+Assert-Installed
+Assert-Preserved
+Install-Msi $first 'fa'
+Assert-Installed
+Assert-Preserved
+Install-Msi $output 'i'
+Assert-Installed
+Assert-Preserved
+# A failed update must restore the prior MSI, service, firewall and profile.
+Install-Msi $bad 'i' 1603
+Assert-Installed
+Assert-Preserved
+Install-Msi $output 'x'
+if (Get-Service EvoParseqHost -ErrorAction SilentlyContinue) { throw 'Uninstall left the service' }
+if (Get-NetFirewallRule -DisplayName 'EvoParseq Host - installed UDP' -ErrorAction SilentlyContinue) { throw 'Uninstall left the owned firewall rule' }
+foreach ($path in @($profile,$program,(Join-Path $env:ProgramData 'Microsoft/Windows/Start Menu/Programs/EvoParseq Host'))) {
+  if (Test-Path -LiteralPath $path) { throw "Uninstall left host-owned state: $path" }
+}
+Write-Output 'MSI first-install rollback, manual migration, repair, upgrade, failed-upgrade rollback and full uninstall passed'

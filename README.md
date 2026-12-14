@@ -59,10 +59,16 @@ for this branch/PR:
 | Artifact | Executable | Guide |
 | --- | --- | --- |
 | `EvoParseq-native-client-win64` | `EvoParseq.exe` | [Client and TURN settings](client/README.md) |
-| `EvoParseq-experimental-host-win64` | `evoparseq-host.exe` | [Host setup and diagnostics](host/README.md) |
+| `EvoParseq-experimental-host-win64` | `EvoParseqHost-win64.msi` (installer), `evoparseq-host.exe` (console) | [Host setup and diagnostics](host/README.md) |
 
 Builds, compiled tests and Clippy run in GitHub CI only. Local compilation is
 not part of this branch's development workflow.
+
+For the service, run **EvoParseqHost-win64.msi** and pair through its tray. Run a
+newer MSI to update while retaining keys, settings and logs; final uninstall from
+Windows Settings removes all host-owned data. See [installer lifecycle](host/README.md#install-update-and-remove).
+
+For manual console testing:
 
 1. On the host, create its protected identity:
 

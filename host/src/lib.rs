@@ -37,3 +37,8 @@ mod diagnostics;
 mod event_log;
 #[cfg(windows)]
 pub use diagnostics::configure as configure_diagnostics;
+
+#[cfg(windows)]
+mod installer;
+#[cfg(windows)]
+pub use installer::run as installer_action;

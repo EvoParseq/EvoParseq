@@ -1,0 +1,61 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="EvoParseq Host" Manufacturer="EvoParseq" Version="$(var.ProductVersion)" UpgradeCode="14CE465F-A411-482A-BC73-162678C98A82" Scope="perMachine" InstallerVersion="500" Compressed="yes">
+    <SummaryInformation Description="EvoParseq Windows host service" />
+    <!-- Removal is inside the MSI transaction: failure rolls back the old install. -->
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer EvoParseq Host is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Property Id="ARPCOMMENTS" Value="EvoParseq Host service and tray controller" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="REINSTALLMODE" Value="amus" />
+    <Launch Condition="Installed OR VersionNT64" Message="EvoParseq Host requires 64-bit Windows 10 or later." />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+    <ui:WixUI Id="WixUI_Minimal" />
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="EvoParseqHost">
+        <Component Id="Host" Guid="A06887E8-D5B7-4396-AD94-9D150A45F350" Bitness="always64">
+          <File Id="HostExe" Source="$(var.BinDir)\evoparseq-host.exe" KeyPath="yes" />
+          <ServiceInstall Id="HostService" Name="EvoParseqHost" DisplayName="EvoParseq Host" Description="Private Nostr signaling and authenticated console-session media host." Type="ownProcess" Start="auto" ErrorControl="normal" Account="LocalSystem" Arguments="service" Vital="yes" />
+          <!-- Delete on install adopts the previous manual service at the same protected path. -->
+          <ServiceControl Id="HostControl" Name="EvoParseqHost" Stop="both" Remove="both" Start="install" Wait="yes" />
+          <RemoveFolder Id="RemoveProgramFolder" On="uninstall" />
+        </Component>
+        <Component Id="Tray" Guid="87B3F9B8-0B98-41C5-9773-18DCD6982AFA" Bitness="always64">
+          <File Id="TrayExe" Source="$(var.BinDir)\evoparseq-host-tray.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="Documentation" Guid="0162C246-1EDC-4996-A726-A32DF138A57D" Bitness="always64">
+          <File Source="$(var.SourceDir)\host\README.md" KeyPath="yes" />
+          <File Source="$(var.SourceDir)\host\THIRD_PARTY_NOTICES.md" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="HostMenu" Name="EvoParseq Host">
+        <Component Id="HostShortcut" Guid="B029DD05-F972-4C18-900F-1AF77F855C90" Bitness="always64">
+          <Shortcut Id="TrayShortcut" Name="EvoParseq Host" Target="[#TrayExe]" WorkingDirectory="INSTALLFOLDER" />
+          <RemoveFolder Id="RemoveHostMenu" On="uninstall" />
+          <RegistryValue Root="HKLM" Key="Software\EvoParseq\Host" Name="Installed" Value="1" Type="integer" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="HostFeature" Title="EvoParseq Host" Level="1">
+      <ComponentRef Id="Host" /><ComponentRef Id="Tray" /><ComponentRef Id="Documentation" /><ComponentRef Id="HostShortcut" />
+    </Feature>
+    <!-- Embedded Rust host actions remain available after installed files are removed. -->
+    <Binary Id="InstallerActions" SourceFile="$(var.BinDir)\evoparseq-host.exe" />
+    <CustomAction Id="RollbackProfile" BinaryRef="InstallerActions" ExeCommand="installer rollback" Execute="rollback" Impersonate="no" Return="check" />
+    <CustomAction Id="PrepareProfile" BinaryRef="InstallerActions" ExeCommand="installer prepare [UserSID]" Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="ConfigureHost" BinaryRef="InstallerActions" ExeCommand="installer configure" Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="RemoveHostRule" BinaryRef="InstallerActions" ExeCommand="installer remove-rule" Execute="deferred" Impersonate="no" Return="check" />
+    <CustomAction Id="CommitProfile" BinaryRef="InstallerActions" ExeCommand="installer commit" Execute="commit" Impersonate="no" Return="check" />
+    <CustomAction Id="PurgeProfile" BinaryRef="InstallerActions" ExeCommand="installer purge" Execute="commit" Impersonate="no" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="RollbackProfile" After="InstallInitialize" Condition="NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="PrepareProfile" After="RollbackProfile" Condition="NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="ConfigureHost" After="InstallServices" Condition="NOT REMOVE~=&quot;ALL&quot;" />
+      <Custom Action="RemoveHostRule" After="StopServices" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="CommitProfile" Before="InstallFinalize" Condition="NOT REMOVE~=&quot;ALL&quot;" />
+      <!-- Upgrade uninstall must never delete persistent files. Only a final removal may. -->
+      <Custom Action="PurgeProfile" Before="CommitProfile" Condition="REMOVE~=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

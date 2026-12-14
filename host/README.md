@@ -2,8 +2,50 @@
 
 The Windows host is the capture/encoding endpoint for the independent
 [EvoParseq client](../client/README.md). Use matching GitHub CI builds from
-`codex/experimental-windows-host`. The host has no account login or GUI.
+`codex/experimental-windows-host`. The host has no account login; its user tray manages pairing and service controls.
 The paired client controls media, input, audio and display settings.
+
+## Install, update and remove
+
+Download **EvoParseqHost-win64.msi** from a successful matching GitHub CI host
+artifact. Double-click it and approve the Windows administrator prompt. It
+installs the LocalSystem service (automatic before sign-in), the ordinary-user
+tray and a Start Menu shortcut. The existing UDP firewall exception is scoped
+to the installed host executable. No Cloudflare credentials belong on the host.
+Open **EvoParseq Host** from Start to pair the client using the tray.
+
+- Program files: `%ProgramFiles%\EvoParseqHost`.
+- Private keys, authorization/configuration and logs: `%ProgramData%\EvoParseqHost`,
+  with the same SYSTEM/Administrators protection as before. Ordinary users use
+  the authenticated tray controller rather than opening private files.
+- **Update:** run the newer MSI directly; do not uninstall first. Existing keys,
+  client authorization, controller owner, connect preference, service startup
+  preference and existing logs are retained. The service is stopped while its
+  files are replaced, so an active session disconnects. MSI rollback restores
+  the previous installation if the update fails.
+- **Repair:** run the same MSI again and select Repair.
+- **Remove:** Windows Settings → Apps → Installed apps → **EvoParseq Host** →
+  Uninstall. Final removal deletes the service, owned UDP exception, installed
+  files, Start Menu shortcut, and **all host keys, settings and logs**. A later
+  clean install needs pairing again. Unrelated firewall rules/drivers are not
+  removed. During a major upgrade, the old package's removal never purges data.
+
+The MSI also adopts an existing manual service at the same protected path,
+without requiring a manual uninstall or copying its DPAPI files. Unexpected
+writable/reparse directories or a conflicting service/firewall rule are rejected
+rather than trusted. Native driver installation remains separate.
+
+Unattended administrator deployment uses standard Windows Installer commands:
+
+```powershell
+msiexec.exe /i .\EvoParseqHost-win64.msi /qn /norestart
+msiexec.exe /x .\EvoParseqHost-win64.msi /qn /norestart
+```
+
+MSI authoring uses pinned WiX 7.0.1 in GitHub CI only; it adds no host runtime
+dependency. The application and custom installer actions remain Rust. CI tests
+exercise real first-install rollback, manual migration, repair, upgrade,
+failed-upgrade rollback and final removal on disposable Windows runners.
 
 ## Pair and run
 

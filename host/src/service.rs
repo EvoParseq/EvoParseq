@@ -133,6 +133,71 @@ fn set_startup_for(service: &Scm, automatic: bool) -> Result<()> {
         )
     })
 }
+/// Validate the exact service image before an MSI adopts a previous manual install.
+pub(crate) fn installer_startup() -> Result<Option<bool>> {
+    let manager = manager(SC_MANAGER_CONNECT)?;
+    let raw = unsafe {
+        OpenServiceW(
+            manager.0,
+            wide(platform::SERVICE).as_ptr(),
+            SERVICE_QUERY_CONFIG,
+        )
+    };
+    if raw.is_null() {
+        ensure!(
+            unsafe { GetLastError() } == ERROR_SERVICE_DOES_NOT_EXIST,
+            "Cannot inspect installed host service"
+        );
+        return Ok(None);
+    }
+    let service = Scm::new(raw)?;
+    unsafe {
+        let mut size = 0;
+        let _ = QueryServiceConfigW(service.0, null_mut(), 0, &mut size);
+        ensure!(
+            size > 0 && size <= 64 * 1024,
+            "Invalid service configuration size"
+        );
+        let mut data = vec![0usize; (size as usize).div_ceil(std::mem::size_of::<usize>())];
+        let config = data.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
+        check(QueryServiceConfigW(service.0, config, size, &mut size))?;
+        let expected = wide(format!(
+            "\"{}\" service",
+            platform::installed_executable()?.display()
+        ));
+        let actual = (*config).lpBinaryPathName;
+        ensure!(!actual.is_null(), "Missing host service image");
+        // The API string is within its returned allocation; compare a bounded slice.
+        let base = data.as_ptr() as usize;
+        let address = actual as usize;
+        let end = base + size as usize;
+        ensure!(
+            address >= base && address < end && expected.len() <= (end - address) / 2,
+            "Invalid host service image buffer"
+        );
+        ensure!(
+            String::from_utf16_lossy(std::slice::from_raw_parts(actual, expected.len()))
+                .eq_ignore_ascii_case(&String::from_utf16_lossy(&expected)),
+            "Existing service does not use the protected EvoParseq executable"
+        );
+        Ok(Some((*config).dwStartType == SERVICE_AUTO_START))
+    }
+}
+pub(crate) fn installer_running() -> Result<bool> {
+    Ok(status(open(SERVICE_QUERY_STATUS)?.0)?.dwCurrentState == SERVICE_RUNNING)
+}
+pub(crate) fn installer_configure(owner: &str, automatic: bool) -> Result<()> {
+    ipc::validate_owner(owner)?;
+    ensure!(
+        installer_startup()?.is_some(),
+        "MSI did not register the host service"
+    );
+    let service = open(WRITE_DAC | SERVICE_CHANGE_CONFIG)?;
+    let security =
+        platform::Descriptor::new(&format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x15;;;{owner})"))?;
+    check(unsafe { SetServiceObjectSecurity(service.0, DACL_SECURITY_INFORMATION, security.0) })?;
+    set_startup_for(&service, automatic)
+}
 pub fn install(owner: Option<&str>, automatic: bool) -> Result<()> {
     unsafe {
         let owner = owner.map_or_else(ipc::current_sid, |sid| Ok(sid.to_string()))?;
