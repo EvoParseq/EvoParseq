@@ -56,10 +56,10 @@ impl Store for WindowsRules {
         }
     }
     fn add(&self, rule: &INetFwRule) -> Result<()> {
-        Ok(unsafe { self.rules.Add(rule)? })
+        unsafe { self.rules.Add(rule).map_err(Into::into) }
     }
     fn remove(&self) -> Result<()> {
-        Ok(unsafe { self.rules.Remove(&BSTR::from(NAME))? })
+        unsafe { self.rules.Remove(&BSTR::from(NAME)).map_err(Into::into) }
     }
 }
 fn draft(executable: &str) -> Result<INetFwRule> {
@@ -86,8 +86,8 @@ fn draft(executable: &str) -> Result<INetFwRule> {
 }
 fn owned(rule: &INetFwRule, executable: &str) -> Result<bool> {
     unsafe {
-        Ok(rule.Name()?.to_string() == NAME
-            && rule.Grouping()?.to_string() == GROUP
+        Ok(rule.Name()? == NAME
+            && rule.Grouping()? == GROUP
             && rule
                 .ApplicationName()?
                 .to_string()
@@ -101,10 +101,10 @@ fn configured(rule: &INetFwRule) -> Result<bool> {
         Ok(rule.Profiles()? == PROFILES
             && rule.Action()? == NET_FW_ACTION_ALLOW
             && rule.Enabled()?.as_bool()
-            && rule.LocalPorts()?.to_string() == "*"
-            && rule.RemotePorts()?.to_string() == "*"
-            && rule.LocalAddresses()?.to_string() == "*"
-            && rule.RemoteAddresses()?.to_string() == "*")
+            && rule.LocalPorts()? == "*"
+            && rule.RemotePorts()? == "*"
+            && rule.LocalAddresses()? == "*"
+            && rule.RemoteAddresses()? == "*")
     }
 }
 fn remove_owned(store: &impl Store, executable: &str) -> Result<()> {
