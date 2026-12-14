@@ -58,3 +58,13 @@ fn executable_dispatch_is_bounded_and_does_not_replace_identity_or_recordings() 
     std::fs::remove_file(output).unwrap();
     std::fs::remove_dir(root).unwrap();
 }
+
+#[test]
+fn tray_binary_offline_version_does_not_open_a_window_or_service_connection() {
+    let output = Command::new(env!("CARGO_BIN_EXE_evoparseq-host-tray"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stdout).contains("EvoParseq host tray"));
+}

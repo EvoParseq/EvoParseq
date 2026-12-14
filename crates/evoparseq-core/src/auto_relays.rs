@@ -190,6 +190,15 @@ impl Inbox {
             Self::Automatic(m) => m.send(signal).await,
         }
     }
+    #[cfg(any(feature = "host-capture", test))]
+    pub(crate) fn observe(&mut self, status: Arc<crate::host_status::HostStatus>) {
+        self.mailbox_mut().observer = Some(status);
+        self.mailbox_mut().report_health();
+    }
+    #[cfg(any(feature = "host-capture", test))]
+    pub(crate) fn observer(&mut self) -> Option<Arc<crate::host_status::HostStatus>> {
+        self.mailbox_mut().observer.clone()
+    }
     fn mailbox_mut(&mut self) -> &mut Mailbox {
         match self {
             Self::Manual(m) => m,
@@ -199,6 +208,9 @@ impl Inbox {
     #[cfg(any(feature = "host-capture", test))]
     pub(crate) async fn presence(&mut self, state: crate::presence::State) {
         let mailbox = self.mailbox_mut();
+        if let Some(observer) = &mailbox.observer {
+            observer.set_active(state == crate::presence::State::Busy);
+        }
         if mailbox.presence.is_none() {
             if let Some(instance) = &mailbox.instance {
                 mailbox.presence = Some(Arc::new(std::sync::Mutex::new(
@@ -921,6 +933,7 @@ impl AutoMailbox {
         let mut next = Mailbox::empty(self.mailbox.keys.clone(), self.mailbox.peer, true);
         next.protection = self.mailbox.protection.clone();
         next.presence = self.mailbox.presence.clone();
+        next.observer = self.mailbox.observer.clone();
         next.instance = self.mailbox.instance.clone();
         let network = &self.network;
         let inputs: Vec<_> = selected
@@ -1446,6 +1459,7 @@ impl AutoMailbox {
             if let Some(signal) = self.take_pending(session)? {
                 return Ok(signal);
             }
+            self.mailbox.report_health();
             let has_streams = !self.mailbox.streams.is_empty();
             if session.is_some() && !has_streams && self.refreshes.is_empty() {
                 bail!("all Nostr inbox sockets closed");
@@ -1483,6 +1497,7 @@ impl AutoMailbox {
         let mut mailbox = Mailbox::empty(self.mailbox.keys.clone(), self.mailbox.peer, true);
         mailbox.protection = self.mailbox.protection.clone();
         mailbox.presence = self.mailbox.presence.clone();
+        mailbox.observer = self.mailbox.observer.clone();
         mailbox.instance = self.mailbox.instance.clone();
         let mut work = Box::new(Self {
             mailbox,

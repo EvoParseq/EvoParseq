@@ -860,7 +860,10 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "evoparseq-core",
+ "serde",
+ "serde_json",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

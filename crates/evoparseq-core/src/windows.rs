@@ -635,6 +635,7 @@ pub struct Capture {
     _manager: IMFDXGIDeviceManager,
     _device: ID3D11Device,
     _runtime: Runtime,
+    _desktop: crate::desktop_access::Binding,
 }
 impl crate::media::Source for Capture {
     fn timestamp_us(&self) -> Option<u64> {
@@ -708,6 +709,7 @@ impl Capture {
         meters: Arc<crate::media::Meters>,
     ) -> Result<Self> {
         let video = video.validate()?;
+        let desktop = crate::desktop_access::Binding::attach()?;
         unsafe {
             let runtime = Runtime::start()?;
             let adapters = crate::gpu_windows::enumerate()?;
@@ -958,6 +960,7 @@ impl Capture {
                 _manager: manager,
                 _device: device,
                 _runtime: runtime,
+                _desktop: desktop,
             })
         }
     }

@@ -44,7 +44,7 @@ unaffected. Use matching client and host builds from this branch.
   bounded lease and Unknown when liveness cannot be established. See
   [presence and lifecycle](docs/HOST_PRESENCE_AND_SERVICE.md).
 - **Persistent host process**: after disconnect, the host waits for another
-  authorized connection. The current executable is not yet a Windows service.
+  authorized connection. The optional Windows service starts before sign-in; a separate user tray manages pairing and Nostr connectivity. See [service setup](host/README.md#windows-service-and-tray).
 
 These features are under active development. Hardware/driver support and
 network conditions affect results. A 3–4 second first-image time is the setup
@@ -137,7 +137,7 @@ Bounds, expiry and replay protection are enforced at the endpoints. This is
 not a post-quantum profile or a claim of independent security certification.
 See [security and latency](docs/evoparseq-security-and-latency.md).
 
-H.264 is the current host codec. HEVC/subframe HEVC, HDR and service deployment
+H.264 is the current host codec. HEVC/subframe HEVC and HDR
 require further integration and validation. Retaining a decoder capability
 does not mean that the protocol currently advertises that streaming mode.
 

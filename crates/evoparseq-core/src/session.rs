@@ -247,9 +247,31 @@ pub async fn serve_until(
     settings: &Settings,
     stop: impl std::future::Future<Output = Result<()>>,
 ) -> Result<()> {
+    serve_monitored(settings, stop, std::sync::Arc::default()).await
+}
+#[cfg(feature = "host-capture")]
+pub async fn serve_monitored(
+    settings: &Settings,
+    stop: impl std::future::Future<Output = Result<()>>,
+    status: std::sync::Arc<crate::host_status::HostStatus>,
+) -> Result<()> {
+    struct Reset(std::sync::Arc<crate::host_status::HostStatus>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            self.0.set_active(false);
+            self.0
+                .set_signaling(crate::host_status::Signaling::Disconnected);
+        }
+    }
+    let _reset = Reset(status.clone());
+    status.set_signaling(crate::host_status::Signaling::Connecting);
+    tokio::pin!(stop);
+    let mut inbox =
+        tokio::select! {result=&mut stop=>return result,result=mailbox(settings)=>result?};
+    inbox.observe(status);
     serve_sessions(
         Video::MAXIMUM,
-        mailbox(settings).await?,
+        inbox,
         false,
         |stream| {
             let mut worker = capture(stream);
@@ -309,12 +331,19 @@ pub(crate) async fn serve_sessions<F: std::future::Future<Output = Result<Inbox>
         };
         let Ok(request) = request else {
             eprintln!("Signaling unavailable. Reconnecting...");
+            let observer = inbox.observer();
+            if let Some(status) = &observer {
+                status.set_signaling(crate::host_status::Signaling::Unavailable);
+            }
             inbox = tokio::select! { result=&mut stop=>return result, inbox=async {
                 loop {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     if let Ok(next)=reopen().await {break next;}
                 }
             }=>inbox };
+            if let Some(status) = observer {
+                inbox.observe(status);
+            }
             continue;
         };
         // Own both handles outside the cancellable future. Drop the driver

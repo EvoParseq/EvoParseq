@@ -1,5 +1,10 @@
 use std::{env, fs, path::PathBuf, process::Command};
 pub fn main() {
+    let description = if env::var("CARGO_PKG_NAME").as_deref() == Ok("evoparseq-host") {
+        "EvoParseq Host"
+    } else {
+        "EvoParseq native client"
+    };
     println!("cargo:rustc-check-cfg=cfg(feature, values(\"desktop-telemetry\"))");
     println!("cargo:rerun-if-changed=../assets/evoparseq.ico");
     if !env::var("TARGET")
@@ -33,7 +38,7 @@ BEGIN
  BEGIN
   BLOCK "040904B0"
   BEGIN
-   VALUE "FileDescription", "EvoParseq native client\0"
+   VALUE "FileDescription", "{description}\0"
    VALUE "ProductName", "EvoParseq\0"
    VALUE "FileVersion", "{version}\0"
    VALUE "ProductVersion", "{version}\0"

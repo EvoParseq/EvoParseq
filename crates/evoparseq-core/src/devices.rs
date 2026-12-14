@@ -54,12 +54,15 @@ impl PointerGuard {
 
 struct Seat {
     guard: PointerGuard,
+    transition: crate::control::DesktopTransition,
     keyboard: Box<dyn Keyboard>,
     mouse: Box<dyn Mouse>,
     previous: State,
+    desktop: crate::desktop_access::Binding,
 }
 impl Seat {
     fn open(state: State) -> Result<Self> {
+        let desktop = crate::desktop_access::Binding::attach()?;
         let host = Input::open(Default::default())?;
         let (keyboard, mouse) = match state.input {
             ABSOLUTE => (host.user_keyboard()?, host.user_mouse()?),
@@ -70,12 +73,39 @@ impl Seat {
         previous.release();
         Ok(Self {
             guard: Default::default(),
+            transition: Default::default(),
             keyboard,
             mouse,
             previous,
+            desktop,
         })
     }
     fn sync(&mut self, mut state: State, meters: &Meters) -> Result<()> {
+        let changed = self
+            .desktop
+            .ensure_current(self.transition.requires_check(&state))?;
+        if changed {
+            for &key in Key::ALL {
+                if let Some((code, extended)) = scan::of(key) {
+                    if self
+                        .previous
+                        .pressed(usize::from(code) + 128 * usize::from(extended))
+                    {
+                        let _ = self.keyboard.key(key, false);
+                    }
+                }
+            }
+            for (i, &button) in MouseButton::ALL[..3].iter().enumerate() {
+                if self.previous.buttons & (1 << i) != 0 {
+                    let _ = self.mouse.button(button, false);
+                }
+            }
+            self.previous.release();
+            self.previous.x = state.x;
+            self.previous.y = state.y;
+            self.previous.wheel = state.wheel;
+        }
+        self.transition.filter(changed, &mut state);
         if state.keys != self.previous.keys {
             for &key in Key::ALL {
                 let Some((code, extended)) = scan::of(key) else {
@@ -794,6 +824,7 @@ mod tests {
         let f = Fake::default();
         let mut seat = Seat {
             guard: Default::default(),
+            transition: Default::default(),
             keyboard: Box::new(f.clone()),
             mouse: Box::new(f.clone()),
             previous: Default::default(),
@@ -823,6 +854,7 @@ mod tests {
         let g = Fake::default();
         let mut switching = Seat {
             guard: Default::default(),
+            transition: Default::default(),
             keyboard: Box::new(g.clone()),
             mouse: Box::new(g.clone()),
             previous: State {

@@ -17,6 +17,9 @@ impl Log for Writer {
         allowed(metadata)
     }
     fn log(&self, record: &Record<'_>) {
+        if !crate::event_log::enabled() {
+            return;
+        }
         if let Some(details) = entry(record) {
             crate::event_log::record(
                 record.level().as_str(),

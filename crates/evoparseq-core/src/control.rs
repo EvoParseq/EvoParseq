@@ -664,3 +664,75 @@ mod tests {
         );
     }
 }
+
+/// Do not turn a held key/drag from a previous desktop into a new press on a
+/// logon/secure desktop. A physical release clears each blocked bit separately.
+#[cfg(any(feature = "devices", test))]
+#[derive(Default)]
+pub(crate) struct DesktopTransition {
+    previous_keys: [u8; 32],
+    previous_buttons: u8,
+    keys: [u8; 32],
+    buttons: u8,
+    active: bool,
+}
+#[cfg(any(feature = "devices", test))]
+impl DesktopTransition {
+    pub(crate) fn requires_check(&self, state: &State) -> bool {
+        state.keys != self.previous_keys || state.buttons != self.previous_buttons
+    }
+    pub(crate) fn filter(&mut self, changed: bool, state: &mut State) {
+        if changed {
+            self.keys = self.previous_keys;
+            self.buttons = self.previous_buttons;
+            self.active = true;
+        }
+        self.previous_keys = state.keys;
+        self.previous_buttons = state.buttons;
+        if !self.active {
+            return;
+        }
+        for (blocked, key) in self.keys.iter_mut().zip(&mut state.keys) {
+            *blocked &= *key;
+            *key &= !*blocked;
+        }
+        self.buttons &= state.buttons;
+        state.buttons &= !self.buttons;
+        self.active = self.buttons != 0 || self.keys.iter().any(|key| *key != 0);
+    }
+}
+#[cfg(test)]
+mod desktop_transition_tests {
+    use super::*;
+    #[test]
+    fn held_controls_are_released_and_must_be_released_before_a_new_desktop_press() {
+        let mut gate = DesktopTransition::default();
+        let mut state = State {
+            input: ABSOLUTE,
+            buttons: 1,
+            ..Default::default()
+        };
+        state.keys[0] = 3;
+        let original = state;
+        assert!(gate.requires_check(&state));
+        gate.filter(false, &mut state);
+        assert!(!gate.requires_check(&state));
+        assert_eq!(state, original);
+        gate.filter(true, &mut state);
+        assert_eq!(state.keys[0], 0);
+        assert_eq!(state.buttons, 0);
+        state = original;
+        state.keys[0] |= 4;
+        gate.filter(false, &mut state);
+        assert_eq!(state.keys[0], 4);
+        assert_eq!(state.buttons, 0);
+        state = original;
+        state.keys[0] = 0;
+        state.buttons = 0;
+        gate.filter(false, &mut state);
+        assert!(!gate.active);
+        state = original;
+        gate.filter(false, &mut state);
+        assert_eq!(state, original);
+    }
+}

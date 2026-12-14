@@ -309,11 +309,11 @@ async fn discover(
     if urls.is_empty() {
         return Ok(Vec::new());
     }
-    let sockets=stream::iter(urls.into_iter().take(2).map(|url|async move {
+    let sockets=stream::iter(urls.into_iter().map(|url|async move {
         let mut socket=network.open(&url).await?;
         socket.send(Message::Text(json!(["REQ","evoparseq-presence",{"kinds":[1059],"#p":[client.to_hex()],"limit":16}]).to_string().into())).await?;
         Ok::<_,anyhow::Error>((url,socket))
-    })).buffer_unordered(2).filter_map(|s|async{s.ok()}).collect::<Vec<_>>().await;
+    })).buffer_unordered(4).filter_map(|s|async{s.ok()}).take(2).collect::<Vec<_>>().await;
     ensure!(!sockets.is_empty(), "host presence inbox unreachable");
     Ok(sockets)
 }

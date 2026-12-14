@@ -83,8 +83,8 @@ for transport bounds and remaining limitations.
 
 ## Capture and hardware encoding
 
-Run in an interactive Windows desktop session. Windows service hosting is
-future work. The host installs no driver or service and ordinary streaming
+Run the portable `serve` command in an interactive Windows desktop session. Windows service hosting is
+also available as described below. The portable host installs no driver or service and ordinary streaming
 does not require administrator rights.
 
 DXGI Desktop Duplication captures an attached output of the selected physical
@@ -207,3 +207,54 @@ It records desktop contents deliberately; use only appropriate test material.
 not a production host configuration interface. Run without arguments for its
 usage. It requires its own receiver identity/settings; ordinary users should
 use the GUI for full video/audio/input and TURN tests.
+
+## Windows service and tray
+
+The CI host bundle contains `evoparseq-host.exe` and `evoparseq-host-tray.exe`.
+Keep both together. Start the tray as your ordinary Windows user and choose
+**Install service**; Windows requests administrator approval for installation.
+Alternatively, from an elevated terminal belonging to the controlling user:
+
+```powershell
+.\evoparseq-host.exe install
+```
+
+Installation copies both binaries into the protected Program Files directory,
+registers the LocalSystem service, and enables automatic startup before sign-in.
+`install-manual` registers a demand-start service instead. The tray's **Start with
+Windows** option changes the actual service startup type. Installation and removal
+require administrator rights; normal tray control does not.
+
+The tray's pairing window shows the service's public host key and accepts the
+permitted client's public key. The service uses a **new identity**, protected by
+LocalSystem's CurrentUser DPAPI in the restricted `%ProgramData%\EvoParseqHost`
+directory. Add this new public host key to the client. Portable user identities
+are neither copied nor overwritten. Private keys never pass through the tray.
+The installation owner, administrators and SYSTEM alone can control the local,
+remote-client-rejecting named pipe; both pipe endpoints verify the other process.
+
+Connect, Disconnect and Reconnect control Nostr/session availability. Disconnect
+ends the current session gracefully, including virtual-display cleanup, while
+leaving the service running. A service restart or reboot resumes automatic
+connection. The tray distinguishes Nostr connection state from an active media
+session; an unavailable status channel displays unknown status. Closing the
+standalone tray does not stop the service.
+
+The service broker stays in Session 0. A separate LocalSystem media worker runs
+in the active **console** session, including before sign-in. Capture and input
+threads use the current input desktop through documented Windows APIs and recover
+from desktop switches. The ordinary-user tray appears after the installation
+owner signs in. Other console users cannot manage the service through that tray.
+There is no general RDP-session selection in this version.
+
+Secure-desktop capture requires LocalSystem according to the documented DXGI
+contract. CI validates isolated platform and lifecycle behavior; actual sign-in,
+lock-screen, UAC, driver and GPU transitions require live hardware validation.
+No Windows security policy or desktop ACL is weakened. Sending the secure
+attention sequence (Ctrl+Alt+Del) is **not implemented**; a machine requiring it
+before password entry needs another supported way to invoke it.
+
+To remove the service, run `evoparseq-host.exe uninstall` elevated. Pairing data
+and installed files remain for deliberate retention; no recursive data deletion
+is performed. To replace the installed binary bundle, uninstall and install the
+new CI bundle. The existing protected service identity remains stable.

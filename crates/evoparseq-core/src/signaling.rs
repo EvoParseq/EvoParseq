@@ -280,6 +280,7 @@ pub struct Mailbox {
     protection: Option<std::sync::Arc<Protection>>,
     presence: Option<std::sync::Arc<std::sync::Mutex<crate::presence::Publisher>>>,
     instance: Option<String>,
+    observer: Option<std::sync::Arc<crate::host_status::HostStatus>>,
     keys: Keys,
     peer: PublicKey,
     sinks: Vec<SplitSink<Socket, Message>>,
@@ -368,6 +369,7 @@ impl Mailbox {
             protection: None,
             presence: None,
             instance: None,
+            observer: None,
             keys,
             peer,
             sinks: Vec::new(),
@@ -455,6 +457,21 @@ impl Mailbox {
             });
         futures_util::future::join_all(sends).await;
     }
+    fn report_health(&self) {
+        if let Some(observer) = &self.observer {
+            let healthy = self.live.iter().zip(&self.pings).any(|(live, ping)| {
+                *live
+                    && ping
+                        .as_ref()
+                        .is_none_or(|(_, at)| at.elapsed() < Duration::from_secs(15))
+            });
+            observer.set_signaling(if healthy {
+                crate::host_status::Signaling::Connected
+            } else {
+                crate::host_status::Signaling::Unavailable
+            });
+        }
+    }
     pub async fn send(&mut self, signal: &Signal) -> Result<()> {
         let event = self.seal_signal(signal)?;
         let message = Message::Text(serde_json::json!(["EVENT", event]).to_string().into());
@@ -492,6 +509,7 @@ impl Mailbox {
     ) -> Result<Received> {
         loop {
             for _ in 0..128 {
+                self.report_health();
                 let Some((index, message)) = self.streams.next().await else {
                     bail!("all Nostr relays closed");
                 };

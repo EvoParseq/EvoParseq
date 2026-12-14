@@ -13,6 +13,8 @@ pub mod congestion;
 pub mod connection_settings;
 pub mod control;
 pub mod cursor;
+#[cfg(all(windows, feature = "host-capture"))]
+mod desktop_access;
 #[cfg(all(windows, feature = "devices"))]
 mod devices;
 pub mod diagnostics;
@@ -22,6 +24,7 @@ mod encoder_test;
 #[path = "../../../shared/src/gpu_windows.rs"]
 pub mod gpu_windows;
 pub mod h264;
+pub mod host_status;
 #[cfg(windows)]
 pub mod identity;
 pub mod media;

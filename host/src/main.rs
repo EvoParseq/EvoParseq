@@ -1,15 +1,34 @@
 use anyhow::{bail, ensure, Result};
 
 #[cfg(windows)]
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match &args[..] {
+        [command] if command == "service" => return evoparseq_host::run_service(),
+        [command] if command == "install" => return evoparseq_host::install_service(None, true),
+        [command, owner] if command == "install" => {
+            return evoparseq_host::install_service(Some(owner), true)
+        }
+        [command] if command == "install-manual" => {
+            return evoparseq_host::install_service(None, false)
+        }
+        [command] if command == "uninstall" => return evoparseq_host::uninstall_service(),
+        [command, event] if command == "worker" => return evoparseq_host::run_worker(event),
+        _ => {}
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(console(args))
+}
+#[cfg(windows)]
+async fn console(args: Vec<String>) -> Result<()> {
     use evoparseq_core::{
         config::{Settings, Video},
         identity, session,
         windows::Capture,
     };
     use std::{io::Write, path::Path};
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let diagnostics = args.last().is_some_and(|arg| arg == "--diagnostics");
     let args = if diagnostics {
         evoparseq_core::diagnostics::enable_console()?;
@@ -29,7 +48,7 @@ async fn main() -> Result<()> {
         }
         [command,config] if command=="serve"=>session::serve(&Settings::read_host(Path::new(config))?).await?,
         [command,config,output] if command=="receive"=>session::receive(&Settings::read(Path::new(config))?,Path::new(output)).await?,
-        []=>println!("Experimental EvoParseq host\n  init <identity.dpapi>\n  capture <new-output.h264> <1..600 frames>\n  serve <host-settings.json>\n  receive <host-settings.json> <new-output.h264> (video-only recording)\n  --version\nAppend --diagnostics for controlled setup/MFT metadata on stderr.\nHost configuration contains identity and permitted peer only. Media and device settings are controlled by that authenticated client."),
+        []=>println!("Experimental EvoParseq host\n  install [controller-user-SID] (administrator; automatic before sign-in)\n  install-manual (administrator; manual service start)\n  uninstall (administrator; retains pairing data)\n  evoparseq-host-tray.exe (ordinary-user tray controls)\n  init <identity.dpapi>\n  capture <new-output.h264> <1..600 frames>\n  serve <host-settings.json>\n  receive <host-settings.json> <new-output.h264> (video-only recording)\n  --version\nAppend --diagnostics for controlled setup/MFT metadata on stderr.\nHost configuration contains identity and permitted peer only. Media and device settings are controlled by that authenticated client."),
         _=>bail!("invalid arguments; run without arguments for usage"),
     }
     Ok(())
