@@ -101,9 +101,13 @@ pub struct Controller {
     delivery_at: u64,
     delivery_bps: Option<u64>,
     parity_rows: u8,
+    fec_percent: u64,
+    fec_updated: u64,
     protection_until: u64,
     pacing_delay: u64,
     audio_bps: u64,
+    audio_sample: u64,
+    audio_updated: u64,
     audio_until: u64,
 }
 impl Controller {
@@ -130,9 +134,13 @@ impl Controller {
             delivery_at: now,
             delivery_bps: None,
             parity_rows: 0,
+            fec_percent: 0,
+            fec_updated: 0,
             protection_until: 0,
             pacing_delay: 0,
             audio_bps: 0,
+            audio_sample: 0,
+            audio_updated: 0,
             audio_until: 0,
         })
     }
@@ -140,9 +148,23 @@ impl Controller {
         // Header room remains in wire_budget; audio and repair share that
         // same envelope instead of being added on top of the operator cap.
         let video = u64::from(self.rate).saturating_sub(self.audio_bps * 5 / 6);
-        (video * 100 / (100 + u64::from(self.parity_rows) * 10))
+        (video * 100 / (100 + self.fec_percent))
             .max(100_000)
             .min(u64::from(self.cap)) as u32
+    }
+    pub fn protection_cost(&mut self, data_wire: usize, repair_wire: usize, now: u64) {
+        let percent = if self.parity_rows == 0 {
+            0
+        } else {
+            (repair_wire as u64)
+                .saturating_mul(100)
+                .div_ceil((data_wire as u64).max(1))
+                .min(200)
+        };
+        if percent > self.fec_percent || now.saturating_sub(self.fec_updated) >= 200_000 {
+            self.fec_percent = percent;
+            self.fec_updated = now;
+        }
     }
     pub fn parity_rows(&self) -> u8 {
         self.parity_rows
@@ -151,8 +173,18 @@ impl Controller {
         self.pacing_delay = (self.pacing_delay * 7 + delay.min(100_000)) / 8;
     }
     pub fn audio_rate(&mut self, bps: u64, now: u64) {
-        self.audio_bps = bps.min(4_000_000);
+        let expired = now >= self.audio_until;
+        let sample = bps.min(4_000_000);
+        self.audio_sample = if expired {
+            sample
+        } else {
+            (self.audio_sample * 7 + sample) / 8
+        };
         self.audio_until = now.saturating_add(500_000);
+        if expired || now.saturating_sub(self.audio_updated) >= 200_000 {
+            self.audio_bps = self.audio_sample.div_ceil(64_000) * 64_000;
+            self.audio_updated = now;
+        }
     }
     pub fn retransmitted(&mut self, sequence: u32) {
         if let Some(packet) = self.pending.iter_mut().find(|p| p.sequence == sequence) {
@@ -262,6 +294,7 @@ impl Controller {
             }
             true
         });
+        let old_rows = self.parity_rows;
         if !report.nacks().is_empty() || pressure || report.request_idr {
             self.parity_rows = if report.nacks().len() >= 2 {
                 2
@@ -272,6 +305,9 @@ impl Controller {
         } else if self.parity_rows > 0 && now >= self.protection_until {
             self.parity_rows -= 1;
             self.protection_until = now.saturating_add(2_000_000);
+        }
+        if old_rows != self.parity_rows {
+            self.fec_percent = u64::from(self.parity_rows) * 10;
         }
         if !delivered {
             return Ok(());
@@ -381,7 +417,7 @@ pub fn frame_budget_10ms(
 ) -> Result<u8> {
     ensure!(
         bytes > 0
-            && bytes <= 2 * crate::protocol::MAX_FRAME
+            && bytes <= 4 * crate::protocol::MAX_FRAME
             && (544..=1068).contains(&payload)
             && wire_bitrate >= 100_000,
         "invalid frame budget inputs"
@@ -714,5 +750,27 @@ mod tests {
         );
         c.queued(100_000);
         assert!(c.pacing_delay > 5_000);
+    }
+    #[test]
+    fn variable_slice_protection_is_reserved_from_video_and_audio_updates_are_coalesced() {
+        let mut c = Controller::new(20_000_000, 0).unwrap();
+        c.sent(0, 1000, 0).unwrap();
+        let mut feedback = report(0);
+        feedback.request_idr = true;
+        c.feedback(feedback, 1).unwrap();
+        let wire = c.wire_budget();
+        let before = c.bitrate();
+        c.protection_cost(2000, 1900, 2);
+        assert!(c.bitrate() < before);
+        assert_eq!(c.wire_budget(), wire);
+        c.audio_rate(160_000, 1000);
+        let reserved = c.audio_bps;
+        for now in 1001..1100 {
+            c.audio_rate(200_000, now);
+            assert_eq!(c.audio_bps, reserved);
+        }
+        c.audio_rate(200_000, 201_000);
+        assert!(c.audio_bps >= reserved);
+        assert!(c.bitrate() >= 100_000);
     }
 }

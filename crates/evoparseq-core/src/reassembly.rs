@@ -282,7 +282,15 @@ impl Window {
             self.waiting_keyframe = false;
         }
         Some(Complete {
-            header: slot.header,
+            header: Header {
+                channel: Channel::Video,
+                part: 0,
+                sequence: slot
+                    .header
+                    .sequence
+                    .wrapping_sub(u32::from(slot.header.part)),
+                ..slot.header
+            },
             bytes: slot.complete.take().unwrap(),
         })
     }

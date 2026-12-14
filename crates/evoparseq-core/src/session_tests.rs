@@ -459,3 +459,80 @@ async fn authenticated_session_repairs_one_missing_part_and_reports_denied_devic
     a.close().await;
     b.close().await;
 }
+
+#[tokio::test]
+async fn encrypted_receiver_drains_interleaved_frames_and_recovers_two_erased_parts() {
+    struct Sink {
+        frames: Vec<(u64, Vec<u8>)>,
+    }
+    impl VideoSink for Sink {
+        async fn frame(&mut self, _: &[u8]) -> Result<bool> {
+            bail!("timestamped entry required")
+        }
+        async fn frame_timed(&mut self, bytes: &[u8], timestamp: u64) -> Result<bool> {
+            self.frames.push((timestamp, bytes.to_vec()));
+            if self.frames.len() == 3 {
+                bail!("fixture complete");
+            }
+            Ok(true)
+        }
+    }
+    let (a, b, tx, rx) = pair().await;
+    let mut sink = Sink { frames: Vec::new() };
+    let sender = async {
+        let mut packet = Vec::new();
+        let h = |frame: u32, part: u16| Header {
+            channel: Channel::Video,
+            keyframe: frame == 0,
+            sequence: frame * 3 + u32::from(part),
+            frame,
+            part,
+            parts: 3,
+            timestamp_us: (u64::from(frame) + 1) * 100,
+            generation: 1,
+            budget_10ms: 30,
+        };
+        for (frame, part, data) in [
+            (0, 0, &b"a"[..]),
+            (1, 0, &b"x"[..]),
+            (1, 1, &b"y"[..]),
+            (1, 2, &b"z"[..]),
+            (0, 2, &b"c"[..]),
+            (0, 1, &b"b"[..]),
+        ] {
+            h(frame, part).encode(data, &mut packet).unwrap();
+            tx.write(&packet, None).await.unwrap();
+        }
+        let source = [&b"l"[..], &b"o"[..], &b"p"[..]];
+        for row in 0..2 {
+            let payload = crate::fec::encode(3, row, 1, |i| source[i as usize]).unwrap();
+            Header {
+                channel: Channel::Parity,
+                ..h(2, 0)
+            }
+            .encode(&payload, &mut packet)
+            .unwrap();
+            tx.write(&packet, None).await.unwrap();
+        }
+        h(2, 2).encode(source[2], &mut packet).unwrap();
+        tx.write(&packet, None).await.unwrap();
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(receive_frames(&rx, &mut sink, 1100), sender)
+    })
+    .await
+    .unwrap();
+    assert!(result.unwrap_err().to_string().contains("fixture complete"));
+    assert_eq!(
+        sink.frames,
+        vec![
+            (100, b"abc".to_vec()),
+            (200, b"xyz".to_vec()),
+            (300, b"lop".to_vec())
+        ]
+    );
+    let _ = tx.close().await;
+    let _ = rx.close().await;
+    a.close().await;
+    b.close().await;
+}

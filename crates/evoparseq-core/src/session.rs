@@ -586,8 +586,12 @@ async fn send_worker(
                 ensure!(bytes.len()<=MAX_FRAME&&parts<=crate::protocol::MAX_PARTS,"encoded frame exceeds negotiated fragment budget");
                 let queued_at_us=start.elapsed().as_micros() as u64;
                 let timestamp_us=encoded.timestamp_us.unwrap_or(queued_at_us);
-                let charged=(bytes.len()+(parts-bytes.len().div_ceil(payload_limit))*96)*(100+usize::from(controller.parity_rows())*10)/100;
-                let Some(budget_10ms)=adaptive_frame_budget(charged,payload_limit,controller.wire_budget(),u64::from(video.bitrate)*12/10,controller.rtt_us().unwrap_or(50_000))? else{need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;};
+                let base=bytes.len()+(parts-bytes.len().div_ceil(payload_limit))*96;
+                let repair_wire=crate::fec::wire_cost(parts as u16,controller.parity_rows(),|part|{let i=usize::from(part);if ends.is_empty(){(bytes.len()-i*payload_limit).min(payload_limit)}else{ends[i]-if i==0{0}else{ends[i-1]}}});
+                let old=controller.bitrate();controller.protection_cost(bytes.len()+parts*(crate::protocol::HEADER+64),repair_wire,queued_at_us);
+                if old!=controller.bitrate(){worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);}
+                let charged=base+repair_wire;
+                let Some(budget_10ms)=adaptive_frame_budget(base,payload_limit,controller.wire_budget(),u64::from(video.bitrate)*12/10,controller.rtt_us().unwrap_or(50_000))?.and_then(|_|crate::congestion::frame_budget_10ms(charged,payload_limit,controller.wire_budget(),controller.rtt_us().unwrap_or(50_000)).ok()) else{need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;};
                 pending=Some(Sending{queued_at_us,bytes,ends,retry_bits:Vec::new(),header:Header{channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:encoded.generation,budget_10ms},offset:0});
                 wake=Instant::now();frame=frame.wrapping_add(1);
             }
@@ -640,7 +644,7 @@ async fn send_worker(
                 if payload==[1]{worker.force.store(true,Ordering::Relaxed);continue;}
                 let report=Feedback::decode(payload)?;let old=controller.bitrate();let now=start.elapsed().as_micros() as u64;
                 controller.feedback(report,now)?;repair.level(controller.parity_rows(),now);
-                if !report.request_idr && !outbox.is_full() && repair.retry_requested(pending.as_mut(),Request{ack:report.ack,missing:report.nacks(),now,rtt:controller.rtt_us().unwrap_or(50_000)},payload_limit,&mut extra)?{outbox.push(&extra,repair.deadline(),Kind::Retry)?;wake=Instant::now();}
+                if !report.request_idr {for _ in 0..4{if outbox.is_full() || !repair.retry_requested(pending.as_mut(),Request{ack:report.ack,missing:report.nacks(),now,rtt:controller.rtt_us().unwrap_or(50_000)},payload_limit,&mut extra)?{break;}outbox.push(&extra,repair.deadline(),Kind::Retry)?;wake=Instant::now();}}
                 if report.request_idr{worker.force.store(true,Ordering::Relaxed);}
                 if old!=controller.bitrate(){worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);pacer.set_bitrate(controller.wire_budget())?;wake=Instant::now();}
             }

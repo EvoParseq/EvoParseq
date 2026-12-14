@@ -121,13 +121,14 @@ impl Repair {
         if count < 2 {
             return Ok(false);
         }
+        let width = (start..end).map(|i| s.part(i, limit).len()).max().unwrap();
         let mut payload = [0; MAX_PAYLOAD];
         crate::fec::encode_into(
             count,
             row,
-            limit,
+            width,
             |i| s.part(start + i, limit),
-            &mut payload[..limit + OVERHEAD],
+            &mut payload[..width + OVERHEAD],
         )?;
         Header {
             channel: Channel::Parity,
@@ -135,7 +136,7 @@ impl Repair {
             sequence: s.sequence(start),
             ..s.header
         }
-        .encode(&payload[..limit + OVERHEAD], out)?;
+        .encode(&payload[..width + OVERHEAD], out)?;
         Ok(true)
     }
     pub fn deadline(&self) -> u64 {
@@ -164,7 +165,7 @@ impl Repair {
     }
     pub fn retry_requested(
         &mut self,
-        current: Option<&Sending>,
+        current: Option<&mut Sending>,
         request: Request<'_>,
         limit: usize,
         out: &mut Vec<u8>,
@@ -282,13 +283,21 @@ impl Outbox {
         }
         let mut data = [0; MAX_DATAGRAM];
         data[..bytes.len()].copy_from_slice(bytes);
-        self.queue.push_back(Queued {
-            data,
-            len: bytes.len(),
-            expires,
-            kind,
-            sequence: header.sequence,
-        });
+        let at = self
+            .queue
+            .iter()
+            .position(|p| p.expires > expires)
+            .unwrap_or(self.queue.len());
+        self.queue.insert(
+            at,
+            Queued {
+                data,
+                len: bytes.len(),
+                expires,
+                kind,
+                sequence: header.sequence,
+            },
+        );
         Ok(true)
     }
     pub fn next(&mut self, now: u64) -> Option<&mut Queued> {
@@ -336,7 +345,9 @@ mod tests {
             .unwrap());
         let (header, p) = Header::decode(&out).unwrap();
         assert_eq!((header.sequence, p), (u32::MAX - 1, &b"abc"[..]));
-        assert!(!r.retry(Some(&s), ack, 3, 2000, 10000, &mut out).unwrap());
+        assert!(!r
+            .retry(Some(&mut s), ack, 3, 2000, 10000, &mut out)
+            .unwrap());
         assert!(r.parity_packet(&s, 3, 1000, &mut out).unwrap());
         let (parity, payload) = Header::decode(&out).unwrap();
         for missing in 0..3 {

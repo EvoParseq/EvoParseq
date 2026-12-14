@@ -96,6 +96,23 @@ pub fn encode<'a>(
     encode_into(count, row, width, source, &mut out)?;
     Ok(out)
 }
+/// Exact parity wire cost for the existing fragment boundaries; no padding
+/// to the negotiated maximum when all members of a group are shorter.
+pub fn wire_cost(parts: u16, rows: u8, width: impl Fn(u16) -> usize) -> usize {
+    if rows == 0 {
+        return 0;
+    }
+    let mut total = 0;
+    for start in (0..parts).step_by(usize::from(GROUP)) {
+        let end = start.saturating_add(GROUP).min(parts);
+        if end - start < 2 {
+            continue;
+        }
+        let largest = (start..end).map(&width).max().unwrap_or(0);
+        total += (largest + OVERHEAD + crate::protocol::HEADER + 64) * usize::from(rows.min(2));
+    }
+    total
+}
 pub fn validate(payload: &[u8], start: u16, parts: u16) -> Result<(u16, usize)> {
     ensure!(
         payload.len() > OVERHEAD && payload.len() <= crate::protocol::MAX_PAYLOAD,
@@ -298,5 +315,21 @@ mod tests {
         })
         .is_err());
         assert!(recover(2, &[Some(good), Some(vec![2, 1, 0, 0, 0])], |_| None).is_err());
+    }
+    #[test]
+    fn parity_wire_budget_tracks_actual_short_group_width_without_extra_padding() {
+        assert_eq!(
+            wire_cost(10, 0, |_| panic!("clean mode must not scan fragments")),
+            0
+        );
+        assert_eq!(wire_cost(1, 2, |_| 3), 0);
+        assert_eq!(
+            wire_cost(10, 2, |_| 100),
+            2 * (100 + OVERHEAD + crate::protocol::HEADER + 64)
+        );
+        assert_eq!(
+            wire_cost(12, 1, |i| if i < 10 { 100 } else { 3 }),
+            100 + 3 + 2 * (OVERHEAD + crate::protocol::HEADER + 64)
+        );
     }
 }
