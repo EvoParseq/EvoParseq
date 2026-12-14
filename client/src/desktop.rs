@@ -206,6 +206,7 @@ pub struct Editor {
     pub slice_rows: u32,
     pub network: network::Draft,
     pub error: Option<String>,
+    pub settings_saved: bool,
 }
 impl Editor {
     pub fn new(book: &Book) -> Self {
@@ -219,6 +220,7 @@ impl Editor {
             slice_rows: book.slice_rows,
             network: network::Draft::new(&book.network),
             error: None,
+            settings_saved: false,
         }
     }
     pub fn add(&mut self, book: &Book) -> Result<Book> {
@@ -234,6 +236,13 @@ impl Editor {
             "Computer is no longer available"
         );
         Ok(next)
+    }
+    pub fn save_label(&self) -> &'static str {
+        if self.settings_saved {
+            "Saved"
+        } else {
+            "Save settings"
+        }
     }
     pub fn settings(
         &mut self,

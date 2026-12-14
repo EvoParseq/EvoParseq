@@ -616,10 +616,7 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
     };
     let network = column![
         title("Network", 21),
-        subtitle(
-            "Direct preferred, with optional Cloudflare TURN fallback.",
-            p
-        ),
+        subtitle(draft.route.explanation(), p),
         row![
             text("Connection route").size(14),
             Space::new().width(Length::Fill),
@@ -740,7 +737,12 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
         ),
         row![
             Space::new().width(Length::Fill),
-            action("Save settings", enabled.then_some(Message::Save), p, true)
+            action(
+                app.edit.save_label(),
+                enabled.then_some(Message::Save),
+                p,
+                true
+            )
         ]
     ]
     .spacing(22)

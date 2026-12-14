@@ -534,6 +534,15 @@ impl std::fmt::Display for OutputUnavailable {
 }
 impl std::error::Error for OutputUnavailable {}
 
+/// Marks errors from desktop attachment/duplication, never encoder activation.
+#[derive(Debug)]
+pub(crate) struct DesktopUnavailable;
+impl std::fmt::Display for DesktopUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("capture desktop unavailable")
+    }
+}
+impl std::error::Error for DesktopUnavailable {}
 enum Backend {
     MediaFoundation(Encoder),
     #[cfg(feature = "nvenc")]
@@ -607,9 +616,14 @@ pub(crate) fn topology_transition(error: &anyhow::Error) -> bool {
                 matches!(
                     e.code(),
                     DXGI_ERROR_ACCESS_LOST
+                        | DXGI_ERROR_SESSION_DISCONNECTED
                         | DXGI_ERROR_NOT_FOUND
                         | DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
-                )
+                ) || (error.is::<DesktopUnavailable>()
+                    && matches!(
+                        e.code(),
+                        windows::Win32::Foundation::E_ACCESSDENIED | DXGI_ERROR_UNSUPPORTED
+                    ))
             })
 }
 
@@ -710,7 +724,7 @@ impl Capture {
     ) -> Result<Self> {
         let video = video.validate()?;
         meters.capture_progress.preparing();
-        let desktop = crate::desktop_access::Binding::attach()?;
+        let desktop = crate::desktop_access::Binding::attach().context(DesktopUnavailable)?;
         unsafe {
             let runtime = Runtime::start()?;
             let adapters = crate::gpu_windows::enumerate()?;
@@ -804,7 +818,9 @@ impl Capture {
             let _ = context
                 .cast::<ID3D10Multithread>()?
                 .SetMultithreadProtected(true);
-            let duplication = output.DuplicateOutput(&device)?;
+            let duplication = output
+                .DuplicateOutput(&device)
+                .context(DesktopUnavailable)?;
             let mut token = 0;
             let mut manager = None;
             MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
@@ -1012,7 +1028,7 @@ impl Capture {
                                 self.meters.capture_progress.timeout();
                                 return Ok(None);
                             }
-                            result => result?,
+                            result => result.context(DesktopUnavailable)?,
                         }
                         if self.frames == 0 {
                             self.meters.capture_progress.captured();

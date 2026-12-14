@@ -63,6 +63,7 @@ pub fn run(
 ) -> Result<()> {
     settings.validate()?;
     network.validate()?;
+    log::info!(target:evoparseq_core::diagnostics::TARGET,"connection_policy route={} direct_preferred={} turn_enabled={}",settings.route,network.route == crate::network::Route::Automatic,network.enabled);
     let mut provider = service.provider(network);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

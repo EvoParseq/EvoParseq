@@ -27,6 +27,13 @@ impl Route {
         "TURN test: TCP",
         "TURN test: TLS",
     ];
+    pub fn explanation(self) -> &'static str {
+        if self == Self::Automatic {
+            "Direct preferred on LAN, VPN and Internet; optional Cloudflare TURN fallback."
+        } else {
+            "TURN test mode: direct connections are skipped, including over a VPN."
+        }
+    }
     pub fn from_index(index: usize) -> Result<Self> {
         match index {
             0 => Ok(Self::Automatic),
@@ -413,6 +420,10 @@ mod tests {
         empty.validate().unwrap();
         for i in 0..4 {
             let route = Route::from_index(i).unwrap();
+            assert_eq!(
+                route.explanation().contains("skipped"),
+                route != Route::Automatic
+            );
             assert_eq!(route.index(), i);
             assert!(!route.mode().is_empty());
         }

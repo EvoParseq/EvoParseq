@@ -100,6 +100,19 @@ impl std::fmt::Debug for Message {
         f.write_str("EvoParseq UI event")
     }
 }
+fn overlay_settings(w: f32, h: f32) -> window::Settings {
+    let mut settings = window::Settings {
+        size: iced::Size::new(w, h),
+        decorations: false,
+        transparent: true,
+        resizable: false,
+        visible: false,
+        exit_on_close_request: false,
+        ..Default::default()
+    };
+    settings.platform_specific.skip_taskbar = true;
+    settings
+}
 pub fn run() -> Result<()> {
     platform::configure_renderer();
     let options = Options::parse(std::env::args_os().skip(1))?;
@@ -270,6 +283,7 @@ impl App {
         Ok(())
     }
     fn error(&mut self, error: impl ToString) {
+        self.edit.settings_saved = false;
         self.edit.error = Some(error.to_string());
     }
     fn native_material(&self, id: window::Id) -> Task<Message> {
@@ -286,15 +300,7 @@ impl App {
         if self.expanded || self.stats {
             if self.flyout.is_none() {
                 let (w, h) = desktop::overlay_size(true);
-                let (id, open) = window::open(window::Settings {
-                    size: iced::Size::new(w, h),
-                    decorations: false,
-                    transparent: true,
-                    resizable: false,
-                    visible: false,
-                    exit_on_close_request: false,
-                    ..Default::default()
-                });
+                let (id, open) = window::open(overlay_settings(w, h));
                 self.flyout = Some(id);
                 return open.map(Message::Opened);
             }
@@ -418,6 +424,26 @@ impl App {
         Task::none()
     }
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        if matches!(
+            &message,
+            Message::Route(_)
+                | Message::Turn(_)
+                | Message::KeyId(_)
+                | Message::Token(_)
+                | Message::Ttl(_)
+                | Message::Cache(_)
+                | Message::Forget(_)
+                | Message::Resolution(_)
+                | Message::Fps(_)
+                | Message::Bitrate(_)
+                | Message::SliceRows(_)
+                | Message::DefaultInput(_)
+                | Message::DefaultDisplay(_)
+                | Message::DefaultAudio(_)
+                | Message::DefaultCodec(_)
+        ) {
+            self.edit.settings_saved = false;
+        }
         match message {
             Message::DefaultCodec(value) => {
                 if let Some(i) = evoparseq_core::audio::Codec::LABELS
@@ -652,6 +678,7 @@ impl App {
                     match next.and_then(|next| self.persist(next)) {
                         Ok(()) => {
                             self.edit.network = network::Draft::new(&self.book.network);
+                            self.edit.settings_saved = true;
                             self.edit.error = None
                         }
                         Err(e) => self.error(e),
@@ -718,15 +745,7 @@ impl App {
                             self.expanded = false;
                             self.stats = false;
                             let (w, h) = desktop::overlay_size(false);
-                            let (id, open) = window::open(window::Settings {
-                                size: iced::Size::new(w, h),
-                                decorations: false,
-                                transparent: true,
-                                resizable: false,
-                                visible: false,
-                                exit_on_close_request: false,
-                                ..Default::default()
-                            });
+                            let (id, open) = window::open(overlay_settings(w, h));
                             self.overlay = Some(id);
                             return open.map(Message::Opened);
                         }
@@ -915,6 +934,13 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn overlay_window_is_a_non_taskbar_control_from_creation() {
+        let settings = overlay_settings(760., 48.);
+        assert!(settings.platform_specific.skip_taskbar);
+        assert!(!settings.visible && !settings.exit_on_close_request && !settings.decorations);
+        assert!(settings.transparent);
+    }
     fn fixture() -> (App, PathBuf) {
         let dir = std::env::temp_dir().join(format!(
             "evo-iced-controller-{}",
@@ -1082,11 +1108,16 @@ mod tests {
         let _ = app.update(Message::Token(Zeroizing::new(String::new())));
         let _ = app.update(Message::Save);
         assert!(app.edit.error.is_none());
+        assert_eq!(app.edit.save_label(), "Saved");
+        let _ = app.update(Message::Fps("60".into()));
+        assert_eq!(app.edit.save_label(), "Save settings");
         for theme in Appearance::ALL {
             let _ = app.update(Message::Appearance(theme));
             assert_eq!(Book::load(&app.path).unwrap().appearance, theme);
         }
         app.path = dir.join("absent").join("book.json");
+        let _ = app.update(Message::Save);
+        assert!(!app.edit.settings_saved);
         let previous = app.book.appearance;
         let _ = app.update(Message::Appearance(Appearance::Light));
         assert_eq!(app.book.appearance, previous);

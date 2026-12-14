@@ -79,6 +79,12 @@ pub fn material(raw: RawWindowHandle, dark: bool, overlay: bool) {
             let margins = windows_sys::Win32::UI::Controls::MARGINS::default();
             let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
             if overlay {
+                let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                SetWindowLongPtrW(
+                    hwnd,
+                    GWL_EXSTYLE,
+                    (style & !(WS_EX_APPWINDOW as isize)) | WS_EX_TOOLWINDOW as isize,
+                );
                 // DX12 HWND surfaces may be opaque. Clip the unused outer area
                 // and use documented whole-window alpha, without reading pixels.
                 SetWindowLongPtrW(
@@ -311,10 +317,15 @@ pub fn track(window: &Arc<Window>, bar: Option<usize>, flyout: Option<usize>) {
             }
         }
     }
-    // Normal owned popups move through z-order together with their video.
+    // Owned tool windows are controls of the stream, never independent taskbar apps.
     unsafe {
         for handle in [bar, flyout].into_iter().flatten() {
             let hwnd = handle as HWND;
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let tool = (style & !(WS_EX_APPWINDOW as isize)) | WS_EX_TOOLWINDOW as isize;
+            if style != tool {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, tool);
+            }
             if GetWindow(hwnd, GW_OWNER) != window.handle() {
                 SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, window.handle() as isize);
             }
@@ -715,7 +726,7 @@ mod tests {
         let thread = std::thread::spawn(move || unsafe {
             let class: Vec<u16> = "STATIC".encode_utf16().chain(Some(0)).collect();
             let bar = CreateWindowExW(
-                0,
+                WS_EX_APPWINDOW,
                 class.as_ptr(),
                 null(),
                 WS_POPUP,
@@ -838,6 +849,9 @@ mod tests {
             assert_eq!(Arc::strong_count(&video), references + 1);
             for popup in [bar, panel] {
                 assert_eq!(GetWindow(popup, GW_OWNER), video.handle());
+                let style = GetWindowLongPtrW(popup, GWL_EXSTYLE);
+                assert_eq!(style & WS_EX_APPWINDOW as isize, 0);
+                assert_ne!(style & WS_EX_TOOLWINDOW as isize, 0);
                 assert_eq!(
                     GetWindowLongPtrW(popup, GWL_EXSTYLE) & WS_EX_TOPMOST as isize,
                     0

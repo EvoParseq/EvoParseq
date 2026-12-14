@@ -30,6 +30,17 @@ fn physical(rect: [i32; 4], x: u16, y: u16) -> Option<(i32, i32)> {
     Some((axis(rect[0], rect[2], x)?, axis(rect[1], rect[3], y)?))
 }
 
+/// Position the physical cursor and synthesize mouse activity; positioning
+/// alone is not a substitute for sending input to Windows.
+fn absolute_motion(
+    mouse: &mut dyn Mouse,
+    point: (i32, i32),
+    position: impl FnOnce(i32, i32) -> windows::core::Result<()>,
+) -> Result<()> {
+    position(point.0, point.1)?;
+    mouse.move_rel(0, 0)?;
+    Ok(())
+}
 #[derive(Default)]
 struct PointerGuard {
     output: Option<[i32; 4]>,
@@ -141,9 +152,9 @@ impl Seat {
                 || state.wheel != self.previous.wheel
             {
                 if let Some((x, y)) = output.and_then(|r| physical(r, state.x, state.y)) {
-                    unsafe {
-                        windows::Win32::UI::WindowsAndMessaging::SetPhysicalCursorPos(x, y)?;
-                    }
+                    absolute_motion(&mut *self.mouse, (x, y), |x, y| unsafe {
+                        windows::Win32::UI::WindowsAndMessaging::SetPhysicalCursorPos(x, y)
+                    })?;
                 }
             }
         } else {
@@ -429,7 +440,11 @@ impl Desktop {
         Ok(())
     }
     fn reopen(&mut self) -> Result<()> {
+        self.reopen_with_attempts(20)
+    }
+    fn reopen_with_attempts(&mut self, attempts: usize) -> Result<()> {
         self.capture.take();
+        *self.meters.output.lock().unwrap() = None;
         let capture = retry_capture(
             || {
                 let name = if let Some(monitor) = &self.monitor {
@@ -442,7 +457,7 @@ impl Desktop {
                     .transpose()
             },
             || thread::sleep(Duration::from_millis(100)),
-            20,
+            attempts,
         )?;
         self.capture = Some(capture);
         self.epoch = self.epoch.wrapping_add(1);
@@ -652,20 +667,15 @@ impl Source for Desktop {
             }
         }
         match self.capture.as_mut().unwrap().poll() {
-            Err(error)
-                if error
-                    .downcast_ref::<windows::core::Error>()
-                    .is_some_and(|e| {
-                        e.code() == windows::Win32::Graphics::Dxgi::DXGI_ERROR_ACCESS_LOST
-                    }) =>
-            {
+            Err(error) if crate::windows::topology_transition(&error) => {
                 ensure!(
                     self.recoveries < 3,
                     "desktop capture repeatedly lost before producing video"
                 );
                 self.recoveries += 1;
-                log::info!(target:crate::diagnostics::TARGET,"capture_recovery=started reason=access_lost attempt={}",self.recoveries);
-                self.reopen()?;
+                log::info!(target:crate::diagnostics::TARGET,"capture_recovery=started reason=desktop_unavailable attempt={}",self.recoveries);
+                // Keep DTLS, input and the owned VDD through Winlogon handover.
+                self.reopen_with_attempts(50)?;
                 log::info!(target:crate::diagnostics::TARGET,"capture_recovery=completed");
                 Ok(None)
             }
@@ -731,7 +741,52 @@ mod tests {
             .unwrap_err()
             .is::<crate::windows::OutputUnavailable>());
         assert_eq!(pauses, 2);
-        for code in [DXGI_ERROR_NOT_FOUND, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE] {
+        let denied = || {
+            anyhow::Error::from(Error::from_hresult(
+                windows::Win32::Foundation::E_ACCESSDENIED,
+            ))
+        };
+        assert!(
+            !crate::windows::topology_transition(&denied()),
+            "encoder access denied is fatal"
+        );
+        assert!(!crate::windows::topology_transition(
+            &Error::from_hresult(DXGI_ERROR_UNSUPPORTED).into()
+        ));
+        assert!(crate::windows::topology_transition(
+            &anyhow::Error::from(Error::from_hresult(DXGI_ERROR_UNSUPPORTED))
+                .context(crate::windows::DesktopUnavailable)
+        ));
+        let mut transitioning = 0;
+        let captured = retry_capture(
+            || {
+                transitioning += 1;
+                if transitioning < 3 {
+                    Err(denied().context(crate::windows::DesktopUnavailable))
+                } else {
+                    Ok(Some(7))
+                }
+            },
+            || (),
+            3,
+        )
+        .unwrap();
+        assert_eq!((captured, transitioning), (7, 3));
+        let exhausted = retry_capture::<()>(
+            || Err(denied().context(crate::windows::DesktopUnavailable)),
+            || (),
+            2,
+        )
+        .unwrap_err();
+        assert_eq!(
+            exhausted.downcast_ref::<Error>().unwrap().code(),
+            windows::Win32::Foundation::E_ACCESSDENIED
+        );
+        for code in [
+            DXGI_ERROR_NOT_FOUND,
+            DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
+            DXGI_ERROR_SESSION_DISCONNECTED,
+        ] {
             assert!(crate::windows::topology_transition(
                 &Error::from_hresult(code).into()
             ));
@@ -832,6 +887,23 @@ mod tests {
                 Ok(())
             }
         }
+        let activity = Fake::default();
+        let mut mouse = activity.clone();
+        absolute_motion(&mut mouse, (-30, 42), |x, y| {
+            assert_eq!((x, y), (-30, 42));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(*activity.0.borrow(), ["move 0 0"]);
+        assert!(absolute_motion(&mut mouse, (1, 2), |_, _| Err(
+            windows::core::Error::from_hresult(windows::Win32::Foundation::E_ACCESSDENIED)
+        ))
+        .is_err());
+        assert_eq!(
+            *activity.0.borrow(),
+            ["move 0 0"],
+            "failed positioning must not inject motion"
+        );
         let f = Fake::default();
         let mut seat = Seat {
             guard: Default::default(),

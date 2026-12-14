@@ -275,3 +275,19 @@ To remove the service, run `evoparseq-host.exe uninstall` elevated. Pairing data
 and installed files remain for deliberate retention; no recursive data deletion
 is performed. To replace the installed binary bundle, uninstall and install the
 new CI bundle. The existing protected service identity remains stable.
+
+### Signing in during an active stream
+
+Desktop Duplication can be invalidated while Winlogon hands over to the user
+DWM desktop. Capture recreation retries desktop-scoped access-denied and
+unsupported-mode errors, plus disconnected/transient DXGI output states, for a
+bounded recovery window (50 attempts, 100 ms between attempts). Initial output
+creation keeps its existing 20-attempt budget. The authenticated media session
+and session-owned VDD remain alive during capture recreation; capture bounds are
+cleared until the replacement output is ready. Encoder activation failures are
+not reclassified as desktop permission/mode failures. Persistent failure still
+ends the session with the original error. Live Winlogon/GPU validation is required.
+
+Windows absolute mode retains physical-coordinate positioning and sends a
+zero-displacement Alluno user-mode mouse input after each valid reposition.
+It does not add pointer acceleration or change HID relative-camera handling.
