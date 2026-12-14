@@ -73,14 +73,14 @@ New-Table File '`File` CHAR(72) NOT NULL, `Component_` CHAR(72) NOT NULL, `FileN
 New-Table MsiFileHash '`File_` CHAR(72) NOT NULL, `Options` SHORT NOT NULL, `HashPart1` LONG NOT NULL, `HashPart2` LONG NOT NULL, `HashPart3` LONG NOT NULL, `HashPart4` LONG NOT NULL' @('File_')
 New-Table Media '`DiskId` SHORT NOT NULL, `LastSequence` SHORT NOT NULL, `DiskPrompt` CHAR(64) LOCALIZABLE, `Cabinet` CHAR(255), `VolumeLabel` CHAR(32), `Source` CHAR(72)' @('DiskId')
 New-Table Binary '`Name` CHAR(72) NOT NULL, `Data` OBJECT NOT NULL' @('Name')
-New-Table CustomAction '`Action` CHAR(72) NOT NULL, `Type` SHORT NOT NULL, `Source` CHAR(72), `Target` CHAR(255)' @('Action')
+New-Table CustomAction '`Action` CHAR(72) NOT NULL, `Type` SHORT NOT NULL, `Source` CHAR(72), `Target` CHAR(255), `ExtendedType` LONG' @('Action')
 New-Table InstallExecuteSequence '`Action` CHAR(72) NOT NULL, `Condition` CHAR(255), `Sequence` SHORT' @('Action')
 New-Table InstallUISequence '`Action` CHAR(72) NOT NULL, `Condition` CHAR(255), `Sequence` SHORT' @('Action')
 New-Table Upgrade '`UpgradeCode` CHAR(38) NOT NULL, `VersionMin` CHAR(20), `VersionMax` CHAR(20), `Language` CHAR(255), `Attributes` LONG NOT NULL, `Remove` CHAR(255), `ActionProperty` CHAR(72) NOT NULL' @('UpgradeCode','VersionMin','VersionMax','Language','Attributes')
 New-Table LaunchCondition '`Condition` CHAR(255) NOT NULL, `Description` CHAR(255) NOT NULL LOCALIZABLE' @('Condition')
 New-Table ServiceInstall '`ServiceInstall` CHAR(72) NOT NULL, `Name` CHAR(255) NOT NULL, `DisplayName` CHAR(255) LOCALIZABLE, `ServiceType` LONG NOT NULL, `StartType` LONG NOT NULL, `ErrorControl` LONG NOT NULL, `LoadOrderGroup` CHAR(255), `Dependencies` CHAR(255), `StartName` CHAR(255), `Password` CHAR(255), `Arguments` CHAR(255), `Component_` CHAR(72) NOT NULL, `Description` CHAR(255) LOCALIZABLE' @('ServiceInstall')
 New-Table ServiceControl '`ServiceControl` CHAR(72) NOT NULL, `Name` CHAR(255) NOT NULL, `Event` SHORT NOT NULL, `Arguments` CHAR(255), `Wait` SHORT, `Component_` CHAR(72) NOT NULL' @('ServiceControl')
-New-Table Shortcut '`Shortcut` CHAR(72) NOT NULL, `Directory_` CHAR(72) NOT NULL, `Name` CHAR(128) NOT NULL LOCALIZABLE, `Component_` CHAR(72) NOT NULL, `Target` CHAR(255), `Arguments` CHAR(255), `Description` CHAR(255) LOCALIZABLE, `Hotkey` SHORT, `Icon_` CHAR(72), `IconIndex` SHORT, `WkDir` CHAR(72), `DisplayResourceDLL` CHAR(255), `DisplayResourceId` SHORT, `DescriptionResourceDLL` CHAR(255), `DescriptionResourceId` SHORT' @('Shortcut')
+New-Table Shortcut '`Shortcut` CHAR(72) NOT NULL, `Directory_` CHAR(72) NOT NULL, `Name` CHAR(128) NOT NULL LOCALIZABLE, `Component_` CHAR(72) NOT NULL, `Target` CHAR(255), `Arguments` CHAR(255), `Description` CHAR(255) LOCALIZABLE, `Hotkey` SHORT, `Icon_` CHAR(72), `IconIndex` SHORT, `ShowCmd` SHORT, `WkDir` CHAR(72), `DisplayResourceDLL` CHAR(255), `DisplayResourceId` SHORT, `DescriptionResourceDLL` CHAR(255), `DescriptionResourceId` SHORT' @('Shortcut')
 New-Table RemoveFile '`FileKey` CHAR(72) NOT NULL, `Component_` CHAR(72) NOT NULL, `FileName` CHAR(255) LOCALIZABLE, `DirProperty` CHAR(72) NOT NULL, `InstallMode` SHORT NOT NULL' @('FileKey')
 New-Table TextStyle '`TextStyle` CHAR(72) NOT NULL, `FaceName` CHAR(32) NOT NULL, `Size` SHORT NOT NULL, `Color` LONG, `StyleBits` SHORT' @('TextStyle')
 New-Table Dialog '`Dialog` CHAR(72) NOT NULL, `HCentering` SHORT NOT NULL, `VCentering` SHORT NOT NULL, `Width` SHORT NOT NULL, `Height` SHORT NOT NULL, `Attributes` LONG, `Title` CHAR(128) LOCALIZABLE, `Control_First` CHAR(50), `Control_Default` CHAR(50), `Control_Cancel` CHAR(50)' @('Dialog')
@@ -120,16 +120,17 @@ Add-Row Upgrade @($upgrade,$null,$Version,$null,513,'ALL','OLDPRODUCTS')
 Add-Row Upgrade @($upgrade,$Version,$null,$null,2,$null,'NEWERPRODUCTS')
 Add-Row LaunchCondition @('Installed OR VersionNT64','64-bit Windows is required.')
 Add-Row LaunchCondition @('NOT NEWERPRODUCTS','A newer EvoParseq Host is already installed.')
+Add-Row LaunchCondition @('NOT RollbackDisabled','Windows Installer rollback must be enabled to preserve host state and complete removal.')
 # Vital, own-process LocalSystem service; start/stop/delete are owned by MSI.
 Add-Row ServiceInstall @('HostService','EvoParseqHost','EvoParseq Host',16,2,32769,$null,$null,'LocalSystem',$null,'service','Host','Private Nostr signaling and authenticated console-session media host.')
 Add-Row ServiceControl @('HostControl','EvoParseqHost',171,$null,1,'Host')
-Add-Row Shortcut @('TrayShortcut','HostMenu','EVOPAR~1|EvoParseq Host','Tray','HostFeature',$null,'EvoParseq Host tray controller',$null,$null,$null,'INSTALLFOLDER',$null,$null,$null,$null)
+Add-Row Shortcut @('TrayShortcut','HostMenu','EVOPAR~1|EvoParseq Host','Tray','HostFeature',$null,'EvoParseq Host tray controller',$null,$null,$null,1,'INSTALLFOLDER',$null,$null,$null,$null)
 Add-Row RemoveFile @('RemoveProgramFolder','Host',$null,'INSTALLFOLDER',2)
 Add-Row RemoveFile @('RemoveHostMenu','Tray',$null,'HostMenu',2)
 # EXE/Binary (2) + deferred (1024) + no impersonation (2048).
 $deferred=3074; $rollback=$deferred+256; $commit=$deferred+512
 foreach($action in @(@('RollbackProfile',$rollback,'installer rollback'),@('PrepareProfile',$deferred,'installer prepare [UserSID]'),@('ConfigureHost',$deferred,'installer configure'),@('RemoveHostRule',$deferred,'installer remove-rule'),@('CommitProfile',$commit,'installer commit'),@('PurgeProfile',$commit,'installer purge'))) {
-  Add-Row CustomAction @($action[0],$action[1],'InstallerActions',$action[2])
+  Add-Row CustomAction @($action[0],$action[1],'InstallerActions',$action[2],$null)
 }
 # Upgrade removal follows InstallExecute, inside the rollback transaction.
 # Keep component GUIDs/key paths stable for unchanged installed resources.
