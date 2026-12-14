@@ -6,11 +6,11 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_OS -ne 'Windows') { throw 'Disposable GitHub Windows runner required' }
 $root = Split-Path $PSScriptRoot -Parent
-$profile = Join-Path $env:ProgramData 'EvoParseqHost'
+$hostProfilePath = Join-Path $env:ProgramData 'EvoParseqHost'
 $program = Join-Path $env:ProgramFiles 'EvoParseqHost'
 $hostExe = Join-Path $root 'host/target/x86_64-pc-windows-msvc/release/evoparseq-host.exe'
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-if ((Get-Service EvoParseqHost -ErrorAction SilentlyContinue) -or (Test-Path $profile) -or (Test-Path $program)) { throw 'Expected a clean disposable runner' }
+if ((Get-Service EvoParseqHost -ErrorAction SilentlyContinue) -or (Test-Path $hostProfilePath) -or (Test-Path $program)) { throw 'Expected a clean disposable runner' }
 function Install-Msi([string]$Path, [string]$Mode, [int]$Expected = 0) {
   $log = [IO.Path]::ChangeExtension($Path, "$Mode.log")
   $start = [Diagnostics.ProcessStartInfo]::new('msiexec.exe')
@@ -26,6 +26,8 @@ function Install-Msi([string]$Path, [string]$Mode, [int]$Expected = 0) {
 }
 function Assert-Installed {
   (Get-Service EvoParseqHost).WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
+  $registration = @(Get-ChildItem 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall' | Get-ItemProperty | Where-Object DisplayName -eq 'EvoParseq Host')
+  if ($registration.Count -ne 1) { throw 'Expected one Windows Installed apps entry' }
   if ((Get-Service EvoParseqHost).Status -ne 'Running') { throw 'Service not running' }
   if ((Get-CimInstance Win32_Service -Filter "Name='EvoParseqHost'").StartMode -ne 'Manual') { throw 'Update changed the existing startup policy' }
   $rule = @(Get-NetFirewallRule -DisplayName 'EvoParseq Host - installed UDP' -ErrorAction Stop)
@@ -52,7 +54,7 @@ $bad = Join-Path $env:RUNNER_TEMP 'EvoParseq-host-rollback.msi'
 $installer = New-Object -ComObject WindowsInstaller.Installer
 $db = $installer.OpenDatabase($bad, 1)
 foreach ($sql in @(
-  "INSERT INTO CustomAction (Action, Type, Target) VALUES ('TestFailure', 19, 'Controlled rollback fixture')",
+  "INSERT INTO CustomAction (Action, Type, Source, Target) VALUES ('TestFailure', 3074, 'InstallerActions', 'installer invalid-ci-fixture')",
   "INSERT INTO InstallExecuteSequence (Action, Condition, Sequence) VALUES ('TestFailure', 'NOT REMOVE', 5901)"
 )) { $view=$db.OpenView($sql); $view.Execute(); $view.Close() }
 $db.Commit()
@@ -67,13 +69,13 @@ if (Get-NetFirewallRule -DisplayName 'EvoParseq Host - installed UDP' -ErrorActi
 if ($LASTEXITCODE -ne 0) { throw 'Manual migration fixture failed' }
 Stop-Service EvoParseqHost
 Set-Service EvoParseqHost -StartupType Manual
-$policyPath=Join-Path $profile 'control.json'
+$policyPath=Join-Path $hostProfilePath 'control.json'
 $policy=Get-Content $policyPath -Raw | ConvertFrom-Json
 $policy.connect=$false
 $policy | ConvertTo-Json | Set-Content $policyPath
-[IO.File]::WriteAllText((Join-Path $profile 'host-settings.json'), '{"fixture":"preserve this configuration"}')
-[IO.File]::WriteAllText((Join-Path $profile 'host-connection.jsonl'), ('{"fixture":"preserve old log"}'+[Environment]::NewLine))
-$script:snapshot=@(Get-ChildItem $profile -File | ForEach-Object {
+[IO.File]::WriteAllText((Join-Path $hostProfilePath 'host-settings.json'), '{"fixture":"preserve this configuration"}')
+[IO.File]::WriteAllText((Join-Path $hostProfilePath 'host-connection.jsonl'), ('{"fixture":"preserve old log"}'+[Environment]::NewLine))
+$script:snapshot=@(Get-ChildItem $hostProfilePath -File | ForEach-Object {
   @{Path=$_.FullName;Hash=(Get-FileHash -LiteralPath $_.FullName).Hash;Bytes=[IO.File]::ReadAllBytes($_.FullName);Log=$_.Extension -eq '.jsonl'}
 })
 Install-Msi $first 'i'
@@ -92,7 +94,8 @@ Assert-Preserved
 Install-Msi $output 'x'
 if (Get-Service EvoParseqHost -ErrorAction SilentlyContinue) { throw 'Uninstall left the service' }
 if (Get-NetFirewallRule -DisplayName 'EvoParseq Host - installed UDP' -ErrorAction SilentlyContinue) { throw 'Uninstall left the owned firewall rule' }
-foreach ($path in @($profile,$program,(Join-Path $env:ProgramData 'Microsoft/Windows/Start Menu/Programs/EvoParseq Host'))) {
+foreach ($path in @($hostProfilePath,$program,(Join-Path $env:ProgramData 'Microsoft/Windows/Start Menu/Programs/EvoParseq Host'))) {
   if (Test-Path -LiteralPath $path) { throw "Uninstall left host-owned state: $path" }
 }
+if (Get-ChildItem 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall' | Get-ItemProperty | Where-Object DisplayName -eq 'EvoParseq Host') { throw 'Uninstall left the Installed apps entry' }
 Write-Output 'MSI first-install rollback, manual migration, repair, upgrade, failed-upgrade rollback and full uninstall passed'

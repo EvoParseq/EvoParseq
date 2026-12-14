@@ -1,5 +1,7 @@
 # Development requirements
 
+- Canonical GitHub repository: https://github.com/EvoParseq/EvoParseq (transferred from vampywiz17/EvoParseq on 2026-12-14). Use this repository for remotes, pull requests, CI runs and artifacts.
+
 The user's standing requirement is to keep current and future development standards-compliant and maintainable.
 
 - Builds, Clippy and tests that require compilation must run only in GitHub CI. Do not run local compilation or create local build caches; download tested binaries from GitHub Actions. Source editing, formatting and read-only checks remain local.

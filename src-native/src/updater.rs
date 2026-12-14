@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-const API: &str = "https://api.github.com/repos/vampywiz17/EvoParseq/releases/latest";
+const API: &str = "https://api.github.com/repos/EvoParseq/EvoParseq/releases/latest";
 pub const REPOSITORY: &str = crate::about::REPOSITORY;
 const MAX_METADATA: usize = 1024 * 1024;
 

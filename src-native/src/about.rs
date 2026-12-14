@@ -1,5 +1,5 @@
 //! Canonical desktop information content and layout. Native shells own windows.
-pub const REPOSITORY: &str = "https://github.com/vampywiz17/EvoParseq";
+pub const REPOSITORY: &str = "https://github.com/EvoParseq/EvoParseq";
 pub const TITLE: &str = "About EvoParseq";
 pub const HEADING: &str = "EvoParseq";
 pub const UPDATES_TITLE: &str = "EvoParseq - Updates";

@@ -8,8 +8,8 @@ use std::{
     io::{Read, Write},
     path::Path,
 };
-const REPO: &str = "https://github.com/vampywiz17/EvoParseq";
-const API: &str = "https://api.github.com/repos/vampywiz17/EvoParseq/releases?per_page=100";
+const REPO: &str = "https://github.com/EvoParseq/EvoParseq";
+const API: &str = "https://api.github.com/repos/EvoParseq/EvoParseq/releases?per_page=100";
 const LIMIT: u64 = 128 * 1024 * 1024;
 #[derive(Clone, Serialize)]
 pub struct Candidate {

@@ -39,7 +39,7 @@ additional host displays or activate paid host-side virtual displays.
 
 ## Install and run
 
-Download the x86_64 Flatpak from the [v0.9.8 release](https://github.com/vampywiz17/EvoParseq/releases/tag/v0.9.8).
+Download the x86_64 Flatpak from the [v0.9.8 release](https://github.com/EvoParseq/EvoParseq/releases/tag/v0.9.8).
 Flatpak 1.15.6 or later supports the package's input-device permission.
 
 ```sh

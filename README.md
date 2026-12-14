@@ -53,7 +53,7 @@ settings, confirmed applied state and unavailable measurements.
 
 ## Try the Windows client and host
 
-Download matching artifacts from successful [GitHub Actions runs](https://github.com/vampywiz17/EvoParseq/actions)
+Download matching artifacts from successful [GitHub Actions runs](https://github.com/EvoParseq/EvoParseq/actions)
 for this branch/PR:
 
 | Artifact | Executable | Guide |

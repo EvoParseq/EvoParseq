@@ -6,7 +6,7 @@ use std::{
     path::Path,
 };
 const REPOSITORY: &str = crate::about::REPOSITORY;
-const API: &str = "https://api.github.com/repos/vampywiz17/EvoParseq/releases?per_page=100";
+const API: &str = "https://api.github.com/repos/EvoParseq/EvoParseq/releases?per_page=100";
 const LIMIT: u64 = 256 * 1024 * 1024;
 #[derive(Clone, Debug)]
 pub struct Candidate {
