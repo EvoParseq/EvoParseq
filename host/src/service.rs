@@ -139,11 +139,6 @@ pub fn install(owner: Option<&str>, automatic: bool) -> Result<()> {
             std::io::Error::last_os_error()
         );
         let executable = platform::install_binaries()?;
-        let executable = platform::installed_executable()?;
-        ensure!(
-            std::fs::canonicalize(std::env::current_exe()?)? == std::fs::canonicalize(&executable)?,
-            "Service binary must run from its protected installation"
-        );
         let profile = platform::system_profile()?;
         let _private = platform::protected_directory(&profile.root, platform::PRIVATE_ACL)?;
         platform::atomic_json(

@@ -93,3 +93,21 @@ pub fn run(event: &str) -> Result<()> {
     drop(reporter);
     result
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn worker_rejects_external_stop_names_and_unprivileged_direct_start() {
+        for event in ["", "Local\\event", "Global\\other"] {
+            assert!(run(event).is_err());
+        }
+        if super::super::ipc::current_sid().unwrap() != "S-1-5-18" {
+            let event = format!(
+                r"Global\EvoParseq.Host.Stop.{}",
+                evoparseq_core::signaling::session_id().unwrap()
+            );
+            assert!(run(&event).is_err());
+        }
+    }
+}

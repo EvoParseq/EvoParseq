@@ -5,6 +5,30 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match &args[..] {
         [command] if command == "service" => return evoparseq_host::run_service(),
+        [command, owner] if command == "install-gui" => {
+            let result = evoparseq_host::install_service(Some(owner), true);
+            let message = match &result {
+                Ok(()) => "Host service installed. Open the tray pairing window to copy the new host key and enter the permitted client key.".to_owned(),
+                Err(error) => format!("Host service installation failed: {error:#}"),
+            };
+            let title: Vec<u16> = "EvoParseq Host\0".encode_utf16().collect();
+            let message: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+            unsafe {
+                use windows_sys::Win32::UI::WindowsAndMessaging::*;
+                MessageBoxW(
+                    std::ptr::null_mut(),
+                    message.as_ptr(),
+                    title.as_ptr(),
+                    MB_OK
+                        | if result.is_ok() {
+                            MB_ICONINFORMATION
+                        } else {
+                            MB_ICONERROR
+                        },
+                );
+            }
+            return result;
+        }
         [command] if command == "install" => return evoparseq_host::install_service(None, true),
         [command, owner] if command == "install" => {
             return evoparseq_host::install_service(Some(owner), true)

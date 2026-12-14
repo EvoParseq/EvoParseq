@@ -18,7 +18,9 @@ fn current() -> Result<Opened> {
         Ok(Opened(OpenInputDesktop(
             DESKTOP_CONTROL_FLAGS(0),
             false,
-            DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_CREATEWINDOW,
+            DESKTOP_ACCESS_FLAGS(
+                DESKTOP_READOBJECTS.0 | DESKTOP_WRITEOBJECTS.0 | DESKTOP_CREATEWINDOW.0,
+            ),
         )?))
     }
 }

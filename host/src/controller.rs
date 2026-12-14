@@ -78,6 +78,13 @@ mod tests {
     #[test]
     fn controller_has_no_ambient_file_or_process_capability() {
         for request in [
+            Request::Report {
+                report: WorkerReport {
+                    pid: 7,
+                    signaling: Signaling::Connecting,
+                    session_active: false,
+                },
+            },
             Request::Status,
             Request::PublicKey,
             Request::Pair {
@@ -114,5 +121,40 @@ mod tests {
         assert_eq!(reply.label(), "Waiting for client pairing");
         reply.configured = true;
         assert_eq!(reply.label(), "Nostr disconnected");
+    }
+    #[test]
+    fn protected_state_has_strict_version_size_and_schema_bounds() {
+        let root = std::env::temp_dir().join(format!(
+            "evo-policy-{}",
+            evoparseq_core::signaling::session_id().unwrap()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("policy.json");
+        assert!(read_limited::<Policy>(&path).is_err());
+        let mut policy = Policy {
+            version: 1,
+            owner: super::super::ipc::current_sid().unwrap(),
+            connect: true,
+        };
+        policy.validate().unwrap();
+        super::super::platform::atomic_json(&path, &policy).unwrap();
+        let restored: Policy = read_limited(&path).unwrap();
+        assert_eq!(restored.owner, policy.owner);
+        assert!(restored.connect);
+        policy.version = 2;
+        assert!(policy.validate().is_err());
+        policy.version = 1;
+        policy.owner = "not a sid".into();
+        assert!(policy.validate().is_err());
+        for data in [
+            vec![b' '; MAX_MESSAGE + 1],
+            b"{}".to_vec(),
+            b"null".to_vec(),
+        ] {
+            std::fs::write(&path, data).unwrap();
+            assert!(read_limited::<Policy>(&path).is_err());
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 }

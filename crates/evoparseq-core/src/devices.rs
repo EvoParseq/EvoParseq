@@ -58,7 +58,7 @@ struct Seat {
     keyboard: Box<dyn Keyboard>,
     mouse: Box<dyn Mouse>,
     previous: State,
-    desktop: crate::desktop_access::Binding,
+    desktop: Option<crate::desktop_access::Binding>,
 }
 impl Seat {
     fn open(state: State) -> Result<Self> {
@@ -83,7 +83,10 @@ impl Seat {
     fn sync(&mut self, mut state: State, meters: &Meters) -> Result<()> {
         let changed = self
             .desktop
-            .ensure_current(self.transition.requires_check(&state))?;
+            .as_mut()
+            .map(|desktop| desktop.ensure_current(self.transition.requires_check(&state)))
+            .transpose()?
+            .unwrap_or(false);
         if changed {
             for &key in Key::ALL {
                 if let Some((code, extended)) = scan::of(key) {
@@ -825,6 +828,7 @@ mod tests {
         let mut seat = Seat {
             guard: Default::default(),
             transition: Default::default(),
+            desktop: None, // Isolated input adapter fixture, no real desktop access.
             keyboard: Box::new(f.clone()),
             mouse: Box::new(f.clone()),
             previous: Default::default(),
@@ -855,6 +859,7 @@ mod tests {
         let mut switching = Seat {
             guard: Default::default(),
             transition: Default::default(),
+            desktop: None, // Isolated input adapter fixture, no real desktop access.
             keyboard: Box::new(g.clone()),
             mouse: Box::new(g.clone()),
             previous: State {

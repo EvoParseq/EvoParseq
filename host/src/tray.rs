@@ -41,7 +41,7 @@ fn install(hwnd: HWND) -> Result<()> {
     unsafe {
         let source = std::env::current_exe()?.with_file_name("evoparseq-host.exe");
         let owner = super::ipc::current_sid()?;
-        let args = format!("install {owner}");
+        let args = format!("install-gui {owner}");
         let result = ShellExecuteW(
             hwnd,
             wide("runas").as_ptr(),

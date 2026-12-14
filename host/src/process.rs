@@ -233,3 +233,22 @@ pub fn user_epoch(session: u32, owner: &str) -> Result<Option<u64>> {
         ))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn system_worker_requires_a_real_service_identity_before_any_launch() {
+        if super::super::ipc::current_sid().unwrap() != "S-1-5-18" {
+            assert!(system(1, Path::new(r"C:\untrusted-fixture.exe")).is_err());
+        }
+        // Invalid session cannot yield a tray or a user epoch; this does not
+        // inspect a real user's credentials or start a process.
+        assert!(
+            tray(u32::MAX, Path::new(r"C:\untrusted-fixture.exe"), "S-1-5-18")
+                .unwrap()
+                .is_none()
+        );
+        assert!(user_epoch(u32::MAX, "S-1-5-18").unwrap().is_none());
+    }
+}
