@@ -19,7 +19,7 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Security::*,
-    Storage::FileSystem::DELETE,
+    Storage::FileSystem::{DELETE, WRITE_DAC},
     System::{RemoteDesktop::WTSGetActiveConsoleSessionId, Services::*, Threading::*},
 };
 static WAKE: Mutex<Option<usize>> = Mutex::new(None);
