@@ -543,6 +543,28 @@ impl std::fmt::Display for DesktopUnavailable {
     }
 }
 impl std::error::Error for DesktopUnavailable {}
+/// Positive evidence of an input-desktop handover, not an encoder failure.
+#[derive(Debug)]
+pub(crate) struct DesktopChanged;
+impl std::fmt::Display for DesktopChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("capture input desktop changed")
+    }
+}
+impl std::error::Error for DesktopChanged {}
+fn capture_error(
+    error: windows::core::Error,
+    stage: &'static str,
+    changed: impl FnOnce() -> Result<bool>,
+) -> anyhow::Error {
+    log::warn!(target: crate::diagnostics::TARGET, "capture_api={} hresult=0x{:08X}", stage, error.code().0 as u32);
+    // INVALID_CALL alone is a programming/API error, never a retry signal.
+    // Only desktop/graphics calls use this helper; encoder errors bypass it.
+    if error.code() == DXGI_ERROR_INVALID_CALL && matches!(changed(), Ok(true)) {
+        return anyhow::Error::from(error).context(DesktopChanged);
+    }
+    anyhow::Error::from(error).context(DesktopUnavailable)
+}
 enum Backend {
     MediaFoundation(Encoder),
     #[cfg(feature = "nvenc")]
@@ -610,6 +632,7 @@ impl Backend {
 #[cfg(feature = "devices")]
 pub(crate) fn topology_transition(error: &anyhow::Error) -> bool {
     error.is::<OutputUnavailable>()
+        || error.is::<DesktopChanged>()
         || error
             .downcast_ref::<windows::core::Error>()
             .is_some_and(|e| {
@@ -995,6 +1018,13 @@ impl Capture {
         }
     }
     pub fn poll_access_unit(&mut self) -> Result<Option<Vec<u8>>> {
+        if self
+            ._desktop
+            .capture_changed(false)
+            .context(DesktopUnavailable)?
+        {
+            return Err(DesktopChanged.into());
+        }
         unsafe {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
@@ -1028,7 +1058,11 @@ impl Capture {
                                 self.meters.capture_progress.timeout();
                                 return Ok(None);
                             }
-                            result => result.context(DesktopUnavailable)?,
+                            result => result.map_err(|error| {
+                                capture_error(error, "acquire_frame", || {
+                                    self._desktop.capture_changed(true)
+                                })
+                            })?,
                         }
                         if self.frames == 0 {
                             self.meters.capture_progress.captured();
@@ -1053,27 +1087,39 @@ impl Capture {
                         buffer.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
                         let texture = ID3D11Texture2D::from_raw(raw);
                         let mut input = None;
-                        self.video_device.CreateVideoProcessorInputView(
-                            &desktop,
-                            &self.enumerator,
-                            &D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                                ..Default::default()
-                            },
-                            Some(&mut input),
-                        )?;
+                        self.video_device
+                            .CreateVideoProcessorInputView(
+                                &desktop,
+                                &self.enumerator,
+                                &D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                                    ..Default::default()
+                                },
+                                Some(&mut input),
+                            )
+                            .map_err(|error| {
+                                capture_error(error, "processor_input_view", || {
+                                    self._desktop.capture_changed(true)
+                                })
+                            })?;
                         let mut output = None;
                         let index = buffer.GetSubresourceIndex()?;
                         ensure!(index == 0, "unexpected allocator texture subresource");
-                        self.video_device.CreateVideoProcessorOutputView(
-                            &texture,
-                            &self.enumerator,
-                            &D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                                ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                                ..Default::default()
-                            },
-                            Some(&mut output),
-                        )?;
+                        self.video_device
+                            .CreateVideoProcessorOutputView(
+                                &texture,
+                                &self.enumerator,
+                                &D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                                    ..Default::default()
+                                },
+                                Some(&mut output),
+                            )
+                            .map_err(|error| {
+                                capture_error(error, "processor_output_view", || {
+                                    self._desktop.capture_changed(true)
+                                })
+                            })?;
                         let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                             Enable: true.into(),
                             pInputSurface: ManuallyDrop::new(input),
@@ -1086,7 +1132,11 @@ impl Capture {
                             std::slice::from_ref(&stream),
                         );
                         drop(ManuallyDrop::take(&mut stream.pInputSurface));
-                        converted?;
+                        converted.map_err(|error| {
+                            capture_error(error, "processor_blit", || {
+                                self._desktop.capture_changed(true)
+                            })
+                        })?;
                         let captured_at = if info.LastPresentTime > 0 {
                             crate::clock::from_ticks(info.LastPresentTime)?
                         } else {
@@ -1172,6 +1222,31 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn invalid_capture_calls_require_positive_desktop_switch_evidence() {
+        let invalid = || windows::core::Error::from_hresult(DXGI_ERROR_INVALID_CALL);
+        for changed in [false, true] {
+            let error = capture_error(invalid(), "fixture_capture", || Ok(changed));
+            assert_eq!(error.is::<DesktopChanged>(), changed);
+            #[cfg(feature = "devices")]
+            assert_eq!(topology_transition(&error), changed);
+        }
+        let error = capture_error(invalid(), "fixture_capture", || {
+            anyhow::bail!("desktop unknown")
+        });
+        assert!(!error.is::<DesktopChanged>());
+        let error = capture_error(
+            windows::core::Error::from_hresult(windows::Win32::Foundation::E_UNEXPECTED),
+            "fixture_capture",
+            || panic!("unrelated error must not query desktop"),
+        );
+        assert!(!error.is::<DesktopChanged>());
+        #[cfg(feature = "devices")]
+        assert!(
+            !topology_transition(&anyhow::Error::from(invalid())),
+            "encoder INVALID_CALL remains fatal"
+        );
+    }
     #[test]
     fn skip_unchanged_pixels_only_after_encoder_output() {
         assert!(pointer_only(0, false, 0));

@@ -108,26 +108,46 @@ pub(super) unsafe fn paint(window: &Window) {
         FillRect(dc, &head, brush);
         DeleteObject(brush);
     }
-    let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+    // These are opaque caption pixels, not video frames. Blend antialiased
+    // circle edges into the actual caption background; no pen/native outline.
+    let size = px(10.).clamp(1, 128) as u32;
     for (i, c) in desktop::WINDOW_BUTTON_COLORS.iter().enumerate() {
-        let brush =
-            CreateSolidBrush(u32::from(c[0]) | u32::from(c[1]) << 8 | u32::from(c[2]) << 16);
-        if brush.is_null() {
-            continue;
-        }
-        let old = SelectObject(dc, brush);
-        let x = 26. + 24. * i as f32;
-        Ellipse(
-            dc,
-            px(x - 5.),
-            px(desktop::CAPTION_CENTER - 5.),
-            px(x + 5.),
-            px(desktop::CAPTION_CENTER + 5.),
+        let pixels = circle_pixels(
+            size,
+            *c,
+            [
+                (bg.r * 255.) as u8,
+                (bg.g * 255.) as u8,
+                (bg.b * 255.) as u8,
+            ],
         );
-        SelectObject(dc, old);
-        DeleteObject(brush);
+        let bitmap = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: size as i32,
+                biHeight: -(size as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        SetDIBitsToDevice(
+            dc,
+            px(21. + 24. * i as f32),
+            px(desktop::CAPTION_CENTER - 5.),
+            size,
+            size,
+            0,
+            0,
+            0,
+            size,
+            pixels.as_ptr().cast(),
+            &bitmap,
+            DIB_RGB_COLORS,
+        );
     }
-    SelectObject(dc, old_pen);
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, color(p.fg));
     let font = CreateFontW(
@@ -166,4 +186,56 @@ pub(super) unsafe fn paint(window: &Window) {
     }
     RestoreDC(dc, saved);
     ReleaseDC(hwnd, dc);
+}
+
+/// One-pixel coverage ramp in physical pixels, blended onto the same background
+/// as the rest of the non-client area. No transparency key or white matte.
+fn circle_pixels(size: u32, foreground: [u8; 3], background: [u8; 3]) -> Vec<u32> {
+    let radius = size as f32 / 2.;
+    let mut pixels = Vec::with_capacity((size * size) as usize);
+    for y in 0..size {
+        for x in 0..size {
+            let dx = x as f32 + 0.5 - radius;
+            let dy = y as f32 + 0.5 - radius;
+            let coverage = (radius + 0.5 - (dx * dx + dy * dy).sqrt()).clamp(0., 1.);
+            let channel = |i: usize| {
+                (background[i] as f32 + (foreground[i] as f32 - background[i] as f32) * coverage)
+                    .round() as u32
+            };
+            pixels.push(channel(2) | channel(1) << 8 | channel(0) << 16);
+        }
+    }
+    pixels
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn caption_circles_have_symmetric_antialiasing_without_a_white_matte() {
+        for size in [10, 15, 20, 30, 128] {
+            for background in [[24, 28, 35], [244, 246, 252]] {
+                let fg = [255, 95, 87];
+                let pixels = circle_pixels(size, fg, background);
+                assert_eq!(pixels.len(), (size * size) as usize);
+                let rgb = |p: u32| [(p >> 16) as u8, (p >> 8) as u8, p as u8];
+                assert_eq!(rgb(pixels[0]), background);
+                assert_eq!(rgb(pixels[(size / 2 * size + size / 2) as usize]), fg);
+                let mut blended = false;
+                for y in 0..size {
+                    for x in 0..size {
+                        let p = pixels[(y * size + x) as usize];
+                        assert_eq!(p, pixels[(y * size + size - 1 - x) as usize]);
+                        assert_eq!(p, pixels[((size - 1 - y) * size + x) as usize]);
+                        let c = rgb(p);
+                        blended |= c != fg && c != background;
+                        for i in 0..3 {
+                            assert!((fg[i].min(background[i])..=fg[i].max(background[i]))
+                                .contains(&c[i]));
+                        }
+                    }
+                }
+                assert!(blended);
+            }
+        }
+    }
 }

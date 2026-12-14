@@ -3,6 +3,8 @@
 #[cfg(windows)]
 mod controller;
 #[cfg(windows)]
+mod firewall;
+#[cfg(windows)]
 mod ipc;
 #[cfg(windows)]
 mod lifecycle;

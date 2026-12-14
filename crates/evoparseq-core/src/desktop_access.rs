@@ -1,10 +1,8 @@
 //! Bind only a capture/input thread to the currently receiving desktop. This
 //! never switches the visible desktop, edits its ACL or changes Windows policy.
-#[cfg(any(feature = "devices", test))]
 use anyhow::ensure;
 use anyhow::Result;
 use std::{marker::PhantomData, rc::Rc};
-#[cfg(any(feature = "devices", test))]
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::{StationsAndDesktops::*, Threading::GetCurrentThreadId};
 struct Opened(HDESK);
@@ -29,7 +27,6 @@ fn current(access: DESKTOP_ACCESS_FLAGS) -> Result<Opened> {
         )?))
     }
 }
-#[cfg(any(feature = "devices", test))]
 fn name(desktop: HDESK) -> Result<Vec<u16>> {
     unsafe {
         let mut buffer = [0u16; 256];
@@ -57,9 +54,7 @@ pub(crate) struct Binding {
     #[cfg(any(feature = "devices", test))]
     access: DESKTOP_ACCESS_FLAGS,
     opened: Opened,
-    #[cfg(any(feature = "devices", test))]
     name: Vec<u16>,
-    #[cfg(feature = "devices")]
     next_check: std::time::Instant,
     _thread: PhantomData<Rc<()>>,
 }
@@ -78,7 +73,6 @@ impl Binding {
         unsafe {
             let previous = GetThreadDesktop(GetCurrentThreadId())?;
             let opened = current(access)?;
-            #[cfg(any(feature = "devices", test))]
             let name = name(opened.0)?;
             SetThreadDesktop(opened.0)?;
             Ok(Self {
@@ -86,13 +80,22 @@ impl Binding {
                 #[cfg(any(feature = "devices", test))]
                 access,
                 opened,
-                #[cfg(any(feature = "devices", test))]
                 name,
-                #[cfg(feature = "devices")]
                 next_check: std::time::Instant::now(),
                 _thread: PhantomData,
             })
         }
+    }
+    /// Capture must drop its old GPU/COM ownership before rebinding the thread.
+    /// Check at most ten times per second, or immediately after a capture error.
+    /// This does not switch the visible desktop or alter its security policy.
+    pub(crate) fn capture_changed(&mut self, force: bool) -> Result<bool> {
+        let now = std::time::Instant::now();
+        if !force && now < self.next_check {
+            return Ok(false);
+        }
+        self.next_check = now + std::time::Duration::from_millis(100);
+        Ok(name(current(CAPTURE_ACCESS)?.0)? != self.name)
     }
     /// Existing input retry/release policy reopens the seat on a desktop switch.
     /// Throttled independently of mouse-packet rate; no additional thread/timer.
@@ -146,6 +149,17 @@ mod tests {
                 binding.ensure_current(false).unwrap();
                 binding.ensure_current(false).unwrap();
             }
+            let mut binding = binding;
+            assert!(!binding.capture_changed(true).unwrap());
+            // A new desktop name is detected without changing thread ownership.
+            let original = binding.name.clone();
+            binding.name = vec![1];
+            assert!(binding.capture_changed(true).unwrap());
+            assert!(
+                !binding.capture_changed(false).unwrap(),
+                "unchanged throttle deadline"
+            );
+            binding.name = original;
             assert_eq!(name(binding.opened.0).unwrap(), binding.name);
         }
         assert_eq!(

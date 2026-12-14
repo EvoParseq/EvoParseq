@@ -225,6 +225,22 @@ registers the LocalSystem service, and enables automatic startup before sign-in.
 Windows** option changes the actual service startup type. Installation and removal
 require administrator rights; normal tray control does not.
 
+The installer creates **EvoParseq Host - installed UDP**, an inbound UDP allow
+rule scoped to the protected installed host executable. It accepts any remote
+address on Domain, Private and Public profiles; dynamic ICE ports therefore work
+without a manually maintained VPN/NAT source list. Peer authentication and the
+permitted-client-key policy still apply. The installer does not alter global
+firewall policy, other programs' rules or outbound policy. Explicit block rules,
+Group Policy and upstream firewalls can still prevent direct connectivity; TURN
+remains the fallback. If Windows refuses the rule, installation reports a failure
+and rolls back a newly created rule/service. Uninstall removes only its owned
+rule; manually created test rules are not removed automatically.
+
+This uses the documented Windows [INetFwRules API](https://learn.microsoft.com/en-us/windows/win32/api/netfw/nn-netfw-inetfwrules).
+Tests construct detached native rule objects and use an isolated rule collection;
+they never register exceptions in the CI runner's real firewall.
+
+
 The tray's pairing window shows the service's public host key and accepts the
 permitted client's public key. The service uses a **new identity**, protected by
 LocalSystem's CurrentUser DPAPI in the restricted `%ProgramData%\EvoParseqHost`
@@ -243,7 +259,14 @@ standalone tray does not stop the service.
 The service broker stays in Session 0. A separate LocalSystem media worker runs
 in the active **console** session, including before sign-in. Capture and input
 threads use the current input desktop through documented Windows APIs and recover
-from desktop switches. The ordinary-user tray appears after the installation
+from desktop switches. Capture checks the input-desktop identity without rebinding
+while old GPU resources are alive, then recreates capture through the existing
+bounded recovery path. A capture INVALID_CALL is recoverable only with positive
+desktop-switch evidence; unrelated encoder errors remain errors. No extra media
+queue, frame copy or CPU readback is introduced. This follows the documented
+[desktop-duplication lifecycle](https://learn.microsoft.com/en-us/windows/win32/api/dxgi1_2/nf-dxgi1_2-idxgioutputduplication-acquirenextframe)
+and [thread desktop binding](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setthreaddesktop).
+The ordinary-user tray appears after the installation
 owner signs in. Other console users cannot manage the service through that tray.
 There is no general RDP-session selection in this version.
 

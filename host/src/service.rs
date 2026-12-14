@@ -42,6 +42,15 @@ impl Drop for Scm {
         }
     }
 }
+// Keep a failed installation retryable without deleting pairing data.
+struct PendingService<'a>(&'a Scm, bool);
+impl Drop for PendingService<'_> {
+    fn drop(&mut self) {
+        if self.1 && unsafe { DeleteService(self.0 .0) } == 0 {
+            eprintln!("Cannot roll back incomplete host service installation");
+        }
+    }
+}
 fn manager(access: u32) -> Result<Scm> {
     Scm::new(unsafe { OpenSCManagerW(null(), null(), access) })
 }
@@ -160,6 +169,7 @@ pub fn install(owner: Option<&str>, automatic: bool) -> Result<()> {
                 .to_str()
                 .ok_or_else(|| anyhow::anyhow!("Invalid service path"))?
         );
+        let firewall = super::firewall::Installation::new(&executable)?;
         let service = Scm::new(CreateServiceW(
             manager.0,
             wide(platform::SERVICE).as_ptr(),
@@ -179,6 +189,7 @@ pub fn install(owner: Option<&str>, automatic: bool) -> Result<()> {
             null(),
             null(),
         ))?;
+        let mut pending = PendingService(&service, true);
         // The owner may query/start this service. Configuration/stop remains broker
         // controlled; only SYSTEM/admin can replace the binary or service account.
         let security =
@@ -199,6 +210,8 @@ pub fn install(owner: Option<&str>, automatic: bool) -> Result<()> {
             (&mut description as *mut SERVICE_DESCRIPTIONW).cast(),
         ))?;
         check(StartServiceW(service.0, 0, null()))?;
+        pending.1 = false;
+        firewall.commit();
         Ok(())
     }
 }
@@ -223,6 +236,7 @@ pub fn uninstall() -> Result<()> {
                 std::thread::sleep(Duration::from_millis(100));
             }
         }
+        super::firewall::uninstall(&platform::installed_executable()?)?;
         check(DeleteService(service.0))?;
         Ok(())
     }
