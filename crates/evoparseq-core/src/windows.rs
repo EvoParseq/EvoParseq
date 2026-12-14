@@ -709,6 +709,7 @@ impl Capture {
         meters: Arc<crate::media::Meters>,
     ) -> Result<Self> {
         let video = video.validate()?;
+        meters.capture_progress.preparing();
         let desktop = crate::desktop_access::Binding::attach()?;
         unsafe {
             let runtime = Runtime::start()?;
@@ -938,6 +939,7 @@ impl Capture {
                     )?)
                 }
             };
+            meters.capture_progress.waiting();
             *meters.active_gpu.lock().unwrap() = Some(identity.luid);
             *meters.output.lock().unwrap() = Some([rect.left, rect.top, rect.right, rect.bottom]);
             Ok(Self {
@@ -1007,9 +1009,13 @@ impl Capture {
                             .AcquireNextFrame(100, &mut info, &mut desktop)
                         {
                             Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                                return Ok(None)
+                                self.meters.capture_progress.timeout();
+                                return Ok(None);
                             }
                             result => result?,
+                        }
+                        if self.frames == 0 {
+                            self.meters.capture_progress.captured();
                         }
                         let captured = Instant::now();
                         let _acquired = Acquired(&self.duplication);

@@ -372,9 +372,12 @@ pub struct Desktop {
     requested: u8,
     epoch: u32,
     recoveries: u8,
+    // Last: retain display power through capture and owned-monitor cleanup.
+    _power: crate::display_power::DisplayPower,
 }
 impl Desktop {
     pub fn open(video: Video, meters: Arc<Meters>) -> Result<Self> {
+        let power = crate::display_power::DisplayPower::acquire()?;
         let mode = meters.desired.load(Ordering::Relaxed);
         let mut desktop = Self {
             capture: None,
@@ -384,6 +387,7 @@ impl Desktop {
             requested: 0,
             epoch: 0,
             recoveries: 0,
+            _power: power,
         };
         desktop.switch(mode)?;
         Ok(desktop)

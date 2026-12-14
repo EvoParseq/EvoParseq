@@ -299,8 +299,25 @@ impl<D> InputSession<D> {
         }
     }
 }
+/// First-frame progress reported by the host; absent means unmeasured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CaptureStage {
+    Preparing,
+    WaitingDesktop,
+    Captured,
+    #[serde(other)]
+    Unknown,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CaptureHealth {
+    pub stage: CaptureStage,
+    pub timeouts: u32,
+}
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct Stats {
+    #[serde(default, rename = "ch")]
+    pub capture_health: Option<CaptureHealth>,
     #[serde(default)]
     #[serde(rename = "ac")]
     pub audio_codec: Option<crate::audio::Codec>,
@@ -421,6 +438,10 @@ mod tests {
             slice_rows: 270,
         };
         let report = Stats {
+            capture_health: Some(CaptureHealth {
+                stage: CaptureStage::Captured,
+                timeouts: u32::MAX,
+            }),
             audio_codec: Some(crate::audio::Codec::Aac),
             video: Some(VideoStatus {
                 requested: Some(live),
@@ -453,6 +474,29 @@ mod tests {
         let parsed: Stats = serde_json::from_value(future).unwrap();
         assert_eq!(parsed.video.unwrap().applied, Some(live));
         assert_eq!(parsed.encoder, Some(u64::MAX));
+        assert_eq!(parsed.capture_health, report.capture_health);
+        let mut legacy = serde_json::to_value(&report).unwrap();
+        legacy.as_object_mut().unwrap().remove("ch");
+        assert!(serde_json::from_value::<Stats>(legacy)
+            .unwrap()
+            .capture_health
+            .is_none());
+        for (wire, expected) in [
+            ("preparing", CaptureStage::Preparing),
+            ("waiting_desktop", CaptureStage::WaitingDesktop),
+            ("captured", CaptureStage::Captured),
+            ("future", CaptureStage::Unknown),
+        ] {
+            let health: CaptureHealth =
+                serde_json::from_value(serde_json::json!({"stage":wire,"timeouts":7})).unwrap();
+            assert_eq!(
+                health,
+                CaptureHealth {
+                    stage: expected,
+                    timeouts: 7
+                }
+            );
+        }
         for codec in [crate::audio::Codec::Pcm, crate::audio::Codec::Aac] {
             let state = SessionDefaults {
                 codec,

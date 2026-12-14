@@ -177,6 +177,7 @@ impl Host {
         Some((
             seq,
             Stats {
+                capture_health: Some(worker.meters.capture_progress.snapshot()),
                 audio_codec: self
                     .audio
                     .as_ref()
@@ -226,7 +227,7 @@ impl Receiver {
                     if !report.audio || !panel.state().audio {
                         self.playback = None;
                     }
-                    log::info!(target:crate::diagnostics::TARGET,"host_stats bitrate={} capture_us={:?} encode_us={:?} rtt_us={:?} jitter_us={:?} retries={} parity={} input={} audio={} display={} requested_input={} input_allowed={} input_failures={:?} input_recoveries={:?}",report.bitrate,report.capture_us,report.encode_us,report.rtt_us,report.jitter_us,report.retries,report.parity,report.input,report.audio,report.display,panel.state().input,report.permissions[0],report.input_health.map(|h|h.failures),report.input_health.map(|h|h.recoveries));
+                    log::info!(target:crate::diagnostics::TARGET,"host_stats bitrate={} capture_us={:?} encode_us={:?} rtt_us={:?} jitter_us={:?} retries={} parity={} input={} audio={} display={} requested_input={} input_allowed={} input_failures={:?} input_recoveries={:?} capture_health={:?}",report.bitrate,report.capture_us,report.encode_us,report.rtt_us,report.jitter_us,report.retries,report.parity,report.input,report.audio,report.display,panel.state().input,report.permissions[0],report.input_health.map(|h|h.failures),report.input_health.map(|h|h.recoveries),report.capture_health);
                     panel.playback.store(
                         self.playback
                             .as_ref()
@@ -290,7 +291,16 @@ mod tests {
         };
         host.apply(&worker, 12, &s.encode(), &tx).unwrap();
         host.apply(&worker, 11, &[], &tx).unwrap();
+        worker.meters.capture_progress.waiting();
+        worker.meters.capture_progress.timeout();
         let (seq, report) = host.report(0, &worker, &c, &r).unwrap();
+        assert_eq!(
+            report.capture_health,
+            Some(crate::control::CaptureHealth {
+                stage: crate::control::CaptureStage::WaitingDesktop,
+                timeouts: 1
+            })
+        );
         assert_eq!(seq, 12);
         assert_eq!(report.permissions, [false; 3]);
         assert!(!report.audio);
@@ -316,6 +326,10 @@ mod tests {
         let payload = serde_json::to_vec(&report).unwrap();
         assert!(payload.len() <= 544);
         receiver.receive(h, &payload).unwrap();
+        assert_eq!(
+            panel.stats.lock().unwrap().as_ref().unwrap().capture_health,
+            report.capture_health
+        );
         receiver.receive(h, &[]).unwrap();
         assert_eq!(
             panel.stats.lock().unwrap().as_ref().unwrap().bitrate,

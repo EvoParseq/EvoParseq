@@ -80,8 +80,41 @@ pub struct Meters {
     pub output: std::sync::Mutex<Option<[i32; 4]>>,
     pub desired: std::sync::atomic::AtomicU8,
     pub active: std::sync::atomic::AtomicU8,
+    pub capture_progress: CaptureProgress,
     pub capture: AtomicU32,
     pub encode: AtomicU32,
+}
+/// Diagnostic state changes only during open/first capture and DXGI waits.
+#[derive(Default)]
+pub struct CaptureProgress {
+    stage: std::sync::atomic::AtomicU8,
+    timeouts: AtomicU32,
+}
+impl CaptureProgress {
+    pub fn preparing(&self) {
+        self.stage.store(0, Ordering::Relaxed);
+        self.timeouts.store(0, Ordering::Relaxed);
+    }
+    pub fn waiting(&self) {
+        self.stage.store(1, Ordering::Relaxed);
+    }
+    pub fn captured(&self) {
+        self.stage.store(2, Ordering::Relaxed);
+    }
+    pub fn timeout(&self) {
+        self.timeouts.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn snapshot(&self) -> crate::control::CaptureHealth {
+        use crate::control::CaptureStage;
+        crate::control::CaptureHealth {
+            stage: match self.stage.load(Ordering::Relaxed) {
+                1 => CaptureStage::WaitingDesktop,
+                2 => CaptureStage::Captured,
+                _ => CaptureStage::Preparing,
+            },
+            timeouts: self.timeouts.load(Ordering::Relaxed),
+        }
+    }
 }
 pub struct Worker {
     pub permissions: crate::control::Permissions,
@@ -230,6 +263,39 @@ impl Drop for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn first_frame_progress_distinguishes_dxgi_waits_and_capture_recovery() {
+        use crate::control::CaptureStage;
+        let progress = CaptureProgress::default();
+        assert_eq!(progress.snapshot().stage, CaptureStage::Preparing);
+        progress.waiting();
+        progress.timeout();
+        progress.timeout();
+        assert_eq!(
+            progress.snapshot(),
+            crate::control::CaptureHealth {
+                stage: CaptureStage::WaitingDesktop,
+                timeouts: 2
+            }
+        );
+        progress.captured();
+        progress.timeout();
+        assert_eq!(
+            progress.snapshot(),
+            crate::control::CaptureHealth {
+                stage: CaptureStage::Captured,
+                timeouts: 3
+            }
+        );
+        progress.preparing();
+        assert_eq!(
+            progress.snapshot(),
+            crate::control::CaptureHealth {
+                stage: CaptureStage::Preparing,
+                timeouts: 0
+            }
+        );
+    }
     struct Restarting {
         epoch: u32,
         commands: std::sync::mpsc::Receiver<bool>,

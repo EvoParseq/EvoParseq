@@ -18,6 +18,8 @@ mod desktop_access;
 #[cfg(all(windows, feature = "devices"))]
 mod devices;
 pub mod diagnostics;
+#[cfg(all(windows, feature = "devices"))]
+mod display_power;
 #[cfg(all(test, windows, feature = "native-encoders"))]
 mod encoder_test;
 #[cfg(windows)]

@@ -247,6 +247,23 @@ from desktop switches. The ordinary-user tray appears after the installation
 owner signs in. Other console users cannot manage the service through that tray.
 There is no general RDP-session selection in this version.
 
+During an authenticated media session the capture thread requests
+`ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED` before creating its
+virtual display. Its previous execution state is restored after capture and
+session-owned VDD cleanup, including initialization failure. Idle signaling does
+not keep displays awake. This is a documented Windows power request, not a
+power-plan/lock-screen change or simulated user input; manual sleep and screen
+savers remain under Windows policy. A physically powered-off DP monitor is not
+required for the virtual-display path.
+
+Client diagnostics include `capture_health`: `Preparing` means capture/encoder
+initialization is incomplete, `WaitingDesktop` means duplication is ready but
+has not returned a frame, and `Captured` means DXGI returned at least one frame
+in this capture generation. `timeouts` counts DXGI frame-wait timeouts and resets
+when capture is reopened. Missing telemetry remains unknown; these states do not
+prove an encoder output or successful client presentation. The existing encode
+and client presentation measurements provide that evidence separately.
+
 Secure-desktop capture requires LocalSystem according to the documented DXGI
 contract. CI validates isolated platform and lifecycle behavior; actual sign-in,
 lock-screen, UAC, driver and GPU transitions require live hardware validation.
