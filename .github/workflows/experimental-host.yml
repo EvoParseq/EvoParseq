@@ -66,13 +66,9 @@ jobs:
           INSTALLER_BUILD_NUMBER: ${{ github.run_number }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $tools = Join-Path $env:RUNNER_TEMP 'wix-tool'
-          dotnet tool install wix --version 7.0.1 --tool-path $tools --allow-roll-forward
-          if ($LASTEXITCODE -ne 0) { throw 'Pinned WiX tool installation failed' }
-          $wix = Join-Path $tools 'wix.exe'
           git rev-parse HEAD | Set-Content host/SOURCE.txt -Encoding utf8
           if ($LASTEXITCODE -ne 0) { throw 'Host source revision lookup failed' }
-          ./ci-tests/host-installer.ps1 -Wix $wix -BuildNumber ([int]$env:INSTALLER_BUILD_NUMBER)
+          ./ci-tests/host-installer.ps1 -BuildNumber ([int]$env:INSTALLER_BUILD_NUMBER)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: EvoParseq-experimental-host-win64

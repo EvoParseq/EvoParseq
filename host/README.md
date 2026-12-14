@@ -42,10 +42,13 @@ msiexec.exe /i .\EvoParseqHost-win64.msi /qn /norestart
 msiexec.exe /x .\EvoParseqHost-win64.msi /qn /norestart
 ```
 
-MSI authoring uses pinned WiX 7.0.1 in GitHub CI only; it adds no host runtime
-dependency. The application and custom installer actions remain Rust. CI tests
+MSI authoring uses the documented Windows Installer Automation API and the
+Windows cabinet tool in GitHub CI only; no external installer runtime is bundled. The application and custom installer actions remain Rust. CI tests
 exercise real first-install rollback, manual migration, repair, upgrade,
 failed-upgrade rollback and final removal on disposable Windows runners.
+The package uses documented [MSI tables](https://learn.microsoft.com/en-us/windows/win32/msi/database-tables),
+[Automation](https://learn.microsoft.com/en-us/windows/win32/msi/installer-object)
+and [transactional major upgrades](https://learn.microsoft.com/en-us/windows/win32/msi/removeexistingproducts-action).
 
 ## Pair and run
 

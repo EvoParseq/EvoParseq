@@ -1,5 +1,4 @@
 param(
-  [Parameter(Mandatory)][string]$Wix,
   [Parameter(Mandatory)][ValidateRange(1,21844)][int]$BuildNumber
 )
 # Destructive lifecycle tests run only on a disposable GitHub Windows runner.
@@ -50,9 +49,9 @@ function Assert-Preserved {
 $first = Join-Path $env:RUNNER_TEMP 'EvoParseq-host-old.msi'
 $output = Join-Path $root 'host/EvoParseqHost-win64.msi'
 $bad = Join-Path $env:RUNNER_TEMP 'EvoParseq-host-rollback.msi'
-& (Join-Path $root 'scripts/package-host.ps1') -Wix $Wix -Version "0.1.$($BuildNumber*3)" -Output $first
-& (Join-Path $root 'scripts/package-host.ps1') -Wix $Wix -Version "0.1.$($BuildNumber*3+1)" -Output $output
-& (Join-Path $root 'scripts/package-host.ps1') -Wix $Wix -Version "0.1.$($BuildNumber*3+2)" -Output $bad
+& (Join-Path $root 'scripts/package-host.ps1') -Version "0.1.$($BuildNumber*3)" -Output $first
+& (Join-Path $root 'scripts/package-host.ps1') -Version "0.1.$($BuildNumber*3+1)" -Output $output
+& (Join-Path $root 'scripts/package-host.ps1') -Version "0.1.$($BuildNumber*3+2)" -Output $bad
 # Inject a controlled failure only into a disposable test MSI, never the artifact.
 $installer = New-Object -ComObject WindowsInstaller.Installer
 $db = $installer.OpenDatabase($bad, 1)
