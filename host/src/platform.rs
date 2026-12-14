@@ -140,18 +140,20 @@ pub fn protected_directory(directory: &Path, sddl: &str) -> Result<Handle> {
             existing_directory_is_protected(pinned.0)?;
         }
         let mut owner = null_mut();
+        let mut owner_defaulted = 0;
         check(GetSecurityDescriptorOwner(
             descriptor.0,
             &mut owner,
-            null_mut(),
+            &mut owner_defaulted,
         ))?;
         let mut present = 0;
+        let mut dacl_defaulted = 0;
         let mut dacl = null_mut();
         check(GetSecurityDescriptorDacl(
             descriptor.0,
             &mut present,
             &mut dacl,
-            null_mut(),
+            &mut dacl_defaulted,
         ))?;
         ensure!(
             present != 0 && !dacl.is_null(),

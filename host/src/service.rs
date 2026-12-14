@@ -338,7 +338,7 @@ fn request(
 ) -> Reply {
     let wake_needed = !matches!(
         &request,
-        Request::Status | Request::Report { .. } | Request::Autostart { .. }
+        Request::Status {} | Request::Report { .. } | Request::Autostart { .. }
     );
     let mut shared = state.lock().unwrap();
     let result: Result<()> = (|| {
@@ -352,8 +352,8 @@ fn request(
                 );
                 shared.observation = Some((report, Instant::now()));
             }
-            Request::Status => {}
-            Request::PublicKey => {
+            Request::Status {} => {}
+            Request::PublicKey {} => {
                 shared.public = profile.public_key()?;
             }
             Request::Pair { key } => {
@@ -361,14 +361,14 @@ fn request(
                 shared.peer = profile.peer()?;
                 shared.revision = shared.revision.saturating_add(1);
             }
-            Request::Connect | Request::Reconnect => {
+            Request::Connect {} | Request::Reconnect {} => {
                 let mut next = shared.policy.clone();
                 next.connect = true;
                 platform::atomic_json(&profile.root.join("control.json"), &next)?;
                 shared.policy = next;
                 shared.revision = shared.revision.saturating_add(1);
             }
-            Request::Disconnect => {
+            Request::Disconnect {} => {
                 shared.policy.connect = false;
                 shared.revision = shared.revision.saturating_add(1);
             }
@@ -662,7 +662,7 @@ mod observation_tests {
             &state,
             wake.0 as usize,
             client(),
-            Request::PublicKey,
+            Request::PublicKey {},
         );
         assert!(public.error.is_none());
         assert!(!public.public_key.is_empty());
@@ -686,7 +686,7 @@ mod observation_tests {
             &state,
             wake.0 as usize,
             client(),
-            Request::Connect
+            Request::Connect {}
         )
         .error
         .is_none());
@@ -696,7 +696,7 @@ mod observation_tests {
                 &state,
                 wake.0 as usize,
                 client(),
-                Request::Disconnect
+                Request::Disconnect {}
             )
             .desired
         );
@@ -711,7 +711,7 @@ mod observation_tests {
                 &state,
                 wake.0 as usize,
                 client(),
-                Request::Reconnect
+                Request::Reconnect {}
             )
             .desired
         );

@@ -5,13 +5,13 @@ pub const MAX_MESSAGE: usize = 4096;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
-    Status,
+    Status {},
     Report { report: WorkerReport },
-    PublicKey,
+    PublicKey {},
     Pair { key: String },
-    Connect,
-    Disconnect,
-    Reconnect,
+    Connect {},
+    Disconnect {},
+    Reconnect {},
     Autostart { enabled: bool },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -85,14 +85,14 @@ mod tests {
                     session_active: false,
                 },
             },
-            Request::Status,
-            Request::PublicKey,
+            Request::Status {},
+            Request::PublicKey {},
             Request::Pair {
                 key: "public fixture".into(),
             },
-            Request::Connect,
-            Request::Disconnect,
-            Request::Reconnect,
+            Request::Connect {},
+            Request::Disconnect {},
+            Request::Reconnect {},
             Request::Autostart { enabled: true },
         ] {
             let bytes = serde_json::to_vec(&request).unwrap();

@@ -117,7 +117,7 @@ impl State {
         }
     }
     fn refresh(&mut self) {
-        self.last = (self.adapter.call)(&Request::Status).ok();
+        self.last = (self.adapter.call)(&Request::Status {}).ok();
         let label = self
             .last
             .as_ref()
@@ -130,7 +130,7 @@ impl State {
         }
     }
     fn show(&mut self) -> Result<()> {
-        let reply = (self.adapter.call)(&Request::PublicKey)?;
+        let reply = (self.adapter.call)(&Request::PublicKey {})?;
         if let Some(error) = &reply.error {
             anyhow::bail!("{error}");
         }
@@ -164,9 +164,9 @@ impl State {
                 let deadline = Instant::now() + Duration::from_secs(3);
                 loop {
                     let request = if action == CONNECT {
-                        Request::Connect
+                        Request::Connect {}
                     } else {
-                        Request::Reconnect
+                        Request::Reconnect {}
                     };
                     match self.apply(request) {
                         Ok(()) => break,
@@ -177,7 +177,7 @@ impl State {
                     }
                 }
             }
-            DISCONNECT => self.apply(Request::Disconnect)?,
+            DISCONNECT => self.apply(Request::Disconnect {})?,
             STARTUP => {
                 if let Some(current) = self.last.as_ref().and_then(|r| r.startup) {
                     self.apply(Request::Autostart { enabled: !current })?;
@@ -570,7 +570,7 @@ mod tests {
             signaling: Signaling::Connected,
             session_active: false,
             configured: true,
-            desired: !matches!(request, Request::Disconnect),
+            desired: !matches!(request, Request::Disconnect {}),
             startup: Some(!matches!(request, Request::Autostart { enabled: false })),
             known: true,
             public_key: "public fixture only".into(),

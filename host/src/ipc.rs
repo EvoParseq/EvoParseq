@@ -365,9 +365,12 @@ mod tests {
         });
         let deadline = Instant::now() + Duration::from_secs(3);
         let reply = loop {
-            match call_using(&endpoint, &Request::Status, Duration::from_secs(1), || {
-                Ok(std::process::id())
-            }) {
+            match call_using(
+                &endpoint,
+                &Request::Status {},
+                Duration::from_secs(1),
+                || Ok(std::process::id()),
+            ) {
                 Ok(reply) => break reply,
                 Err(_) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(20))
