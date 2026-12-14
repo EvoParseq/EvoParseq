@@ -24,3 +24,14 @@ pub use service::{
 pub use tray::run as run_tray;
 #[cfg(windows)]
 pub use worker::run as run_worker;
+
+#[cfg(windows)]
+#[path = "../../shared/src/connection_log.rs"]
+mod connection_log;
+#[cfg(windows)]
+mod diagnostics;
+#[cfg(windows)]
+#[path = "../../shared/src/event_log.rs"]
+mod event_log;
+#[cfg(windows)]
+pub use diagnostics::configure as configure_diagnostics;

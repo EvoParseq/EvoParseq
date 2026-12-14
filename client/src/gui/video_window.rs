@@ -415,6 +415,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 super::caption::paint(window);
                 return 1;
             }
+            // These are application-painted controls, not themed Win32 buttons.
+            // Default NC mouse tracking otherwise draws a native hover frame.
+            WM_NCMOUSEMOVE | WM_NCLBUTTONUP | WM_NCLBUTTONDBLCLK
+                if matches!(wp as u32, HTCLOSE | HTMINBUTTON | HTMAXBUTTON) =>
+            {
+                return 0;
+            }
+            WM_NCMOUSELEAVE => {
+                super::caption::paint(window);
+                return 0;
+            }
             WM_NCLBUTTONDOWN if matches!(wp as u32, HTCLOSE | HTMINBUTTON | HTMAXBUTTON) => {
                 match wp as u32 {
                     HTCLOSE => {
@@ -641,6 +652,15 @@ mod tests {
                     expected as isize
                 );
             }
+            for button in [HTCLOSE, HTMINBUTTON, HTMAXBUTTON] {
+                for message in [WM_NCMOUSEMOVE, WM_NCLBUTTONUP, WM_NCLBUTTONDBLCLK] {
+                    assert_eq!(SendMessageW(hwnd, message, button as usize, 0), 0);
+                    assert_ne!(IsWindow(hwnd), 0);
+                    assert_eq!(IsIconic(hwnd), 0);
+                    assert_eq!(IsZoomed(hwnd), 0);
+                }
+            }
+            SendMessageW(hwnd, WM_NCMOUSELEAVE, 0, 0);
             for dark in [false, true] {
                 window.appearance(dark);
                 SendMessageW(hwnd, APPEARANCE_CHANGED, 0, 0);

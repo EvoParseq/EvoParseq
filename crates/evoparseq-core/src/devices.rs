@@ -30,15 +30,54 @@ fn physical(rect: [i32; 4], x: u16, y: u16) -> Option<(i32, i32)> {
     Some((axis(rect[0], rect[2], x)?, axis(rect[1], rect[3], y)?))
 }
 
-/// Position the physical cursor and synthesize mouse activity; positioning
-/// alone is not a substitute for sending input to Windows.
-fn absolute_motion(
-    mouse: &mut dyn Mouse,
-    point: (i32, i32),
-    position: impl FnOnce(i32, i32) -> windows::core::Result<()>,
-) -> Result<()> {
-    position(point.0, point.1)?;
-    mouse.move_rel(0, 0)?;
+// Map a physical pixel to the centre of its SendInput virtual-desktop cell.
+// This sends movement itself, rather than warping then sending zero movement.
+fn absolute_coordinates(rect: [i32; 4], point: (i32, i32)) -> Option<(u16, u16)> {
+    let axis = |start: i32, end: i32, point: i32| {
+        if start >= end || point < start || point >= end {
+            return None;
+        }
+        let span = i64::from(end) - i64::from(start);
+        let offset = i64::from(point) - i64::from(start);
+        Some((((offset * 2 + 1) * 65536) / (span * 2)).min(65535) as u16)
+    };
+    Some((
+        axis(rect[0], rect[2], point.0)?,
+        axis(rect[1], rect[3], point.1)?,
+    ))
+}
+fn virtual_desktop() -> Result<[i32; 4]> {
+    use windows::Win32::UI::{HiDpi::*, WindowsAndMessaging::*};
+    unsafe {
+        let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
+        ensure!(
+            !previous.0.is_null(),
+            "cannot obtain physical input desktop bounds"
+        );
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        let restored = SetThreadDpiAwarenessContext(previous);
+        ensure!(!restored.0.is_null(), "cannot restore input DPI context");
+        ensure!(
+            width > 0 && height > 0,
+            "input desktop bounds are unavailable"
+        );
+        Ok([
+            x,
+            y,
+            x.checked_add(width)
+                .ok_or_else(|| anyhow::anyhow!("desktop width overflow"))?,
+            y.checked_add(height)
+                .ok_or_else(|| anyhow::anyhow!("desktop height overflow"))?,
+        ])
+    }
+}
+fn absolute_motion(mouse: &mut dyn Mouse, point: (i32, i32), desktop: [i32; 4]) -> Result<()> {
+    let (x, y) = absolute_coordinates(desktop, point)
+        .ok_or_else(|| anyhow::anyhow!("absolute pointer is outside the current input desktop"))?;
+    mouse.move_abs(x, y)?;
     Ok(())
 }
 /// Input-enabled absolute sessions must publish mouse activity before the first
@@ -167,9 +206,7 @@ impl Seat {
                 || state.wheel != self.previous.wheel
             {
                 if let Some((x, y)) = output.and_then(|r| physical(r, state.x, state.y)) {
-                    absolute_motion(&mut *self.mouse, (x, y), |x, y| unsafe {
-                        windows::Win32::UI::WindowsAndMessaging::SetPhysicalCursorPos(x, y)
-                    })?;
+                    absolute_motion(&mut *self.mouse, (x, y), virtual_desktop()?)?;
                 }
             }
         } else {
@@ -851,6 +888,50 @@ mod tests {
         }
     }
     #[test]
+    fn input_desktop_metrics_restore_the_callers_dpi_context() {
+        unsafe {
+            use windows::Win32::UI::HiDpi::GetThreadDpiAwarenessContext;
+            let before = GetThreadDpiAwarenessContext();
+            let bounds = virtual_desktop();
+            assert_eq!(GetThreadDpiAwarenessContext(), before);
+            if let Ok(rect) = bounds {
+                assert!(rect[0] < rect[2] && rect[1] < rect[3]);
+            }
+        }
+    }
+    #[test]
+    fn absolute_cells_preserve_physical_pixels_on_offset_and_scaled_desktops() {
+        for rect in [
+            [0, 0, 1920, 1080],
+            [-1920, -200, 2560, 1440],
+            [100, 200, 101, 201],
+        ] {
+            for point in [
+                (rect[0], rect[1]),
+                (rect[2] - 1, rect[3] - 1),
+                ((rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2),
+            ] {
+                let (x, y) = absolute_coordinates(rect, point).unwrap();
+                let pixel = |n: u16, start: i32, end: i32| {
+                    i64::from(start) + (i64::from(n) * (i64::from(end) - i64::from(start))) / 65536
+                };
+                assert_eq!(
+                    (pixel(x, rect[0], rect[2]), pixel(y, rect[1], rect[3])),
+                    (i64::from(point.0), i64::from(point.1))
+                );
+            }
+        }
+        for (rect, point) in [
+            ([0; 4], (0, 0)),
+            ([0, 0, 10, 10], (-1, 5)),
+            ([0, 0, 10, 10], (10, 5)),
+            ([0, 0, 10, 10], (5, 10)),
+            ([0, 0, 10, 10], (5, -1)),
+        ] {
+            assert!(absolute_coordinates(rect, point).is_none());
+        }
+    }
+    #[test]
     fn absolute_position_respects_capture_origin_and_both_edges() {
         let r = [-1920, 200, 0, 1280];
         assert_eq!(physical(r, 1, 1), Some((-1920, 200)));
@@ -903,8 +984,9 @@ mod tests {
             }
         }
         impl Mouse for Fake {
-            fn move_abs(&mut self, _: u16, _: u16) -> alluno_input_core::Result<()> {
-                unreachable!()
+            fn move_abs(&mut self, x: u16, y: u16) -> alluno_input_core::Result<()> {
+                self.0.borrow_mut().push(format!("absolute {x} {y}"));
+                Ok(())
             }
             fn move_rel(&mut self, x: i32, y: i32) -> alluno_input_core::Result<()> {
                 self.0.borrow_mut().push(format!("move {x} {y}"));
@@ -928,20 +1010,13 @@ mod tests {
         assert_eq!(*initial.0.borrow(), ["move 0 0"]);
         let activity = Fake::default();
         let mut mouse = activity.clone();
-        absolute_motion(&mut mouse, (-30, 42), |x, y| {
-            assert_eq!((x, y), (-30, 42));
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(*activity.0.borrow(), ["move 0 0"]);
-        assert!(absolute_motion(&mut mouse, (1, 2), |_, _| Err(
-            windows::core::Error::from_hresult(windows::Win32::Foundation::E_ACCESSDENIED)
-        ))
-        .is_err());
+        absolute_motion(&mut mouse, (-30, 42), [-40, 0, 60, 100]).unwrap();
+        assert_eq!(*activity.0.borrow(), ["absolute 6881 27852"]);
+        assert!(absolute_motion(&mut mouse, (60, 42), [-40, 0, 60, 100]).is_err());
         assert_eq!(
             *activity.0.borrow(),
-            ["move 0 0"],
-            "failed positioning must not inject motion"
+            ["absolute 6881 27852"],
+            "invalid bounds must not inject motion"
         );
         let f = Fake::default();
         let mut seat = Seat {

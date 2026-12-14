@@ -23,6 +23,11 @@ pub fn run(event: &str) -> Result<()> {
         OpenEventW(SYNCHRONIZE | EVENT_MODIFY_STATE, 0, wide(event).as_ptr())
     })?;
     let profile = platform::system_profile()?;
+    // Diagnostics are opt-in and must never prevent an otherwise valid session.
+    let _diagnostics = super::diagnostics::start(&profile).unwrap_or_else(|_| {
+        eprintln!("Host diagnostic file is unavailable; continuing without diagnostics");
+        None
+    });
     let settings = profile
         .load()?
         .ok_or_else(|| anyhow::anyhow!("Host has not been paired"))?;

@@ -110,22 +110,47 @@ pub fn material(raw: RawWindowHandle, dark: bool, overlay: bool) {
                 if SetLayeredWindowAttributes(hwnd, 0, 245, LWA_ALPHA) == 0 {
                     log::warn!("overlay_opacity=unavailable");
                 }
-                windows_sys::Win32::UI::Shell::SetWindowSubclass(hwnd, Some(overlay_proc), 2, 0);
-                shape(hwnd, 48., false);
-            } else if windows_sys::Win32::UI::Shell::SetWindowSubclass(
-                hwnd,
-                Some(resize_proc),
-                1,
-                0,
-            ) == 0
-            {
-                log::warn!("window_resize_adapter=unavailable");
-            }
-            if !overlay {
-                main_shape(hwnd, false);
+                let native = native_corners(hwnd);
+                windows_sys::Win32::UI::Shell::SetWindowSubclass(
+                    hwnd,
+                    Some(overlay_proc),
+                    2,
+                    usize::from(native),
+                );
+                if !native {
+                    shape(hwnd, 16., false);
+                }
+            } else {
+                let native = native_corners(hwnd);
+                if windows_sys::Win32::UI::Shell::SetWindowSubclass(
+                    hwnd,
+                    Some(resize_proc),
+                    1,
+                    usize::from(native),
+                ) == 0
+                {
+                    log::warn!("window_resize_adapter=unavailable");
+                }
+                main_shape(hwnd, false, native);
             }
         }
     }
+}
+// A custom HRGN is binary coverage and prevents DWM antialiasing. Prefer the
+// documented compositor hint; old systems retain the explicit region fallback.
+unsafe fn native_corners(hwnd: HWND) -> bool {
+    let preference = DWMWCP_ROUND as u32;
+    if DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+        (&preference as *const u32).cast(),
+        4,
+    ) < 0
+    {
+        return false;
+    }
+    SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
+    true
 }
 pub(super) fn suppress_border(hwnd: HWND) {
     // Documented Windows 11 border suppression. Older Windows may reject it;
@@ -147,7 +172,7 @@ unsafe extern "system" fn resize_proc(
     wp: WPARAM,
     lp: LPARAM,
     _id: usize,
-    _data: usize,
+    data: usize,
 ) -> LRESULT {
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     if msg == WM_NCDESTROY {
@@ -203,7 +228,7 @@ unsafe extern "system" fn resize_proc(
     }
     let result = DefSubclassProc(hwnd, msg, wp, lp);
     if matches!(msg, WM_SIZE | WM_DPICHANGED | WM_WINDOWPOSCHANGED) {
-        main_shape(hwnd, msg == WM_DPICHANGED);
+        main_shape(hwnd, msg == WM_DPICHANGED, data != 0);
     }
     result
 }
@@ -213,20 +238,20 @@ unsafe extern "system" fn overlay_proc(
     wp: WPARAM,
     lp: LPARAM,
     _id: usize,
-    _data: usize,
+    data: usize,
 ) -> LRESULT {
     use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     if msg == WM_NCDESTROY {
         RemoveWindowSubclass(hwnd, Some(overlay_proc), 2);
     }
     let result = DefSubclassProc(hwnd, msg, wp, lp);
-    if matches!(msg, WM_SIZE | WM_DPICHANGED | WM_WINDOWPOSCHANGED) {
-        shape(hwnd, 48., msg == WM_DPICHANGED);
+    if data == 0 && matches!(msg, WM_SIZE | WM_DPICHANGED | WM_WINDOWPOSCHANGED) {
+        shape(hwnd, 16., msg == WM_DPICHANGED);
     }
     result
 }
-unsafe fn main_shape(hwnd: HWND, force: bool) {
-    if IsZoomed(hwnd) != 0 {
+unsafe fn main_shape(hwnd: HWND, force: bool, native: bool) {
+    if native || IsZoomed(hwnd) != 0 {
         let mut region = RECT::default();
         if GetWindowRgnBox(hwnd, &mut region) != 0 {
             SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
@@ -858,9 +883,24 @@ mod tests {
             assert_eq!(alpha, 245);
             assert_eq!(flags & LWA_ALPHA, LWA_ALPHA);
             let region = CreateRectRgn(0, 0, 0, 0);
+            let mut corners = 0u32;
+            let native = DwmGetWindowAttribute(
+                bar,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&mut corners as *mut u32).cast(),
+                4,
+            ) == 0
+                && corners == DWMWCP_ROUND as u32;
+            if native {
+                assert_eq!(GetWindowRgn(bar, region), 0);
+            }
+            shape(bar, 16., true);
             assert_ne!(GetWindowRgn(bar, region), 0);
             assert_eq!(PtInRegion(region, 0, 0), 0);
             assert_ne!(PtInRegion(region, 380, 33), 0);
+            if native {
+                assert!(native_corners(bar));
+            }
             DeleteObject(region);
             material(raw(video.handle()), true, false);
             let mut r = RECT::default();
@@ -1123,6 +1163,18 @@ mod tests {
             }
             let normal = restored_size(raw).unwrap();
             let region = CreateRectRgn(0, 0, 0, 0);
+            let mut corners = 0u32;
+            let native = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&mut corners as *mut u32).cast(),
+                4,
+            ) == 0
+                && corners == DWMWCP_ROUND as u32;
+            if native {
+                assert_eq!(GetWindowRgn(hwnd, region), 0);
+            }
+            main_shape(hwnd, true, false);
             assert_ne!(GetWindowRgn(hwnd, region), 0);
             assert_eq!(PtInRegion(region, 0, 0), 0);
             assert_ne!(PtInRegion(region, 100, 100), 0);
@@ -1148,12 +1200,13 @@ mod tests {
                     "no rectangular Mica backing behind the application region"
                 );
             }
+            main_shape(hwnd, false, native);
             ShowWindow(hwnd, SW_MAXIMIZE);
             assert!(restored_size(raw).is_none());
             assert_eq!(GetWindowRgn(hwnd, region), 0);
             ShowWindow(hwnd, SW_RESTORE);
             assert_eq!(restored_size(raw), Some(normal));
-            assert_ne!(GetWindowRgn(hwnd, region), 0);
+            assert_eq!(GetWindowRgn(hwnd, region) != 0, !native);
             ShowWindow(hwnd, SW_MINIMIZE);
             assert!(restored_size(raw).is_none());
             ShowWindow(hwnd, SW_RESTORE);

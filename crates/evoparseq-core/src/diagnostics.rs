@@ -1,5 +1,5 @@
-//! Opt-in setup and aggregate session diagnostics. Never log addresses, identities, credentials,
-//! event IDs, relay text, SDP/candidates or media.
+//! Opt-in setup and aggregate session diagnostics. Selected ICE observations include
+//! endpoint addresses; never log identities, credentials, event IDs, relay text, raw SDP or media.
 use anyhow::Result;
 use std::{future::Future, time::Instant};
 

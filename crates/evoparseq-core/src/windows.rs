@@ -781,7 +781,7 @@ impl Capture {
             let adapter_desc = adapter.GetDesc1()?;
             log::info!(target:crate::diagnostics::TARGET,"capture_gpu={} vendor_id=0x{:04X} device_id=0x{:04X} adapter_transfer=none", identity.name, identity.vendor_id, identity.device_id);
             // GetDesc may return DPI-virtualized bounds. Match the physical
-            // duplication surface and SetPhysicalCursorPos, restoring the
+            // duplication surface and physical input mapping, restoring the
             // caller's thread context before propagating a DXGI error.
             use windows::Win32::UI::HiDpi::{
                 SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE,

@@ -161,8 +161,10 @@ impl Palette {
                 )
                 .into(),
         ));
-        style.border.radius = 24.into();
-        style.shadow.blur_radius = 28.;
+        // The native compositor owns outer corner coverage. Fill the client
+        // rectangle without a second contour/shadow behind those rounded edges.
+        style.border = Border::default();
+        style.shadow = Shadow::default();
         style
     }
     pub fn well(self) -> container::Style {
@@ -300,6 +302,23 @@ impl Palette {
                 },
                 ..Default::default()
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn overlay_surface_has_no_second_outline_or_shadow_in_either_theme() {
+        for appearance in [Appearance::Light, Appearance::Dark] {
+            let palette = Palette::new(appearance);
+            let glass = palette.glass();
+            assert_eq!(glass.border.width, 0.);
+            assert_eq!(glass.border.radius, 0.into());
+            assert_eq!(glass.shadow, Shadow::default());
+            assert!(glass.background.is_some());
+            assert_eq!(palette.well().border.width, 1.);
         }
     }
 }

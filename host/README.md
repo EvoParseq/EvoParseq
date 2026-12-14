@@ -290,8 +290,9 @@ ends the session with the original error. Live Winlogon/GPU validation is requir
 
 Windows absolute mode sends one zero-displacement Alluno user-mode mouse input
 when capture bounds become available, independently of the first decoded client
-frame. It retains physical-coordinate positioning and sends mouse activity after
-each valid reposition.
+frame. It maps capture coordinates to physical virtual-desktop pixels and sends a real
+Alluno absolute SendInput movement, including on offset and scaled displays.
+It no longer warps the pointer separately before sending a zero-distance move.
 It does not add pointer acceleration or change HID relative-camera handling.
 
 
@@ -310,3 +311,25 @@ explicitly N/A, not a reported zero. At most 32 pairs are logged, and snapshot
 collection has a 100 ms diagnostic-only budget. Disabled logging skips collection.
 These observations do not prove an active route or identify a firewall by themselves.
 The direct ICE deadline and TURN fallback policy remain unchanged.
+
+
+### Service diagnostic file (opt-in)
+
+The service does not log by default. In elevated PowerShell, run the installed
+`evoparseq-host.exe diagnostics on`, then use tray **Reconnect** or restart
+`EvoParseqHost` (which disconnects any active session). The next media worker
+writes `%ProgramData%\EvoParseqHost\host-connection.jsonl`. Read it from an elevated
+PowerShell with `Get-Content "$env:ProgramData\EvoParseqHost\host-connection.jsonl" -Tail 100`.
+Disable with `diagnostics off` and reconnect/restart again. Existing logs and pairing
+are retained. The protected service profile ACL remains unchanged.
+
+This reuses the bounded asynchronous client diagnostic sink (128 pending events,
+5 MiB rotation) and controlled metadata whitelist. Upstream transport logs, secrets
+and media content are excluded; opt-in ICE diagnostics include endpoint addresses.
+A diagnostic setup failure does not prevent the host session.
+
+Windows 11 client windows request compositor-managed rounded corners, without a
+binary custom window region or a second painted outer outline. The OS controls
+the corner radius and may override rounding by policy (for example maximized
+windows). Older systems retain explicit region clipping, which cannot provide
+compositor antialiasing. Live desktop validation is required for visual edges.
