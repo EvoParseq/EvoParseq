@@ -34,11 +34,23 @@ fn set_enabled(profile: &Profile, enabled: bool) -> Result<()> {
     }
     Ok(())
 }
-pub fn start(profile: &Profile) -> Result<Option<crate::event_log::Guard>> {
+pub enum Role {
+    Media,
+    Broker,
+}
+impl Role {
+    fn filename(&self) -> &'static str {
+        match self {
+            Self::Media => "host-connection.jsonl",
+            Self::Broker => "host-service.jsonl",
+        }
+    }
+}
+pub fn start(profile: &Profile, role: Role) -> Result<Option<crate::event_log::Guard>> {
     if !marker(profile).try_exists()? {
         return Ok(None);
     }
-    crate::event_log::initialize(profile.root.join("host-connection.jsonl"), false)?;
+    crate::event_log::initialize(profile.root.join(role.filename()), false)?;
     let guard = crate::event_log::Guard;
     crate::event_log::configure(true)?;
     crate::connection_log::install()?;
@@ -55,8 +67,11 @@ mod tests {
         ));
         std::fs::create_dir(&root).unwrap();
         let profile = Profile { root: root.clone() };
-        assert!(start(&profile).unwrap().is_none());
+        assert!(start(&profile, Role::Media).unwrap().is_none());
         assert!(!root.join("host-connection.jsonl").exists());
+        assert_eq!(Role::Media.filename(), "host-connection.jsonl");
+        assert_eq!(Role::Broker.filename(), "host-service.jsonl");
+        assert!(start(&profile, Role::Broker).unwrap().is_none());
         std::fs::write(profile.settings(), b"isolated pairing fixture").unwrap();
         std::fs::write(
             root.join("host-connection.jsonl"),

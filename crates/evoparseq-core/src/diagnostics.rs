@@ -30,6 +30,7 @@ fn finish<T>(name: &'static str, start: Instant, result: Result<T>) -> Result<T>
             Ok(value)
         }
         Err(error) => {
+            observe_error(&error);
             let class = if error.is::<tokio::time::error::Elapsed>() {
                 "timeout"
             } else {
@@ -43,6 +44,24 @@ fn finish<T>(name: &'static str, start: Instant, result: Result<T>) -> Result<T>
     }
 }
 
+/// Controlled error identities only; retain the complete original error for callers.
+pub(crate) fn observe_error(error: &anyhow::Error) {
+    let kind = match error.downcast_ref::<dtls::Error>() {
+        Some(dtls::Error::ErrAlertFatalOrClose) => "dtls_alert_or_close",
+        Some(dtls::Error::ErrConnClosed) => "dtls_closed",
+        Some(dtls::Error::ErrDeadlineExceeded) => "dtls_deadline",
+        Some(_) => "dtls_other",
+        None if error.is::<tokio::time::error::Elapsed>() => "timeout",
+        None => "other",
+    };
+    #[cfg(windows)]
+    let hresult = error
+        .downcast_ref::<windows::core::Error>()
+        .map(|error| error.code().0 as u32);
+    #[cfg(not(windows))]
+    let hresult: Option<u32> = None;
+    log::warn!(target:TARGET,"failure_kind={kind} hresult={hresult:?}");
+}
 struct Console;
 impl log::Log for Console {
     fn enabled(&self, m: &log::Metadata<'_>) -> bool {
@@ -204,6 +223,32 @@ mod tests {
         assert!(messages.contains("subscription_closed reason_class=auth-required"));
         assert!(messages.contains("auth_response_supported=false"));
         assert!(!messages.contains("NEVER_LOG_PRIVATE_VALUE"));
+    }
+    #[test]
+    fn failure_observations_preserve_typed_causes_without_error_payloads() {
+        capture();
+        for (error, kind) in [
+            (dtls::Error::ErrAlertFatalOrClose, "dtls_alert_or_close"),
+            (dtls::Error::ErrConnClosed, "dtls_closed"),
+            (dtls::Error::ErrDeadlineExceeded, "dtls_deadline"),
+            (dtls::Error::ErrCipherSuiteUnset, "dtls_other"),
+        ] {
+            let error = anyhow::Error::from(error).context("NEVER_LOG_PRIVATE_ERROR");
+            observe_error(&error);
+            let messages = RECORDS.with(|r| r.borrow().as_ref().unwrap().join("\n"));
+            assert!(messages.contains(kind));
+            assert!(error.is::<dtls::Error>());
+        }
+        observe_error(&anyhow::anyhow!("NEVER_LOG_PRIVATE_ERROR"));
+        #[cfg(windows)]
+        observe_error(
+            &windows::core::Error::from_hresult(windows::Win32::Foundation::E_ACCESSDENIED).into(),
+        );
+        let messages = RECORDS.with(|r| r.borrow_mut().take().unwrap().join("\n"));
+        assert!(messages.contains("failure_kind=other"));
+        assert!(!messages.contains("NEVER_LOG_PRIVATE_ERROR"));
+        #[cfg(windows)]
+        assert!(messages.contains("hresult=Some(2147942405)"));
     }
     #[test]
     fn relay_reasons_never_copy_untrusted_payloads() {

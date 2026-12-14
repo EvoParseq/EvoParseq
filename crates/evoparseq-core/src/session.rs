@@ -355,6 +355,9 @@ pub(crate) async fn serve_sessions<F: std::future::Future<Output = Result<Inbox>
             result=session.run(&mut inbox,request,limit,loopback,&start)=>Control::Session(result),
         };
         session.close().await;
+        if let Control::Session(Err(error)) = &outcome {
+            crate::diagnostics::observe_error(error);
+        }
         match outcome {
             Control::Stop(result) => {
                 inbox.presence(crate::presence::State::Offline).await;

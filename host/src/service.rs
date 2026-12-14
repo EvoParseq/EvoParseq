@@ -419,6 +419,13 @@ fn broker(handle: SERVICE_STATUS_HANDLE) -> Result<()> {
     );
     let profile = platform::system_profile()?;
     let _private = platform::protected_directory(&profile.root, platform::PRIVATE_ACL)?;
+    let _diagnostics = super::diagnostics::start(&profile, super::diagnostics::Role::Broker)
+        .unwrap_or_else(|_| {
+            eprintln!(
+                "Host service diagnostic file is unavailable; continuing without diagnostics"
+            );
+            None
+        });
     let policy: Policy = read_limited(&profile.root.join("control.json"))?;
     policy.validate()?;
     let public = profile.public_key().unwrap_or_default();
@@ -498,6 +505,16 @@ fn broker(handle: SERVICE_STATUS_HANDLE) -> Result<()> {
                     || !child.alive()
             });
             if replace {
+                if let Some(child) = worker.as_ref() {
+                    crate::event_log::record(
+                        "INFO",
+                        "worker_replaced",
+                        serde_json::json!({
+                            "desired":desired,"console_valid":valid,"session_changed":child.session!=session,
+                            "policy_changed":last_revision!=revision,"exit_code":child.exit_code()
+                        }),
+                    );
+                }
                 state.lock().unwrap().worker = None;
                 worker.take();
                 next_worker = Instant::now()

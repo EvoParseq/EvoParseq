@@ -333,3 +333,10 @@ binary custom window region or a second painted outer outline. The OS controls
 the corner radius and may override rounding by policy (for example maximized
 windows). Older systems retain explicit region clipping, which cannot provide
 compositor antialiasing. Live desktop validation is required for visual edges.
+
+When the service itself is restarted with diagnostics enabled, a separate
+`host-service.jsonl` in the same protected directory records worker replacement
+conditions (console validity, session/policy changes and measured exit code).
+It does not change session eligibility or restart timing. Media and client logs
+record controlled DTLS error categories and available Windows HRESULT values;
+arbitrary underlying error text remains excluded from these files.
