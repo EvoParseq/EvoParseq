@@ -425,7 +425,15 @@ async fn authenticated_session_repairs_one_missing_part_and_reports_denied_devic
         services::send(&peer, Channel::Feedback, 1, &feedback).await?;
         let n = peer.read(&mut packet, None).await?;
         let (h, p) = Header::decode(&packet[..n])?;
-        assert_eq!(Some(h), original);
+        let original = original.unwrap();
+        assert!(h.budget_10ms <= original.budget_10ms);
+        assert_eq!(
+            Header {
+                budget_10ms: original.budget_10ms,
+                ..h
+            },
+            original
+        );
         assert_eq!(assembly.push(h, p, 2)?.unwrap(), bytes);
         let request = State {
             display: 1,

@@ -235,7 +235,7 @@ impl Window {
             .unwrap()
             .limit(ENCODED_BYTES.saturating_sub(other));
         let result = self.insert(index, h, payload, now);
-        if result.as_ref().is_err_and(|e| e.is::<StorageFull>()) {
+        if result.as_ref().is_err_and(|e| e.is::<StorageFull>()) || self.storage() > ENCODED_BYTES {
             self.require_keyframe();
             return Ok(());
         }
@@ -539,5 +539,18 @@ mod tests {
         .unwrap();
         assert_eq!(w.next_deadline_us(), Some(30_000));
         assert!(w.expire(30_000));
+    }
+    #[test]
+    fn frame_wrap_preserves_decoding_order_without_waiting_for_a_new_keyframe() {
+        let mut w = Window::new(10_000).unwrap();
+        for part in 0..3 {
+            w.push(h(u32::MAX, part, true), b"i", 0).unwrap();
+        }
+        assert_eq!(w.ready().unwrap().header.frame, u32::MAX);
+        for part in [2, 0, 1] {
+            w.push(h(0, part, false), b"p", 1).unwrap();
+        }
+        assert_eq!(w.ready().unwrap().header.frame, 0);
+        assert!(!w.needs_keyframe());
     }
 }

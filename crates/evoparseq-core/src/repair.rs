@@ -13,6 +13,7 @@ pub struct Sending {
     pub header: Header,
     pub offset: usize,
     pub ends: Vec<usize>,
+    pub retry_bits: Vec<u64>,
 }
 impl Sending {
     pub fn expires(&self) -> u64 {
@@ -43,7 +44,6 @@ pub struct Request<'a> {
 #[derive(Default)]
 pub struct Repair {
     history: VecDeque<Sending>,
-    retried: VecDeque<u32>,
     until: u64,
     rows: u8,
     planned_deadline: u64,
@@ -72,7 +72,6 @@ impl Repair {
     }
     pub fn clear(&mut self) {
         self.history.clear();
-        self.retried.clear();
     }
     pub fn finish(&mut self, frame: Sending) {
         let now = frame.queued_at_us;
@@ -144,7 +143,7 @@ impl Repair {
     }
     pub fn retry(
         &mut self,
-        current: Option<&Sending>,
+        current: Option<&mut Sending>,
         ack: Ack,
         limit: usize,
         now: u64,
@@ -184,16 +183,17 @@ impl Repair {
         let Some(latest) = ack.newest else {
             return Ok(false);
         };
-        for s in current.into_iter().chain(self.history.iter().rev()) {
+        for s in current.into_iter().chain(self.history.iter_mut().rev()) {
             if s.header.part == 0
                 || now.saturating_add(rtt.div_ceil(2)).saturating_add(3_000) >= s.expires()
             {
                 continue;
             }
             let base = s.sequence(0);
+            let sent_parts = s.header.part;
             let explicit = missing.iter().filter_map(|seq| {
                 let i = seq.wrapping_sub(base);
-                (i < u32::from(s.header.part)).then_some(i as u16)
+                (i < u32::from(sent_parts)).then_some(i as u16)
             });
             let skip = s.sequence(s.header.part - 1).wrapping_sub(latest);
             let stop = if skip < 32768 {
@@ -202,12 +202,15 @@ impl Repair {
                 s.header.part
             };
             let bitmap = (stop.saturating_sub(65)..stop).rev().filter(|i| {
-                let seq = s.sequence(*i);
+                let seq = base.wrapping_add(u32::from(*i));
                 (2..=64).contains(&latest.wrapping_sub(seq)) && !ack.contains(seq)
             });
             for i in explicit.chain(bitmap) {
                 let seq = s.sequence(i);
-                if ack.contains(seq) || self.retried.contains(&seq) {
+                let index = usize::from(i) / 64;
+                let bit = 1u64 << (i % 64);
+                if ack.contains(seq) || s.retry_bits.get(index).is_some_and(|bits| bits & bit != 0)
+                {
                     continue;
                 }
                 Header {
@@ -217,10 +220,11 @@ impl Repair {
                     ..s.header
                 }
                 .encode(s.part(i, limit), out)?;
-                if self.retried.len() == 65 {
-                    self.retried.pop_front();
+                if s.retry_bits.is_empty() {
+                    s.retry_bits
+                        .resize(usize::from(s.header.parts).div_ceil(64), 0);
                 }
-                self.retried.push_back(seq);
+                s.retry_bits[index] |= bit;
                 self.planned_deadline = s.expires();
                 self.rows = self.rows.max(1);
                 self.until = now.saturating_add(2_000_000);
@@ -312,12 +316,13 @@ mod tests {
             generation: 0,
             budget_10ms: 10,
         };
-        let s = Sending {
+        let mut s = Sending {
             queued_at_us: 0,
             bytes: b"abcdefg".to_vec(),
             header: h,
             offset: 7,
             ends: vec![3, 6, 7],
+            retry_bits: Vec::new(),
         };
         let mut r = Repair::default();
         let mut out = vec![];
@@ -326,7 +331,9 @@ mod tests {
             newest: Some(0),
             previous: 1,
         };
-        assert!(r.retry(Some(&s), ack, 3, 1000, 10000, &mut out).unwrap());
+        assert!(r
+            .retry(Some(&mut s), ack, 3, 1000, 10000, &mut out)
+            .unwrap());
         let (header, p) = Header::decode(&out).unwrap();
         assert_eq!((header.sequence, p), (u32::MAX - 1, &b"abc"[..]));
         assert!(!r.retry(Some(&s), ack, 3, 2000, 10000, &mut out).unwrap());
@@ -356,6 +363,7 @@ mod tests {
             bytes: vec![7; usize::from(parts) * 3],
             offset: usize::from(parts) * 3,
             ends: Vec::new(),
+            retry_bits: Vec::new(),
             header: Header {
                 channel: Channel::Video,
                 keyframe: true,
@@ -468,5 +476,45 @@ mod tests {
             r.finish(f);
             assert!(r.history.iter().map(|f| f.bytes.capacity()).sum::<usize>() <= 2 * MAX_FRAME);
         }
+    }
+    #[test]
+    fn retry_bitmap_retains_every_attempt_for_the_entire_bounded_frame_lifetime() {
+        let mut r = Repair::default();
+        r.finish(sending(0, 100));
+        let ack = Ack {
+            newest: Some(200),
+            previous: 0,
+        };
+        let mut packet = Vec::new();
+        for seq in 0..100u32 {
+            assert!(r
+                .retry_requested(
+                    None,
+                    Request {
+                        ack,
+                        missing: &[seq],
+                        now: 20_000,
+                        rtt: 10_000
+                    },
+                    3,
+                    &mut packet
+                )
+                .unwrap());
+            assert_eq!(Header::decode(&packet).unwrap().0.sequence, seq);
+        }
+        assert!(!r
+            .retry_requested(
+                None,
+                Request {
+                    ack,
+                    missing: &[0],
+                    now: 20_001,
+                    rtt: 10_000
+                },
+                3,
+                &mut packet
+            )
+            .unwrap());
+        assert_eq!(r.history[0].retry_bits.len(), 2);
     }
 }

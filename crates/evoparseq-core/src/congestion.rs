@@ -65,8 +65,12 @@ impl Feedback {
             missing: [0; 8],
             missing_count: bytes[18],
         };
-        for (dst, bytes) in report.missing.iter_mut().zip(bytes[19..].chunks_exact(4)) {
-            *dst = u32::from_be_bytes(bytes.try_into()?);
+        for (dst, bytes) in report
+            .missing
+            .iter_mut()
+            .zip(bytes[19..].as_chunks::<4>().0)
+        {
+            *dst = u32::from_be_bytes(*bytes);
         }
         report.validate()?;
         Ok(report)

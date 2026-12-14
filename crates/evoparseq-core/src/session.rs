@@ -581,25 +581,26 @@ async fn send_worker(
                 let bytes=encoded.bytes;
                 let (keyframe,ends)=crate::h264::layout(&bytes,payload_limit)?;
                 if first_encoded{log::info!(target:crate::diagnostics::TARGET,"first_encoded_frame bytes={} keyframe={keyframe} slice_aligned={}",bytes.len(),!ends.is_empty());first_encoded=false;}
-                if need_idr&&!keyframe{continue;}if keyframe{need_idr=false;}
+                if need_idr&&!keyframe{continue;}else if keyframe{need_idr=false;}
                 let parts=if ends.is_empty(){bytes.len().div_ceil(payload_limit)}else{ends.len()};
                 ensure!(bytes.len()<=MAX_FRAME&&parts<=crate::protocol::MAX_PARTS,"encoded frame exceeds negotiated fragment budget");
                 let queued_at_us=start.elapsed().as_micros() as u64;
                 let timestamp_us=encoded.timestamp_us.unwrap_or(queued_at_us);
                 let charged=(bytes.len()+(parts-bytes.len().div_ceil(payload_limit))*96)*(100+usize::from(controller.parity_rows())*10)/100;
                 let Some(budget_10ms)=adaptive_frame_budget(charged,payload_limit,controller.wire_budget(),u64::from(video.bitrate)*12/10,controller.rtt_us().unwrap_or(50_000))? else{need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;};
-                pending=Some(Sending{queued_at_us,bytes,ends,header:Header{channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:encoded.generation,budget_10ms},offset:0});
+                pending=Some(Sending{queued_at_us,bytes,ends,retry_bits:Vec::new(),header:Header{channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:encoded.generation,budget_10ms},offset:0});
                 wake=Instant::now();frame=frame.wrapping_add(1);
             }
             _=async{if wake>Instant::now(){tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;}},if pending.is_some()||!outbox.is_empty()=>{
                 let now=start.elapsed().as_micros() as u64;
                 if let Some(queued)=outbox.next(now){
                     let at=pacer.schedule(now,queued.bytes().len()+64)?;
-                    controller.queued(at.saturating_sub(now));
                     if at>now{wake=start+Duration::from_micros(at.min(queued.expires));continue;}
                     queued.update_budget(now);
                     if queued.kind==Kind::Retry{controller.retransmitted(queued.sequence);}
+                    let began=Instant::now();
                     let sent=crate::deadline::send(connection,queued.bytes(),start+Duration::from_micros(queued.expires)).await?;
+                    controller.queued(began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
                     if sent{match queued.kind{Kind::Parity=>repair.parity+=1,Kind::Retry=>repair.retries+=1}}
                     outbox.pop();wake=Instant::now();continue;
                 }
@@ -610,11 +611,12 @@ async fn send_worker(
                 };
                 let end=sending.ends.get(usize::from(sending.header.part)).copied().unwrap_or_else(||(sending.offset+payload_limit).min(sending.bytes.len()));
                 let at=pacer.schedule(now,crate::protocol::HEADER+(end-sending.offset)+64)?;
-                controller.queued(at.saturating_sub(now));
                 if at>now{wake=start+Duration::from_micros(at.min(sending.expires()));continue;}
                 sending.header.sequence=sequence;
                 Header{budget_10ms:ttl,..sending.header}.encode(&sending.bytes[sending.offset..end],&mut packet)?;
+                let began=Instant::now();
                 let sent=crate::deadline::send(connection,&packet,start+Duration::from_micros(sending.expires())).await?;
+                controller.queued(began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
                 if sent{controller.sent(sequence,packet.len()+64,start.elapsed().as_micros() as u64)?;}else{controller.abandoned(sequence)?;}
                 sequence=sequence.wrapping_add(1);
                 if !sent{pending=None;need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;}
@@ -638,7 +640,7 @@ async fn send_worker(
                 if payload==[1]{worker.force.store(true,Ordering::Relaxed);continue;}
                 let report=Feedback::decode(payload)?;let old=controller.bitrate();let now=start.elapsed().as_micros() as u64;
                 controller.feedback(report,now)?;repair.level(controller.parity_rows(),now);
-                if !report.request_idr && !outbox.is_full() && repair.retry_requested(pending.as_ref(),Request{ack:report.ack,missing:report.nacks(),now,rtt:controller.rtt_us().unwrap_or(50_000)},payload_limit,&mut extra)?{outbox.push(&extra,repair.deadline(),Kind::Retry)?;wake=Instant::now();}
+                if !report.request_idr && !outbox.is_full() && repair.retry_requested(pending.as_mut(),Request{ack:report.ack,missing:report.nacks(),now,rtt:controller.rtt_us().unwrap_or(50_000)},payload_limit,&mut extra)?{outbox.push(&extra,repair.deadline(),Kind::Retry)?;wake=Instant::now();}
                 if report.request_idr{worker.force.store(true,Ordering::Relaxed);}
                 if old!=controller.bitrate(){worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);pacer.set_bitrate(controller.wire_budget())?;wake=Instant::now();}
             }

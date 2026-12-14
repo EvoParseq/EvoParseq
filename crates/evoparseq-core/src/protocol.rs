@@ -260,6 +260,8 @@ impl Assembly {
         payload: &[u8],
         now: u64,
     ) -> Result<Option<(Header, Vec<u8>)>> {
+        h.validate(payload.len())?;
+        ensure!(h.channel == Channel::Parity, "invalid parity channel");
         let (count, row) = crate::fec::validate(payload, h.part, h.parts)?;
         if self.next_deadline_us().is_none_or(|d| now >= d)
             || self.frame != Some(h.frame)
