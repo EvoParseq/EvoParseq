@@ -77,6 +77,14 @@ pub fn stats_groups(
     host: Option<&evoparseq_core::control::Stats>,
     client: Option<&crate::video_output::Snapshot>,
 ) -> Vec<MetricGroup> {
+    stats_groups_at(panel, host, client, std::time::Instant::now())
+}
+fn stats_groups_at(
+    panel: &evoparseq_core::control::Panel,
+    host: Option<&evoparseq_core::control::Stats>,
+    client: Option<&crate::video_output::Snapshot>,
+    now: std::time::Instant,
+) -> Vec<MetricGroup> {
     use std::sync::atomic::Ordering;
     let metric = |label, value: Option<String>, unit| Metric {
         label,
@@ -240,13 +248,7 @@ pub fn stats_groups(
                     panel
                         .state()
                         .audio
-                        .then(|| {
-                            panel
-                                .playout
-                                .lock()
-                                .unwrap()
-                                .alignment_ms(std::time::Instant::now())
-                        })
+                        .then(|| panel.playout.lock().unwrap().alignment_ms(now))
                         .flatten()
                         .map(|ms| format!("{ms:+.2}")),
                     "ms",
@@ -261,11 +263,7 @@ pub fn stats_groups(
                             if bytes == 0 {
                                 return None;
                             }
-                            panel
-                                .audio_rate
-                                .lock()
-                                .unwrap()
-                                .sample(std::time::Instant::now(), bytes)
+                            panel.audio_rate.lock().unwrap().sample(now, bytes)
                         })
                         .flatten()
                         .map(|rate| format!("{rate:.1}")),
@@ -355,8 +353,9 @@ mod tests {
         };
         let panel = evoparseq_core::control::Panel::default();
         panel.change(|s| s.audio = true);
+        let now = Instant::now();
         let value = |label| {
-            stats_groups(&panel, None, None)
+            stats_groups_at(&panel, None, None, now)
                 .into_iter()
                 .flat_map(|group| group.values)
                 .find(|m| m.label == label)
@@ -365,7 +364,6 @@ mod tests {
         };
         assert_eq!(value("Received bitrate"), "N/A");
         assert_eq!(value("A/V alignment (queue)"), "N/A");
-        let now = Instant::now();
         panel
             .audio_rate
             .lock()
