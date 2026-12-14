@@ -1,14 +1,12 @@
-//! Bounded video repair. Parity and retries use the original video sequence
-//! space without consuming an additional video sequence or inventing RTTs.
+//! Bounded, deadline-aware selective recovery. Parity and retries retain
+//! the original video sequence; neither invents an RTT sample.
+pub use crate::fec::{GROUP, OVERHEAD};
 use crate::{
-    protocol::{Channel, Header, MAX_PAYLOAD},
+    protocol::{Channel, Header, MAX_DATAGRAM, MAX_FRAME, MAX_PAYLOAD},
     recovery::Ack,
 };
-use anyhow::Result;
+use anyhow::{ensure, Result};
 use std::collections::VecDeque;
-pub const OVERHEAD: usize = 3;
-pub const GROUP: u16 = 10;
-
 pub struct Sending {
     pub queued_at_us: u64,
     pub bytes: Vec<u8>,
@@ -17,7 +15,7 @@ pub struct Sending {
     pub ends: Vec<usize>,
 }
 impl Sending {
-    fn expires(&self) -> u64 {
+    pub fn expires(&self) -> u64 {
         self.queued_at_us
             .saturating_add(u64::from(self.header.budget_10ms) * 10_000)
     }
@@ -36,20 +34,63 @@ impl Sending {
             .wrapping_sub(u32::from(self.header.part - 1 - i))
     }
 }
+pub struct Request<'a> {
+    pub ack: Ack,
+    pub missing: &'a [u32],
+    pub now: u64,
+    pub rtt: u64,
+}
 #[derive(Default)]
 pub struct Repair {
-    last: Option<Sending>,
+    history: VecDeque<Sending>,
     retried: VecDeque<u32>,
     until: u64,
+    rows: u8,
+    planned_deadline: u64,
     pub parity: u64,
     pub retries: u64,
 }
 impl Repair {
     pub fn protect(&mut self, now: u64) {
+        self.rows = self.rows.max(1);
         self.until = now.saturating_add(2_000_000);
     }
+    pub fn level(&mut self, rows: u8, now: u64) {
+        self.rows = rows.min(2);
+        self.until = if self.rows == 0 {
+            0
+        } else {
+            now.saturating_add(2_000_000)
+        };
+    }
+    pub fn rows(&self, now: u64) -> u8 {
+        if now >= self.until {
+            0
+        } else {
+            self.rows
+        }
+    }
+    pub fn clear(&mut self) {
+        self.history.clear();
+        self.retried.clear();
+    }
     pub fn finish(&mut self, frame: Sending) {
-        self.last = Some(frame);
+        let now = frame.queued_at_us;
+        self.history.retain(|f| f.expires() > now);
+        while self.history.len() >= 4
+            || self
+                .history
+                .iter()
+                .map(|f| f.bytes.capacity())
+                .sum::<usize>()
+                + frame.bytes.capacity()
+                > 2 * MAX_FRAME
+        {
+            if self.history.pop_front().is_none() {
+                break;
+            }
+        }
+        self.history.push_back(frame);
     }
     pub fn parity_packet(
         &self,
@@ -58,8 +99,22 @@ impl Repair {
         now: u64,
         out: &mut Vec<u8>,
     ) -> Result<bool> {
+        self.parity_row(s, limit, now, 0, out)
+    }
+    pub fn parity_row(
+        &self,
+        s: &Sending,
+        limit: usize,
+        now: u64,
+        row: u8,
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
         let end = s.header.part;
-        if now >= self.until || end == 0 || (!end.is_multiple_of(GROUP) && end != s.header.parts) {
+        if row >= self.rows(now)
+            || now >= s.expires()
+            || end == 0
+            || (!end.is_multiple_of(GROUP) && end != s.header.parts)
+        {
             return Ok(false);
         }
         let start = (end - 1) / GROUP * GROUP;
@@ -67,25 +122,25 @@ impl Repair {
         if count < 2 {
             return Ok(false);
         }
-        let mut xor = [0u8; MAX_PAYLOAD];
-        xor[0] = count as u8;
-        let mut length = 0u16;
-        for i in start..end {
-            let part = s.part(i, limit);
-            length ^= part.len() as u16;
-            for (dst, b) in xor[OVERHEAD..].iter_mut().zip(part) {
-                *dst ^= *b;
-            }
-        }
-        xor[1..3].copy_from_slice(&length.to_be_bytes());
+        let mut payload = [0; MAX_PAYLOAD];
+        crate::fec::encode_into(
+            count,
+            row,
+            limit,
+            |i| s.part(start + i, limit),
+            &mut payload[..limit + OVERHEAD],
+        )?;
         Header {
             channel: Channel::Parity,
             part: start,
             sequence: s.sequence(start),
             ..s.header
         }
-        .encode(&xor[..limit + OVERHEAD], out)?;
+        .encode(&payload[..limit + OVERHEAD], out)?;
         Ok(true)
+    }
+    pub fn deadline(&self) -> u64 {
+        self.planned_deadline
     }
     pub fn retry(
         &mut self,
@@ -96,46 +151,148 @@ impl Repair {
         rtt: u64,
         out: &mut Vec<u8>,
     ) -> Result<bool> {
+        self.retry_requested(
+            current,
+            Request {
+                ack,
+                missing: &[],
+                now,
+                rtt,
+            },
+            limit,
+            out,
+        )
+    }
+    pub fn retry_requested(
+        &mut self,
+        current: Option<&Sending>,
+        request: Request<'_>,
+        limit: usize,
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
+        let Request {
+            ack,
+            missing,
+            now,
+            rtt,
+        } = request;
+        ensure!(
+            missing.len() <= 8,
+            "too many selective retransmission requests"
+        );
+        self.history.retain(|s| s.expires() > now);
         let Some(latest) = ack.newest else {
             return Ok(false);
         };
-        // Require two later packets. Scan only sent parts within ACK coverage.
-        for s in current.into_iter().chain(self.last.as_ref()) {
-            if s.header.part == 0 {
+        for s in current.into_iter().chain(self.history.iter().rev()) {
+            if s.header.part == 0
+                || now.saturating_add(rtt.div_ceil(2)).saturating_add(3_000) >= s.expires()
+            {
                 continue;
             }
-            let last = s.header.part - 1;
-            let skip = s.sequence(last).wrapping_sub(latest);
+            let base = s.sequence(0);
+            let explicit = missing.iter().filter_map(|seq| {
+                let i = seq.wrapping_sub(base);
+                (i < u32::from(s.header.part)).then_some(i as u16)
+            });
+            let skip = s.sequence(s.header.part - 1).wrapping_sub(latest);
             let stop = if skip < 32768 {
                 s.header.part.saturating_sub(skip as u16)
             } else {
                 s.header.part
             };
-            for i in (stop.saturating_sub(65)..stop).rev() {
+            let bitmap = (stop.saturating_sub(65)..stop).rev().filter(|i| {
+                let seq = s.sequence(*i);
+                (2..=64).contains(&latest.wrapping_sub(seq)) && !ack.contains(seq)
+            });
+            for i in explicit.chain(bitmap) {
                 let seq = s.sequence(i);
-                let distance = latest.wrapping_sub(seq);
-                if !(2..=64).contains(&distance) || ack.contains(seq) || self.retried.contains(&seq)
-                {
+                if ack.contains(seq) || self.retried.contains(&seq) {
                     continue;
-                }
-                if self.retried.len() == 65 {
-                    self.retried.pop_front();
-                }
-                self.retried.push_back(seq);
-                self.until = now.saturating_add(2_000_000);
-                if now.saturating_add(rtt.div_ceil(2)).saturating_add(3_000) >= s.expires() {
-                    break;
                 }
                 Header {
                     part: i,
                     sequence: seq,
+                    budget_10ms: crate::deadline::budget(now, s.expires()).unwrap(),
                     ..s.header
                 }
                 .encode(s.part(i, limit), out)?;
+                if self.retried.len() == 65 {
+                    self.retried.pop_front();
+                }
+                self.retried.push_back(seq);
+                self.planned_deadline = s.expires();
+                self.rows = self.rows.max(1);
+                self.until = now.saturating_add(2_000_000);
                 return Ok(true);
             }
         }
         Ok(false)
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Parity,
+    Retry,
+}
+pub struct Queued {
+    data: [u8; MAX_DATAGRAM],
+    len: usize,
+    pub expires: u64,
+    pub kind: Kind,
+    pub sequence: u32,
+}
+impl Queued {
+    pub fn update_budget(&mut self, now: u64) {
+        self.data[7] = crate::deadline::budget(now, self.expires).unwrap_or(0);
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.data[..self.len]
+    }
+}
+/// Four inline datagrams, no per-packet heap allocation, shared sender pacing.
+pub struct Outbox {
+    queue: VecDeque<Queued>,
+}
+impl Default for Outbox {
+    fn default() -> Self {
+        Self {
+            queue: VecDeque::with_capacity(4),
+        }
+    }
+}
+impl Outbox {
+    pub fn is_full(&self) -> bool {
+        self.queue.len() == 4
+    }
+    pub fn is_empty(&self) -> bool {
+        self.queue.is_empty()
+    }
+    pub fn clear(&mut self) {
+        self.queue.clear();
+    }
+    pub fn push(&mut self, bytes: &[u8], expires: u64, kind: Kind) -> Result<bool> {
+        let (header, _) = Header::decode(bytes)?;
+        if self.queue.len() == 4 {
+            return Ok(false);
+        }
+        let mut data = [0; MAX_DATAGRAM];
+        data[..bytes.len()].copy_from_slice(bytes);
+        self.queue.push_back(Queued {
+            data,
+            len: bytes.len(),
+            expires,
+            kind,
+            sequence: header.sequence,
+        });
+        Ok(true)
+    }
+    pub fn next(&mut self, now: u64) -> Option<&mut Queued> {
+        self.queue.retain(|p| now < p.expires);
+        self.queue.front_mut()
+    }
+    pub fn pop(&mut self) {
+        self.queue.pop_front();
     }
 }
 #[cfg(test)]
@@ -192,5 +349,124 @@ mod tests {
         let mut expired = Repair::default();
         expired.finish(s);
         assert!(!expired.retry(None, ack, 3, 90000, 30000, &mut out).unwrap());
+    }
+    fn sending(frame: u32, parts: u16) -> Sending {
+        Sending {
+            queued_at_us: 0,
+            bytes: vec![7; usize::from(parts) * 3],
+            offset: usize::from(parts) * 3,
+            ends: Vec::new(),
+            header: Header {
+                channel: Channel::Video,
+                keyframe: true,
+                frame,
+                sequence: frame * 100 + u32::from(parts) - 1,
+                part: parts,
+                parts,
+                timestamp_us: 0,
+                generation: 0,
+                budget_10ms: 20,
+            },
+        }
+    }
+    #[test]
+    fn explicit_nack_repairs_beyond_ack_bitmap_and_expires_without_extending_lifetime() {
+        let mut r = Repair::default();
+        r.finish(sending(0, 100));
+        let ack = Ack {
+            newest: Some(99),
+            previous: 0,
+        };
+        let mut out = Vec::new();
+        assert!(r
+            .retry_requested(
+                None,
+                Request {
+                    ack,
+                    missing: &[0],
+                    now: 20_000,
+                    rtt: 10_000
+                },
+                3,
+                &mut out
+            )
+            .unwrap());
+        let (h, bytes) = Header::decode(&out).unwrap();
+        assert_eq!((h.sequence, h.part, bytes), (0, 0, &[7, 7, 7][..]));
+        assert_eq!(h.budget_10ms, 18);
+        assert_eq!(r.deadline(), 200_000);
+        assert!(r
+            .retry_requested(
+                None,
+                Request {
+                    ack,
+                    missing: &[0; 9],
+                    now: 20_001,
+                    rtt: 10_000
+                },
+                3,
+                &mut out
+            )
+            .is_err());
+        assert!(!r
+            .retry_requested(
+                None,
+                Request {
+                    ack,
+                    missing: &[1],
+                    now: 199_000,
+                    rtt: 10_000
+                },
+                3,
+                &mut out
+            )
+            .unwrap());
+        for frame in 1..10 {
+            r.finish(sending(frame, 3));
+            assert!(r.history.len() <= 4);
+        }
+        r.clear();
+        assert!(r.history.is_empty());
+    }
+    #[test]
+    fn inline_outbox_is_bounded_and_expired_repairs_do_not_hold_up_fresh_packets() {
+        let mut q = Outbox::default();
+        let mut packet = Vec::new();
+        let h = sending(0, 3).header;
+        Header { part: 0, ..h }
+            .encode(b"test", &mut packet)
+            .unwrap();
+        for expires in [1, 100_000, 2, 100_000] {
+            assert!(q.push(&packet, expires, Kind::Parity).unwrap());
+        }
+        assert!(!q.push(&packet, 100_000, Kind::Retry).unwrap());
+        assert!(q.is_full());
+        let next = q.next(10).unwrap();
+        next.update_budget(10);
+        assert_eq!(Header::decode(next.bytes()).unwrap().0.budget_10ms, 10);
+        q.pop();
+        q.pop();
+        assert!(q.next(100_000).is_none());
+        q.clear();
+        assert!(q.is_empty());
+        assert!(q.push(b"bad", 1, Kind::Parity).is_err());
+    }
+    #[test]
+    fn dual_parity_is_automatic_and_history_never_exceeds_encoded_capacity_budget() {
+        let mut r = Repair::default();
+        let s = sending(0, 10);
+        let mut out = Vec::new();
+        r.level(2, 0);
+        assert!(r.parity_row(&s, 3, 1, 1, &mut out).unwrap());
+        assert_eq!(Header::decode(&out).unwrap().1[1], 1);
+        assert!(!r.parity_row(&s, 3, 200_000, 0, &mut out).unwrap());
+        r.level(0, 200_001);
+        assert_eq!(r.rows(200_002), 0);
+        for frame in 0..4 {
+            let mut f = sending(frame, 1);
+            f.bytes = vec![0; MAX_FRAME];
+            r.finish(f);
+            assert!(r.history.iter().map(|f| f.bytes.capacity()).sum::<usize>() <= 2 * MAX_FRAME);
+        }
     }
 }

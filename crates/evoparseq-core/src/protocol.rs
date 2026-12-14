@@ -1,9 +1,9 @@
-//! EvoParseq v1, independent wire format; only carried inside authenticated encryption.
+//! EvoParseq v2, independent wire format; only carried inside authenticated encryption.
 //! No BUD/Phaze wire-compatibility or WebRTC application protocol is implied.
 use anyhow::{bail, ensure, Result};
 use std::ops::Range;
 
-pub const VERSION: u8 = 1;
+pub const VERSION: u8 = 2;
 pub const HEADER: usize = 32;
 /// Conservative application datagram cap, leaving room for DTLS and TURN overhead.
 /// This is a fixed initial limit, not a path-MTU measurement.
@@ -36,7 +36,7 @@ pub struct Header {
     pub budget_10ms: u8,
 }
 impl Header {
-    fn validate(self, payload: usize) -> Result<()> {
+    pub(crate) fn validate(self, payload: usize) -> Result<()> {
         ensure!(self.budget_10ms <= 100, "invalid frame deadline budget");
         ensure!(
             payload > 0 && payload <= MAX_PAYLOAD,
@@ -123,8 +123,9 @@ pub struct Assembly {
     started_us: u64,
     deadline_us: u64,
     active_deadline_us: u64,
-    frame_budget: u8,
     needs_keyframe: bool,
+    interframe: bool,
+    memory_limit: usize,
 }
 impl Assembly {
     pub fn new(deadline_us: u64) -> Result<Self> {
@@ -145,9 +146,27 @@ impl Assembly {
             started_us: 0,
             deadline_us,
             active_deadline_us: deadline_us,
-            frame_budget: 0,
             needs_keyframe: true,
+            interframe: false,
+            memory_limit: MAX_FRAME,
         })
+    }
+    pub(crate) fn continuation(deadline: u64) -> Result<Self> {
+        let mut assembly = Self::new(deadline)?;
+        assembly.interframe = true;
+        Ok(assembly)
+    }
+    pub(crate) fn storage(&self) -> usize {
+        self.encoded.capacity()
+    }
+    pub(crate) fn limit(&mut self, bytes: usize) {
+        self.memory_limit = bytes.min(MAX_FRAME);
+    }
+    pub(crate) fn fragment(&self, part: u16) -> Option<&[u8]> {
+        self.fragments
+            .get(usize::from(part))
+            .filter(|range| !range.is_empty())
+            .map(|range| &self.encoded[range.clone()])
     }
     pub fn needs_keyframe(&self) -> bool {
         self.needs_keyframe
@@ -191,11 +210,12 @@ impl Assembly {
             }
         }
         if changed_generation || self.frame != Some(h.frame) {
-            if changed_generation
-                || !self.fragments.is_empty()
-                || self
-                    .frame
-                    .is_some_and(|previous| h.frame != previous.wrapping_add(1))
+            if !self.interframe
+                && (changed_generation
+                    || !self.fragments.is_empty()
+                    || self
+                        .frame
+                        .is_some_and(|previous| h.frame != previous.wrapping_add(1)))
             {
                 self.needs_keyframe = true;
             }
@@ -209,7 +229,6 @@ impl Assembly {
             self.timestamp = h.timestamp_us;
             self.parts = h.parts;
             self.started_us = now_us;
-            self.frame_budget = h.budget_10ms;
             self.active_deadline_us = if h.budget_10ms == 0 {
                 self.deadline_us
             } else {
@@ -219,11 +238,17 @@ impl Assembly {
         ensure!(
             self.parts == h.parts
                 && self.keyframe == h.keyframe
-                && self.timestamp == h.timestamp_us
-                && self.frame_budget == h.budget_10ms,
+                && self.timestamp == h.timestamp_us,
             "inconsistent access unit"
         );
-        if self.needs_keyframe && !h.keyframe {
+        if h.budget_10ms > 0 {
+            self.active_deadline_us = self.active_deadline_us.min(
+                now_us
+                    .saturating_sub(self.started_us)
+                    .saturating_add(u64::from(h.budget_10ms) * 10_000),
+            );
+        }
+        if !self.interframe && self.needs_keyframe && !h.keyframe {
             return Ok(None);
         }
         self.append(h.part, payload)
@@ -235,62 +260,30 @@ impl Assembly {
         payload: &[u8],
         now: u64,
     ) -> Result<Option<(Header, Vec<u8>)>> {
-        use crate::repair::{GROUP, OVERHEAD};
-        ensure!(
-            h.channel == Channel::Parity
-                && payload.len() > OVERHEAD
-                && payload.len() <= MAX_PAYLOAD,
-            "invalid parity packet"
-        );
-        let count = u16::from(payload[0]);
-        ensure!(
-            (2..=GROUP).contains(&count)
-                && h.part.checked_add(count).is_some_and(|end| end <= h.parts),
-            "invalid parity range"
-        );
+        let (count, row) = crate::fec::validate(payload, h.part, h.parts)?;
         if self.next_deadline_us().is_none_or(|d| now >= d)
             || self.frame != Some(h.frame)
             || self.generation != Some(h.generation)
             || self.parts != h.parts
             || self.timestamp != h.timestamp_us
             || self.keyframe != h.keyframe
-            || self.frame_budget != h.budget_10ms
         {
             return Ok(None);
         }
-        let mut missing = None;
-        let mut len = u16::from_be_bytes([payload[1], payload[2]]);
-        let mut data = payload[OVERHEAD..].to_vec();
-        for part in h.part..h.part + count {
-            let range = &self.fragments[usize::from(part)];
-            if range.is_empty() {
-                if missing.replace(part).is_some() {
-                    return Ok(None);
-                }
-            } else {
-                let bytes = &self.encoded[range.clone()];
-                ensure!(bytes.len() <= data.len(), "invalid parity width");
-                len ^= bytes.len() as u16;
-                for (d, b) in data.iter_mut().zip(bytes) {
-                    *d ^= *b;
-                }
-            }
-        }
-        let Some(part) = missing else { return Ok(None) };
-        ensure!(
-            len > 0 && usize::from(len) <= data.len(),
-            "invalid parity length"
-        );
-        data.truncate(usize::from(len));
-        Ok(Some((
-            Header {
-                channel: Channel::Video,
-                sequence: h.sequence.wrapping_add(u32::from(part - h.part)),
-                part,
-                ..h
-            },
-            data,
-        )))
+        let mut rows = [None, None];
+        rows[row] = Some(payload.to_vec());
+        let fixed = crate::fec::recover(count, &rows, |i| self.fragment(h.part + i))?;
+        Ok(fixed.into_iter().next().map(|(i, bytes)| {
+            (
+                Header {
+                    channel: Channel::Video,
+                    part: h.part + i,
+                    sequence: h.sequence.wrapping_add(u32::from(i)),
+                    ..h
+                },
+                bytes,
+            )
+        }))
     }
 
     fn append(&mut self, part: u16, payload: &[u8]) -> Result<Option<Vec<u8>>> {
@@ -299,7 +292,7 @@ impl Assembly {
         // range marks an absent part, even if a later part arrived first.
         if self.fragments.is_empty() {
             self.fragments.resize(usize::from(self.parts), 0..0);
-            let estimate = (payload.len() * usize::from(self.parts)).min(MAX_FRAME);
+            let estimate = (payload.len() * usize::from(self.parts)).min(self.memory_limit);
             self.encoded.reserve_exact(estimate);
         }
         let slot = &mut self.fragments[usize::from(part)];
@@ -313,10 +306,13 @@ impl Assembly {
         let offset = self.encoded.len();
         let end = offset + payload.len();
         ensure!(end <= MAX_FRAME, "access unit exceeds memory limit");
+        if end > self.memory_limit {
+            return Err(crate::reassembly::StorageFull.into());
+        }
         if end > self.encoded.capacity() {
             let target = end
                 .max(self.encoded.capacity().saturating_mul(2))
-                .min(MAX_FRAME);
+                .min(self.memory_limit);
             self.encoded.reserve_exact(target - offset);
         }
         self.encoded.extend_from_slice(payload);
@@ -432,7 +428,7 @@ mod tests {
         }
     }
     #[test]
-    fn negotiated_frame_budget_extends_assembly_without_accepting_inconsistent_fragments() {
+    fn remaining_frame_budget_never_extends_an_existing_deadline() {
         let h = Header {
             budget_10ms: 30,
             ..header()
@@ -445,14 +441,20 @@ mod tests {
         assert!(assembly
             .push(
                 Header {
-                    part: 1,
+                    part: 0,
                     budget_10ms: 31,
                     ..h
                 },
-                b"b",
+                b"a",
                 120_100
             )
-            .is_err());
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            assembly.next_deadline_us(),
+            Some(300_100),
+            "a larger advertised TTL cannot renew a frame"
+        );
         assert_eq!(
             assembly
                 .push(Header { part: 1, ..h }, b"b", 200_100)

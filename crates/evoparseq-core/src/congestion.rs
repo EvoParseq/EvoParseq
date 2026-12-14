@@ -4,39 +4,71 @@ use crate::{protocol::newer, recovery::Ack};
 use anyhow::{ensure, Result};
 use std::collections::VecDeque;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Feedback {
     pub ack: Ack,
     pub delay_us: u32,
     pub request_idr: bool,
+    pub missing: [u32; 8],
+    pub missing_count: u8,
 }
 impl Feedback {
+    pub fn nacks(&self) -> &[u32] {
+        &self.missing[..usize::from(self.missing_count).min(8)]
+    }
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.delay_us <= 100_000 && self.missing_count <= 8,
+            "invalid feedback limits"
+        );
+        ensure!(self.ack.newest.is_some(), "empty ACK report");
+        for (i, &sequence) in self.nacks().iter().enumerate() {
+            ensure!(
+                !self.ack.contains(sequence) && !self.nacks()[..i].contains(&sequence),
+                "invalid selective NACK"
+            );
+        }
+        Ok(())
+    }
     pub fn encode(self) -> Result<Vec<u8>> {
-        ensure!(self.delay_us <= 100_000, "invalid ACK delay");
+        self.validate()?;
         let sequence = self
             .ack
             .newest
             .ok_or_else(|| anyhow::anyhow!("empty ACK report"))?;
-        let mut bytes = vec![2, u8::from(self.request_idr)];
+        let mut bytes = vec![3, u8::from(self.request_idr)];
         bytes.extend_from_slice(&sequence.to_be_bytes());
         bytes.extend_from_slice(&self.ack.previous.to_be_bytes());
         bytes.extend_from_slice(&self.delay_us.to_be_bytes());
+        bytes.push(self.missing_count);
+        for sequence in self.nacks() {
+            bytes.extend_from_slice(&sequence.to_be_bytes());
+        }
         Ok(bytes)
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         ensure!(
-            bytes.len() == 18 && bytes[0] == 2 && bytes[1] <= 1,
+            bytes.len() >= 19
+                && bytes[0] == 3
+                && bytes[1] <= 1
+                && bytes[18] <= 8
+                && bytes.len() == 19 + usize::from(bytes[18]) * 4,
             "invalid ACK report"
         );
-        let report = Self {
+        let mut report = Self {
             ack: Ack {
                 newest: Some(u32::from_be_bytes(bytes[2..6].try_into()?)),
                 previous: u64::from_be_bytes(bytes[6..14].try_into()?),
             },
             delay_us: u32::from_be_bytes(bytes[14..18].try_into()?),
             request_idr: bytes[1] != 0,
+            missing: [0; 8],
+            missing_count: bytes[18],
         };
-        ensure!(report.delay_us <= 100_000, "invalid ACK delay");
+        for (dst, bytes) in report.missing.iter_mut().zip(bytes[19..].chunks_exact(4)) {
+            *dst = u32::from_be_bytes(bytes.try_into()?);
+        }
+        report.validate()?;
         Ok(report)
     }
 }
@@ -44,6 +76,8 @@ struct Sent {
     sequence: u32,
     at: u64,
     missing: bool,
+    bytes: u16,
+    retried: bool,
 }
 pub struct Controller {
     cap: u32,
@@ -58,6 +92,15 @@ pub struct Controller {
     feedback_deadline: Option<u64>,
     last_update: u64,
     pressure: bool,
+    inflight: u64,
+    delivered_bytes: u64,
+    delivery_at: u64,
+    delivery_bps: Option<u64>,
+    parity_rows: u8,
+    protection_until: u64,
+    pacing_delay: u64,
+    audio_bps: u64,
+    audio_until: u64,
 }
 impl Controller {
     pub fn new(cap: u32, now: u64) -> Result<Self> {
@@ -78,10 +121,47 @@ impl Controller {
             feedback_deadline: None,
             last_update: now,
             pressure: false,
+            inflight: 0,
+            delivered_bytes: 0,
+            delivery_at: now,
+            delivery_bps: None,
+            parity_rows: 0,
+            protection_until: 0,
+            pacing_delay: 0,
+            audio_bps: 0,
+            audio_until: 0,
         })
     }
     pub fn bitrate(&self) -> u32 {
-        self.rate
+        // Header room remains in wire_budget; audio and repair share that
+        // same envelope instead of being added on top of the operator cap.
+        let video = u64::from(self.rate).saturating_sub(self.audio_bps * 5 / 6);
+        (video * 100 / (100 + u64::from(self.parity_rows) * 10))
+            .max(100_000)
+            .min(u64::from(self.cap)) as u32
+    }
+    pub fn parity_rows(&self) -> u8 {
+        self.parity_rows
+    }
+    pub fn queued(&mut self, delay: u64) {
+        self.pacing_delay = (self.pacing_delay * 7 + delay.min(100_000)) / 8;
+    }
+    pub fn audio_rate(&mut self, bps: u64, now: u64) {
+        self.audio_bps = bps.min(4_000_000);
+        self.audio_until = now.saturating_add(500_000);
+    }
+    pub fn retransmitted(&mut self, sequence: u32) {
+        if let Some(packet) = self.pending.iter_mut().find(|p| p.sequence == sequence) {
+            packet.retried = true;
+        }
+    }
+    pub fn abandoned(&mut self, sequence: u32) -> Result<()> {
+        ensure!(
+            self.last_sent.is_none_or(|last| newer(sequence, last)),
+            "packet sequence reuse"
+        );
+        self.last_sent = Some(sequence);
+        Ok(())
     }
     pub fn set_cap(&mut self, cap: u32) -> Result<()> {
         ensure!(
@@ -111,19 +191,25 @@ impl Controller {
         // Grow only as needed, up to 768 KiB of records on 64-bit targets.
         // History eviction is missing telemetry, never congestion evidence.
         if self.pending.len() == 32768 {
-            self.pending.pop_front();
+            if let Some(old) = self.pending.pop_front() {
+                self.inflight = self.inflight.saturating_sub(u64::from(old.bytes));
+            }
         }
         self.pending.push_back(Sent {
             sequence,
             at: now,
             missing: false,
+            bytes: bytes as u16,
+            retried: false,
         });
+        self.inflight = self.inflight.saturating_add(bytes as u64);
         self.last_sent = Some(sequence);
         self.feedback_deadline
             .get_or_insert(now.saturating_add(500_000));
         Ok(())
     }
     pub fn feedback(&mut self, report: Feedback, now: u64) -> Result<()> {
+        report.validate()?;
         let sequence = report
             .ack
             .newest
@@ -132,13 +218,23 @@ impl Controller {
             self.last_sent.is_some_and(|last| !newer(sequence, last)),
             "ACK refers to unsent packet"
         );
+        ensure!(
+            report
+                .nacks()
+                .iter()
+                .all(|seq| self.last_sent.is_some_and(|last| !newer(*seq, last))),
+            "NACK refers to unsent packet"
+        );
         let mut sample = None;
         let mut delivered = false;
         let mut pressure = false;
+        let mut delivered_bytes = 0u64;
         self.pending.retain_mut(|packet| {
             if report.ack.contains(packet.sequence) {
                 delivered = true;
-                if packet.sequence == sequence && now >= packet.at {
+                delivered_bytes += u64::from(packet.bytes);
+                self.inflight = self.inflight.saturating_sub(u64::from(packet.bytes));
+                if packet.sequence == sequence && !packet.retried && now >= packet.at {
                     let raw = now - packet.at;
                     sample = Some(
                         raw.saturating_sub(u64::from(report.delay_us).min(raw))
@@ -154,6 +250,7 @@ impl Controller {
                 && now.saturating_sub(packet.at) > self.rtt.saturating_mul(3).max(50_000)
             {
                 pressure |= packet.missing;
+                self.inflight = self.inflight.saturating_sub(u64::from(packet.bytes));
                 return false;
             }
             if newer(sequence, packet.sequence) && sequence.wrapping_sub(packet.sequence) <= 64 {
@@ -161,9 +258,37 @@ impl Controller {
             }
             true
         });
+        if !report.nacks().is_empty() || pressure || report.request_idr {
+            self.parity_rows = if report.nacks().len() >= 2 {
+                2
+            } else {
+                self.parity_rows.max(1)
+            };
+            self.protection_until = now.saturating_add(2_000_000);
+        } else if self.parity_rows > 0 && now >= self.protection_until {
+            self.parity_rows -= 1;
+            self.protection_until = now.saturating_add(2_000_000);
+        }
         if !delivered {
             return Ok(());
         }
+        self.delivered_bytes = self.delivered_bytes.saturating_add(delivered_bytes);
+        let elapsed = now.saturating_sub(self.delivery_at);
+        // Tiny/application-limited ACK batches cannot establish path capacity.
+        if (20_000..=500_000).contains(&elapsed) && self.delivered_bytes >= 16_000 {
+            let measured = self.delivered_bytes.saturating_mul(8_000_000) / elapsed.max(1);
+            self.delivery_bps = Some(
+                self.delivery_bps
+                    .map_or(measured, |old| (old * 3 + measured) / 4),
+            );
+            self.delivery_at = now;
+            self.delivered_bytes = 0;
+        } else if elapsed > 500_000 {
+            self.delivery_at = now;
+            self.delivered_bytes = 0;
+            self.delivery_bps = None;
+        }
+
         // Old holes in the ACK bitmap do not imply an ongoing outage.
         self.feedback_deadline = self
             .pending
@@ -193,13 +318,30 @@ impl Controller {
                     > base
                         .saturating_add((base / 4).max(5_000).max((self.variation / 4).min(10_000)))
             });
+            let previous_rate = self.rate;
+            let constrained = queued || self.pacing_delay > 5_000;
             self.rate = if self.pressure {
                 (u64::from(self.rate) * 7 / 10) as u32
-            } else if queued {
+            } else if constrained {
                 (u64::from(self.rate) * 85 / 100) as u32
             } else {
                 self.rate.saturating_add((self.rate / 10).max(100_000))
             };
+            if constrained {
+                if let Some(delivered) = self.delivery_bps {
+                    self.rate = self.rate.min(
+                        (delivered * 5 / 6)
+                            .max(u64::from(self.min))
+                            .min(u64::from(u32::MAX)) as u32,
+                    );
+                }
+            }
+            // Avoid blind additive growth when substantially more than two
+            // measured RTTs of data is still outstanding.
+            let bdp = u64::from(self.rate).saturating_mul(self.rtt) / 8_000_000;
+            if !self.pressure && !constrained && self.inflight > bdp.saturating_mul(2).max(16_000) {
+                self.rate = self.rate.min(previous_rate);
+            }
             self.rate = self.rate.clamp(self.min, self.cap);
             self.last_update = now;
             self.pressure = false;
@@ -207,6 +349,9 @@ impl Controller {
         Ok(())
     }
     pub fn tick(&mut self, now: u64) {
+        if now >= self.audio_until {
+            self.audio_bps = 0;
+        }
         if self
             .feedback_deadline
             .is_some_and(|deadline| now >= deadline)
@@ -232,7 +377,7 @@ pub fn frame_budget_10ms(
 ) -> Result<u8> {
     ensure!(
         bytes > 0
-            && bytes <= crate::protocol::MAX_FRAME
+            && bytes <= 2 * crate::protocol::MAX_FRAME
             && (544..=1068).contains(&payload)
             && wire_bitrate >= 100_000,
         "invalid frame budget inputs"
@@ -279,6 +424,7 @@ mod tests {
             },
             delay_us: 0,
             request_idr: false,
+            ..Default::default()
         }
     }
     #[test]
@@ -464,5 +610,105 @@ mod tests {
         for args in [(0, 1068, 120_000), (1, 0, 120_000), (1, 1068, 0)] {
             assert!(frame_budget_10ms(args.0, args.1, args.2, 0).is_err());
         }
+    }
+    #[test]
+    fn selective_reports_are_bounded_and_only_request_transmitted_sequences() {
+        let mut f = report(100);
+        f.ack.previous = 0;
+        f.missing = [1, 2, 0, 0, 0, 0, 0, 0];
+        f.missing_count = 2;
+        let wire = f.encode().unwrap();
+        let decoded = Feedback::decode(&wire).unwrap();
+        assert_eq!(decoded.nacks(), &[1, 2]);
+        for count in [9, 255] {
+            let mut bad = wire.clone();
+            bad[18] = count;
+            assert!(Feedback::decode(&bad).is_err());
+        }
+        assert!(Feedback {
+            missing_count: 9,
+            ..f
+        }
+        .encode()
+        .is_err());
+        assert!(Feedback {
+            missing: [1; 8],
+            ..f
+        }
+        .encode()
+        .is_err());
+        assert!(Feedback {
+            missing: [100, 2, 0, 0, 0, 0, 0, 0],
+            ..f
+        }
+        .encode()
+        .is_err());
+        let mut c = Controller::new(20_000_000, 0).unwrap();
+        c.sent(0, 1000, 0).unwrap();
+        let unsent = Feedback {
+            missing: [1, 0, 0, 0, 0, 0, 0, 0],
+            missing_count: 1,
+            ..report(0)
+        };
+        assert!(c.feedback(unsent, 10_000).is_err());
+    }
+    #[test]
+    fn automatic_protection_and_audio_share_a_fixed_wire_cap_and_decay_on_clean_feedback() {
+        let mut c = Controller::new(20_000_000, 0).unwrap();
+        for i in 0..3 {
+            c.sent(i, 1000, 0).unwrap();
+        }
+        let wire = c.wire_budget();
+        let initial = c.bitrate();
+        let mut lost = report(2);
+        lost.ack.previous = 0;
+        lost.missing = [0, 1, 0, 0, 0, 0, 0, 0];
+        lost.missing_count = 2;
+        c.feedback(lost, 10_000).unwrap();
+        assert_eq!(c.parity_rows(), 2);
+        assert!(c.bitrate() < initial);
+        assert_eq!(c.wire_budget(), wire);
+        c.audio_rate(1_843_200, 20_000);
+        assert!(c.bitrate() < initial * 5 / 6);
+        assert_eq!(c.wire_budget(), wire);
+        let reserved = c.bitrate();
+        c.tick(520_000);
+        assert!(c.bitrate() > reserved);
+        c.sent(3, 1000, 2_100_000).unwrap();
+        c.feedback(report(3), 2_110_000).unwrap();
+        assert_eq!(c.parity_rows(), 1);
+        c.sent(4, 1000, 4_200_000).unwrap();
+        c.feedback(report(4), 4_210_000).unwrap();
+        assert_eq!(c.parity_rows(), 0);
+        assert!(c.wire_budget() <= u64::from(c.cap) * 12 / 10);
+    }
+    #[test]
+    fn retransmission_rtt_is_unknown_and_delivery_measurement_ignores_idle_batches() {
+        let mut c = Controller::new(20_000_000, 0).unwrap();
+        c.sent(0, 1000, 0).unwrap();
+        c.retransmitted(0);
+        c.feedback(report(0), 100_000).unwrap();
+        assert_eq!(c.rtt_us(), None);
+        assert_eq!(c.inflight, 0);
+        c.abandoned(1).unwrap();
+        assert!(c.abandoned(1).is_err());
+        c.feedback(report(1), 100_001).unwrap();
+        assert_eq!(c.rtt_us(), None);
+        for i in 2..34 {
+            c.sent(i, 1000, 200_000).unwrap();
+        }
+        c.feedback(report(33), 230_000).unwrap();
+        assert!(c.delivery_bps.is_some());
+        assert_eq!(c.inflight, 0);
+        for i in 34..66 {
+            c.sent(i, 1000, 5_000_000).unwrap();
+        }
+        c.feedback(report(65), 5_010_000).unwrap();
+        assert_eq!(
+            c.delivery_bps, None,
+            "idle time is not a measured low-capacity path"
+        );
+        c.queued(100_000);
+        assert!(c.pacing_delay > 5_000);
     }
 }

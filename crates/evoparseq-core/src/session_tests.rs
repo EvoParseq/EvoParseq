@@ -419,6 +419,7 @@ async fn authenticated_session_repairs_one_missing_part_and_reports_denied_devic
             ack,
             delay_us: 0,
             request_idr: false,
+            ..Default::default()
         }
         .encode()?;
         services::send(&peer, Channel::Feedback, 1, &feedback).await?;

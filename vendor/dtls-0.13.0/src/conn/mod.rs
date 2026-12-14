@@ -52,7 +52,11 @@ pub static INVALID_KEYING_LABELS: &[&str] = &[
     "key expansion",
 ];
 
-type PacketSendRequest = (Vec<Packet>, Option<mpsc::Sender<Result<()>>>);
+type PacketSendRequest = (
+    Vec<Packet>,
+    Option<mpsc::Sender<Result<()>>>,
+    Option<tokio::time::Instant>,
+);
 
 struct ConnReaderContext {
     is_client: bool,
@@ -337,7 +341,7 @@ impl DTLSConn {
             loop {
                 let rx = packet_rx.recv().await;
                 if let Some(r) = rx {
-                    let (pkt, result_tx) = r;
+                    let (pkt, result_tx, deadline) = r;
 
                     let result = DTLSConn::handle_outgoing_packets(
                         &next_conn_tx,
@@ -347,6 +351,7 @@ impl DTLSConn {
                         &sequence_number,
                         &cipher_suite1,
                         maximum_transmission_unit,
+                        deadline,
                     )
                     .await;
 
@@ -503,6 +508,43 @@ impl DTLSConn {
         Ok(p.len())
     }
 
+    /// Application-data expiry propagated into the existing one-slot outgoing
+    /// queue. No handshake, alert, ICE or TURN timer/policy is changed.
+    /// A datagram already handed to the underlying send cannot be recalled.
+    pub async fn write_deadline(&self, p: &[u8], deadline: tokio::time::Instant) -> Result<usize> {
+        if self.is_connection_closed() {
+            return Err(Error::ErrConnClosed);
+        }
+        if !self.is_handshake_completed_successfully() {
+            return Err(Error::ErrHandshakeInProgress);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(Error::ErrDeadlineExceeded);
+        }
+        let permit = tokio::time::timeout_at(deadline, self.packet_tx.reserve())
+            .await
+            .map_err(|_| Error::ErrDeadlineExceeded)??;
+        let (tx, mut rx) = mpsc::channel(1);
+        permit.send((
+            vec![Packet {
+                record: RecordLayer::new(
+                    PROTOCOL_VERSION1_2,
+                    self.get_local_epoch(),
+                    Content::ApplicationData(ApplicationData { data: p.to_vec() }),
+                ),
+                should_encrypt: true,
+                reset_local_sequence_number: false,
+            }],
+            Some(tx),
+            Some(deadline),
+        ));
+        let result = tokio::time::timeout_at(deadline, rx.recv())
+            .await
+            .map_err(|_| Error::ErrDeadlineExceeded)?;
+        result.ok_or(Error::ErrConnClosed)??;
+        Ok(p.len())
+    }
+
     // Close closes the connection.
     pub async fn close(&self) -> Result<()> {
         if self
@@ -559,7 +601,7 @@ impl DTLSConn {
     pub(crate) async fn write_packets(&self, pkts: Vec<Packet>) -> Result<()> {
         let (tx, mut rx) = mpsc::channel(1);
 
-        self.packet_tx.send((pkts, Some(tx))).await?;
+        self.packet_tx.send((pkts, Some(tx), None)).await?;
 
         if let Some(result) = rx.recv().await {
             result
@@ -576,7 +618,11 @@ impl DTLSConn {
         local_sequence_number: &Arc<Mutex<Vec<u64>>>,
         cipher_suite: &Arc<Mutex<Option<Box<dyn CipherSuite + Send + Sync>>>>,
         maximum_transmission_unit: usize,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<()> {
+        if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
+            return Err(Error::ErrDeadlineExceeded);
+        }
         let mut raw_packets = vec![];
         for p in &mut pkts {
             if let Content::Handshake(h) = &p.record.content {
@@ -629,6 +675,12 @@ impl DTLSConn {
                 compact_raw_packets(&raw_packets, maximum_transmission_unit);
 
             for compacted_raw_packets in &compacted_raw_packets {
+                // Do not cancel a stream-backed carrier mid-write: TURN framing
+                // and DTLS nonce ordering must remain intact. Once handed to
+                // Conn::send, the transport/OS owns completion of that datagram.
+                if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
+                    return Err(Error::ErrDeadlineExceeded);
+                }
                 next_conn.send(compacted_raw_packets).await?;
             }
         }
@@ -821,6 +873,7 @@ impl DTLSConn {
                             reset_local_sequence_number: false,
                         }],
                         None,
+                        None,
                     ))
                     .await;
 
@@ -905,6 +958,7 @@ impl DTLSConn {
                             should_encrypt: handshake_completed_successfully.load(Ordering::SeqCst),
                             reset_local_sequence_number: false,
                         }],
+                        None,
                         None,
                     ))
                     .await;

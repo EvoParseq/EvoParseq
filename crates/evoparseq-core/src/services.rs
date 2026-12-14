@@ -61,12 +61,36 @@ pub async fn controls(conn: &DTLSConn, panel: Option<Arc<Panel>>) -> Result<()> 
     }
 }
 #[cfg(any(feature = "host-capture", test))]
+pub fn audio_wire_rate(audio: &crate::audio::Packet, datagram: u16) -> Result<u64> {
+    audio.validate()?;
+    ensure!(
+        (576..=1100).contains(&datagram),
+        "invalid audio datagram limit"
+    );
+    let samples = match audio.codec {
+        crate::audio::Codec::Pcm => audio.bytes.len() / 4,
+        crate::audio::Codec::Aac => crate::audio::AAC_SAMPLES,
+    };
+    let wire = audio.bytes.len()
+        + audio
+            .bytes
+            .len()
+            .div_ceil(usize::from(datagram) - crate::protocol::HEADER)
+            * (crate::protocol::HEADER + 64);
+    Ok((wire as u64)
+        .saturating_mul(8)
+        .saturating_mul(crate::audio::RATE)
+        / (samples as u64).max(1))
+}
+#[cfg(any(feature = "host-capture", test))]
 pub async fn send_audio(
     conn: &DTLSConn,
     audio: &crate::audio::Packet,
     datagram: u16,
     frame: u32,
     sequence: &mut u32,
+    pacer: &mut crate::recovery::Pacer,
+    start: std::time::Instant,
 ) -> Result<()> {
     audio.validate()?;
     if crate::clock::now_100ns()? / 10 > audio.timestamp_us.saturating_add(150_000) {
@@ -93,8 +117,26 @@ pub async fn send_audio(
             budget_10ms: 0,
         }
         .encode(bytes, &mut packet)?;
-        conn.write(&packet, Some(Duration::from_secs(2))).await?;
+        let now = crate::clock::now_100ns()? / 10;
+        let Some(left) =
+            crate::deadline::remaining(now, audio.timestamp_us.saturating_add(150_000))
+        else {
+            return Ok(());
+        };
+        let deadline = std::time::Instant::now() + left;
+        let at = pacer.schedule(start.elapsed().as_micros() as u64, packet.len() + 64)?;
+        let wake = start + Duration::from_micros(at);
+        if wake >= deadline {
+            return Ok(());
+        }
+        if wake > std::time::Instant::now() {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;
+        }
+        let sent = crate::deadline::send(conn, &packet, deadline).await?;
         *sequence = sequence.wrapping_add(1);
+        if !sent {
+            return Ok(());
+        }
     }
     Ok(())
 }

@@ -1,0 +1,543 @@
+//! Four compressed access units, eight MiB aggregate encoded capacity.
+//! Complete units leave immediately in dependency order; no playout delay is added.
+use crate::protocol::{newer, Assembly, Channel, Header, MAX_FRAME};
+use anyhow::{ensure, Result};
+use std::collections::VecDeque;
+pub const FRAMES: usize = 4;
+pub const ENCODED_BYTES: usize = 2 * MAX_FRAME;
+const PARITY_GROUPS: usize = 8;
+#[derive(Debug)]
+pub(crate) struct StorageFull;
+impl std::fmt::Display for StorageFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("bounded reassembly storage full")
+    }
+}
+impl std::error::Error for StorageFull {}
+struct Parity {
+    header: Header,
+    rows: [Option<Vec<u8>>; 2],
+}
+struct Slot {
+    header: Header,
+    deadline: u64,
+    started: u64,
+    seen_end: u16,
+    cursor: u16,
+    assembly: Option<Assembly>,
+    complete: Option<Vec<u8>>,
+    parity: VecDeque<Parity>,
+}
+impl Slot {
+    fn storage(&self) -> usize {
+        self.complete.as_ref().map_or_else(
+            || self.assembly.as_ref().map_or(0, Assembly::storage),
+            Vec::capacity,
+        )
+    }
+    fn consistent(&self, h: Header) -> bool {
+        self.header.frame == h.frame
+            && self.header.generation == h.generation
+            && self.header.parts == h.parts
+            && self.header.timestamp_us == h.timestamp_us
+            && self.header.keyframe == h.keyframe
+            && self
+                .header
+                .sequence
+                .wrapping_sub(u32::from(self.header.part))
+                == h.sequence.wrapping_sub(u32::from(h.part))
+    }
+    fn append(&mut self, h: Header, bytes: &[u8], now: u64) -> Result<()> {
+        let Some(a) = self.assembly.as_mut() else {
+            return Ok(());
+        };
+        if let Some(frame) = a.push(h, bytes, now)? {
+            self.complete = Some(frame);
+            self.assembly = None;
+            self.parity.clear();
+        }
+        if let Some(a) = &self.assembly {
+            while self.cursor < self.seen_end && a.fragment(self.cursor).is_some() {
+                self.cursor += 1;
+            }
+        }
+        Ok(())
+    }
+    fn fix(&mut self, now: u64, recovered: &mut Vec<u32>) -> Result<()> {
+        let mut at = 0;
+        while at < self.parity.len() && self.assembly.is_some() {
+            let group = &self.parity[at];
+            let h = group.header;
+            let count = u16::from(group.rows.iter().flatten().next().unwrap()[0]);
+            let a = self.assembly.as_ref().unwrap();
+            if (0..count).all(|i| a.fragment(h.part + i).is_some()) {
+                self.parity.remove(at);
+                continue;
+            }
+            let fixed = crate::fec::recover(count, &group.rows, |i| a.fragment(h.part + i))?;
+            if fixed.is_empty() {
+                at += 1;
+                continue;
+            }
+            self.parity.remove(at);
+            for (i, bytes) in fixed {
+                let header = Header {
+                    channel: Channel::Video,
+                    part: h.part + i,
+                    sequence: h.sequence.wrapping_add(u32::from(i)),
+                    ..h
+                };
+                self.append(header, &bytes, now)?;
+                if recovered.len() < 32 {
+                    recovered.push(header.sequence);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+pub struct Complete {
+    pub header: Header,
+    pub bytes: Vec<u8>,
+}
+pub struct Window {
+    generation: Option<u32>,
+    next: Option<u32>,
+    floor: Option<u32>,
+    waiting_keyframe: bool,
+    slots: VecDeque<Slot>,
+    recovered: Vec<u32>,
+    deadline: u64,
+}
+impl Window {
+    pub fn new(deadline: u64) -> Result<Self> {
+        Assembly::new(deadline)?;
+        Ok(Self {
+            generation: None,
+            next: None,
+            floor: None,
+            waiting_keyframe: true,
+            slots: VecDeque::with_capacity(FRAMES),
+            recovered: Vec::new(),
+            deadline,
+        })
+    }
+    pub fn needs_keyframe(&self) -> bool {
+        self.waiting_keyframe && self.next.is_none()
+    }
+    pub fn require_keyframe(&mut self) {
+        self.floor = self.next.or(self.floor);
+        self.next = None;
+        self.waiting_keyframe = true;
+        self.slots.clear();
+    }
+    pub fn next_deadline_us(&self) -> Option<u64> {
+        self.slots.iter().map(|s| s.deadline).min()
+    }
+    pub fn expire(&mut self, now: u64) -> bool {
+        if self.next_deadline_us().is_some_and(|d| now >= d) {
+            self.require_keyframe();
+            true
+        } else {
+            false
+        }
+    }
+    pub fn storage(&self) -> usize {
+        self.slots.iter().map(Slot::storage).sum()
+    }
+    pub fn take_recovered(&mut self) -> impl Iterator<Item = u32> + '_ {
+        self.recovered.drain(..)
+    }
+    pub fn push(&mut self, h: Header, payload: &[u8], now: u64) -> Result<()> {
+        h.validate(payload.len())?;
+        ensure!(
+            matches!(h.channel, Channel::Video | Channel::Parity),
+            "invalid reassembly channel"
+        );
+        if self
+            .generation
+            .is_some_and(|g| g != h.generation && !newer(h.generation, g))
+        {
+            return Ok(());
+        }
+        if self.generation != Some(h.generation) {
+            self.require_keyframe();
+            self.floor = None;
+            self.generation = Some(h.generation);
+        }
+        self.expire(now);
+        if self.floor.is_some_and(|f| !newer(h.frame, f)) {
+            return Ok(());
+        }
+        if self.next.is_none() {
+            if !h.keyframe {
+                return Ok(());
+            }
+            self.next = Some(h.frame);
+        }
+        let next = self.next.unwrap();
+        if h.frame != next && !newer(h.frame, next) {
+            return Ok(());
+        }
+        if h.frame.wrapping_sub(next) >= FRAMES as u32 || (h.keyframe && h.frame != next) {
+            self.require_keyframe();
+            if !h.keyframe {
+                return Ok(());
+            }
+            self.next = Some(h.frame);
+        }
+        let index = if let Some(i) = self.slots.iter().position(|s| s.header.frame == h.frame) {
+            i
+        } else {
+            ensure!(self.slots.len() < FRAMES, "reassembly slot bound");
+            let offset = h.frame.wrapping_sub(self.next.unwrap());
+            let i = self
+                .slots
+                .iter()
+                .position(|s| s.header.frame.wrapping_sub(self.next.unwrap()) > offset)
+                .unwrap_or(self.slots.len());
+            let budget = if h.budget_10ms == 0 {
+                self.deadline
+            } else {
+                u64::from(h.budget_10ms) * 10_000
+            };
+            self.slots.insert(
+                i,
+                Slot {
+                    header: h,
+                    deadline: now.saturating_add(budget),
+                    started: now,
+                    seen_end: 0,
+                    cursor: 0,
+                    assembly: Some(Assembly::continuation(self.deadline)?),
+                    complete: None,
+                    parity: VecDeque::new(),
+                },
+            );
+            i
+        };
+        ensure!(
+            self.slots[index].consistent(h),
+            "inconsistent bounded access unit"
+        );
+        if h.budget_10ms > 0 {
+            self.slots[index].deadline = self.slots[index]
+                .deadline
+                .min(now.saturating_add(u64::from(h.budget_10ms) * 10_000));
+        }
+        if self.slots[index].complete.is_some() {
+            return Ok(());
+        }
+        let other = self.storage() - self.slots[index].storage();
+        self.slots[index]
+            .assembly
+            .as_mut()
+            .unwrap()
+            .limit(ENCODED_BYTES.saturating_sub(other));
+        let result = self.insert(index, h, payload, now);
+        if result.as_ref().is_err_and(|e| e.is::<StorageFull>()) {
+            self.require_keyframe();
+            return Ok(());
+        }
+        result
+    }
+    fn insert(&mut self, index: usize, h: Header, payload: &[u8], now: u64) -> Result<()> {
+        let slot = &mut self.slots[index];
+        if h.channel == Channel::Video {
+            slot.seen_end = slot.seen_end.max(h.part + 1);
+            slot.append(h, payload, now)?;
+        } else {
+            let (count, row) = crate::fec::validate(payload, h.part, h.parts)?;
+            slot.seen_end = slot.seen_end.max(h.part + count);
+            let i = if let Some(i) = slot.parity.iter().position(|p| p.header.part == h.part) {
+                i
+            } else {
+                if slot.parity.len() == PARITY_GROUPS {
+                    slot.parity.pop_front();
+                }
+                slot.parity.push_back(Parity {
+                    header: h,
+                    rows: [None, None],
+                });
+                slot.parity.len() - 1
+            };
+            let rows = &mut slot.parity[i].rows;
+            if let Some(previous) = &rows[row] {
+                ensure!(previous.as_slice() == payload, "conflicting FEC duplicate");
+            } else {
+                rows[row] = Some(payload.to_vec());
+            }
+        }
+        slot.fix(now, &mut self.recovered)
+    }
+    pub fn ready(&mut self) -> Option<Complete> {
+        let slot = self.slots.front()?;
+        if Some(slot.header.frame) != self.next || slot.complete.is_none() {
+            return None;
+        }
+        let mut slot = self.slots.pop_front().unwrap();
+        self.floor = Some(slot.header.frame);
+        self.next = Some(slot.header.frame.wrapping_add(1));
+        if slot.header.keyframe {
+            self.waiting_keyframe = false;
+        }
+        Some(Complete {
+            header: slot.header,
+            bytes: slot.complete.take().unwrap(),
+        })
+    }
+    /// NACK only observed holes after a short reordering grace. No fabricated
+    /// sequence numbers for an entirely unobserved frame or an unsent tail.
+    pub fn next_repair_us(&self, last_feedback: u64) -> Option<u64> {
+        self.slots
+            .iter()
+            .filter(|s| s.assembly.is_some() && s.cursor < s.seen_end)
+            .map(|s| {
+                s.started.saturating_add(2_000).max(if last_feedback == 0 {
+                    0
+                } else {
+                    last_feedback.saturating_add(10_000)
+                })
+            })
+            .min()
+    }
+    pub fn missing(&self, now: u64) -> ([u32; 8], u8) {
+        let mut out = [0; 8];
+        let mut len = 0;
+        for slot in &self.slots {
+            if now.saturating_sub(slot.started) < 2_000 {
+                continue;
+            }
+            let Some(a) = &slot.assembly else {
+                continue;
+            };
+            let base = slot
+                .header
+                .sequence
+                .wrapping_sub(u32::from(slot.header.part));
+            for part in slot.cursor..slot.seen_end {
+                if a.fragment(part).is_none() {
+                    out[len] = base.wrapping_add(u32::from(part));
+                    len += 1;
+                    if len == 8 {
+                        return (out, 8);
+                    }
+                }
+            }
+        }
+        (out, len as u8)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn h(frame: u32, part: u16, keyframe: bool) -> Header {
+        Header {
+            channel: Channel::Video,
+            keyframe,
+            sequence: frame.wrapping_mul(3).wrapping_add(u32::from(part)),
+            frame,
+            part,
+            parts: 3,
+            timestamp_us: u64::from(frame),
+            generation: 1,
+            budget_10ms: 0,
+        }
+    }
+    #[test]
+    fn reordered_next_frames_wait_only_for_their_reference_then_drain_immediately() {
+        let mut w = Window::new(10_000).unwrap();
+        w.push(h(1, 0, true), b"a", 0).unwrap();
+        for part in 0..3 {
+            w.push(h(2, part, false), b"p", 100).unwrap();
+        }
+        assert!(w.ready().is_none());
+        assert!(!w.needs_keyframe());
+        w.push(h(1, 2, true), b"c", 200).unwrap();
+        w.push(h(1, 1, true), b"b", 300).unwrap();
+        let key = w.ready().unwrap();
+        assert_eq!((key.header.frame, key.bytes), (1, b"abc".to_vec()));
+        let p = w.ready().unwrap();
+        assert_eq!(
+            (p.header.frame, p.header.timestamp_us, p.bytes),
+            (2, 2, b"ppp".to_vec())
+        );
+        assert!(w.ready().is_none());
+        assert_eq!(w.storage(), 0);
+        assert!(!w.needs_keyframe());
+        w.push(h(1, 0, true), b"old", 400).unwrap();
+        assert!(w.ready().is_none());
+    }
+    #[test]
+    fn expiry_generation_window_overflow_and_metadata_keep_reference_safety() {
+        assert!(Window::new(0).is_err());
+        let mut w = Window::new(1000).unwrap();
+        w.push(h(1, 0, false), b"p", 0).unwrap();
+        assert!(w.needs_keyframe());
+        w.push(h(1, 0, true), b"a", 1).unwrap();
+        assert!(!w.expire(1000));
+        assert!(w.expire(1001));
+        assert!(w.needs_keyframe());
+        w.push(h(1, 1, true), b"late", 1002).unwrap();
+        assert!(w.needs_keyframe());
+        let idr = Header {
+            parts: 1,
+            part: 0,
+            ..h(2, 0, true)
+        };
+        w.push(idr, b"idr", 2000).unwrap();
+        assert!(w.ready().is_some());
+        w.push(
+            Header {
+                generation: 2,
+                frame: 0,
+                sequence: 0,
+                keyframe: false,
+                ..idr
+            },
+            b"new p",
+            2001,
+        )
+        .unwrap();
+        assert!(w.needs_keyframe());
+        w.push(idr, b"old", 2002).unwrap();
+        assert!(w.ready().is_none());
+        w.push(
+            Header {
+                generation: 2,
+                frame: 1,
+                sequence: 3,
+                ..idr
+            },
+            b"new",
+            2003,
+        )
+        .unwrap();
+        assert!(w.ready().is_some());
+        w.push(
+            Header {
+                generation: 2,
+                ..h(6, 0, false)
+            },
+            b"far",
+            2004,
+        )
+        .unwrap();
+        assert!(w.needs_keyframe());
+        w.push(
+            Header {
+                generation: 2,
+                ..h(7, 0, true)
+            },
+            b"a",
+            2005,
+        )
+        .unwrap();
+        assert!(w
+            .push(
+                Header {
+                    generation: 2,
+                    timestamp_us: 99,
+                    ..h(7, 1, true)
+                },
+                b"bad",
+                2006
+            )
+            .is_err());
+    }
+    #[test]
+    fn parity_before_data_repairs_two_losses_and_records_only_real_recovered_sequences() {
+        let mut w = Window::new(10_000).unwrap();
+        let key = h(1, 0, true);
+        let data = [&b"aaa"[..], &b"b"[..], &b"cc"[..]];
+        let parity = Header {
+            channel: Channel::Parity,
+            ..key
+        };
+        for row in 0..2 {
+            let p = crate::fec::encode(3, row, 3, |i| data[i as usize]).unwrap();
+            w.push(parity, &p, 0).unwrap();
+        }
+        assert!(w.ready().is_none());
+        w.push(h(1, 1, true), data[1], 1).unwrap();
+        assert_eq!(w.take_recovered().collect::<Vec<_>>(), vec![3, 5]);
+        assert_eq!(w.ready().unwrap().bytes, b"aaabcc");
+    }
+    #[test]
+    fn nacks_are_bounded_reorder_tolerant_and_wrap_safe() {
+        let mut w = Window::new(10_000).unwrap();
+        let header = Header {
+            sequence: 0,
+            frame: u32::MAX,
+            part: 1,
+            ..h(1, 1, true)
+        };
+        w.push(header, b"b", 0).unwrap();
+        assert_eq!(w.missing(1999).1, 0);
+        let (missing, len) = w.missing(2000);
+        assert_eq!((missing[0], len), (u32::MAX, 1));
+        assert!(w
+            .push(
+                Header {
+                    sequence: 1,
+                    timestamp_us: 42,
+                    ..header
+                },
+                b"bad",
+                2001
+            )
+            .is_err());
+        w.require_keyframe();
+        assert!(w.needs_keyframe());
+        assert_eq!(w.storage(), 0);
+    }
+    #[test]
+    fn aggregate_capacity_is_bounded_even_for_large_advertised_frames() {
+        let mut w = Window::new(100_000).unwrap();
+        for frame in 0..4 {
+            let header = Header {
+                parts: crate::protocol::MAX_PARTS as u16,
+                sequence: frame * crate::protocol::MAX_PARTS as u32,
+                ..h(frame, 0, frame == 0)
+            };
+            w.push(header, &[1; crate::protocol::MAX_PAYLOAD], 0)
+                .unwrap();
+            assert!(w.storage() <= ENCODED_BYTES);
+        }
+        assert!(w.slots.len() <= FRAMES);
+    }
+    #[test]
+    fn changing_packet_ttl_can_only_shorten_the_original_receiver_deadline() {
+        let mut w = Window::new(100_000).unwrap();
+        w.push(
+            Header {
+                budget_10ms: 10,
+                ..h(1, 0, true)
+            },
+            b"a",
+            0,
+        )
+        .unwrap();
+        w.push(
+            Header {
+                budget_10ms: 2,
+                ..h(1, 1, true)
+            },
+            b"b",
+            10_000,
+        )
+        .unwrap();
+        assert_eq!(w.next_deadline_us(), Some(30_000));
+        w.push(
+            Header {
+                budget_10ms: 100,
+                ..h(1, 0, true)
+            },
+            b"a",
+            20_000,
+        )
+        .unwrap();
+        assert_eq!(w.next_deadline_us(), Some(30_000));
+        assert!(w.expire(30_000));
+    }
+}

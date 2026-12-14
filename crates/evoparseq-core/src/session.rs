@@ -4,11 +4,14 @@ pub(crate) mod candidates;
 #[cfg(test)]
 #[path = "session_tests.rs"]
 mod tests;
+#[cfg(test)]
+use crate::protocol::Assembly;
 use crate::{
     config::Settings,
     congestion::Feedback,
     diagnostics::step,
-    protocol::{Assembly, Channel, Header},
+    protocol::{Channel, Header},
+    reassembly::Window,
     recovery::{Ack, AckCadence},
     route::{Attempt, Failure, Plan},
     signaling::{session_id, Body, Inbox, Signal},
@@ -519,6 +522,7 @@ async fn send_worker(
     datagram: u16,
     mut worker: Worker,
 ) -> Result<()> {
+    use crate::repair::{Kind, Outbox, Repair, Request, Sending};
     ensure!(
         (576..=1100).contains(&datagram),
         "invalid negotiated datagram limit"
@@ -527,14 +531,14 @@ async fn send_worker(
     let mut sequence = 0u32;
     let mut frame = 0u32;
     let mut packet = Vec::with_capacity(1100);
+    let mut extra = Vec::with_capacity(1100);
     let mut controller = Controller::new(video.bitrate, 0)?;
     worker
         .bitrate
         .store(controller.bitrate(), Ordering::Relaxed);
     let mut pacer = Pacer::new(controller.wire_budget())?;
-    use crate::repair::{Repair, Sending};
     let mut repair = Repair::default();
-    let mut extra = Vec::with_capacity(1100);
+    let mut outbox = Outbox::default();
     let mut services = crate::services::Host::default();
     let (audio_tx, mut audio_rx) = tokio::sync::mpsc::channel::<crate::audio::Packet>(2);
     let mut audio_seq = 0u32;
@@ -542,6 +546,7 @@ async fn send_worker(
     let mut pending: Option<Sending> = None;
     let mut wake = Instant::now();
     let mut need_idr = false;
+    let mut generation = None;
     let mut first_encoded = true;
     let mut first_sent = true;
     let mut first_expired = true;
@@ -560,69 +565,66 @@ async fn send_worker(
         let tick = controller.next_tick_us();
         tokio::select! {
             Some(audio)=audio_rx.recv()=>{
-                crate::services::send_audio(connection,&audio,datagram,audio_frame,&mut audio_seq).await?;
+                let rate=crate::services::audio_wire_rate(&audio,datagram)?;
+                controller.audio_rate(rate,start.elapsed().as_micros() as u64);
+                worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);
+                crate::services::send_audio(connection,&audio,datagram,audio_frame,&mut audio_seq,&mut pacer,start).await?;
                 audio_frame=audio_frame.wrapping_add(1);
             }
             next=worker.frames.recv(),if pending.is_none()=>{
                 let encoded=next.ok_or_else(||anyhow!("capture worker stopped"))??;
                 if let Some(configuration)=encoded.configuration {
-                    if configuration.video.bitrate != video.bitrate {
-                        controller.set_cap(configuration.video.bitrate)?;
-                        worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);
-                        pacer.set_bitrate(controller.wire_budget())?;
-                    }
+                    if configuration.video.bitrate!=video.bitrate{controller.set_cap(configuration.video.bitrate)?;worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);pacer.set_bitrate(controller.wire_budget())?;}
                     video=configuration.video;
                 }
-                let generation=encoded.generation;
+                if generation!=Some(encoded.generation){repair.clear();outbox.clear();generation=Some(encoded.generation);}
                 let bytes=encoded.bytes;
                 let (keyframe,ends)=crate::h264::layout(&bytes,payload_limit)?;
-                if first_encoded {
-                    log::info!(target:crate::diagnostics::TARGET,"first_encoded_frame bytes={} keyframe={keyframe} slice_aligned={}",bytes.len(),!ends.is_empty());
-                    first_encoded=false;
-                }
-                if need_idr && !keyframe {continue;}
-                if keyframe {need_idr=false;}
-                let parts=if ends.is_empty(){bytes.len().div_ceil(payload_limit)}else{ends.len()};ensure!(bytes.len()<=MAX_FRAME && parts<=crate::protocol::MAX_PARTS,"encoded frame exceeds negotiated fragment budget");
-                let queued_at_us=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+                if first_encoded{log::info!(target:crate::diagnostics::TARGET,"first_encoded_frame bytes={} keyframe={keyframe} slice_aligned={}",bytes.len(),!ends.is_empty());first_encoded=false;}
+                if need_idr&&!keyframe{continue;}if keyframe{need_idr=false;}
+                let parts=if ends.is_empty(){bytes.len().div_ceil(payload_limit)}else{ends.len()};
+                ensure!(bytes.len()<=MAX_FRAME&&parts<=crate::protocol::MAX_PARTS,"encoded frame exceeds negotiated fragment budget");
+                let queued_at_us=start.elapsed().as_micros() as u64;
                 let timestamp_us=encoded.timestamp_us.unwrap_or(queued_at_us);
-                let charged=bytes.len()+(parts-bytes.len().div_ceil(payload_limit))*96;
-                let Some(budget_10ms)=adaptive_frame_budget(charged,payload_limit,controller.wire_budget(),u64::from(video.bitrate)*12/10,controller.rtt_us().unwrap_or(50_000))? else {
-                    need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;
-                };
-                pending=Some(Sending {queued_at_us,bytes,ends,header:Header {channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation,budget_10ms},offset:0});
-                wake=Instant::now();
-                frame=frame.wrapping_add(1);
+                let charged=(bytes.len()+(parts-bytes.len().div_ceil(payload_limit))*96)*(100+usize::from(controller.parity_rows())*10)/100;
+                let Some(budget_10ms)=adaptive_frame_budget(charged,payload_limit,controller.wire_budget(),u64::from(video.bitrate)*12/10,controller.rtt_us().unwrap_or(50_000))? else{need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;};
+                pending=Some(Sending{queued_at_us,bytes,ends,header:Header{channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:encoded.generation,budget_10ms},offset:0});
+                wake=Instant::now();frame=frame.wrapping_add(1);
             }
-            // A due packet must be immediately ready. Re-registering an
-            // already-due timer for every datagram adds a Windows timer tick
-            // per packet and defeats the pacer's bounded token bucket.
-            _=async {if wake>Instant::now(){tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;}},if pending.is_some()=>{
-                let sending=pending.as_mut().unwrap();
-                let now=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
-                if now.saturating_sub(sending.queued_at_us)>u64::from(sending.header.budget_10ms)*10_000 {
-                    if first_expired {
-                        log::warn!(target:crate::diagnostics::TARGET,"first_send_deadline_expired bytes={} sent_bytes={} budget_ms={}",sending.bytes.len(),sending.offset,u64::from(sending.header.budget_10ms)*10);
-                        first_expired=false;
-                    }
-                    pending=None;need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;
+            _=async{if wake>Instant::now(){tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;}},if pending.is_some()||!outbox.is_empty()=>{
+                let now=start.elapsed().as_micros() as u64;
+                if let Some(queued)=outbox.next(now){
+                    let at=pacer.schedule(now,queued.bytes().len()+64)?;
+                    controller.queued(at.saturating_sub(now));
+                    if at>now{wake=start+Duration::from_micros(at.min(queued.expires));continue;}
+                    queued.update_budget(now);
+                    if queued.kind==Kind::Retry{controller.retransmitted(queued.sequence);}
+                    let sent=crate::deadline::send(connection,queued.bytes(),start+Duration::from_micros(queued.expires)).await?;
+                    if sent{match queued.kind{Kind::Parity=>repair.parity+=1,Kind::Retry=>repair.retries+=1}}
+                    outbox.pop();wake=Instant::now();continue;
                 }
+                let Some(sending)=pending.as_mut() else{continue;};
+                let Some(ttl)=crate::deadline::budget(now,sending.expires()) else{
+                    if first_expired{log::warn!(target:crate::diagnostics::TARGET,"first_send_deadline_expired bytes={} sent_bytes={} budget_ms={}",sending.bytes.len(),sending.offset,u64::from(sending.header.budget_10ms)*10);first_expired=false;}
+                    pending=None;need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;
+                };
                 let end=sending.ends.get(usize::from(sending.header.part)).copied().unwrap_or_else(||(sending.offset+payload_limit).min(sending.bytes.len()));
                 let at=pacer.schedule(now,crate::protocol::HEADER+(end-sending.offset)+64)?;
-                if at>now {wake=start+Duration::from_micros(at);continue;}
+                controller.queued(at.saturating_sub(now));
+                if at>now{wake=start+Duration::from_micros(at.min(sending.expires()));continue;}
                 sending.header.sequence=sequence;
-                sending.header.encode(&sending.bytes[sending.offset..end],&mut packet)?;
-                connection.write(&packet,Some(Duration::from_secs(2))).await?;
-                controller.sent(sequence,packet.len()+64,start.elapsed().as_micros().min(u64::MAX as u128) as u64)?;
-                sequence=sequence.wrapping_add(1);sending.offset=end;sending.header.part+=1;
-                if repair.parity_packet(sending,payload_limit,now,&mut extra)? && pacer.schedule(now,extra.len()+64)?==now {
-                    connection.write(&extra,Some(Duration::from_secs(2))).await?;
-                    repair.parity+=1;
+                Header{budget_10ms:ttl,..sending.header}.encode(&sending.bytes[sending.offset..end],&mut packet)?;
+                let sent=crate::deadline::send(connection,&packet,start+Duration::from_micros(sending.expires())).await?;
+                if sent{controller.sent(sequence,packet.len()+64,start.elapsed().as_micros() as u64)?;}else{controller.abandoned(sequence)?;}
+                sequence=sequence.wrapping_add(1);
+                if !sent{pending=None;need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;}
+                sending.offset=end;sending.header.part+=1;
+                let now=start.elapsed().as_micros() as u64;
+                for row in 0..repair.rows(now){
+                    if !outbox.is_full() && repair.parity_row(sending,payload_limit,now,row,&mut extra)?{outbox.push(&extra,sending.expires(),Kind::Parity)?;}
                 }
                 if end==sending.bytes.len(){
-                    if first_sent {
-                        log::info!(target:crate::diagnostics::TARGET,"first_frame_sent bytes={} keyframe={}",sending.bytes.len(),sending.header.keyframe);
-                        first_sent=false;
-                    }
+                    if first_sent{log::info!(target:crate::diagnostics::TARGET,"first_frame_sent bytes={} keyframe={}",sending.bytes.len(),sending.header.keyframe);first_sent=false;}
                     repair.finish(pending.take().unwrap());
                 }
                 wake=Instant::now();
@@ -631,24 +633,13 @@ async fn send_worker(
             received=connection.read(&mut feedback,None)=>{
                 let length=received?;let (header,payload)=Header::decode(&feedback[..length])?;
                 ensure!(length<=usize::from(datagram),"oversized feedback");
-                if header.channel==Channel::Control{
-                    services.apply(&worker,header.sequence,payload,&audio_tx)?;
-                    if let Some((seq,report))=services.report(start.elapsed().as_micros() as u64,&worker,&controller,&repair){
-                        crate::services::send(connection,Channel::Control,seq,&serde_json::to_vec(&report)?).await?;
-                    }
-                    continue;
-                }
+                if header.channel==Channel::Control{services.apply(&worker,header.sequence,payload,&audio_tx)?;if let Some((seq,report))=services.report(start.elapsed().as_micros() as u64,&worker,&controller,&repair){crate::services::send(connection,Channel::Control,seq,&serde_json::to_vec(&report)?).await?;}continue;}
                 ensure!(header.channel==Channel::Feedback,"unexpected session feedback channel");
-                if payload==[1] {worker.force.store(true,Ordering::Relaxed);continue;}
-                let report=Feedback::decode(payload)?;let old=controller.bitrate();
-                controller.feedback(report,start.elapsed().as_micros().min(u64::MAX as u128) as u64)?;
-                let now=start.elapsed().as_micros() as u64;
-                if report.request_idr {repair.protect(now);}
-                if !report.request_idr && repair.retry(pending.as_ref(),report.ack,payload_limit,now,controller.rtt_us().unwrap_or(50_000),&mut extra)? && pacer.schedule(now,extra.len()+64)?==now {
-                    connection.write(&extra,Some(Duration::from_secs(2))).await?;
-                    repair.retries+=1;
-                }
-                if report.request_idr {worker.force.store(true,Ordering::Relaxed);}
+                if payload==[1]{worker.force.store(true,Ordering::Relaxed);continue;}
+                let report=Feedback::decode(payload)?;let old=controller.bitrate();let now=start.elapsed().as_micros() as u64;
+                controller.feedback(report,now)?;repair.level(controller.parity_rows(),now);
+                if !report.request_idr && !outbox.is_full() && repair.retry_requested(pending.as_ref(),Request{ack:report.ack,missing:report.nacks(),now,rtt:controller.rtt_us().unwrap_or(50_000)},payload_limit,&mut extra)?{outbox.push(&extra,repair.deadline(),Kind::Retry)?;wake=Instant::now();}
+                if report.request_idr{worker.force.store(true,Ordering::Relaxed);}
                 if old!=controller.bitrate(){worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);pacer.set_bitrate(controller.wire_budget())?;wake=Instant::now();}
             }
         }
@@ -676,7 +667,7 @@ async fn receive_frames(
     services.panel = sink.panel();
     let controls = crate::services::controls(connection, services.panel.clone());
     tokio::pin!(controls);
-    let mut assembly = Assembly::new(100_000)?;
+    let mut assembly = Window::new(100_000)?;
     let mut packet = [0u8; 1100];
     let mut feedback = Vec::with_capacity(33);
     let mut sequence = 0u32;
@@ -685,6 +676,7 @@ async fn receive_frames(
     let mut cadence = AckCadence::default();
     let mut want_idr = false;
     let mut last_request = 0u64;
+    let mut last_feedback = 0u64;
     let mut first_packet = true;
     let mut first_frame = true;
     let mut generation = None;
@@ -693,15 +685,21 @@ async fn receive_frames(
             .due()
             .into_iter()
             .chain(assembly.next_deadline_us())
-            .chain(want_idr.then_some(last_request.saturating_add(100_000)))
+            .chain(ack.newest.and(assembly.next_repair_us(last_feedback)))
+            .chain(
+                (want_idr && assembly.needs_keyframe())
+                    .then_some(last_request.saturating_add(100_000)),
+            )
             .min();
         tokio::select! {
         biased;
         _=async {let deadline=start+Duration::from_micros(next.unwrap_or(0));if deadline>Instant::now(){tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;}},if next.is_some()=>{
             let now=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
             if assembly.expire(now){want_idr=true;}
-            let request=want_idr && (last_request==0 || now.saturating_sub(last_request)>=100_000);
-            if cadence.due().is_none() && !request {continue;}
+            let request=want_idr && assembly.needs_keyframe() && (last_request==0 || now.saturating_sub(last_request)>=100_000);
+            let (missing,missing_count)=assembly.missing(now);
+            if cadence.due().is_none() && !request && missing_count==0 {continue;}
+            let body=if ack.newest.is_none(){vec![1]}else{Feedback{ack,delay_us:now.saturating_sub(newest_at).min(100_000) as u32,request_idr:request,missing,missing_count}.encode()?};
             Header {
                 channel: Channel::Feedback,
                 keyframe: false,
@@ -713,10 +711,9 @@ async fn receive_frames(
                 generation: 0,
                 budget_10ms: 0,
             }
-            .encode(&Feedback {ack,delay_us:now.saturating_sub(newest_at).min(100_000) as u32,request_idr:request}.encode()?, &mut feedback)?;
-            connection
-                .write(&feedback, Some(Duration::from_secs(2)))
-                .await?;
+            .encode(&body, &mut feedback)?;
+            crate::deadline::send(connection,&feedback,Instant::now()+Duration::from_millis(20)).await?;
+            last_feedback=now;
             sequence = sequence.wrapping_add(1);
             cadence.sent();if request {last_request=now;}
         }
@@ -730,42 +727,31 @@ async fn receive_frames(
         let (header, payload) = Header::decode(&packet[..length])?;
         let now=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
         if matches!(header.channel,Channel::Control|Channel::Audio){services.receive(header,payload)?;continue;}
-        let recovered;
-        let (header,payload)=if header.channel==Channel::Parity {
-            let Some((fixed,bytes))=assembly.repair(header,payload,now)? else{continue};
-            if let Some(panel)=&services.panel {panel.recovered.fetch_add(1,Ordering::Relaxed);}
-            recovered=bytes;
-            (fixed,recovered.as_slice())
-        }else{(header,payload)};
-        ensure!(header.channel==Channel::Video,"unexpected video channel");
-        if first_packet {
-            log::info!(target:crate::diagnostics::TARGET,"first_video_datagram parts={} keyframe={} budget_ms={}",header.parts,header.keyframe,u64::from(header.budget_10ms)*10);
-            first_packet=false;
+        ensure!(matches!(header.channel,Channel::Video|Channel::Parity),"unexpected video channel");
+        if first_packet && header.channel==Channel::Video {
+            log::info!(target:crate::diagnostics::TARGET,"first_video_datagram parts={} keyframe={} budget_ms={}",header.parts,header.keyframe,u64::from(header.budget_10ms)*10);first_packet=false;
         }
-        let fresh=ack.observe(header.sequence);
-        if fresh {
+        if header.channel==Channel::Video && ack.observe(header.sequence){
             if ack.newest==Some(header.sequence){newest_at=now;}
             cadence.packet(now);
             if ack.previous&3==1 && header.part>=2{cadence.force(now);}
         }
-        if let Some(frame) = assembly.push(
-            header,
-            payload,
-            start.elapsed().as_micros().min(u64::MAX as u128) as u64,
-        )? {
-            if !want_idr || header.keyframe {
-            if generation.is_some_and(|previous|previous!=header.generation) {sink.configuration_changed();}
-            generation=Some(header.generation);
-            let accepted=sink.frame_timed(&frame,header.timestamp_us).await?;
-            if first_frame {
-                log::info!(target:crate::diagnostics::TARGET,"first_assembled_frame bytes={} keyframe={} sink_accepted={accepted}",frame.len(),header.keyframe);
-                first_frame=false;
-            }
-            if accepted && header.keyframe {want_idr=false;}
-            if !accepted || sink.request_idr(){want_idr=true;cadence.force(now);}
-            }
+        assembly.push(header,payload,now)?;
+        for sequence in assembly.take_recovered(){
+            if ack.observe(sequence){if ack.newest==Some(sequence){newest_at=now;}cadence.force(now);}
+            if let Some(panel)=&services.panel{panel.recovered.fetch_add(1,Ordering::Relaxed);}
         }
-        if assembly.needs_keyframe() && !header.keyframe {want_idr=true;cadence.force(now);}
+        while let Some(complete)=assembly.ready(){
+            let header=complete.header;
+            if generation.is_some_and(|previous|previous!=header.generation){sink.configuration_changed();}
+            generation=Some(header.generation);
+            let accepted=sink.frame_timed(&complete.bytes,header.timestamp_us).await?;
+            if first_frame{log::info!(target:crate::diagnostics::TARGET,"first_assembled_frame bytes={} keyframe={} sink_accepted={accepted}",complete.bytes.len(),header.keyframe);first_frame=false;}
+            if accepted && header.keyframe{want_idr=false;}
+            if !accepted || sink.request_idr(){assembly.require_keyframe();want_idr=true;cadence.force(now);break;}
+        }
+        if assembly.needs_keyframe(){want_idr=true;cadence.force(now);}
+
         }
         }
     }

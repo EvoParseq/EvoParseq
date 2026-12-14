@@ -13,6 +13,7 @@ pub mod congestion;
 pub mod connection_settings;
 pub mod control;
 pub mod cursor;
+pub mod deadline;
 #[cfg(all(windows, feature = "host-capture"))]
 mod desktop_access;
 #[cfg(all(windows, feature = "devices"))]
@@ -24,6 +25,7 @@ mod display_mode;
 mod display_power;
 #[cfg(all(test, windows, feature = "native-encoders"))]
 mod encoder_test;
+pub mod fec;
 #[cfg(windows)]
 #[path = "../../../shared/src/gpu_windows.rs"]
 pub mod gpu_windows;
@@ -39,6 +41,7 @@ pub mod presence;
 pub mod protocol;
 #[cfg(all(windows, feature = "native-encoders"))]
 mod quicksync;
+pub mod reassembly;
 pub mod recovery;
 mod relay_policy;
 pub mod repair;

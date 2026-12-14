@@ -41,8 +41,8 @@ pub struct Agreed {
 impl Hello {
     pub fn implemented() -> Self {
         Self {
-            major: 1,
-            minor: 7,
+            major: crate::protocol::VERSION,
+            minor: 0,
             codecs: vec![H264],
             features: vec![
                 Feature {
@@ -78,7 +78,10 @@ impl Hello {
         }
     }
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.major == 1, "incompatible EvoParseq major version");
+        ensure!(
+            self.major == crate::protocol::VERSION,
+            "incompatible EvoParseq major version"
+        );
         ensure!(
             !self.codecs.is_empty()
                 && self.codecs.len() <= MAX_ITEMS
@@ -305,7 +308,7 @@ mod tests {
         }
         for field in [
             Hello {
-                major: 2,
+                major: 255,
                 ..h.clone()
             },
             Hello {

@@ -379,3 +379,52 @@ clocks/data remain N/A. No extra media timer or decoded-frame copy is added.
 
 Collapsed session controls have a centred default anchor, a drag handle and a
 separate expand button; dragging remains relative to the same centred anchor.
+
+
+## Default real-time recovery (EvoParseq wire v2)
+
+The host and client must be updated together. The authenticated capability exchange
+and media header now require major version 2. Bounded reassembly, deadline-aware
+recovery, adaptive P/Q parity and congestion adaptation are always part of the
+media path. There are no additional GUI or configuration switches.
+
+The receiver retains at most four compressed access units, with an aggregate
+8 MiB encoded-capacity ceiling. Fragment metadata and at most eight cached parity
+groups per unit have separate fixed bounds. Out-of-order completion can require
+one temporary compressed-unit reorder buffer (at most 4 MiB), as in the previous
+single-unit assembler. No decoded-frame copy or CPU readback is introduced.
+Complete frames leave immediately in decoding dependency order. A lost reference
+or expired dependency requires a keyframe; arbitrary reference frames are never
+skipped. A new stream generation flushes previous-generation dependencies.
+
+Each video packet carries the sender's remaining lifetime in the existing 10 ms
+header field. A receiver can shorten, but never extend, an already observed
+frame deadline. Transit time is not inferred from unrelated machine clocks.
+Selective feedback includes at most eight observed holes, after reordering grace;
+these can request packets beyond the ACK bitmap. Sender repair history retains
+at most four units and 8 MiB of compressed capacity, plus the active unit. Expired
+or no-longer-useful repairs are omitted. An inline four-datagram repair outbox
+shares pacing with fresh video and audio; protection never increases the wire cap.
+
+The adaptive parity mode uses small GF(256) P/Q groups of up to ten data packets.
+One row repairs one erasure, two rows repair any two erasures. Lengths are coded
+alongside the payload. This is EvoParseq's packet format, not a claim of RFC 5510
+wire compatibility. Clean feedback steps protection back down; it is not an
+operator toggle. ACK-derived delivery rate, in-flight accounting, pacing delay,
+Karn-safe RTT samples and a bounded audio-wire reservation refine the existing
+controller. Missing feedback/history remains unknown rather than measured loss.
+
+Application media deadlines reach the existing one-slot DTLS outgoing queue and
+are checked before encryption/transport handoff. Handshake, alerts and existing
+ICE/STUN/TURN timing are unchanged. Once a datagram is handed to the underlying
+carrier/OS, it cannot be recalled. In particular TURN/TCP/TLS writes are not
+cancelled mid-frame: stream framing, record ordering and connection integrity
+must be preserved. This does not claim to eliminate TCP head-of-line blocking.
+Audio keeps its source timestamps, codec and existing two-slot channel; expired
+blocks are omitted and no new media thread or decoded-frame queue is created.
+
+Validation is GitHub-CI-only. Deterministic fixtures cover all one/two-packet
+P/Q erasures, variable lengths, malformed symbols, inter-frame reordering,
+dependency expiry, generation reset, memory bounds, selective retransmission,
+wire-budget sharing and encrypted transport backpressure. These establish
+behavior and bounds, not a measured live WAN/GPU performance improvement.
