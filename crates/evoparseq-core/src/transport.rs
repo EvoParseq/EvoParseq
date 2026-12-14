@@ -153,6 +153,7 @@ impl Endpoint {
         self.agent.on_candidate(Box::new(move |candidate| {
             sender.send_modify(|snapshot| match candidate {
                 Some(candidate) => {
+                    log::info!(target:crate::diagnostics::TARGET,"ice_candidate side=local type={} address={} port={}",candidate.candidate_type(),candidate.address(),candidate.port());
                     let candidate = candidate.marshal();
                     if snapshot.candidates.len() < 33 && !snapshot.candidates.contains(&candidate) {
                         snapshot.candidates.push(candidate);
@@ -265,6 +266,7 @@ impl Endpoint {
         for candidate in candidates {
             let candidate: Arc<dyn webrtc_ice::candidate::Candidate + Send + Sync> =
                 Arc::new(unmarshal_candidate(candidate)?);
+            log::info!(target:crate::diagnostics::TARGET,"ice_candidate side=remote type={} address={} port={}",candidate.candidate_type(),candidate.address(),candidate.port());
             self.agent.add_remote_candidate(&candidate)?;
         }
         Ok(())
