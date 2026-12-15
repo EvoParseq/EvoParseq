@@ -639,9 +639,12 @@ async fn send_worker(
                 sending.header.sequence=sequence;
                 Header{budget_10ms:ttl,..sending.header}.encode(&sending.bytes[sending.offset..end],&mut packet)?;
                 let began=Instant::now();
+                // The peer can receive and ACK while the send future is still
+                // completing. Timestamp before that await, never after arrival.
+                let sent_at=start.elapsed().as_micros() as u64;
                 let sent=crate::deadline::send(connection,&packet,start+Duration::from_micros(sending.expires())).await?;
                 controller.queued(began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,start.elapsed().as_micros() as u64);
-                if sent{controller.sent(sequence,packet.len()+64,start.elapsed().as_micros() as u64)?;}else{controller.abandoned(sequence)?;}
+                if sent{controller.sent(sequence,packet.len()+64,sent_at)?;}else{controller.abandoned(sequence)?;}
                 sequence=sequence.wrapping_add(1);
                 if !sent{pending=None;need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;}
                 sending.offset=end;sending.header.part+=1;

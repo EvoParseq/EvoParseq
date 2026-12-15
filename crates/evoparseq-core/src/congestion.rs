@@ -299,10 +299,14 @@ impl Controller {
                 self.inflight = self.inflight.saturating_sub(u64::from(packet.bytes));
                 if packet.sequence == sequence && !packet.retried && now >= packet.at {
                     let raw = now - packet.at;
-                    sample = Some(
-                        raw.saturating_sub(u64::from(report.delay_us).min(raw))
-                            .max(100),
-                    );
+                    // A receiver wait exceeding the observed round trip is
+                    // inconsistent telemetry, not evidence of a near-zero path.
+                    if let Some(adjusted) = raw
+                        .checked_sub(u64::from(report.delay_us))
+                        .filter(|n| *n > 0)
+                    {
+                        sample = Some(adjusted.max(100));
+                    }
                 }
                 return false;
             }
@@ -438,7 +442,7 @@ impl Controller {
             }
             self.rate = self.rate.clamp(self.min, self.cap);
             if self.rate < previous_rate {
-                log::info!(target:crate::diagnostics::TARGET,"congestion_rate_reduced previous_bps={} target_bps={} loss_pressure={} standing_queue={} send_delay_us={} window_send_delay_us={} fresh_send_pressure={} measured_capacity_used={}",previous_rate,self.rate,self.pressure,standing_queue,self.pacing_delay,send_mean,send_pressure,constrained&&saturated&&self.delivery_bps.is_some());
+                log::info!(target:crate::diagnostics::TARGET,"congestion_rate_reduced previous_bps={} target_bps={} loss_pressure={} standing_queue={} send_delay_us={} window_send_delay_us={} fresh_send_pressure={} baseline_rtt_us={:?} sample_rtt_us={:?} measured_capacity_used={}",previous_rate,self.rate,self.pressure,standing_queue,self.pacing_delay,send_mean,send_pressure,self.min_rtt,sample,constrained&&saturated&&self.delivery_bps.is_some());
             }
             self.last_update = now;
             self.pressure = false;
@@ -853,6 +857,35 @@ mod tests {
 
 #[cfg(test)]
 mod jitter_tests {
+    #[test]
+    fn impossible_ack_wait_does_not_create_a_near_zero_rtt_baseline() {
+        use super::*;
+        let mut c = Controller::new(40_000_000, 0).unwrap();
+        for (sequence, delay) in [(0, 15_000), (1, 10_000)] {
+            let at = u64::from(sequence) * 100_000;
+            c.sent(sequence, 1000, at).unwrap();
+            let mut feedback = super::tests::report(sequence);
+            feedback.delay_us = delay;
+            c.feedback(feedback, at + 10_000).unwrap();
+            assert_eq!(c.rtt_us(), None);
+            assert_eq!(c.min_rtt, None);
+            assert_eq!(c.inflight, 0); // ACK delivery itself remains usable.
+        }
+        c.sent(2, 1000, 200_000).unwrap();
+        let mut feedback = super::tests::report(2);
+        feedback.delay_us = 1000;
+        c.feedback(feedback, 211_000).unwrap();
+        assert_eq!(c.min_rtt, Some(10_000));
+        assert_eq!(c.rtt_us(), Some(10_000));
+        for sequence in 3..15 {
+            let at = u64::from(sequence) * 210_000;
+            c.sent(sequence, 1000, at).unwrap();
+            let before = c.rate;
+            c.feedback(super::tests::report(sequence), at + 10_000)
+                .unwrap();
+            assert!(c.rate >= before);
+        }
+    }
     #[test]
     fn one_fast_tail_packet_does_not_hide_sustained_send_pressure() {
         use super::*;
