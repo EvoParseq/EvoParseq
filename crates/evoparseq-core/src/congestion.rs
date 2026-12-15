@@ -363,11 +363,20 @@ impl Controller {
             }
         }
         if now.saturating_sub(self.last_update) >= 200_000 {
-            let queued = self.min_rtt.is_some_and(|base| {
+            let smoothed_queue = self.min_rtt.is_some_and(|base| {
                 self.rtt
                     > base
                         .saturating_add((base / 4).max(5_000).max((self.variation / 4).min(10_000)))
             });
+            // The EWMA must not keep asserting congestion after fresh clean
+            // RTT samples have already cleared a transient queue.
+            let queued = smoothed_queue
+                && sample.zip(self.min_rtt).is_some_and(|(recent, base)| {
+                    recent
+                        > base.saturating_add(
+                            (base / 4).max(5_000).max((self.variation / 4).min(10_000)),
+                        )
+                });
             let previous_rate = self.rate;
             // A single RTT excursion is not a standing queue. Hold the probe
             // rate during confirmation; socket backpressure and loss react immediately.
@@ -383,7 +392,7 @@ impl Controller {
                 (u64::from(self.rate) * 7 / 10) as u32
             } else if constrained {
                 (u64::from(self.rate) * 85 / 100) as u32
-            } else if queued {
+            } else if smoothed_queue {
                 self.rate
             } else {
                 self.rate.saturating_add((self.rate / 10).max(100_000))
