@@ -17,6 +17,8 @@ pub enum Request {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Reply {
+    #[serde(default)]
+    pub product_version: String,
     pub version: u8,
     pub signaling: Signaling,
     pub session_active: bool,
@@ -107,6 +109,7 @@ mod tests {
             assert!(serde_json::from_str::<Request>(invalid).is_err());
         }
         let mut reply = Reply {
+            product_version: evoparseq_core::updates::version().into(),
             version: 1,
             signaling: Signaling::Disconnected,
             session_active: false,

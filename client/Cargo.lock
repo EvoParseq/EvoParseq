@@ -1102,7 +1102,7 @@ dependencies = [
 
 [[package]]
 name = "evoparseq-client"
-version = "0.9.9-dev.5"
+version = "1.0.0-next.1"
 dependencies = [
  "anyhow",
  "evoparseq-core",
@@ -1134,6 +1134,7 @@ dependencies = [
  "nostr",
  "rand 0.10.5",
  "rustls",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",

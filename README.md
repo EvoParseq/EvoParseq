@@ -185,3 +185,15 @@ and the relevant license/notice files.
 > primary motivation for using AI is to save time and make effective use of LLM
 > capabilities, allowing more effort to go into design decisions, integration, and practical
 > testing.
+
+## Native version and manual updates
+
+The Windows client and host share the independent product version in `VERSION_NEXT` (currently **1.0.0-next.1**). The client shows it in the title area and Settings → Version & updates. The host shows the tray version and the running service's reported version in its pairing/update window; N/A means the service version is unavailable. The host tray menu includes the same update and changelog actions. Both use their existing UI controls and styling.
+
+A background, metadata-only GitHub check runs once when the client or ordinary-user tray starts; Check for updates retries manually. Checks never install, execute or replace files, and do not run in the service/media path. Downloads and release notes open in the browser. Close the client before replacing its ZIP installation. Run the new host MSI to upgrade while preserving identities, pairing, settings and logs; uninstall remains destructive as documented.
+
+Next releases use `next-v<version>` tags and GitHub prerelease status, with **EvoParseq-Client-v<version>-win64.zip** and **EvoParseq-Host-v<version>-win64.msi**. The first release-body line must be `<!-- evoparseq-native-release:1 -->`. The current CI prepares both versioned packages, release metadata, SHA-256 files and [native changelog](CHANGELOG_NEXT.md); publishing a GitHub Release is a separate approved operation. Until publication the UI explicitly reports that no native package is available. The old VERSION, legacy package names and release stream remain separate.
+
+When native EvoParseq becomes stable, use a plain `v<semver>` tag without prerelease status, preserving the native marker and asset names. Next installations can discover newer native stable releases; stable installations ignore Next prereleases. SemVer ordering is used, not lexicographic sorting. Failed requests, rate limits and truncated catalogs remain an unknown check result. HTTPS uses Windows WinHTTP with certificate validation, bounded metadata and no redirects. GitHub API calls are unauthenticated public requests.
+
+Windows Installer requires a three-part numeric version. Its monotonic **1.0.<CI revision>** is an installation/upgrade revision, separate from the displayed product SemVer. The upgrade identity is unchanged, so previous 0.1.x host installations can upgrade. Packages are built, tested and prepared only in GitHub CI; this adds no automatic publication or installer download service.

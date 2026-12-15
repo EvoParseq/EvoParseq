@@ -15,6 +15,7 @@ $payload = @(
   @{Id='TrayExe';Component='Tray';Name='HOSTTRAY.EXE|evoparseq-host-tray.exe';Path=(Join-Path $bin 'evoparseq-host-tray.exe')},
   @{Id='Readme';Component='Documentation';Name='README.md';Path=(Join-Path $root 'host/README.md')},
   @{Id='Notices';Component='Documentation';Name='NOTICES.MD|THIRD_PARTY_NOTICES.md';Path=(Join-Path $root 'host/THIRD_PARTY_NOTICES.md')},
+  @{Id='Changelog';Component='Documentation';Name='CHANGES.MD|CHANGELOG_NEXT.md';Path=(Join-Path $root 'CHANGELOG_NEXT.md')},
   @{Id='License';Component='Documentation';Name='LICENSE';Path=(Join-Path $root 'LICENSE')}
 )
 foreach ($file in $payload) {
@@ -150,7 +151,7 @@ function Add-Text([string]$Dialog,[string]$Id,[int]$Y,[int]$Height,[string]$Text
 function Add-Button([string]$Dialog,[string]$Id,[int]$X,[int]$Y,[string]$Text,[string]$Next) { Add-Row Control @($Dialog,$Id,'PushButton',$X,$Y,70,20,3,$null,$Text,$Next,$null) }
 function Add-Event([string]$Dialog,[string]$Control,[string]$Event,[string]$Argument,[int]$Order) { Add-Row ControlEvent @($Dialog,$Control,$Event,$Argument,'1',$Order) }
 Add-Row Dialog @('SetupDialog',50,50,370,160,3,'EvoParseq Host','Install','Install','Cancel')
-Add-Text SetupDialog Title 15 20 'Install EvoParseq Host'
+Add-Text SetupDialog Title 15 20 ('Install EvoParseq Host '+(Get-Content (Join-Path $root 'VERSION_NEXT') -Raw).Trim())
 Add-Text SetupDialog Details 45 60 'Installs the host service and tray controller. Updating preserves existing keys, settings and logs. Administrator approval is required.'
 Add-Button SetupDialog Install 205 125 'Install' Cancel
 Add-Button SetupDialog Cancel 285 125 'Cancel' Install

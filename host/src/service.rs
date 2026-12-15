@@ -396,6 +396,7 @@ fn reply(_profile: &Profile, shared: &Shared) -> Reply {
     let signaling = observation.map_or(Signaling::Disconnected, |(report, _)| report.signaling);
     let active = observation.is_some_and(|(report, _)| report.session_active);
     Reply {
+        product_version: evoparseq_core::updates::version().into(),
         version: 1,
         signaling,
         session_active: active,

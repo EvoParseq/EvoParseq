@@ -251,3 +251,5 @@ see [security profile and migration](../docs/evoparseq-security-and-latency.md).
 With input enabled and the stream focused, copied or cut Unicode text is shared in both directions over the authenticated session. Use Ctrl+C, Ctrl+X, Ctrl+V or Windows context menus. Returning focus to the stream can send text copied locally while away. Ctrl+V waits for the host to accept the text. Context menus use the most recently synchronized text. The limit is 32 KiB of UTF-8 per update. Images, files, rich formatting and secure desktops are unsupported. Update both endpoints together.
 
 The host never schedules automatic still-image refinement. An unchanged original GPU surface can be reused only for an explicit decoder-recovery keyframe. Lossy encoding and 4:2:0 sampling can still soften fine coloured edges.
+
+Version and manual updates: see [native update policy](../README.md#native-version-and-manual-updates) and [changelog](../CHANGELOG_NEXT.md). Settings uses the current light/dark theme for version, check/download actions and release notes.

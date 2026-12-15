@@ -76,8 +76,13 @@ jobs:
           Copy-Item client/THIRD_PARTY_NOTICES.md dist/experimental-client/THIRD_PARTY_NOTICES.md
           git rev-parse HEAD | Set-Content -LiteralPath dist/experimental-client/SOURCE.txt -Encoding ascii
           Get-FileHash -Algorithm SHA256 dist/experimental-client/EvoParseq.exe | Format-List | Out-String | Set-Content -LiteralPath dist/experimental-client/SHA256.txt
+      - name: Prepare isolated native release package
+        shell: pwsh
+        run: ./scripts/package-next.ps1 -Component Client
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: EvoParseq-native-client-win64
-          path: dist/experimental-client/*
+          path: |
+            dist/experimental-client/*
+            dist/next-release/*
           if-no-files-found: error

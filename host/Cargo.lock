@@ -841,6 +841,7 @@ dependencies = [
  "nostr",
  "rand 0.10.5",
  "rustls",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -857,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "evoparseq-host"
-version = "0.1.0"
+version = "1.0.0-next.1"
 dependencies = [
  "anyhow",
  "evoparseq-core",

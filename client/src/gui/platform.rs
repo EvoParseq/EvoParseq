@@ -1391,3 +1391,25 @@ mod tests {
         }
     }
 }
+
+/// Open only a validated project release/changelog URL; never an executable.
+pub fn open_release_url(url: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        evoparseq_core::updates::allowed_url(url),
+        "Untrusted update link"
+    );
+    let wide: Vec<u16> = url.encode_utf16().chain(Some(0)).collect();
+    let verb: Vec<u16> = "open".encode_utf16().chain(Some(0)).collect();
+    let result = unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            wide.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    anyhow::ensure!(result as isize > 32, "Cannot open the update link");
+    Ok(())
+}

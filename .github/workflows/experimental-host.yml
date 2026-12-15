@@ -69,6 +69,9 @@ jobs:
           git rev-parse HEAD | Set-Content host/SOURCE.txt -Encoding utf8
           if ($LASTEXITCODE -ne 0) { throw 'Host source revision lookup failed' }
           ./ci-tests/host-installer.ps1 -BuildNumber ([int]$env:INSTALLER_BUILD_NUMBER)
+      - name: Prepare isolated native release package
+        shell: pwsh
+        run: ./scripts/package-next.ps1 -Component Host
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: EvoParseq-experimental-host-win64
@@ -76,6 +79,7 @@ jobs:
             host/target/x86_64-pc-windows-msvc/release/evoparseq-host.exe
             host/target/x86_64-pc-windows-msvc/release/evoparseq-host-tray.exe
             host/EvoParseqHost-win64.msi
+            dist/next-release/*
             host/SOURCE.txt
             host/README.md
             host/THIRD_PARTY_NOTICES.md

@@ -479,3 +479,5 @@ P/Q erasures, variable lengths, malformed symbols, inter-frame reordering,
 dependency expiry, generation reset, memory bounds, selective retransmission,
 wire-budget sharing and encrypted transport backpressure. These establish
 behavior and bounds, not a measured live WAN/GPU performance improvement.
+
+Version and manual updates: the ordinary-user tray menu and Pairing & updates window display the product version, running service version and update status. Download opens the tested MSI on GitHub; installation is manual and preserves persistent state during upgrades. See [native update policy](../README.md#native-version-and-manual-updates) and [changelog](../CHANGELOG_NEXT.md).

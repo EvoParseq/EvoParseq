@@ -9,6 +9,7 @@ use iced::{window, Subscription, Task, Theme};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use zeroize::Zeroizing;
 pub struct App {
+    pub updates: evoparseq_core::updates::State,
     pub book: Book,
     pub edit: Editor,
     pub live_video: desktop::VideoDraft,
@@ -40,6 +41,9 @@ pub struct App {
 #[derive(Clone)]
 pub enum Message {
     Ignore,
+    CheckUpdates,
+    UpdatesChecked(Result<evoparseq_core::updates::Outcome, String>),
+    OpenUpdate(bool),
     Logging(bool),
     Presence(Vec<evoparseq_core::presence::Entry>),
     Opened(window::Id),
@@ -161,6 +165,7 @@ pub fn run() -> Result<()> {
             ..Default::default()
         });
         let app = App {
+            updates: Default::default(),
             edit: Editor::new(&book),
             live_video: desktop::VideoDraft::new(&book),
             live_slice_rows: book.slice_rows,
@@ -189,7 +194,10 @@ pub fn run() -> Result<()> {
             throughput: None,
             monitor_enabled: true,
         };
-        (app, open.map(Message::Opened))
+        (
+            app,
+            Task::batch([open.map(Message::Opened), Task::done(Message::CheckUpdates)]),
+        )
     };
     iced::daemon(boot, App::update, view::view)
         .title(|_: &App, _| String::from("EvoParseq"))
@@ -237,6 +245,7 @@ impl App {
     #[cfg(any(test, feature = "ui-preview"))]
     pub(super) fn fixture(directory: PathBuf, book: Book, main: window::Id) -> Self {
         Self {
+            updates: Default::default(),
             edit: Editor::new(&book),
             live_video: desktop::VideoDraft::new(&book),
             live_slice_rows: book.slice_rows,
@@ -603,6 +612,42 @@ impl App {
                 }
             }
             Message::RememberSize(None) => {}
+            Message::CheckUpdates => {
+                if self.updates.begin() {
+                    return Task::perform(
+                        async {
+                            tokio::task::spawn_blocking(|| {
+                                evoparseq_core::update_http::check(
+                                    evoparseq_core::updates::Component::Client,
+                                )
+                            })
+                            .await
+                            .map_err(|_| "Update task failed".to_owned())?
+                            .map_err(|_| "Update check failed".to_owned())
+                        },
+                        Message::UpdatesChecked,
+                    );
+                }
+            }
+            Message::UpdatesChecked(result) => {
+                self.updates.finish(result.map_err(anyhow::Error::msg))
+            }
+            Message::OpenUpdate(download) => {
+                let url = if let Some(release) = &self.updates.release {
+                    if download {
+                        &release.download_url
+                    } else {
+                        &release.release_url
+                    }
+                } else if !download {
+                    evoparseq_core::updates::notes_url()
+                } else {
+                    return Task::none();
+                };
+                if let Err(error) = platform::open_release_url(url) {
+                    self.error(error);
+                }
+            }
             Message::Ignore => {}
             Message::Opened(id) => {
                 let material = self.native_material(id);
@@ -965,6 +1010,33 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn release_results_update_shared_ui_without_network_or_profile_access() {
+        let (mut app, dir) = fixture();
+        assert_eq!(
+            evoparseq_core::updates::version(),
+            env!("CARGO_PKG_VERSION")
+        );
+        let _ = app.update(Message::OpenUpdate(true));
+        app.updates.begin();
+        let _ = app.update(Message::CheckUpdates);
+        assert_eq!(app.updates.phase, evoparseq_core::updates::Phase::Checking);
+        let _ = app.update(Message::UpdatesChecked(Err("fixture".into())));
+        assert_eq!(app.updates.phase, evoparseq_core::updates::Phase::Failed);
+        let _ = app.update(Message::UpdatesChecked(Ok(
+            evoparseq_core::updates::Outcome::NotPublished,
+        )));
+        assert_eq!(
+            app.updates.phase,
+            evoparseq_core::updates::Phase::NotPublished
+        );
+        for appearance in [desktop::Appearance::Light, desktop::Appearance::Dark] {
+            app.book.appearance = appearance;
+            app.edit.page = desktop::Page::Settings;
+            let _ = super::super::view::view(&app, app.main);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn overlay_window_is_a_non_taskbar_control_from_creation() {
         let settings = overlay_settings(760., 48.);

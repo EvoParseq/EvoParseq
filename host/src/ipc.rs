@@ -351,6 +351,7 @@ mod tests {
         let ep = endpoint.clone();
         let server = std::thread::spawn(move || {
             listen_using(&ep, &owner, shutdown, |_, _| Reply {
+                product_version: evoparseq_core::updates::version().into(),
                 version: 1,
                 signaling: Signaling::Connected,
                 session_active: false,

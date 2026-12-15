@@ -735,6 +735,59 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
         card(network, p),
         card(
             column![
+                row![
+                    title("Version & updates", 21),
+                    Space::new().width(Length::Fill),
+                    text(evoparseq_core::updates::channel())
+                        .size(12)
+                        .color(p.accent)
+                ]
+                .align_y(Alignment::Center),
+                title(
+                    format!("EvoParseq {}", evoparseq_core::updates::version()),
+                    18
+                ),
+                subtitle(app.updates.status(), p),
+                column![
+                    action(
+                        evoparseq_core::updates::CHECK,
+                        (app.updates.phase != evoparseq_core::updates::Phase::Checking)
+                            .then_some(Message::CheckUpdates),
+                        p,
+                        false
+                    ),
+                    action(
+                        evoparseq_core::updates::DOWNLOAD,
+                        app.updates
+                            .release
+                            .as_ref()
+                            .map(|_| Message::OpenUpdate(true)),
+                        p,
+                        true
+                    ),
+                    action(
+                        evoparseq_core::updates::CHANGELOG,
+                        Some(Message::OpenUpdate(false)),
+                        p,
+                        false
+                    ),
+                ]
+                .spacing(10),
+                subtitle(evoparseq_core::updates::MANUAL, p),
+                container(
+                    scrollable(text(app.updates.notes()).size(14).color(p.fg))
+                        .height(190)
+                        .style(move |theme, status| p.scroll(theme, status))
+                )
+                .padding(14)
+                .width(Length::Fill)
+                .style(move |_| p.well()),
+            ]
+            .spacing(14),
+            p
+        ),
+        card(
+            column![
                 title("Logging", 21),
                 toggler(crate::event_log::enabled())
                     .label("Save diagnostic log")

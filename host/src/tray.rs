@@ -5,6 +5,7 @@ use super::{
     platform::{check, wide, Handle},
 };
 use anyhow::{ensure, Result};
+use evoparseq_core::updates::{self, Component, Outcome};
 use std::{
     cell::{Cell, RefCell},
     ptr::{null, null_mut},
@@ -17,6 +18,7 @@ use windows_sys::Win32::{
     System::{LibraryLoader::GetModuleHandleW, Threading::*},
     UI::{
         Controls::{EM_SETLIMITTEXT, EM_SETSEL},
+        Input::KeyboardAndMouse::EnableWindow,
         Shell::*,
         WindowsAndMessaging::*,
     },
@@ -32,11 +34,15 @@ const STARTUP: usize = 105;
 const INSTALL: usize = 106;
 const QUIT: usize = 107;
 const SAVE: usize = 108;
+const CHECK_UPDATE: usize = 109;
+const DOWNLOAD_UPDATE: usize = 110;
+const CHANGELOG: usize = 111;
 #[derive(Clone, Copy)]
 struct Adapter {
     call: fn(&Request) -> Result<Reply>,
     start: fn() -> Result<()>,
     install: fn(HWND) -> Result<()>,
+    check_update: fn() -> Result<Outcome>,
 }
 fn call(request: &Request) -> Result<Reply> {
     super::ipc::call(request, Duration::from_millis(500))
@@ -69,6 +75,9 @@ struct State {
     quit: bool,
     managed: bool,
     adapter: Adapter,
+    updates: updates::State,
+    update_job: Option<std::thread::JoinHandle<Result<Outcome>>>,
+    update_status: HWND,
 }
 impl State {
     fn new(adapter: Adapter, managed: bool) -> Self {
@@ -83,6 +92,9 @@ impl State {
             quit: false,
             managed,
             adapter,
+            updates: Default::default(),
+            update_job: None,
+            update_status: null_mut(),
         }
     }
     fn notify(&mut self, operation: u32) -> Result<()> {
@@ -116,7 +128,61 @@ impl State {
             Ok(())
         }
     }
+    fn begin_update(&mut self) {
+        if self.updates.begin() {
+            match std::thread::Builder::new()
+                .name("release-metadata".into())
+                .spawn(self.adapter.check_update)
+            {
+                Ok(job) => self.update_job = Some(job),
+                Err(error) => self.updates.finish(Err(error.into())),
+            }
+        }
+        self.render_update();
+    }
+    fn render_update(&self) {
+        let service = self
+            .last
+            .as_ref()
+            .map(|r| r.product_version.as_str())
+            .filter(|v| !v.is_empty())
+            .unwrap_or("N/A");
+        let available = self
+            .updates
+            .release
+            .as_ref()
+            .map(|r| format!(" — {} available", r.version))
+            .unwrap_or_default();
+        let text = format!(
+            "Host service {service} · Tray {}{available}\r\n{}",
+            updates::version(),
+            self.updates.status()
+        );
+        unsafe {
+            EnableWindow(
+                GetDlgItem(self.hwnd, CHECK_UPDATE as i32),
+                (self.updates.phase != updates::Phase::Checking) as i32,
+            );
+            EnableWindow(
+                GetDlgItem(self.hwnd, DOWNLOAD_UPDATE as i32),
+                self.updates.release.is_some() as i32,
+            );
+            SetWindowTextW(self.update_status, wide(text).as_ptr());
+        }
+    }
     fn refresh(&mut self) {
+        if self
+            .update_job
+            .as_ref()
+            .is_some_and(|job| job.is_finished())
+        {
+            if let Some(job) = self.update_job.take() {
+                self.updates.finish(
+                    job.join()
+                        .unwrap_or_else(|_| Err(anyhow::anyhow!("Update check stopped"))),
+                );
+            }
+        }
         self.last = (self.adapter.call)(&Request::Status {}).ok();
         let label = self
             .last
@@ -125,6 +191,7 @@ impl State {
         unsafe {
             SetWindowTextW(self.status, wide(label).as_ptr());
         }
+        self.render_update();
         if self.tooltip != format!("EvoParseq Host — {label}") {
             let _ = self.notify(NIM_MODIFY);
         }
@@ -154,6 +221,16 @@ impl State {
     }
     fn action(&mut self, action: usize) -> Result<()> {
         match action {
+            CHECK_UPDATE => self.begin_update(),
+            DOWNLOAD_UPDATE | CHANGELOG => {
+                let url = match (&self.updates.release, action) {
+                    (Some(release), DOWNLOAD_UPDATE) => release.download_url.as_str(),
+                    (Some(release), _) => release.release_url.as_str(),
+                    (None, CHANGELOG) => updates::notes_url(),
+                    _ => return Ok(()),
+                };
+                open_release(self.hwnd, url)?;
+            }
             PAIR => self.show()?,
             COPY => unsafe {
                 SendMessageW(self.public, EM_SETSEL, 0, -1);
@@ -235,6 +312,39 @@ impl State {
             );
         }
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(
+            menu,
+            MF_STRING | MF_GRAYED,
+            0,
+            wide(format!("EvoParseq Host {}", updates::version())).as_ptr(),
+        );
+        AppendMenuW(
+            menu,
+            MF_STRING | MF_GRAYED,
+            0,
+            wide(self.updates.status()).as_ptr(),
+        );
+        for (id, label, enabled) in [
+            (
+                CHECK_UPDATE,
+                updates::CHECK,
+                self.updates.phase != updates::Phase::Checking,
+            ),
+            (
+                DOWNLOAD_UPDATE,
+                updates::DOWNLOAD,
+                self.updates.release.is_some(),
+            ),
+            (CHANGELOG, updates::CHANGELOG, true),
+        ] {
+            AppendMenuW(
+                menu,
+                MF_STRING | if enabled { 0 } else { MF_GRAYED },
+                id,
+                wide(label).as_ptr(),
+            );
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
         let startup = self.last.as_ref().and_then(|r| r.startup);
         AppendMenuW(
             menu,
@@ -272,6 +382,21 @@ impl State {
             }
         }
     }
+}
+fn open_release(hwnd: HWND, url: &str) -> Result<()> {
+    ensure!(updates::allowed_url(url), "Untrusted release URL");
+    let result = unsafe {
+        ShellExecuteW(
+            hwnd,
+            wide("open").as_ptr(),
+            wide(url).as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    ensure!(result as isize > 32, "Could not open release page");
+    Ok(())
 }
 unsafe fn show_error(hwnd: HWND, error: &anyhow::Error) {
     MessageBoxW(hwnd,wide(format!("{error}\n\nOnly public pairing keys belong in this window. Start/install the service if it is unavailable.")).as_ptr(),wide("EvoParseq Host").as_ptr(),MB_OK|MB_ICONERROR);
@@ -375,12 +500,16 @@ unsafe fn form(context: &Context, class: &[u16]) -> Result<HWND> {
     let hwnd = CreateWindowExW(
         WS_EX_APPWINDOW,
         class.as_ptr(),
-        wide("EvoParseq Host — Pairing").as_ptr(),
+        wide(format!(
+            "EvoParseq Host {} — Pairing & updates",
+            updates::version()
+        ))
+        .as_ptr(),
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         760,
-        370,
+        510,
         null_mut(),
         null_mut(),
         instance,
@@ -475,6 +604,16 @@ unsafe fn form(context: &Context, class: &[u16]) -> Result<HWND> {
         22,
         0,
     );
+    state.update_status = child("STATIC", "", 0, 20, 330, 700, 48, 0);
+    for (x, w, id, label) in [
+        (20, 180, CHECK_UPDATE, updates::CHECK),
+        (215, 220, DOWNLOAD_UPDATE, updates::DOWNLOAD),
+        (450, 160, CHANGELOG, updates::CHANGELOG),
+    ] {
+        child("BUTTON", label, BS_PUSHBUTTON as u32, x, 390, w, 30, id);
+    }
+    child("STATIC", updates::MANUAL, 0, 20, 435, 700, 22, 0);
+    state.render_update();
     Ok(hwnd)
 }
 pub fn run(stop_event: Option<&str>) -> Result<()> {
@@ -482,6 +621,7 @@ pub fn run(stop_event: Option<&str>) -> Result<()> {
         call,
         start: super::service::start,
         install,
+        check_update: || evoparseq_core::update_http::check(Component::Host),
     };
     let sid = super::ipc::current_sid()?;
     let mutex_name = format!("Local\\EvoParseq.Host.Tray.{sid}");
@@ -510,6 +650,7 @@ pub fn run(stop_event: Option<&str>) -> Result<()> {
     let hwnd = unsafe { form(&context, &class)? };
     let result: Result<()> = (|| {
         context.state.borrow_mut().refresh();
+        context.state.borrow_mut().begin_update();
         if context.state.borrow_mut().notify(NIM_ADD).is_err() {
             context.restore_icon.set(true);
         }
@@ -568,6 +709,7 @@ mod tests {
     use evoparseq_core::host_status::Signaling;
     fn fake(request: &Request) -> Result<Reply> {
         Ok(Reply {
+            product_version: evoparseq_core::updates::version().into(),
             version: 1,
             signaling: Signaling::Connected,
             session_active: false,
@@ -593,6 +735,7 @@ mod tests {
                 call: fake,
                 start: no_privilege,
                 install: no_install,
+                check_update: || Ok(Outcome::NotPublished),
             },
             false,
         );
@@ -611,6 +754,17 @@ mod tests {
         state.refresh();
         assert!(state.last.as_ref().unwrap().desired);
         state.action(PAIR).unwrap();
+        assert_eq!(updates::version(), env!("CARGO_PKG_VERSION"));
+        state.action(CHECK_UPDATE).unwrap();
+        state.action(CHECK_UPDATE).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while state.updates.phase == updates::Phase::Checking && Instant::now() < deadline {
+            state.refresh();
+            std::thread::yield_now();
+        }
+        assert_eq!(state.updates.phase, updates::Phase::NotPublished);
+        state.action(DOWNLOAD_UPDATE).unwrap();
+        assert!(open_release(hwnd, "https://untrusted.invalid").is_err());
         for action in [CONNECT, DISCONNECT, RECONNECT, STARTUP, INSTALL] {
             state.action(action).unwrap();
         }
@@ -645,6 +799,7 @@ mod tests {
                 call: fake,
                 start: no_privilege,
                 install: no_install,
+                check_update: || Ok(Outcome::NotPublished),
             },
             true,
         );

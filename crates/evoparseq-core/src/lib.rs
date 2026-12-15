@@ -65,3 +65,7 @@ pub mod transport;
 pub mod windows;
 
 pub mod cursor_image;
+
+#[cfg(windows)]
+pub mod update_http;
+pub mod updates;
