@@ -20,6 +20,7 @@ pub enum Channel {
     Feedback = 2,
     Parity = 3,
     Audio = 4,
+    Clipboard = 5,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +90,7 @@ impl Header {
             2 => Channel::Feedback,
             3 => Channel::Parity,
             4 => Channel::Audio,
+            5 => Channel::Clipboard,
             _ => bail!("unknown channel"),
         };
         let read32 = |at| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());

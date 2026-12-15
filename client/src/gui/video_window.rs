@@ -96,6 +96,7 @@ impl Window {
             );
             ensure!(!hwnd.is_null(), "Cannot create video window");
             window.handle.store(hwnd as usize, Ordering::Release);
+            window.panel.clipboard_window(hwnd as usize);
             super::platform::suppress_border(hwnd);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::into_raw(window.clone()) as isize);
             let surface_class = wide("EvoParseq.VideoSurface");
@@ -521,6 +522,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             {
                 let code = ((lp as usize >> 16) & 127) | (((lp as usize >> 24) & 1) << 7);
                 if code != 0 {
+                    if window.panel.clipboard_key(
+                        hwnd as usize,
+                        code,
+                        matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN),
+                        lp as usize & (1 << 30) != 0,
+                    ) {
+                        return 0;
+                    }
                     window
                         .panel
                         .change(|s| s.key(code, matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN)));

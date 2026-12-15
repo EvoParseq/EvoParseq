@@ -262,7 +262,7 @@ impl Editor {
 /// Keep compact controls translucent while retaining legible expanded controls.
 pub const fn overlay_opacity(collapsed: bool) -> u8 {
     if collapsed {
-        215
+        144
     } else {
         245
     }
@@ -333,7 +333,7 @@ mod tests {
     use super::*;
     #[test]
     fn overlay_origins_remain_reachable_after_folding_dragging_and_resize() {
-        assert_eq!(overlay_opacity(true), 215);
+        assert_eq!(overlay_opacity(true), 144);
         assert_eq!(overlay_opacity(false), 245);
         assert_eq!(
             overlay_position((-500, 100, 1200, 700), (744, 50), (-900, 999)),

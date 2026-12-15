@@ -6,6 +6,10 @@ mod amf;
 pub mod audio;
 pub mod candidate_exchange;
 #[cfg(windows)]
+mod clipboard;
+#[cfg(windows)]
+mod clipboard_windows;
+#[cfg(windows)]
 pub mod clock;
 pub mod config;
 pub mod congestion;

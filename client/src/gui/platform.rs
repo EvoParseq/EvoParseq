@@ -98,7 +98,8 @@ pub fn material(raw: RawWindowHandle, dark: bool, overlay: bool) {
                 SetWindowLongPtrW(
                     hwnd,
                     GWL_EXSTYLE,
-                    (style & !(WS_EX_APPWINDOW as isize)) | WS_EX_TOOLWINDOW as isize,
+                    (style & !((WS_EX_APPWINDOW | WS_EX_NOREDIRECTIONBITMAP) as isize))
+                        | WS_EX_TOOLWINDOW as isize,
                 );
                 // DX12 HWND surfaces may be opaque. Clip the unused outer area
                 // and use documented whole-window alpha, without reading pixels.

@@ -768,13 +768,14 @@ fn separator<'a>(p: Palette) -> Element<'a, Message> {
         })
         .into()
 }
-fn overlay(app: &App, p: Palette) -> Element<'_, Message> {
+fn overlay(app: &App, mut p: Palette) -> Element<'_, Message> {
     let id = app.overlay.unwrap();
     if app.active.as_ref().is_some_and(|s| {
         s.window
             .overlay_collapsed
             .load(std::sync::atomic::Ordering::Acquire)
     }) {
+        p.glass.a = 0.46;
         let handle = mouse_area(
             container(
                 row![

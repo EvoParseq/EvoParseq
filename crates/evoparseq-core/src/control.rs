@@ -360,14 +360,16 @@ pub struct Stats {
 }
 #[derive(Default)]
 pub struct Panel {
+    #[cfg(windows)]
+    pub(crate) clipboard: crate::clipboard::Commands,
     pub synchronizing: std::sync::atomic::AtomicBool,
     pub playout: Mutex<crate::audio::Playout>,
     pub video: Mutex<Option<LiveVideo>>,
     pub gpus: Mutex<Option<Vec<crate::connection_settings::GpuPreference>>>,
     pub absolute: std::sync::atomic::AtomicBool,
-    inner: Mutex<(State, VecDeque<State>)>,
+    pub(crate) inner: Mutex<(State, VecDeque<State>)>,
     wheel_remainder: Mutex<i32>,
-    wake: tokio::sync::Notify,
+    pub(crate) wake: tokio::sync::Notify,
     pub stats: Mutex<Option<Stats>>,
     pub route: Mutex<String>,
     pub recovered: std::sync::atomic::AtomicU64,
@@ -416,6 +418,8 @@ impl Panel {
         }
     }
     pub fn release(&self) {
+        #[cfg(windows)]
+        self.clipboard.cancel();
         *self.wheel_remainder.lock().unwrap() = 0;
         let mut guard = self.inner.lock().unwrap();
         guard.1.clear();

@@ -651,7 +651,32 @@ pub(crate) fn topology_transition(error: &anyhow::Error) -> bool {
 }
 
 /// All COM and GPU ownership stays on the creating thread; no unsafe Send impl.
+#[derive(Default)]
+struct Refinement {
+    last: Option<Instant>,
+    passes: u8,
+}
+impl Refinement {
+    fn changed(&mut self, now: Instant) {
+        self.last = Some(now);
+        self.passes = 0;
+    }
+    fn due(&mut self, now: Instant) -> bool {
+        let Some(last) = self.last else { return false };
+        if self.passes >= 4 || now.duration_since(last) < Duration::from_millis(90) {
+            return false;
+        }
+        self.passes += 1;
+        self.last = Some(now);
+        true
+    }
+    fn finished(&self, bytes: usize) -> bool {
+        self.passes >= 4 || bytes < 256
+    }
+}
 pub struct Capture {
+    refinement: Refinement,
+    retained: Option<(IMFSample, ID3D11Texture2D)>,
     meters: Arc<crate::media::Meters>,
     submitted: std::collections::VecDeque<Instant>,
     encoder: Backend,
@@ -983,6 +1008,8 @@ impl Capture {
             *meters.output.lock().unwrap() = Some([rect.left, rect.top, rect.right, rect.bottom]);
             Ok(Self {
                 meters,
+                refinement: Default::default(),
+                retained: None,
                 submitted: Default::default(),
                 encoder,
                 duplication,
@@ -1017,6 +1044,38 @@ impl Capture {
             );
         }
     }
+    // Only synchronous native backends return immediate output. Retain the
+    // allocator lease and resubmit read-only NV12, never a released DXGI frame.
+    fn refine_idle(&mut self) -> Result<Option<Vec<u8>>> {
+        if self.retained.is_none() || !self.refinement.due(Instant::now()) {
+            return Ok(None);
+        }
+        if self
+            ._desktop
+            .capture_changed(true)
+            .context(DesktopUnavailable)?
+        {
+            return Err(DesktopChanged.into());
+        }
+        let (sample, texture) = self.retained.as_ref().unwrap();
+        let now = crate::clock::now_100ns()?;
+        let start = Instant::now();
+        let Some((bytes, stamp)) = (unsafe { self.encoder.submit(sample, texture, now)? }) else {
+            return Ok(None);
+        };
+        self.timestamp_us = Some(stamp);
+        self.meters.encode.store(
+            start.elapsed().as_micros().max(1) as u32,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        self.input_ready = false;
+        self.refresh.set(false);
+        self.frames += 1;
+        if self.refinement.finished(bytes.len()) {
+            self.retained = None;
+        }
+        Ok(Some(bytes))
+    }
     pub fn poll_access_unit(&mut self) -> Result<Option<Vec<u8>>> {
         if self
             ._desktop
@@ -1049,14 +1108,14 @@ impl Capture {
                         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                         let mut desktop = None;
                         // Desktop duplication produces frames only on desktop changes.
-                        // Static-screen repetition is deliberately not synthesized here.
+                        // New desktop pixels always take precedence over refinement.
                         match self
                             .duplication
                             .AcquireNextFrame(100, &mut info, &mut desktop)
                         {
                             Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                                 self.meters.capture_progress.timeout();
-                                return Ok(None);
+                                return self.refine_idle();
                             }
                             result => result.map_err(|error| {
                                 capture_error(error, "acquire_frame", || {
@@ -1077,10 +1136,12 @@ impl Capture {
                             self.submitted.len(),
                         ) {
                             self.next_frame = Instant::now();
-                            return Ok(None);
+                            drop(_acquired);
+                            return self.refine_idle();
                         }
                         let desktop: ID3D11Texture2D =
                             desktop.context("desktop texture missing")?.cast()?;
+                        self.retained = None;
                         let sample = self.allocator.AllocateSample()?;
                         let buffer: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
                         let mut raw = std::ptr::null_mut();
@@ -1156,6 +1217,8 @@ impl Capture {
                         self.frames += 1;
                         if let Some((bytes, timestamp)) = immediate {
                             self.timestamp_us = Some(timestamp);
+                            self.retained = Some((sample, texture));
+                            self.refinement.changed(Instant::now());
                             if let Some(submitted) = self.submitted.pop_front() {
                                 self.meters.encode.store(
                                     submitted.elapsed().as_micros().max(1) as u32,
@@ -1246,6 +1309,24 @@ mod tests {
             !topology_transition(&anyhow::Error::from(invalid())),
             "encoder INVALID_CALL remains fatal"
         );
+    }
+    #[test]
+    fn idle_refinement_is_bounded_and_motion_resets_deadline() {
+        let t = Instant::now();
+        let mut r = Refinement::default();
+        assert!(!r.due(t));
+        r.changed(t);
+        for i in 1..=4 {
+            let at = t + Duration::from_millis(i * 100);
+            assert!(!r.due(at - Duration::from_millis(20)));
+            assert!(r.due(at));
+            assert_eq!(r.finished(900), i == 4);
+        }
+        assert!(!r.due(t + Duration::from_secs(8)));
+        r.changed(t);
+        assert!(r.finished(100));
+        r.changed(t + Duration::from_millis(70));
+        assert!(!r.due(t + Duration::from_millis(100)));
     }
     #[test]
     fn skip_unchanged_pixels_only_after_encoder_output() {
