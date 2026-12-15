@@ -63,7 +63,10 @@ pub fn sample() -> Sample {
         if GetCursorInfo(&mut info).is_err() {
             return Sample::default();
         }
-        let position = Some((info.ptScreenPos.x, info.ptScreenPos.y));
+        let mut physical = windows::Win32::Foundation::POINT::default();
+        let position = GetPhysicalCursorPos(&mut physical)
+            .ok()
+            .map(|()| (physical.x, physical.y));
         for (i, id) in RESOURCES.iter().enumerate() {
             if LoadCursorW(None, windows::core::PCWSTR(usize::from(*id) as *const u16)).ok()
                 == Some(info.hCursor)

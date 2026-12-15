@@ -628,6 +628,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
             CAPTURE_CHANGED | WM_SETFOCUS => {
+                if msg == WM_SETFOCUS {
+                    window.refresh_cursor();
+                }
                 window.capture.lock().unwrap().update(window);
                 return 0;
             }
@@ -645,6 +648,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 super::platform::follow(window);
             }
             WM_SHOWWINDOW | WM_ACTIVATE | OVERLAY_CHANGED => {
+                if msg == WM_ACTIVATE && wp as u32 & 0xffff != WA_INACTIVE {
+                    window.refresh_cursor();
+                }
                 super::platform::follow(window);
             }
             WM_KEYDOWN | super::input_capture::SHORTCUT

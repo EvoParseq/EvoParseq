@@ -156,3 +156,39 @@ mod follow_tests {
         assert_eq!(mode(4, Some(1), true, false), None);
     }
 }
+
+pub type CursorSignature = (
+    Option<u8>,
+    Option<u8>,
+    Option<u32>,
+    Option<[u16; 2]>,
+    Option<bool>,
+    u32,
+);
+pub fn cursor_signature(stats: &evoparseq_core::control::Stats, ack: u32) -> CursorSignature {
+    (
+        stats.cursor,
+        stats.cursor_shape,
+        stats.cursor_revision,
+        stats.cursor_position,
+        stats.cursor_embedded,
+        ack,
+    )
+}
+#[cfg(test)]
+mod signature_tests {
+    #[test]
+    fn host_position_and_capture_composition_refresh_even_when_shape_is_unchanged() {
+        use super::cursor_signature as signature;
+        let mut stats = evoparseq_core::control::Stats::default();
+        let old = signature(&stats, 0);
+        stats.cursor_position = Some([100, 200]);
+        let moved = signature(&stats, 0);
+        assert_ne!(old, moved);
+        stats.cursor_embedded = Some(true);
+        let baked = signature(&stats, 0);
+        assert_ne!(moved, baked);
+        assert_ne!(baked, signature(&stats, 1));
+        assert_eq!(signature(&stats, 1), signature(&stats, 1));
+    }
+}

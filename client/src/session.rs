@@ -80,7 +80,7 @@ pub fn run(
             let mut tick=tokio::time::interval(Duration::from_millis(50));let mut reported=false;let mut last=Instant::now();let mut cursor=None;
             loop{tick.tick().await;
                 if window.closing.load(Ordering::Acquire){return Ok(())}
-                let shape=window.panel.stats.lock().unwrap().as_ref().map(|s|(s.cursor,s.cursor_shape,s.cursor_revision,window.panel.cursor_ack.load(Ordering::Acquire)));
+                let shape=window.panel.stats.lock().unwrap().as_ref().map(|s|crate::session_controls::cursor_signature(s,window.panel.cursor_ack.load(Ordering::Acquire)));
                 if shape!=cursor {cursor=shape;window.refresh_cursor();}
                 if let Some(stage)=pipeline.failure(){anyhow::bail!("EvoParseq video failed: {stage}");}
                 if last.elapsed()>=Duration::from_secs(1){
