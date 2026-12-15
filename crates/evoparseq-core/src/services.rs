@@ -220,6 +220,10 @@ impl Host {
         })
     }
     pub fn cursor_packet(&self, datagram: u16, packet: &mut Vec<u8>) -> Result<usize> {
+        ensure!(
+            (576..=1100).contains(&datagram),
+            "invalid cursor datagram limit"
+        );
         let (revision, _, bytes) = self
             .custom
             .as_ref()
@@ -402,6 +406,58 @@ impl Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cursor_fragments_use_negotiated_mtu_pacing_state_and_acknowledgement() {
+        let image = crate::cursor_image::Image {
+            width: 64,
+            height: 64,
+            hotspot: (31, 17),
+            color: vec![127; 64 * 64 * 4],
+            mask: vec![0; 64 * 8],
+        };
+        let bytes = image.encode().unwrap();
+        let mut host = Host {
+            custom: Some((7, image.clone(), bytes)),
+            ..Default::default()
+        };
+        let panel = Arc::new(Panel::default());
+        let mut receiver = Receiver {
+            panel: Some(panel.clone()),
+            ..Default::default()
+        };
+        let mut packets = Vec::new();
+        while host.cursor_pending() {
+            let mut packet = Vec::new();
+            let offset = host.cursor_packet(576, &mut packet).unwrap();
+            assert!(packet.len() <= 576);
+            assert!(
+                host.cursor_pending(),
+                "building a packet must not advance the sender"
+            );
+            host.cursor_sent(offset);
+            packets.push(packet);
+        }
+        for packet in packets.iter().rev() {
+            let (header, payload) = Header::decode(packet).unwrap();
+            receiver.receive(header, payload).unwrap();
+        }
+        assert_eq!(*panel.cursor_image.lock().unwrap(), Some((7, image)));
+        assert_eq!(panel.cursor_ack.load(Ordering::Acquire), 7);
+        let worker = Worker::spawn(|| -> Result<NoFrames> { anyhow::bail!("synthetic") });
+        let (tx, _) = tokio::sync::mpsc::channel(1);
+        let mut ack = *b"ECA10000";
+        ack[4..].copy_from_slice(&7u32.to_be_bytes());
+        host.apply(&worker, 12, &ack, &tx).unwrap();
+        host.cursor_offset = 0;
+        assert!(!host.cursor_pending());
+        ack[4..].copy_from_slice(&1u32.to_be_bytes());
+        host.apply(&worker, 11, &ack, &tx).unwrap();
+        assert!(
+            !host.cursor_pending(),
+            "stale acknowledgements must not resurrect a completed cursor"
+        );
+        assert!(Host::default().cursor_packet(576, &mut Vec::new()).is_err());
+    }
     struct NoFrames;
     impl crate::media::Source for NoFrames {
         fn poll(&mut self) -> Result<Option<Vec<u8>>> {

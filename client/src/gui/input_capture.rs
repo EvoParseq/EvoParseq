@@ -6,8 +6,9 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
+    Graphics::Gdi::ClientToScreen,
     System::LibraryLoader::GetModuleHandleW,
-    UI::{Input::KeyboardAndMouse::*, Input::*, WindowsAndMessaging::*},
+    UI::{Input::*, WindowsAndMessaging::*},
 };
 
 static TARGET: AtomicUsize = AtomicUsize::new(0);

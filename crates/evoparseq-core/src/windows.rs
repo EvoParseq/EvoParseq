@@ -670,8 +670,8 @@ impl Refinement {
         self.last = Some(now);
         true
     }
-    fn finished(&self, bytes: usize) -> bool {
-        self.passes >= 4 || bytes < 256
+    fn finished(&self) -> bool {
+        self.passes >= 8
     }
 }
 /// All COM and GPU ownership stays on the creating thread; no unsafe Send impl.
@@ -1052,7 +1052,7 @@ impl Capture {
     fn refine_idle(&mut self) -> Result<Option<Vec<u8>>> {
         if self.retained.is_none()
             || !self.submitted.is_empty()
-            || !self.refinement.due(Instant::now())
+            || (!self.refresh.get() && !self.refinement.due(Instant::now()))
         {
             return Ok(None);
         }
@@ -1063,7 +1063,7 @@ impl Capture {
         {
             return Err(DesktopChanged.into());
         }
-        if self.refinement.finished() {
+        if self.refinement.finished() && !self.refresh.get() {
             if let Err(error) = self.request_keyframe() {
                 log::warn!(target:crate::diagnostics::TARGET,"idle_refresh_request_failed {error}");
             }
@@ -1080,9 +1080,6 @@ impl Capture {
         self.input_ready = false;
         self.refresh.set(false);
         self.frames += 1;
-        if self.refinement.finished() {
-            self.retained = None;
-        }
         let Some((bytes, stamp)) = output else {
             return Ok(None);
         };

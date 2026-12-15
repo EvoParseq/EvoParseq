@@ -910,6 +910,8 @@ mod tests {
             assert_eq!(GetCursor(), LoadCursorW(null_mut(), IDC_ARROW));
             SetCursor(saved_cursor);
             window.panel.change(|s| s.input = 2);
+            SetForegroundWindow(hwnd);
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd);
             SendMessageW(hwnd, WM_KEYDOWN, 65, 30 << 16);
             assert!(window.panel.state().pressed(30));
             SendMessageW(hwnd, WM_KILLFOCUS, 0, 0);

@@ -128,6 +128,9 @@ pub fn material(raw: RawWindowHandle, dark: bool, overlay: bool) {
                 {
                     log::warn!("overlay_opacity=unavailable");
                 }
+                if !binding.is_null() && (*binding).controls().overlay_hidden {
+                    ShowWindow(hwnd, SW_HIDE);
+                }
                 let native = native_corners(hwnd);
                 windows_sys::Win32::UI::Shell::SetWindowSubclass(
                     hwnd,

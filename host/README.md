@@ -190,8 +190,7 @@ they do not measure display scanout or speaker/DAC latency.
 letterboxing-aware coordinates and cursor shapes. Focus loss and the input
 timeout release held keys/buttons. Failed devices are released and may reopen
 on fresh snapshots after a bounded retry delay. Short best-effort taps are not
-guaranteed delivery. Optional Alluno VHID relative retains its documented
-desktop-coordinate limitation; unrestricted game camera capture needs further work.
+guaranteed delivery. Windows relative uses the ordinary Windows input adapter for camera movement; the Alluno VHID choice is currently hidden. Game-specific input restrictions still apply. See [session controls](../docs/native-session-controls.md).
 
 ## Alluno display/device lifecycle
 
@@ -289,7 +288,7 @@ they never register exceptions in the CI runner's real firewall.
 
 
 The tray's pairing window shows the service's public host key and accepts the
-permitted client's public key. The service uses a **new identity**, protected by
+permitted client public keys, one per line (up to six). Only one authenticated client session can be active; additional permitted clients observe busy status. The service uses a **new identity**, protected by
 LocalSystem's CurrentUser DPAPI in the restricted `%ProgramData%\EvoParseqHost`
 directory. Add this new public host key to the client. Portable user identities
 are neither copied nor overwritten. Private keys never pass through the tray.

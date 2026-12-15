@@ -339,6 +339,17 @@ pub fn overlay_size(expanded: bool) -> (f32, f32) {
 mod tests {
     use super::*;
     #[test]
+    fn display_choices_keep_stable_ids_without_a_fixed_720p_mode() {
+        assert_eq!(DISPLAYS, ["Automatic", "Virtual stream size", "Physical"]);
+        for (index, mode) in [0, 2, 3].into_iter().enumerate() {
+            assert_eq!(display_mode(index), Some(mode));
+            assert_eq!(display_label(mode), DISPLAYS[index]);
+        }
+        assert_eq!(display_mode(3), None);
+        assert_eq!(display_label(255), "Automatic");
+        assert_eq!(INPUTS, ["Off", "Windows absolute", "Windows relative"]);
+    }
+    #[test]
     fn overlay_origins_remain_reachable_after_folding_dragging_and_resize() {
         assert_eq!(overlay_opacity(true), 144);
         assert_eq!(overlay_opacity(false), 245);

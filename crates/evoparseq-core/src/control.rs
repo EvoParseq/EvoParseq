@@ -584,7 +584,7 @@ mod tests {
         panel.configure(value).unwrap();
         assert!(panel.configure(invalid).is_err());
         assert_eq!(*panel.video.lock().unwrap(), Some(value));
-        for display in 0..=3 {
+        for display in [0, 2, 3] {
             let state = State {
                 display,
                 ..Default::default()

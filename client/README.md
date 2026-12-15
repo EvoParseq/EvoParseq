@@ -67,8 +67,8 @@ Both combinations still need validation on the actual host's installed drivers.
 * **Windows absolute** is the default input. Video letterboxing and capture
   origins determine coordinates; black-bar clicks are ignored and drags clamp
   to the video. Standard cursor identities include resize, text and hand.
-* **Alluno VHID relative** requires its signed bus driver. Game camera capture
-  beyond desktop edges remains future work; Windows relative is not offered.
+* **Windows relative** uses foreground Raw Input and Windows relative injection for game camera movement, independent of the hidden Alluno VHID option.
+* **Capture input** offers None, Mouse, Keyboard, or Mouse and keyboard in Settings (saved default) and the session overlay (current session). Ctrl+Shift+G releases capture; Ctrl+Shift+H completely hides/restores the overlay. Escape and F11 reach the host while keyboard capture is selected. See [session controls and limitations](../docs/native-session-controls.md).
 * **Automatic** display prefers a connected physical display; confirmed
   headless startup may create one Alluno VDD. Explicit physical/virtual choices
   are also available. Session-created displays are removed on disconnect/error.
@@ -161,8 +161,8 @@ Temporary credential TTL is 120–86400 seconds. The optional credential cache
 is memory-only; the persistent key secret is protected with CurrentUser DPAPI.
 Leaving the token field blank preserves the saved secret; Forget clears it.
 
-For a forced video test choose **TURN test: UDP**, **TURN test: TCP** or
-**TURN test: TLS**, save, then connect to the normal host. Each test permits
+For a forced video test choose **TURN: UDP**, **TURN: TCP** or
+**TURN: TLS**, save, then connect to the normal host. Each test permits
 only its selected relay carrier, with no silent direct or carrier fallback.
 The selected authenticated ICE connection must have a local relay candidate.
 UDP uses port 3478, TCP 3478 and TLS 443. Client and host must both be updated

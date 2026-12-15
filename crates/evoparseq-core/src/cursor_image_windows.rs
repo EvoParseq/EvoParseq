@@ -1,7 +1,7 @@
 //! GetIconInfo/GetDIBits preserve both alpha color and AND/XOR cursor masks.
 use super::Image;
 use anyhow::{ensure, Result};
-use std::ptr::{null, null_mut};
+use std::ptr::null_mut;
 use windows_sys::Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::*};
 struct Bitmaps(ICONINFO);
 impl Drop for Bitmaps {

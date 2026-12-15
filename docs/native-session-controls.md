@@ -64,7 +64,7 @@ an infinite GOP. Unsupported optional requests are logged; they do not terminate
 the session or imply that a keyframe was produced. Existing congestion, encoded
 frame deadlines, repair/FEC and bitrate limits remain authoritative.
 
-The retained host encoder texture is reused read-only. There is no additional
+The retained host encoder texture is reused read-only and its single allocator lease remains available for an explicit decoder-recovery request even after the bounded idle tail. There is no additional
 decoded-frame copy, CPU readback, media thread or independent refinement timer.
 This encoder refinement is additional GPU encoder work, not the application's
 Zero copy presentation mode. Image quality and game-specific behavior require
