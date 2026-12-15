@@ -5,6 +5,7 @@ use crate::{
 };
 use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
+pub const UPDATES_NOTES_HEIGHT: f32 = 340.;
 pub const CAPTION_HEIGHT: f32 = 35.;
 pub const CAPTION_CENTER: f32 = CAPTION_HEIGHT / 2.;
 pub const WINDOW_RADIUS: f32 = 22.;

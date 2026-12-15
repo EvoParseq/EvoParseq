@@ -1,3 +1,11 @@
+EvoParseq Next — 1.0.0-next.2
+
+Version & updates
+
+• Taller, full-width release notes with the scrollbar at the right edge.
+• Update actions follow the Settings layout and existing light/dark styling.
+• Removed the separate channel badge and simplified the unpublished-release message.
+
 EvoParseq Next — 1.0.0-next.1
 
 Independent native Windows client and host

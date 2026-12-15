@@ -7,6 +7,8 @@ pub const MARKER: &str = "<!-- evoparseq-native-release:1 -->";
 pub const MAX_METADATA: usize = 1024 * 1024;
 pub const PAGE_SIZE: usize = 100;
 pub const MAX_PAGES: u8 = 3;
+pub const TITLE: &str = "Version & updates";
+pub const RELEASE_NOTES: &str = "Release notes";
 pub const CHECK: &str = "Check for updates";
 pub const DOWNLOAD: &str = "Download from GitHub";
 pub const CHANGELOG: &str = "What's new";
@@ -18,13 +20,6 @@ pub fn notes_url() -> &'static str {
         STABLE_NOTES
     } else {
         NEXT_NOTES
-    }
-}
-pub fn channel() -> &'static str {
-    if Version::parse(version()).is_ok_and(|v| v.pre.is_empty()) {
-        "STABLE"
-    } else {
-        "NEXT"
     }
 }
 pub const MANUAL: &str = "Downloads open in your browser. Updates are installed manually.";
@@ -101,7 +96,7 @@ impl State {
             Phase::Idle => "Check GitHub for a newer native EvoParseq release.",
             Phase::Checking => "Checking GitHub…",
             Phase::Current => "Your package is up to date.",
-            Phase::NotPublished => "No native package has been published in this channel yet.",
+            Phase::NotPublished => "No release is available on GitHub yet.",
             Phase::Available => "A newer version is available.",
             Phase::Failed => "Could not check for updates. Try again later.",
         }
@@ -282,7 +277,6 @@ mod tests {
     fn native_channels_are_isolated_and_stable_migration_is_ordered() {
         assert!(Version::parse(version()).is_ok());
         assert!(allowed_url(notes_url()));
-        assert!(matches!(channel(), "NEXT" | "STABLE"));
         assert_eq!(
             run(
                 vec![release("next-v2.0.0-next.1")],

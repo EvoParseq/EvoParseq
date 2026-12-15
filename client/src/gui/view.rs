@@ -573,6 +573,84 @@ fn identity(app: &App, p: Palette) -> Element<'_, Message> {
         card(column![title("Your client public key",20),text(&app.public).size(15),subtitle("Add this public key to the host's permitted client setting. Keep the identity file on this device.",p),action("Copy client key",Some(Message::CopyKey),p,true)].spacing(20),p)
     ].spacing(24).into()
 }
+fn version_updates(app: &App, p: Palette) -> Element<'_, Message> {
+    use evoparseq_core::updates;
+    card(
+        column![
+            title(updates::TITLE, 21),
+            row![
+                column![
+                    title(format!("EvoParseq {}", updates::version()), 18),
+                    text(app.updates.summary()).size(14).color(p.muted),
+                ]
+                .spacing(8)
+                .width(Length::Fill),
+                button(text(updates::CHECK).size(14))
+                    .padding([11, 18])
+                    .style(p.neutral_button())
+                    .on_press_maybe(
+                        (app.updates.phase != updates::Phase::Checking)
+                            .then_some(Message::CheckUpdates)
+                    ),
+            ]
+            .spacing(18)
+            .align_y(Alignment::Center),
+            row![
+                title(updates::RELEASE_NOTES, 16),
+                Space::new().width(Length::Fill),
+                action(
+                    updates::CHANGELOG,
+                    Some(Message::OpenUpdate(false)),
+                    p,
+                    false
+                ),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+            container(
+                scrollable(
+                    container(
+                        text(app.updates.notes())
+                            .size(14)
+                            .color(p.fg)
+                            .width(Length::Fill)
+                    )
+                    .padding(iced::Padding {
+                        right: 18.,
+                        ..Default::default()
+                    })
+                    .width(Length::Fill)
+                )
+                .width(Length::Fill)
+                .height(desktop::UPDATES_NOTES_HEIGHT)
+                .style(move |theme, status| p.scroll(theme, status))
+            )
+            .padding(16)
+            .width(Length::Fill)
+            .style(move |_| p.well()),
+            row![
+                text(updates::MANUAL)
+                    .size(13)
+                    .color(p.muted)
+                    .width(Length::Fill),
+                action(
+                    updates::DOWNLOAD,
+                    app.updates
+                        .release
+                        .as_ref()
+                        .map(|_| Message::OpenUpdate(true)),
+                    p,
+                    true
+                ),
+            ]
+            .spacing(18)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(18)
+        .width(Length::Fill),
+        p,
+    )
+}
 fn settings(app: &App, p: Palette) -> Element<'_, Message> {
     let enabled = !app.busy();
     let draft = &app.edit.network;
@@ -733,59 +811,7 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
             p
         ),
         card(network, p),
-        card(
-            column![
-                row![
-                    title("Version & updates", 21),
-                    Space::new().width(Length::Fill),
-                    text(evoparseq_core::updates::channel())
-                        .size(12)
-                        .color(p.accent)
-                ]
-                .align_y(Alignment::Center),
-                title(
-                    format!("EvoParseq {}", evoparseq_core::updates::version()),
-                    18
-                ),
-                text(app.updates.summary()).size(14).color(p.muted),
-                column![
-                    action(
-                        evoparseq_core::updates::CHECK,
-                        (app.updates.phase != evoparseq_core::updates::Phase::Checking)
-                            .then_some(Message::CheckUpdates),
-                        p,
-                        false
-                    ),
-                    action(
-                        evoparseq_core::updates::DOWNLOAD,
-                        app.updates
-                            .release
-                            .as_ref()
-                            .map(|_| Message::OpenUpdate(true)),
-                        p,
-                        true
-                    ),
-                    action(
-                        evoparseq_core::updates::CHANGELOG,
-                        Some(Message::OpenUpdate(false)),
-                        p,
-                        false
-                    ),
-                ]
-                .spacing(10),
-                subtitle(evoparseq_core::updates::MANUAL, p),
-                container(
-                    scrollable(text(app.updates.notes()).size(14).color(p.fg))
-                        .height(190)
-                        .style(move |theme, status| p.scroll(theme, status))
-                )
-                .padding(14)
-                .width(Length::Fill)
-                .style(move |_| p.well()),
-            ]
-            .spacing(14),
-            p
-        ),
+        version_updates(app, p),
         card(
             column![
                 title("Logging", 21),
