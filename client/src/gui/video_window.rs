@@ -184,6 +184,47 @@ impl Window {
             PostMessageW(self.handle(), CURSOR_CHANGED, 0, 0);
         }
     }
+    unsafe fn synchronize_relative_cursor(&self) {
+        if !crate::session_controls::relative(self.panel.state().input)
+            || GetForegroundWindow() != self.handle()
+        {
+            return;
+        }
+        let position = self
+            .panel
+            .stats
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|s| s.cursor != Some(0))
+            .and_then(|s| s.cursor_position);
+        let Some([x, y]) = position else { return };
+        let report = self.video_report.lock().unwrap();
+        let Some(snapshot) = report.as_ref() else {
+            return;
+        };
+        let (Some(w), Some(h)) = (snapshot.width, snapshot.height) else {
+            return;
+        };
+        let mut bounds = RECT::default();
+        if GetClientRect(self.handle(), &mut bounds) == 0 {
+            return;
+        }
+        let viewport = crate::viewport::Viewport {
+            source: (w, h),
+            client: (bounds.right as u32, bounds.bottom as u32),
+        };
+        let Some((x, y)) = viewport.unmap(
+            (u64::from(x) * u64::from(w.saturating_sub(1)) / 65535) as i32,
+            (u64::from(y) * u64::from(h.saturating_sub(1)) / 65535) as i32,
+        ) else {
+            return;
+        };
+        let mut p = POINT { x, y };
+        if ClientToScreen(self.handle(), &mut p) != 0 {
+            SetCursorPos(p.x, p.y);
+        }
+    }
     unsafe fn select_cursor(&self) {
         let cursor = self
             .panel
@@ -513,6 +554,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return 1;
             }
             CURSOR_CHANGED => {
+                window.synchronize_relative_cursor();
                 let mut p = POINT::default();
                 if GetForegroundWindow() == hwnd
                     && GetCursorPos(&mut p) != 0

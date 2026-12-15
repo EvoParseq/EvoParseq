@@ -339,6 +339,8 @@ pub struct Stats {
     pub cursor_shape: Option<u8>,
     #[serde(default, rename = "ci")]
     pub cursor_revision: Option<u32>,
+    #[serde(default, rename = "cp")]
+    pub cursor_position: Option<[u16; 2]>,
     #[serde(default)]
     #[serde(rename = "h")]
     pub input_health: Option<InputHealth>,

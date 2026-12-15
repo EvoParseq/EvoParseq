@@ -680,6 +680,10 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                         Some(app.edit.controls.capture),
                         Message::DefaultCapture
                     )
+                    .padding(12)
+                    .width(Length::Fill)
+                    .style(|theme, status| Palette::for_theme(theme).pick(status))
+                    .menu_style(|theme| Palette::for_theme(theme).menu())
                     .into()
                 ),
                 toggler(app.edit.controls.overlay_hidden)
@@ -931,6 +935,10 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
                                         app.active.as_ref().map(|s| s.window.controls().capture),
                                         Message::Capture
                                     )
+                                    .padding(12)
+                                    .width(Length::Fill)
+                                    .style(|theme, status| Palette::for_theme(theme).pick(status))
+                                    .menu_style(|theme| Palette::for_theme(theme).menu())
                                     .into()
                                 ),
                                 subtitle(crate::session_controls::RELEASE_HINT, p),

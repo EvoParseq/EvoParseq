@@ -21,12 +21,14 @@ pub fn for_input(input: u8, code: Option<u8>, hint: Option<u8>) -> Option<u16> {
 }
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sample {
+    pub position: Option<(i32, i32)>,
     pub code: Option<u8>,
     pub shape: Option<u8>,
 }
 impl Sample {
     pub fn new(visible: bool, shape: Option<u8>) -> Self {
         Self {
+            position: None,
             code: if visible { shape } else { Some(0) },
             shape,
         }
@@ -57,14 +59,21 @@ pub fn sample() -> Sample {
         if GetCursorInfo(&mut info).is_err() {
             return Sample::default();
         }
+        let position = Some((info.ptScreenPos.x, info.ptScreenPos.y));
         for (i, id) in RESOURCES.iter().enumerate() {
             if LoadCursorW(None, windows::core::PCWSTR(usize::from(*id) as *const u16)).ok()
                 == Some(info.hCursor)
             {
-                return Sample::new(info.flags == CURSOR_SHOWING, Some(i as u8 + 1));
+                return Sample {
+                    position,
+                    ..Sample::new(info.flags == CURSOR_SHOWING, Some(i as u8 + 1))
+                };
             }
         }
-        Sample::new(info.flags == CURSOR_SHOWING, None)
+        Sample {
+            position,
+            ..Sample::new(info.flags == CURSOR_SHOWING, None)
+        }
     }
 }
 #[cfg(not(windows))]
@@ -116,5 +125,35 @@ mod tests {
         assert_eq!(resource(None), Some(32512));
         assert_eq!(resource(Some(255)), Some(32512));
         assert_eq!(resource(Some(8)), Some(32644));
+    }
+}
+
+/// Normalize the host cursor within the selected capture output, including negative origins.
+pub fn normalized(position: Option<(i32, i32)>, output: Option<[i32; 4]>) -> Option<[u16; 2]> {
+    let (x, y) = position?;
+    let [l, t, r, b] = output?;
+    if r <= l || b <= t || x < l || y < t || x >= r || y >= b {
+        return None;
+    }
+    Some([
+        ((i64::from(x) - i64::from(l)) * 65535 / (i64::from(r) - i64::from(l) - 1).max(1)) as u16,
+        ((i64::from(y) - i64::from(t)) * 65535 / (i64::from(b) - i64::from(t) - 1).max(1)) as u16,
+    ])
+}
+#[cfg(test)]
+mod position_tests {
+    #[test]
+    fn selected_monitor_origin_edges_and_unknown_are_preserved() {
+        use super::normalized as n;
+        assert_eq!(n(Some((-1920, 0)), Some([-1920, 0, 0, 1080])), Some([0, 0]));
+        assert_eq!(
+            n(Some((-1, 1079)), Some([-1920, 0, 0, 1080])),
+            Some([65535, 65535])
+        );
+        assert_eq!(n(Some((0, 0)), Some([-1920, 0, 0, 1080])), None);
+        assert_eq!(n(None, Some([0, 0, 1, 1])), None);
+        assert_eq!(n(Some((0, 0)), None), None);
+        assert_eq!(n(Some((0, 0)), Some([0, 0, 0, 0])), None);
+        assert_eq!(n(Some((0, 0)), Some([0, 0, 1, 1])), Some([0, 0]));
     }
 }

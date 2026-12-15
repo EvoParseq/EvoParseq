@@ -261,6 +261,9 @@ impl Controller {
                 .all(|seq| self.last_sent.is_some_and(|last| !newer(*seq, last))),
             "NACK refers to unsent packet"
         );
+        // Delivery volume establishes a capacity ceiling only when the sender
+        // had enough in flight to exercise the path before this ACK.
+        let saturated = self.inflight >= (u64::from(self.rate) * self.rtt / 8_000_000).max(16_000);
         let mut sample = None;
         let mut delivered = false;
         let mut pressure = false;
@@ -367,7 +370,7 @@ impl Controller {
             } else {
                 self.rate.saturating_add((self.rate / 10).max(100_000))
             };
-            if constrained {
+            if constrained && saturated {
                 if let Some(delivered) = self.delivery_bps {
                     self.rate = self.rate.min(
                         (delivered * 5 / 6)
@@ -721,6 +724,18 @@ mod tests {
         c.feedback(report(4), 4_210_000).unwrap();
         assert_eq!(c.parity_rows(), 0);
         assert!(c.wire_budget() <= u64::from(c.cap) * 12 / 10);
+    }
+    #[test]
+    fn application_limited_delivery_is_not_a_capacity_ceiling() {
+        let mut c = Controller::new(40_000_000, 0).unwrap();
+        c.sent(0, 1000, 0).unwrap();
+        c.feedback(report(0), 10_000).unwrap();
+        c.delivery_bps = Some(100_000);
+        c.queued(100_000);
+        c.sent(1, 1000, 200_000).unwrap();
+        c.feedback(report(1), 210_000).unwrap();
+        assert_eq!(c.rate, 4_250_000); // The real queue signal still reduces the rate.
+        assert!(c.bitrate() > 3_000_000); // Sparse content cannot collapse it to measured payload volume.
     }
     #[test]
     fn retransmission_rtt_is_unknown_and_delivery_measurement_ignores_idle_batches() {
