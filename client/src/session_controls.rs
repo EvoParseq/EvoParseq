@@ -148,6 +148,7 @@ mod follow_tests {
         use super::host_input_mode as mode;
         assert_eq!(mode(3, Some(0), true, true), Some(4));
         assert_eq!(mode(4, Some(1), true, true), Some(3));
+        assert_eq!(mode(4, Some(15), true, true), Some(3));
         assert_eq!(mode(3, Some(1), true, true), None);
         assert_eq!(mode(0, Some(0), true, true), None);
         assert_eq!(mode(3, None, true, true), None);

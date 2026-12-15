@@ -29,7 +29,11 @@ impl Sample {
     pub fn new(visible: bool, shape: Option<u8>) -> Self {
         Self {
             position: None,
-            code: if visible { shape } else { Some(0) },
+            code: if visible {
+                Some(shape.unwrap_or(15))
+            } else {
+                Some(0)
+            },
             shape,
         }
     }
@@ -109,6 +113,10 @@ mod tests {
     }
     #[test]
     fn cursor_identities_preserve_visibility_resize_and_unknown_fallback() {
+        let custom = Sample::new(true, None);
+        assert_eq!(custom.code, Some(15));
+        assert_eq!(custom.shape, None);
+        assert_eq!(for_input(4, custom.code, custom.shape), Some(32512));
         let hidden = Sample::new(false, Some(8));
         assert_eq!(hidden.code, Some(0));
         assert_eq!(for_input(3, hidden.code, hidden.shape), Some(32644));
