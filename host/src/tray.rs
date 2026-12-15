@@ -494,11 +494,7 @@ unsafe extern "system" fn procedure(
             match message {
                 CALLBACK => match (lparam as u32) & 0xffff {
                     WM_CONTEXTMENU | WM_RBUTTONUP => state.menu(),
-                    NIN_SELECT | WM_LBUTTONDBLCLK => {
-                        if let Err(error) = state.show() {
-                            show_error(hwnd, &error);
-                        }
-                    }
+                    NIN_SELECT | WM_LBUTTONDBLCLK => state.show(),
                     _ => {}
                 },
                 WM_COMMAND if (wparam >> 16) == BN_CLICKED as usize => {
