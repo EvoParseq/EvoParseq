@@ -15,7 +15,10 @@ fn run(arguments: &[&str]) -> Output {
 fn executable_dispatch_is_bounded_and_does_not_replace_identity_or_recordings() {
     let version = run(&["--version"]);
     assert!(version.status.success());
-    assert!(String::from_utf8_lossy(&version.stdout).contains("EvoParseq experimental host"));
+    assert_eq!(
+        String::from_utf8_lossy(&version.stdout).trim(),
+        format!("EvoParseq Host {}", env!("CARGO_PKG_VERSION"))
+    );
     let help = run(&[]);
     assert!(help.status.success());
     assert!(String::from_utf8_lossy(&help.stdout).contains("video-only"));
