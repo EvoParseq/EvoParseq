@@ -37,6 +37,9 @@ impl Capture {
             RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32);
             self.raw = false;
         }
+        for key in &DOWN {
+            key.store(false, Ordering::Relaxed);
+        }
         if self.hook != 0 {
             TARGET.store(0, Ordering::Release);
             UnhookWindowsHookEx(self.hook as HHOOK);
@@ -160,7 +163,7 @@ pub unsafe fn mouse(window: &Window, lp: LPARAM) {
         return;
     }
     let mouse = raw.data.mouse;
-    if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 != 0 {
+    if mouse.usFlags & MOUSE_MOVE_ABSOLUTE != 0 {
         return;
     }
     window.panel.change(|s| {

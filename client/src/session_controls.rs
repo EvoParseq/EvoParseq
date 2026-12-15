@@ -46,9 +46,59 @@ pub fn confine(controls: Controls, input: u8, focused: bool) -> bool {
 pub fn forward_escape(controls: Controls, input: u8) -> bool {
     input != 0 && controls.capture.keyboard()
 }
+/// Release local capture while preserving view-only sessions and resetting relative counters.
+pub fn release_capture(controls: &mut Controls, state: &mut evoparseq_core::control::State) {
+    controls.capture = Capture::None;
+    state.release();
+    if relative(state.input) {
+        state.input = evoparseq_core::control::ABSOLUTE;
+        state.x = 0;
+        state.y = 0;
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn release_shortcut_preserves_off_and_resets_only_relative_coordinates() {
+        for mode in [
+            0,
+            2,
+            evoparseq_core::control::ABSOLUTE,
+            evoparseq_core::control::RELATIVE,
+        ] {
+            for capture in Capture::ALL {
+                let mut controls = Controls {
+                    capture,
+                    overlay_hidden: true,
+                };
+                let mut state = evoparseq_core::control::State {
+                    input: mode,
+                    x: 500,
+                    y: 600,
+                    buttons: 3,
+                    ..Default::default()
+                };
+                state.key(29, true);
+                release_capture(&mut controls, &mut state);
+                assert_eq!(controls.capture, Capture::None);
+                assert!(controls.overlay_hidden);
+                assert_eq!(
+                    state.input,
+                    if relative(mode) {
+                        evoparseq_core::control::ABSOLUTE
+                    } else {
+                        mode
+                    }
+                );
+                assert_eq!(state.buttons, 0);
+                assert!(!state.pressed(29));
+                if relative(mode) {
+                    assert_eq!((state.x, state.y), (0, 0));
+                }
+            }
+        }
+    }
     #[test]
     fn capture_modes_are_independent_and_roundtrip_without_platform_handles() {
         for (i, capture) in Capture::ALL.into_iter().enumerate() {

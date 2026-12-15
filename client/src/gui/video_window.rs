@@ -566,10 +566,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         if wp == 0x48 {
                             controls.overlay_hidden = !controls.overlay_hidden;
                         } else {
-                            controls.capture = crate::session_controls::Capture::None;
                             window.panel.change(|s| {
-                                s.release();
-                                s.input = evoparseq_core::control::ABSOLUTE;
+                                crate::session_controls::release_capture(&mut controls, s)
                             });
                         }
                         window.set_controls(controls);

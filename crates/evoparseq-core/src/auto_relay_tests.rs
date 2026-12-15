@@ -1787,11 +1787,11 @@ async fn paired_presence_query_is_out_of_band_and_duplicate_queries_are_rate_lim
     let mut hm = Mailbox::empty(host.keys.clone(), client.keys.public_key(), false);
     cm.protection = Some(Arc::new(super::super::Protection {
         peer: host.public.clone(),
-        identity: client,
+        identity: Arc::new(client),
     }));
     hm.protection = Some(Arc::new(super::super::Protection {
         peer: cm.protection.as_ref().unwrap().identity.public.clone(),
-        identity: host,
+        identity: Arc::new(host),
     }));
     hm.instance = Some(session_id().unwrap());
     assert!(
