@@ -1017,6 +1017,7 @@ mod tests {
             evoparseq_core::updates::version(),
             env!("CARGO_PKG_VERSION")
         );
+        assert!(platform::open_release_url("https://untrusted.invalid").is_err());
         let _ = app.update(Message::OpenUpdate(true));
         app.updates.begin();
         let _ = app.update(Message::CheckUpdates);
