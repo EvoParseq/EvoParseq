@@ -150,6 +150,30 @@ impl Arrival {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn invalid_monitor_capture_never_opens_a_user_desktop_stream() {
+        use windows::Win32::Graphics::{Direct3D::D3D_DRIVER_TYPE_WARP, Direct3D11::*};
+        let mut device = None;
+        unsafe {
+            D3D11CreateDevice(
+                None::<&windows::Win32::Graphics::Dxgi::IDXGIAdapter>,
+                D3D_DRIVER_TYPE_WARP,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .unwrap();
+        }
+        assert!(super::Capture::open(
+            &device.unwrap(),
+            windows::Win32::Graphics::Gdi::HMONITOR::default()
+        )
+        .is_err());
+    }
+    #[test]
     fn frame_notifications_are_latched_and_coalesce_without_a_frame_queue() {
         use super::Arrival;
         use std::time::Duration;

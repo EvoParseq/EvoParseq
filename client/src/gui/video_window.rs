@@ -1025,6 +1025,82 @@ mod tests {
             });
             window.select_cursor();
             assert!(!GetCursor().is_null());
+            let mut original_position = POINT::default();
+            GetCursorPos(&mut original_position);
+            SetForegroundWindow(hwnd);
+            window.manual_input(evoparseq_core::control::ABSOLUTE);
+            window
+                .panel
+                .change(|s| s.input = evoparseq_core::control::ABSOLUTE);
+            *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
+                cursor: Some(0),
+                permissions: [true, false, false],
+                ..Default::default()
+            });
+            SendMessageW(hwnd, WM_SETFOCUS, 0, 0);
+            let mut message = MSG::default();
+            assert_ne!(
+                PeekMessageW(
+                    &mut message,
+                    hwnd,
+                    CURSOR_CHANGED,
+                    CURSOR_CHANGED,
+                    PM_REMOVE
+                ),
+                0
+            );
+            DispatchMessageW(&message);
+            assert_eq!(
+                window.panel.state().input,
+                evoparseq_core::control::RELATIVE
+            );
+            *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
+                cursor: Some(15),
+                permissions: [true, false, false],
+                ..Default::default()
+            });
+            SendMessageW(hwnd, CURSOR_CHANGED, 0, 0);
+            assert_eq!(
+                window.panel.state().input,
+                evoparseq_core::control::ABSOLUTE
+            );
+            window.manual_input(evoparseq_core::control::RELATIVE);
+            window
+                .panel
+                .change(|s| s.input = evoparseq_core::control::RELATIVE);
+            let mut bounds = RECT::default();
+            GetClientRect(hwnd, &mut bounds);
+            let viewport = crate::viewport::Viewport {
+                source: (1920, 1080),
+                client: (bounds.right as u32, bounds.bottom as u32),
+            };
+            for (position, pixel) in [([0, 0], (0, 0)), ([65535, 65535], (1919, 1079))] {
+                let mut inside = POINT {
+                    x: bounds.right / 2,
+                    y: bounds.bottom / 2,
+                };
+                ClientToScreen(hwnd, &mut inside);
+                SetCursorPos(inside.x, inside.y);
+                *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
+                    cursor: Some(15),
+                    cursor_position: Some(position),
+                    cursor_embedded: Some(false),
+                    permissions: [true, false, false],
+                    ..Default::default()
+                });
+                SendMessageW(hwnd, CURSOR_CHANGED, 0, 0);
+                let (x, y) = viewport.unmap(pixel.0, pixel.1).unwrap();
+                let mut expected = POINT { x, y };
+                ClientToScreen(hwnd, &mut expected);
+                let mut actual = POINT::default();
+                GetCursorPos(&mut actual);
+                assert_eq!((actual.x, actual.y), (expected.x, expected.y));
+                assert_eq!(
+                    window.panel.state().input,
+                    evoparseq_core::control::RELATIVE
+                );
+            }
+            SetCursorPos(original_position.x, original_position.y);
             SetCursor(saved_cursor);
             window.panel.change(|s| s.input = 2);
             SetForegroundWindow(hwnd);
