@@ -263,7 +263,12 @@ impl Controller {
         );
         // Delivery volume establishes a capacity ceiling only when the sender
         // had enough in flight to exercise the path before this ACK.
-        let saturated = self.inflight >= (u64::from(self.rate) * self.rtt / 8_000_000).max(16_000);
+        let saturated = self.inflight >= (u64::from(self.rate) * self.rtt / 8_000_000).max(16_000)
+            && self
+                .pending
+                .front()
+                .zip(self.pending.back())
+                .is_some_and(|(first, last)| last.at.saturating_sub(first.at) >= self.rtt);
         let mut sample = None;
         let mut delivered = false;
         let mut pressure = false;
@@ -732,8 +737,10 @@ mod tests {
         c.feedback(report(0), 10_000).unwrap();
         c.delivery_bps = Some(100_000);
         c.queued(100_000);
-        c.sent(1, 1000, 200_000).unwrap();
-        c.feedback(report(1), 210_000).unwrap();
+        for sequence in 1..=32 {
+            c.sent(sequence, 1000, 200_000).unwrap();
+        }
+        c.feedback(report(32), 210_000).unwrap();
         assert_eq!(c.rate, 4_250_000); // The real queue signal still reduces the rate.
         assert!(c.bitrate() > 3_000_000); // Sparse content cannot collapse it to measured payload volume.
     }
