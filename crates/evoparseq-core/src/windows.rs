@@ -512,8 +512,8 @@ impl Encoder {
     }
 }
 
-struct Acquired<'a>(&'a IDXGIOutputDuplication);
-impl Drop for Acquired<'_> {
+struct Acquired(IDXGIOutputDuplication);
+impl Drop for Acquired {
     fn drop(&mut self) {
         unsafe {
             let _ = self.0.ReleaseFrame();
@@ -682,7 +682,8 @@ pub struct Capture {
     meters: Arc<crate::media::Meters>,
     submitted: std::collections::VecDeque<Instant>,
     encoder: Backend,
-    duplication: IDXGIOutputDuplication,
+    duplication: Option<IDXGIOutputDuplication>,
+    output: IDXGIOutput1,
     video_device: ID3D11VideoDevice,
     context: ID3D11VideoContext1,
     enumerator: ID3D11VideoProcessorEnumerator,
@@ -1018,6 +1019,11 @@ impl Capture {
                     None
                 }
             };
+            let duplication = if cursorless.is_some() {
+                None
+            } else {
+                Some(duplication)
+            };
             meters.capture_progress.waiting();
             *meters.active_gpu.lock().unwrap() = Some(identity.luid);
             *meters.output.lock().unwrap() = Some([rect.left, rect.top, rect.right, rect.bottom]);
@@ -1029,6 +1035,7 @@ impl Capture {
                 submitted: Default::default(),
                 encoder,
                 duplication,
+                output,
                 video_device,
                 context: video_context,
                 enumerator,
@@ -1129,42 +1136,9 @@ impl Capture {
                         self.next_frame = Instant::now()
                             + Duration::from_nanos(1_000_000_000 / u64::from(self.video.fps));
                         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-                        let mut desktop = None;
-                        // Desktop duplication produces frames only on desktop changes.
-                        // New desktop pixels always take precedence over refinement.
-                        match self
-                            .duplication
-                            .AcquireNextFrame(100, &mut info, &mut desktop)
-                        {
-                            Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                                self.meters.capture_progress.timeout();
-                                return self.refine_idle();
-                            }
-                            result => result.map_err(|error| {
-                                capture_error(error, "acquire_frame", || {
-                                    self._desktop.capture_changed(true)
-                                })
-                            })?,
-                        }
-                        if self.frames == 0 {
-                            self.meters.capture_progress.captured();
-                        }
-                        let captured = Instant::now();
-                        let _acquired = Acquired(&self.duplication);
-                        // A hardware pointer update alone does not change desktop pixels.
-                        // Preserve the first sample, recovery and pending encoder work.
-                        if pointer_only(
-                            info.LastPresentTime,
-                            self.refresh.get(),
-                            self.submitted.len(),
-                        ) {
-                            self.next_frame = Instant::now();
-                            drop(_acquired);
-                            return self.refine_idle();
-                        }
-                        let desktop: ID3D11Texture2D =
-                            desktop.context("desktop texture missing")?.cast()?;
+                        let mut acquired = None;
                         let mut cursorless_frame = None;
+                        let captured = Instant::now();
                         let desktop = if let Some(source) = &self.cursorless {
                             match source.next() {
                                 Ok(Some((frame, texture))) => {
@@ -1175,7 +1149,7 @@ impl Capture {
                                     texture
                                 }
                                 Ok(None) => {
-                                    drop(_acquired);
+                                    self.meters.capture_progress.timeout();
                                     return self.refine_idle();
                                 }
                                 Err(_) => {
@@ -1183,21 +1157,56 @@ impl Capture {
                                     self.meters
                                         .cursor_composition
                                         .store(0, std::sync::atomic::Ordering::Relaxed);
-                                    desktop
+                                    self.duplication = Some(
+                                        self.output
+                                            .DuplicateOutput(&self._device)
+                                            .context(DesktopUnavailable)?,
+                                    );
+                                    log::info!(target:crate::diagnostics::TARGET,"capture_backend=desktop_duplication reason=cursorless_capture_unavailable");
+                                    return Ok(None);
                                 }
                             }
                         } else {
-                            desktop
-                        };
-                        if cursorless_frame.is_none() {
-                            let cursor = crate::cursor::sample();
+                            let duplication = self
+                                .duplication
+                                .as_ref()
+                                .context("missing capture backend")?;
+                            let mut resource = None;
+                            match duplication.AcquireNextFrame(100, &mut info, &mut resource) {
+                                Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                                    self.meters.capture_progress.timeout();
+                                    return self.refine_idle();
+                                }
+                                result => result.map_err(|error| {
+                                    capture_error(error, "acquire_frame", || {
+                                        self._desktop.capture_changed(true)
+                                    })
+                                })?,
+                            }
+                            acquired = Some(Acquired(duplication.clone()));
+                            if pointer_only(
+                                info.LastPresentTime,
+                                self.refresh.get(),
+                                self.submitted.len(),
+                            ) {
+                                self.next_frame = Instant::now();
+                                drop(acquired);
+                                return self.refine_idle();
+                            }
                             self.meters.cursor_composition.store(
                                 crate::cursor::composition(
                                     info.PointerPosition.Visible.as_bool(),
-                                    cursor,
+                                    crate::cursor::sample(),
                                 ),
                                 std::sync::atomic::Ordering::Relaxed,
                             );
+                            resource
+                                .context("desktop texture missing")?
+                                .cast::<ID3D11Texture2D>()?
+                        };
+                        let _acquired = acquired;
+                        if self.frames == 0 {
+                            self.meters.capture_progress.captured();
                         }
                         self.retained = None;
                         let sample = self.allocator.AllocateSample()?;

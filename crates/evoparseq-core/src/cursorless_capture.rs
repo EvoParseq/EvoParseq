@@ -38,6 +38,8 @@ impl Drop for Apartment {
     }
 }
 pub struct Capture {
+    arrived: std::sync::Arc<Arrival>,
+    token: i64,
     session: GraphicsCaptureSession,
     pool: Direct3D11CaptureFramePool,
     size: SizeInt32,
@@ -73,6 +75,13 @@ impl Capture {
                 return Err(e.into());
             }
         };
+        let arrived = std::sync::Arc::new(Arrival::default());
+        let event = arrived.clone();
+        let token =
+            pool.FrameArrived(&windows::Foundation::TypedEventHandler::new(move |_, _| {
+                event.signal();
+                Ok(())
+            }))?;
         if let Err(error) = session
             .SetIsCursorCaptureEnabled(false)
             .and_then(|_| session.StartCapture())
@@ -82,6 +91,8 @@ impl Capture {
             return Err(error.into());
         }
         Ok(Self {
+            arrived,
+            token,
             session,
             pool,
             size,
@@ -89,6 +100,7 @@ impl Capture {
         })
     }
     pub fn next(&self) -> Result<Option<(Frame, ID3D11Texture2D)>> {
+        self.arrived.wait(std::time::Duration::from_millis(100));
         let mut latest = None;
         for _ in 0..2 {
             match self.pool.TryGetNextFrame() {
@@ -107,7 +119,48 @@ impl Capture {
 }
 impl Drop for Capture {
     fn drop(&mut self) {
+        let _ = self.pool.RemoveFrameArrived(self.token);
         let _ = self.session.Close();
         let _ = self.pool.Close();
+    }
+}
+
+#[derive(Default)]
+struct Arrival {
+    pending: std::sync::Mutex<bool>,
+    wake: std::sync::Condvar,
+}
+impl Arrival {
+    fn signal(&self) {
+        if let Ok(mut pending) = self.pending.lock() {
+            *pending = true;
+            self.wake.notify_one();
+        }
+    }
+    fn wait(&self, timeout: std::time::Duration) {
+        if let Ok(pending) = self.pending.lock() {
+            if let Ok((mut pending, _)) = self.wake.wait_timeout_while(pending, timeout, |p| !*p) {
+                *pending = false;
+            }
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn frame_notifications_are_latched_and_coalesce_without_a_frame_queue() {
+        use super::Arrival;
+        use std::time::Duration;
+        let arrival = Arrival::default();
+        arrival.signal();
+        arrival.signal();
+        assert!(*arrival.pending.lock().unwrap());
+        arrival.wait(Duration::ZERO);
+        assert!(!*arrival.pending.lock().unwrap());
+        arrival.wait(Duration::ZERO);
+        assert!(!*arrival.pending.lock().unwrap());
+        arrival.signal();
+        arrival.wait(Duration::ZERO);
+        assert!(!*arrival.pending.lock().unwrap());
     }
 }
