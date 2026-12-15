@@ -105,6 +105,7 @@ pub struct Controller {
     fec_updated: u64,
     protection_until: u64,
     pacing_delay: u64,
+    queue_since: Option<u64>,
     audio_bps: u64,
     audio_sample: u64,
     audio_updated: u64,
@@ -138,6 +139,7 @@ impl Controller {
             fec_updated: 0,
             protection_until: 0,
             pacing_delay: 0,
+            queue_since: None,
             audio_bps: 0,
             audio_sample: 0,
             audio_updated: 0,
@@ -367,11 +369,22 @@ impl Controller {
                         .saturating_add((base / 4).max(5_000).max((self.variation / 4).min(10_000)))
             });
             let previous_rate = self.rate;
-            let constrained = queued || self.pacing_delay > 5_000;
+            // A single RTT excursion is not a standing queue. Hold the probe
+            // rate during confirmation; socket backpressure and loss react immediately.
+            let standing_queue = if queued {
+                let since = *self.queue_since.get_or_insert(now);
+                now.saturating_sub(since) >= 200_000
+            } else {
+                self.queue_since = None;
+                false
+            };
+            let constrained = standing_queue || self.pacing_delay > 5_000;
             self.rate = if self.pressure {
                 (u64::from(self.rate) * 7 / 10) as u32
             } else if constrained {
                 (u64::from(self.rate) * 85 / 100) as u32
+            } else if queued {
+                self.rate
             } else {
                 self.rate.saturating_add((self.rate / 10).max(100_000))
             };
@@ -391,6 +404,9 @@ impl Controller {
                 self.rate = self.rate.min(previous_rate);
             }
             self.rate = self.rate.clamp(self.min, self.cap);
+            if self.rate < previous_rate {
+                log::info!(target:crate::diagnostics::TARGET,"congestion_rate_reduced previous_bps={} target_bps={} loss_pressure={} standing_queue={} send_delay_us={} measured_capacity_used={}",previous_rate,self.rate,self.pressure,standing_queue,self.pacing_delay,constrained&&saturated&&self.delivery_bps.is_some());
+            }
             self.last_update = now;
             self.pressure = false;
         }
@@ -464,7 +480,7 @@ pub fn adaptive_frame_budget(
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn report(sequence: u32) -> Feedback {
+    pub(super) fn report(sequence: u32) -> Feedback {
         Feedback {
             ack: Ack {
                 newest: Some(sequence),
@@ -537,28 +553,31 @@ mod tests {
         assert!(grown > 5_000_000);
         c.sent(2, 1000, 300_000).unwrap();
         c.feedback(report(2), 500_000).unwrap();
-        assert!(c.bitrate() < grown);
+        assert_eq!(c.bitrate(), grown);
         assert_eq!(c.jitter_us(), Some(47_500));
-        c.sent(3, 1000, 600_000).unwrap();
+        c.sent(3, 1000, 550_000).unwrap();
+        c.feedback(report(3), 750_000).unwrap();
+        assert!(c.bitrate() < grown);
+        c.sent(4, 1000, 800_000).unwrap();
         let before = c.bitrate();
-        c.tick(1_100_000);
+        c.tick(1_300_000);
         assert!(c.bitrate() < before);
         for time in 2..20 {
             let at = time * 1_000_000;
-            c.sent(time as u32 + 2, 1000, at - 500_000).unwrap();
+            c.sent(time as u32 + 3, 1000, at - 500_000).unwrap();
             c.tick(at);
         }
         assert_eq!(c.bitrate(), 1_000_000);
-        c.feedback(report(21), 20_000_000).unwrap();
+        c.feedback(report(22), 20_000_000).unwrap();
         assert!(c.bitrate() > 1_000_000);
         let before = c.bitrate();
-        c.feedback(report(21), 21_000_000).unwrap();
+        c.feedback(report(22), 21_000_000).unwrap();
         assert_eq!(c.bitrate(), before); // duplicate feedback cannot ramp rate
-        for seq in 22..548 {
+        for seq in 23..549 {
             c.sent(seq, 1000, 22_000_000).unwrap();
         }
         assert_eq!(c.pending.len(), 526);
-        c.feedback(report(547), 23_000_000).unwrap();
+        c.feedback(report(548), 23_000_000).unwrap();
         assert!(c.bitrate() <= before); // the RTT-inflation signal still applies
         assert!(Controller::new(0, 0).is_err());
         assert!(Controller::new(200_000_001, 0).is_err());
@@ -794,5 +813,28 @@ mod tests {
         c.audio_rate(200_000, 201_000);
         assert!(c.audio_bps >= reserved);
         assert!(c.bitrate() >= 100_000);
+    }
+}
+
+#[cfg(test)]
+mod jitter_tests {
+    #[test]
+    fn a_transient_rtt_excursion_holds_rate_until_clean_feedback_clears_it() {
+        use super::*;
+        let mut c = Controller::new(40_000_000, 0).unwrap();
+        c.sent(0, 1000, 0).unwrap();
+        c.feedback(super::tests::report(0), 10_000).unwrap();
+        let before = c.rate;
+        c.sent(1, 1000, 210_000).unwrap();
+        c.feedback(super::tests::report(1), 410_000).unwrap();
+        assert_eq!(c.rate, before);
+        assert!(c.queue_since.is_some());
+        for seq in 2..34 {
+            let at = 500_000 + u64::from(seq - 2) * 10_000;
+            c.sent(seq, 1000, at).unwrap();
+            c.feedback(super::tests::report(seq), at + 10_000).unwrap();
+        }
+        assert!(c.rate >= before);
+        assert_eq!(c.queue_since, None);
     }
 }
