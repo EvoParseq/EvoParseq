@@ -118,3 +118,11 @@ The project uses three independent agent roles. Each agent must follow the share
 - Keep responses concise and actionable.
 - Do not sacrifice correctness, security or required verification to reduce token usage.
 - Escalate tasks outside the assigned role rather than silently expanding their scope.
+
+## Native capture, encode and decode direction
+
+- Prefer documented native GPU capture, vendor hardware encoders and native hardware decoders. Preserve original encoder/decoder surfaces and keep application CPU and GPU work minimal.
+- Never introduce live decoded-video CPU readback, unnecessary intermediate frame copies, synthetic frame interpolation, automatic still-image refinement, or per-frame application threads. A retained original surface for explicit decoder recovery is allowed and must not be copied.
+- Keep the host capture-to-encoder path to its necessary GPU format-conversion write. Avoid additional application-side frame copies. Document necessary conversion/output writes and interop costs. Do not promise a total driver/compositor copy count without supported evidence.
+- Windows Desktop Duplication stays primary. Cursor-free Windows Graphics Capture can be activated only when embedded host cursor pixels require it, retaining the supported desktop/session fallback. Run a single capture backend and bound capture buffers.
+- Preserve the strict Zero copy definition above. GPU-resident capture/conversion alone does not establish zero copy. Provider, driver and compositor internal copies remain unverified without supported evidence.

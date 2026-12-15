@@ -52,22 +52,7 @@ decoder/reference recovery. These protect compressed delivery, but the client
 source does not expose the closed host's encoder quantization or idle-refresh
 policy. Absence of artifacts there is not proof of a specific encoder algorithm.
 
-The native host previously stopped idle refinement after a small compressed
-sample, although a skipped-block predictive frame cannot prove image quality.
-It also retained idle input only for immediate-output native encoders, leaving
-asynchronous Media Foundation without this path. Refinement now retains the
-existing NV12 allocator lease for either kind, waits for pending output before
-resubmission, updates timestamps and performs a bounded eight-pass predictive tail.
-The final refined image stays on screen. Unconditional periodic and tail-final
-IDRs are avoided because a tightly budgeted fresh intra frame can overwrite a
-better refined reference. Explicit decoder-recovery and initial keyframes remain.
-Existing congestion, encoded frame deadlines, repair/FEC and bitrate limits remain authoritative.
-
-The retained host encoder texture is reused read-only and its single allocator lease remains available for an explicit decoder-recovery request even after the bounded idle tail. There is no additional
-decoded-frame copy, CPU readback, media thread or independent refinement timer.
-This encoder refinement is additional GPU encoder work, not the application's
-Zero copy presentation mode. Image quality and game-specific behavior require
-live validation on the target GPU/driver; synthetic CI does not establish them.
+The host does not synthesize unchanged frames or run an idle-quality refinement tail. The original NV12 surface lease is retained only for an explicit decoder-recovery keyframe when the desktop has not changed. This does not copy the surface. Existing encoded-frame deadlines, repair/FEC and bitrate limits remain authoritative.
 
 ## Documented Windows contracts
 
@@ -87,4 +72,4 @@ Windows absolute follows authenticated host cursor visibility, matching the dev 
 
 ### Cursor-free monitor frames
 
-On supported interactive desktops Windows Graphics Capture disables cursor capture and passes original BGRA textures to the existing GPU NV12 conversion. Its two-buffer pool is drained to the newest frame and its own capture timestamp is used. It requires Windows 10 version 2004 or later. Unsupported or restricted desktops retain Desktop Duplication. That API may already contain an OS-rendered pointer. In that case the host reports it and the client suppresses its additional cursor, leaving one host pointer. The fallback cannot promise a client-only pointer without modifying captured pixels. Neither path adds decoded-frame readback or an application-side decoded-frame copy.
+Desktop Duplication remains primary. If it reports embedded cursor pixels, supported interactive desktops can switch to Windows Graphics Capture with cursor capture disabled. This and passes original BGRA textures to the existing GPU NV12 conversion. Its two-buffer pool is drained to the newest frame and its own capture timestamp is used. It requires Windows 10 version 2004 or later. Unsupported or restricted desktops retain Desktop Duplication. That API may already contain an OS-rendered pointer. In that case the host reports it and the client suppresses its additional cursor, leaving one host pointer. The fallback cannot promise a client-only pointer without modifying captured pixels. Neither path adds decoded-frame readback or an application-side decoded-frame copy.

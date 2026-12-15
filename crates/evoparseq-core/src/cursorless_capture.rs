@@ -77,11 +77,13 @@ impl Capture {
         };
         let arrived = std::sync::Arc::new(Arrival::default());
         let event = arrived.clone();
-        let token =
-            pool.FrameArrived(&windows::Foundation::TypedEventHandler::new(move |_, _| {
-                event.signal();
-                Ok(())
-            }))?;
+        let token = pool.FrameArrived(&windows::Foundation::TypedEventHandler::<
+            Direct3D11CaptureFramePool,
+            windows::core::IInspectable,
+        >::new(move |_, _| {
+            event.signal();
+            Ok(())
+        }))?;
         if let Err(error) = session
             .SetIsCursorCaptureEnabled(false)
             .and_then(|_| session.StartCapture())

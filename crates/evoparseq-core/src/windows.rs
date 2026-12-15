@@ -650,34 +650,13 @@ pub(crate) fn topology_transition(error: &anyhow::Error) -> bool {
             })
 }
 
-/// Allow a short tail of predictive frames after motion stops.
-#[derive(Default)]
-struct Refinement {
-    last: Option<Instant>,
-    passes: u8,
-}
-impl Refinement {
-    fn changed(&mut self, now: Instant) {
-        self.last = Some(now);
-        self.passes = 0;
-    }
-    fn due(&mut self, now: Instant) -> bool {
-        let Some(last) = self.last else { return false };
-        if self.finished() || now.duration_since(last) < Duration::from_millis(90) {
-            return false;
-        }
-        self.passes += 1;
-        self.last = Some(now);
-        true
-    }
-    fn finished(&self) -> bool {
-        self.passes >= 8
-    }
+fn recovery_ready(retained: bool, pending: usize, requested: bool) -> bool {
+    retained && pending == 0 && requested
 }
 /// All COM and GPU ownership stays on the creating thread; no unsafe Send impl.
 pub struct Capture {
     cursorless: Option<crate::cursorless_capture::Capture>,
-    refinement: Refinement,
+    cursorless_attempted: bool,
     retained: Option<(IMFSample, ID3D11Texture2D)>,
     meters: Arc<crate::media::Meters>,
     submitted: std::collections::VecDeque<Instant>,
@@ -830,7 +809,7 @@ impl Capture {
             }
             let (adapter, output, identity) = found.context(OutputUnavailable)?;
             let adapter_desc = adapter.GetDesc1()?;
-            log::info!(target:crate::diagnostics::TARGET,"capture_gpu={} vendor_id=0x{:04X} device_id=0x{:04X} adapter_transfer=none", identity.name, identity.vendor_id, identity.device_id);
+            log::info!(target:crate::diagnostics::TARGET,"capture_gpu={} vendor_id=0x{:04X} device_id=0x{:04X} application_adapter_transfer=none provider_internal_copies=unverified", identity.name, identity.vendor_id, identity.device_id);
             // GetDesc may return DPI-virtualized bounds. Match the physical
             // duplication surface and physical input mapping, restoring the
             // caller's thread context before propagating a DXGI error.
@@ -1006,31 +985,15 @@ impl Capture {
                     )?)
                 }
             };
-            let cursorless = match crate::cursorless_capture::Capture::open(
-                &device,
-                output_desc.Monitor,
-            ) {
-                Ok(c) => {
-                    log::info!(target:crate::diagnostics::TARGET,"capture_backend=windows_graphics_capture cursor_capture=false");
-                    Some(c)
-                }
-                Err(_) => {
-                    log::info!(target:crate::diagnostics::TARGET,"capture_backend=desktop_duplication cursor_capture=driver_defined");
-                    None
-                }
-            };
-            let duplication = if cursorless.is_some() {
-                None
-            } else {
-                Some(duplication)
-            };
+            let cursorless = None;
+            let duplication = Some(duplication);
             meters.capture_progress.waiting();
             *meters.active_gpu.lock().unwrap() = Some(identity.luid);
             *meters.output.lock().unwrap() = Some([rect.left, rect.top, rect.right, rect.bottom]);
             Ok(Self {
                 cursorless,
+                cursorless_attempted: false,
                 meters,
-                refinement: Default::default(),
                 retained: None,
                 submitted: Default::default(),
                 encoder,
@@ -1067,13 +1030,14 @@ impl Capture {
             );
         }
     }
-    // Only synchronous native backends return immediate output. Retain the
-    // allocator lease and resubmit read-only NV12, never a released DXGI frame.
-    fn refine_idle(&mut self) -> Result<Option<Vec<u8>>> {
-        if self.retained.is_none()
-            || !self.submitted.is_empty()
-            || (!self.refresh.get() && !self.refinement.due(Instant::now()))
-        {
+    // Keep an original NV12 allocator lease solely for explicit decoder recovery.
+    // Static desktop timeouts never schedule additional encoding.
+    fn recover_idle(&mut self) -> Result<Option<Vec<u8>>> {
+        if !recovery_ready(
+            self.retained.is_some(),
+            self.submitted.len(),
+            self.refresh.get(),
+        ) {
             return Ok(None);
         }
         if self
@@ -1150,7 +1114,7 @@ impl Capture {
                                 }
                                 Ok(None) => {
                                     self.meters.capture_progress.timeout();
-                                    return self.refine_idle();
+                                    return self.recover_idle();
                                 }
                                 Err(_) => {
                                     self.cursorless = None;
@@ -1175,7 +1139,7 @@ impl Capture {
                             match duplication.AcquireNextFrame(100, &mut info, &mut resource) {
                                 Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                                     self.meters.capture_progress.timeout();
-                                    return self.refine_idle();
+                                    return self.recover_idle();
                                 }
                                 result => result.map_err(|error| {
                                     capture_error(error, "acquire_frame", || {
@@ -1191,15 +1155,31 @@ impl Capture {
                             ) {
                                 self.next_frame = Instant::now();
                                 drop(acquired);
-                                return self.refine_idle();
+                                return self.recover_idle();
                             }
-                            self.meters.cursor_composition.store(
-                                crate::cursor::composition(
-                                    info.PointerPosition.Visible.as_bool(),
-                                    crate::cursor::sample(),
-                                ),
-                                std::sync::atomic::Ordering::Relaxed,
+                            let composition = crate::cursor::composition(
+                                info.PointerPosition.Visible.as_bool(),
+                                crate::cursor::sample(),
                             );
+                            self.meters
+                                .cursor_composition
+                                .store(composition, std::sync::atomic::Ordering::Relaxed);
+                            if composition == 1 && !self.cursorless_attempted {
+                                self.cursorless_attempted = true;
+                                let monitor = self.output.GetDesc()?.Monitor;
+                                if let Ok(source) =
+                                    crate::cursorless_capture::Capture::open(&self._device, monitor)
+                                {
+                                    drop(acquired);
+                                    self.duplication = None;
+                                    self.cursorless = Some(source);
+                                    self.meters
+                                        .cursor_composition
+                                        .store(2, std::sync::atomic::Ordering::Relaxed);
+                                    log::info!(target:crate::diagnostics::TARGET,"capture_backend=windows_graphics_capture cursor_capture=false reason=embedded_pointer");
+                                    return Ok(None);
+                                }
+                            }
                             resource
                                 .context("desktop texture missing")?
                                 .cast::<ID3D11Texture2D>()?
@@ -1282,7 +1262,6 @@ impl Capture {
                         self.submitted.push_back(Instant::now());
                         let immediate = self.encoder.submit(&sample, &texture, captured_at)?;
                         self.retained = Some((sample, texture));
-                        self.refinement.changed(Instant::now());
                         self.input_ready = false;
                         self.refresh.set(false);
                         self.frames += 1;
@@ -1380,22 +1359,16 @@ mod tests {
         );
     }
     #[test]
-    fn idle_refinement_is_bounded_and_motion_resets_deadline() {
-        let t = Instant::now();
-        let mut r = Refinement::default();
-        assert!(!r.due(t));
-        r.changed(t);
-        for i in 1..=8 {
-            let at = t + Duration::from_millis(i * 100);
-            assert!(!r.due(at - Duration::from_millis(20)));
-            assert!(r.due(at));
-            assert_eq!(r.finished(), i == 8);
+    fn unchanged_desktop_is_only_encoded_for_explicit_decoder_recovery() {
+        for retained in [false, true] {
+            for pending in [0, 1, 2] {
+                assert!(!recovery_ready(retained, pending, false));
+                assert_eq!(
+                    recovery_ready(retained, pending, true),
+                    retained && pending == 0
+                );
+            }
         }
-        assert!(!r.due(t + Duration::from_secs(8)));
-        r.changed(t);
-        assert!(!r.finished());
-        r.changed(t + Duration::from_millis(70));
-        assert!(!r.due(t + Duration::from_millis(100)));
     }
     #[test]
     fn skip_unchanged_pixels_only_after_encoder_output() {
