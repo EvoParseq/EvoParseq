@@ -190,6 +190,12 @@ impl Window {
         {
             return;
         }
+        let mut current = POINT::default();
+        if GetCursorPos(&mut current) == 0
+            || WindowFromPoint(current) != self.surface.load(Ordering::Acquire) as HWND
+        {
+            return;
+        }
         let position = self
             .panel
             .stats

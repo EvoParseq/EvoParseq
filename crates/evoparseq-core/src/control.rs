@@ -496,6 +496,7 @@ mod tests {
             cursor: Some(4),
             cursor_shape: Some(14),
             cursor_revision: Some(u32::MAX),
+            cursor_position: Some([u16::MAX; 2]),
             input_health: Some(InputHealth {
                 failures: u64::MAX,
                 recoveries: u64::MAX,
