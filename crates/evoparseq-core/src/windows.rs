@@ -663,7 +663,7 @@ impl Refinement {
     }
     fn due(&mut self, now: Instant) -> bool {
         let Some(last) = self.last else { return false };
-        if self.passes >= 8 || now.duration_since(last) < Duration::from_millis(90) {
+        if self.finished() || now.duration_since(last) < Duration::from_millis(90) {
             return false;
         }
         self.passes += 1;
@@ -677,7 +677,6 @@ impl Refinement {
 /// All COM and GPU ownership stays on the creating thread; no unsafe Send impl.
 pub struct Capture {
     refinement: Refinement,
-    quality_refresh: Instant,
     retained: Option<(IMFSample, ID3D11Texture2D)>,
     meters: Arc<crate::media::Meters>,
     submitted: std::collections::VecDeque<Instant>,
@@ -1011,7 +1010,6 @@ impl Capture {
             Ok(Self {
                 meters,
                 refinement: Default::default(),
-                quality_refresh: Instant::now(),
                 retained: None,
                 submitted: Default::default(),
                 encoder,
@@ -1062,11 +1060,6 @@ impl Capture {
             .context(DesktopUnavailable)?
         {
             return Err(DesktopChanged.into());
-        }
-        if self.refinement.finished() && !self.refresh.get() {
-            if let Err(error) = self.request_keyframe() {
-                log::warn!(target:crate::diagnostics::TARGET,"idle_refresh_request_failed {error}");
-            }
         }
         let (sample, texture) = self.retained.as_ref().unwrap();
         let now = crate::clock::now_100ns()?;
@@ -1226,12 +1219,6 @@ impl Capture {
                         );
                         ensure!(self.submitted.len() < 32, "excessive encoder backlog");
                         self.submitted.push_back(Instant::now());
-                        if self.quality_refresh.elapsed() >= Duration::from_secs(2) {
-                            self.quality_refresh = Instant::now();
-                            if let Err(error) = self.request_keyframe() {
-                                log::warn!(target:crate::diagnostics::TARGET,"periodic_refresh_request_failed {error}");
-                            }
-                        }
                         let immediate = self.encoder.submit(&sample, &texture, captured_at)?;
                         self.retained = Some((sample, texture));
                         self.refinement.changed(Instant::now());

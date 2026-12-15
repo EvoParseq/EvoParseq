@@ -16,7 +16,7 @@ key chords instead of applying the client's local Escape/F11 actions. Windows'
 secure attention sequence remains OS-owned. Focus loss, closing and disconnect
 release local capture and remote held keys/buttons.
 
-- Ctrl+Shift+G releases capture and returns to Windows absolute input.
+- Ctrl+Shift+G releases capture, preserves Off, and returns relative input to Windows absolute with reset coordinates.
 - Ctrl+Shift+H completely hides/restores both overlay windows.
 - Ctrl+Shift+O retains the existing compact/expanded overlay control.
 
@@ -57,12 +57,11 @@ sample, although a skipped-block predictive frame cannot prove image quality.
 It also retained idle input only for immediate-output native encoders, leaving
 asynchronous Media Foundation without this path. Refinement now retains the
 existing NV12 allocator lease for either kind, waits for pending output before
-resubmission, updates timestamps, performs a bounded eight-pass tail and requests
-a final keyframe. Real changing frames also request at most one periodic
-keyframe every two seconds, covering persistent low-motion references without
-an infinite GOP. Unsupported optional requests are logged; they do not terminate
-the session or imply that a keyframe was produced. Existing congestion, encoded
-frame deadlines, repair/FEC and bitrate limits remain authoritative.
+resubmission, updates timestamps and performs a bounded eight-pass predictive tail.
+The final refined image stays on screen. Unconditional periodic and tail-final
+IDRs are avoided because a tightly budgeted fresh intra frame can overwrite a
+better refined reference. Explicit decoder-recovery and initial keyframes remain.
+Existing congestion, encoded frame deadlines, repair/FEC and bitrate limits remain authoritative.
 
 The retained host encoder texture is reused read-only and its single allocator lease remains available for an explicit decoder-recovery request even after the bounded idle tail. There is no additional
 decoded-frame copy, CPU readback, media thread or independent refinement timer.
