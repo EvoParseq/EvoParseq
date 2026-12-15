@@ -106,6 +106,12 @@ impl State {
             Phase::Failed => "Could not check for updates. Try again later.",
         }
     }
+    pub fn summary(&self) -> String {
+        match &self.release {
+            Some(release) => format!("EvoParseq {} is available.", release.version),
+            None => self.status().to_owned(),
+        }
+    }
     pub fn notes(&self) -> &str {
         match &self.release {
             Some(r) => &r.notes,
@@ -381,6 +387,7 @@ mod tests {
         assert_eq!(calls, MAX_PAGES);
         let mut state = State::default();
         assert!(!state.status().is_empty());
+        assert!(!state.summary().is_empty());
         assert_eq!(state.notes(), bundled_notes());
         assert!(state.begin());
         assert!(!state.begin());
@@ -402,6 +409,7 @@ mod tests {
         };
         state.finish(Ok(Outcome::Available(a)));
         assert_eq!(state.phase, Phase::Available);
+        assert_eq!(state.summary(), "EvoParseq 1.0.0 is available.");
         assert_eq!(state.notes(), "New native features");
         assert!(!state.status().is_empty());
     }

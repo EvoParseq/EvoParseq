@@ -747,7 +747,7 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                     format!("EvoParseq {}", evoparseq_core::updates::version()),
                     18
                 ),
-                subtitle(app.updates.status(), p),
+                text(app.updates.summary()).size(14).color(p.muted),
                 column![
                     action(
                         evoparseq_core::updates::CHECK,

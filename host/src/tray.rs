@@ -156,7 +156,7 @@ impl State {
         let text = format!(
             "Host service {service} · Tray {}{available}\r\n{}",
             updates::version(),
-            self.updates.status()
+            self.updates.summary()
         );
         unsafe {
             EnableWindow(
