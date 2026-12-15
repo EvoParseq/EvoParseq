@@ -259,6 +259,14 @@ impl Editor {
         Ok(next)
     }
 }
+/// Keep compact controls translucent while retaining legible expanded controls.
+pub const fn overlay_opacity(collapsed: bool) -> u8 {
+    if collapsed {
+        215
+    } else {
+        245
+    }
+}
 /// Keep the clickable overlay origin inside the current video client bounds.
 pub fn overlay_position(
     bounds: (i32, i32, i32, i32),
@@ -325,6 +333,8 @@ mod tests {
     use super::*;
     #[test]
     fn overlay_origins_remain_reachable_after_folding_dragging_and_resize() {
+        assert_eq!(overlay_opacity(true), 215);
+        assert_eq!(overlay_opacity(false), 245);
         assert_eq!(
             overlay_position((-500, 100, 1200, 700), (744, 50), (-900, 999)),
             (-500, 750)

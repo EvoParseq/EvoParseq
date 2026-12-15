@@ -463,6 +463,43 @@ fn follow_message() -> u32 {
         RegisterWindowMessageW(name.as_ptr())
     })
 }
+unsafe fn constrain_drag(window: &Window, rect: &mut RECT) {
+    let mut client = RECT::default();
+    let mut origin = POINT::default();
+    if GetClientRect(window.handle(), &mut client) == 0
+        || ClientToScreen(window.handle(), &mut origin) == 0
+    {
+        return;
+    }
+    let size = (
+        rect.right.saturating_sub(rect.left).max(0),
+        rect.bottom.saturating_sub(rect.top).max(0),
+    );
+    let flyout = window.overlay_tracking.lock().unwrap().flyout;
+    let mut extent = size;
+    if let Some(panel) = flyout {
+        let panel = panel as HWND;
+        let mut panel_rect = RECT::default();
+        if IsWindowVisible(panel) != 0 && GetWindowRect(panel, &mut panel_rect) != 0 {
+            let gap = (8. * size.0 as f32 / crate::desktop::OVERLAY_WIDTH).round() as i32;
+            extent.1 = extent
+                .1
+                .saturating_add(gap)
+                .saturating_add(panel_rect.bottom.saturating_sub(panel_rect.top).max(0));
+        }
+    }
+    let (x, y) = crate::desktop::overlay_position(
+        (origin.x, origin.y, client.right, client.bottom),
+        extent,
+        (rect.left, rect.top),
+    );
+    *rect = RECT {
+        left: x,
+        top: y,
+        right: x.saturating_add(size.0),
+        bottom: y.saturating_add(size.1),
+    };
+}
 unsafe extern "system" fn follow_proc(
     hwnd: HWND,
     msg: u32,
@@ -475,6 +512,34 @@ unsafe extern "system" fn follow_proc(
     let window = &*(data as *const Window);
     if msg == WM_ENTERSIZEMOVE {
         window.overlay_tracking.lock().unwrap().dragging = true;
+    }
+    if window.overlay_tracking.lock().unwrap().dragging && lp != 0 {
+        if msg == WM_MOVING {
+            constrain_drag(window, &mut *(lp as *mut RECT));
+            return 1;
+        }
+        if msg == WM_WINDOWPOSCHANGING {
+            let position = &mut *(lp as *mut WINDOWPOS);
+            if position.flags & SWP_NOMOVE == 0 {
+                let mut actual = RECT::default();
+                if GetWindowRect(hwnd, &mut actual) != 0 {
+                    let (width, height) = if position.flags & SWP_NOSIZE != 0 {
+                        (actual.right - actual.left, actual.bottom - actual.top)
+                    } else {
+                        (position.cx, position.cy)
+                    };
+                    let mut proposed = RECT {
+                        left: position.x,
+                        top: position.y,
+                        right: position.x.saturating_add(width),
+                        bottom: position.y.saturating_add(height),
+                    };
+                    constrain_drag(window, &mut proposed);
+                    position.x = proposed.left;
+                    position.y = proposed.top;
+                }
+            }
+        }
     }
     if msg == WM_WINDOWPOSCHANGED || msg == WM_EXITSIZEMOVE {
         let dragging = window.overlay_tracking.lock().unwrap().dragging;
@@ -509,6 +574,15 @@ unsafe extern "system" fn follow_proc(
             *state
         };
         if state.bar == Some(hwnd as usize) {
+            let collapsed = window
+                .overlay_collapsed
+                .load(std::sync::atomic::Ordering::Acquire);
+            SetLayeredWindowAttributes(
+                hwnd,
+                0,
+                crate::desktop::overlay_opacity(collapsed),
+                LWA_ALPHA,
+            );
             if let Some(target) = state.target {
                 position_hwnd(hwnd, target);
                 if let Some(panel) = state.flyout {
@@ -1065,6 +1139,43 @@ mod tests {
                 "mini controls start centred"
             );
             SendMessageW(bar, WM_ENTERSIZEMOVE, 0, 0);
+            let mut proposed = RECT {
+                left: client_origin.x - 500,
+                top: client_origin.y - 500,
+                right: client_origin.x - 300,
+                bottom: client_origin.y - 450,
+            };
+            assert_eq!(
+                SendMessageW(bar, WM_MOVING, 0, (&mut proposed as *mut RECT) as isize),
+                1
+            );
+            assert_eq!(
+                (proposed.left, proposed.top),
+                (client_origin.x, client_origin.y)
+            );
+            let mut alpha = 0;
+            let mut color = 0;
+            let mut flags = 0;
+            assert_ne!(
+                GetLayeredWindowAttributes(bar, &mut color, &mut alpha, &mut flags),
+                0
+            );
+            assert_eq!(alpha, crate::desktop::overlay_opacity(true));
+            SetWindowPos(
+                bar,
+                null_mut(),
+                client_origin.x - 1000,
+                client_origin.y - 1000,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            GetWindowRect(bar, &mut actual);
+            assert_eq!(
+                (actual.left, actual.top),
+                (client_origin.x, client_origin.y),
+                "dragging is constrained before the mouse is released"
+            );
             SetWindowPos(
                 bar,
                 null_mut(),
