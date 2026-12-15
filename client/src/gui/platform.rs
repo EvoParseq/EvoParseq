@@ -1166,6 +1166,29 @@ mod tests {
                 (proposed.left, proposed.top),
                 (client_origin.x, client_origin.y)
             );
+            // Simulate renderer/window-mode style restoration during first show.
+            // Startup finalization must restore alpha in either initial theme.
+            for dark in [true, false] {
+                let style = GetWindowLongPtrW(bar, GWL_EXSTYLE);
+                SetWindowLongPtrW(
+                    bar,
+                    GWL_EXSTYLE,
+                    (style & !(WS_EX_LAYERED as isize)) | WS_EX_NOREDIRECTIONBITMAP as isize,
+                );
+                material(raw(bar), dark, true);
+                let mut color = 0;
+                let mut alpha = 0;
+                let mut flags = 0;
+                assert_ne!(
+                    GetLayeredWindowAttributes(bar, &mut color, &mut alpha, &mut flags),
+                    0
+                );
+                assert_eq!(alpha, crate::desktop::overlay_opacity(true));
+                assert_eq!(
+                    GetWindowLongPtrW(bar, GWL_EXSTYLE) & WS_EX_NOREDIRECTIONBITMAP as isize,
+                    0
+                );
+            }
             // Theme changes reapply the material without changing compact alpha.
             material(raw(bar), false, true);
             let mut alpha = 0;

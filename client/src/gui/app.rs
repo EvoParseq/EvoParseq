@@ -617,7 +617,11 @@ impl App {
                 }
                 let tracked = self.tick();
                 if handle != 0 {
-                    return tracked.chain(window::set_mode(id, window::Mode::Windowed));
+                    // Showing a hidden winit window can restore its extended styles.
+                    // Apply alpha after that operation and after the stream binding exists.
+                    return tracked
+                        .chain(window::set_mode(id, window::Mode::Windowed))
+                        .chain(self.native_material(id));
                 }
                 return tracked;
             }
