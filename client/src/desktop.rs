@@ -80,13 +80,17 @@ pub enum Page {
     Details,
 }
 pub const NAVIGATION: [(Page, &str); 2] = [(Page::Hosts, "Hosts"), (Page::Settings, "Settings")];
-pub const INPUTS: [&str; 3] = ["Off", "Windows absolute", "Alluno VHID relative"];
-pub const DISPLAYS: [&str; 4] = [
-    "Automatic",
-    "Virtual 720p",
-    "Virtual stream size",
-    "Physical",
-];
+pub const INPUTS: [&str; 3] = ["Off", "Windows absolute", "Windows relative"];
+pub const DISPLAYS: [&str; 3] = ["Automatic", "Virtual stream size", "Physical"];
+pub fn display_mode(index: usize) -> Option<u8> {
+    [0, 2, 3].get(index).copied()
+}
+pub fn display_label(mode: u8) -> &'static str {
+    [0, 2, 3]
+        .iter()
+        .position(|v| *v == mode)
+        .map_or("Automatic", |i| DISPLAYS[i])
+}
 pub fn gpu_label(gpu: &crate::connection_settings::GpuPreference) -> String {
     format!("{} · {:016X}", gpu.name, gpu.luid)
 }
@@ -197,6 +201,7 @@ impl VideoDraft {
     }
 }
 pub struct Editor {
+    pub controls: crate::session_controls::Controls,
     pub defaults: evoparseq_core::control::SessionDefaults,
     pub page: Page,
     pub selected: Option<usize>,
@@ -211,6 +216,7 @@ pub struct Editor {
 impl Editor {
     pub fn new(book: &Book) -> Self {
         Self {
+            controls: book.controls,
             defaults: book.defaults,
             page: Page::Hosts,
             selected: None,
@@ -253,6 +259,7 @@ impl Editor {
         next.video = self.video.video()?;
         next.slice_rows = self.slice_rows;
         next.defaults = self.defaults;
+        next.controls = self.controls;
         let draft = std::mem::replace(&mut self.network, network::Draft::new(&book.network));
         next.network = book.network.updated(draft, protect)?;
         next.validate()?;

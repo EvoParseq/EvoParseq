@@ -565,12 +565,12 @@ mod tests {
         let ci = crate::secure::Identity::generate();
         let ap = crate::secure::Peer::parse(&ai.public.to_string()).unwrap();
         a.secure(Some(&Arc::new(crate::signaling::Protection {
-            identity: ai,
+            identity: ai.into(),
             peer: ci.public,
         })))
         .unwrap();
         b.secure(Some(&Arc::new(crate::signaling::Protection {
-            identity: bi,
+            identity: bi.into(),
             peer: ap,
         })))
         .unwrap();

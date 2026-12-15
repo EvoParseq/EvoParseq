@@ -1,0 +1,171 @@
+//! Foreground-only documented Win32 raw mouse and keyboard capture.
+use super::video_window::Window;
+use std::{
+    ptr::{null, null_mut},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{Input::KeyboardAndMouse::*, Input::*, WindowsAndMessaging::*},
+};
+
+static TARGET: AtomicUsize = AtomicUsize::new(0);
+pub const SHORTCUT: u32 = WM_APP + 17;
+static DOWN: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
+
+#[derive(Default)]
+pub struct Capture {
+    raw: bool,
+    clipped: bool,
+    hook: usize,
+}
+impl Capture {
+    pub unsafe fn release(&mut self) {
+        if self.clipped {
+            ClipCursor(null());
+            self.clipped = false;
+        }
+        if self.raw {
+            let device = RAWINPUTDEVICE {
+                usUsagePage: 1,
+                usUsage: 2,
+                dwFlags: RIDEV_REMOVE,
+                hwndTarget: null_mut(),
+            };
+            RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32);
+            self.raw = false;
+        }
+        if self.hook != 0 {
+            TARGET.store(0, Ordering::Release);
+            UnhookWindowsHookEx(self.hook as HHOOK);
+            self.hook = 0;
+        }
+    }
+    pub unsafe fn update(&mut self, window: &Window) {
+        let hwnd = window.handle();
+        let focused = GetForegroundWindow() == hwnd
+            && !window.closing.load(Ordering::Acquire)
+            && IsIconic(hwnd) == 0;
+        let mode = window.panel.state().input;
+        if !focused || mode == 0 {
+            self.release();
+            return;
+        }
+        let controls = window.controls();
+        let relative = crate::session_controls::relative(mode);
+        if relative != self.raw {
+            let device = RAWINPUTDEVICE {
+                usUsagePage: 1,
+                usUsage: 2,
+                dwFlags: if relative { 0 } else { RIDEV_REMOVE },
+                hwndTarget: if relative { hwnd } else { null_mut() },
+            };
+            if RegisterRawInputDevices(&device, 1, size_of::<RAWINPUTDEVICE>() as u32) != 0 {
+                self.raw = relative;
+            } else {
+                log::warn!("raw_mouse_registration_failed error={}", GetLastError());
+            }
+        }
+        if crate::session_controls::confine(controls, mode, focused) {
+            let mut rect = RECT::default();
+            let mut origin = POINT::default();
+            if GetClientRect(hwnd, &mut rect) != 0
+                && ClientToScreen(hwnd, &mut origin) != 0
+                && rect.right > 0
+                && rect.bottom > 0
+            {
+                rect.left += origin.x;
+                rect.right += origin.x;
+                rect.top += origin.y;
+                rect.bottom += origin.y;
+                self.clipped = ClipCursor(&rect) != 0;
+            }
+        } else if self.clipped {
+            ClipCursor(null());
+            self.clipped = false;
+        }
+        if controls.capture.keyboard() && self.hook == 0 {
+            for key in &DOWN {
+                key.store(false, Ordering::Relaxed);
+            }
+            let hook =
+                SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), GetModuleHandleW(null()), 0);
+            if !hook.is_null() {
+                self.hook = hook as usize;
+                TARGET.store(hwnd as usize, Ordering::Release);
+            } else {
+                log::warn!("keyboard_capture_failed error={}", GetLastError());
+            }
+        } else if !controls.capture.keyboard() && self.hook != 0 {
+            TARGET.store(0, Ordering::Release);
+            UnhookWindowsHookEx(self.hook as HHOOK);
+            self.hook = 0;
+        }
+    }
+}
+unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let hwnd = TARGET.load(Ordering::Acquire) as HWND;
+    if code == HC_ACTION as i32 && !hwnd.is_null() && GetForegroundWindow() == hwnd {
+        let key = &*(lp as *const KBDLLHOOKSTRUCT);
+        if key.scanCode > 0 && key.scanCode <= 127 && key.vkCode < 256 {
+            let down = matches!(wp as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let repeated = DOWN[key.vkCode as usize].swap(down, Ordering::Relaxed) && down;
+            let data = (1usize
+                | ((key.scanCode as usize) << 16)
+                | (usize::from(key.flags & LLKHF_EXTENDED != 0) << 24)
+                | (usize::from(repeated) << 30)
+                | (usize::from(!down) << 31)) as isize;
+            let held = |keys: &[usize]| keys.iter().any(|key| DOWN[*key].load(Ordering::Relaxed));
+            if down
+                && matches!(key.vkCode, 0x47 | 0x48 | 0x4f)
+                && held(&[0x11, 0xa2, 0xa3])
+                && held(&[0x10, 0xa0, 0xa1])
+                && PostMessageW(hwnd, SHORTCUT, key.vkCode as usize, data) != 0
+            {
+                return 1;
+            }
+            // Posting never waits or takes application locks in the hook.
+            if PostMessageW(
+                hwnd,
+                if down { WM_KEYDOWN } else { WM_KEYUP },
+                key.vkCode as usize,
+                data,
+            ) != 0
+            {
+                return 1;
+            }
+        }
+    }
+    CallNextHookEx(null_mut(), code, wp, lp)
+}
+pub unsafe fn mouse(window: &Window, lp: LPARAM) {
+    if GetForegroundWindow() != window.handle()
+        || !crate::session_controls::relative(window.panel.state().input)
+    {
+        return;
+    }
+    let mut raw: RAWINPUT = std::mem::zeroed();
+    let mut size = size_of::<RAWINPUT>() as u32;
+    if GetRawInputData(
+        lp as HRAWINPUT,
+        RID_INPUT,
+        (&mut raw as *mut RAWINPUT).cast(),
+        &mut size,
+        size_of::<RAWINPUTHEADER>() as u32,
+    ) == u32::MAX
+        || raw.header.dwType != RIM_TYPEMOUSE
+    {
+        return;
+    }
+    let mouse = raw.data.mouse;
+    if mouse.usFlags & MOUSE_MOVE_ABSOLUTE as u16 != 0 {
+        return;
+    }
+    window.panel.change(|s| {
+        s.x =
+            s.x.wrapping_add_signed(mouse.lLastX.clamp(i16::MIN as i32, i16::MAX as i32) as i16);
+        s.y =
+            s.y.wrapping_add_signed(mouse.lLastY.clamp(i16::MIN as i32, i16::MAX as i32) as i16);
+    });
+}

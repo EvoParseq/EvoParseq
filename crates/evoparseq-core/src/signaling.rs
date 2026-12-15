@@ -1,6 +1,6 @@
 //! Nostr is an untrusted mailbox, never an authorization service or media relay.
 use crate::{config::Stream, negotiation::Hello};
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use futures_util::{
     stream::{BoxStream, SelectAll, SplitSink},
     SinkExt, StreamExt,
@@ -110,6 +110,8 @@ pub enum Body {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Signal {
+    #[serde(skip)]
+    pub(crate) authenticated_peer: Option<crate::secure::Peer>,
     pub protocol: String,
     pub version: u8,
     pub session: String,
@@ -119,6 +121,7 @@ pub struct Signal {
 impl Signal {
     pub fn new(session: String, body: Body) -> Result<Self> {
         Ok(Self {
+            authenticated_peer: None,
             protocol: "evoparseq".into(),
             version: 5,
             session,
@@ -278,6 +281,8 @@ enum Received {
 const PEER_LIST_SUBSCRIPTION: &str = "evoparseq-peer";
 pub struct Mailbox {
     protection: Option<std::sync::Arc<Protection>>,
+    allowed: Vec<std::sync::Arc<Protection>>,
+    locked_peer: Option<PublicKey>,
     presence: Option<std::sync::Arc<std::sync::Mutex<crate::presence::Publisher>>>,
     instance: Option<String>,
     observer: Option<std::sync::Arc<crate::host_status::HostStatus>>,
@@ -301,7 +306,7 @@ pub struct Mailbox {
     peer_subscriptions: Vec<bool>,
 }
 pub(crate) struct Protection {
-    pub identity: crate::secure::Identity,
+    pub identity: std::sync::Arc<crate::secure::Identity>,
     pub peer: crate::secure::Peer,
 }
 impl Mailbox {
@@ -317,7 +322,17 @@ impl Mailbox {
         };
         ensure!(event.as_json().len() <= MAX_SIGNAL, "oversized Nostr event");
         let gift = UnwrappedGift::from_gift_wrap(&self.keys, event)?;
-        protected_unseal(&p.identity, &p.peer, gift, now)
+        let p = if self.allowed.is_empty() {
+            p
+        } else {
+            self.allowed
+                .iter()
+                .find(|p| p.peer.nostr == gift.sender)
+                .context("unpaired sender")?
+        };
+        let mut signal = protected_unseal(&p.identity, &p.peer, gift, now)?;
+        signal.authenticated_peer = Some(p.peer.clone());
+        Ok(signal)
     }
 
     pub async fn connect(keys: Keys, peer: PublicKey, relays: &[String]) -> Result<Self> {
@@ -367,6 +382,8 @@ impl Mailbox {
     fn empty(keys: Keys, peer: PublicKey, public_only: bool) -> Self {
         Self {
             protection: None,
+            allowed: Vec::new(),
+            locked_peer: None,
             presence: None,
             instance: None,
             observer: None,
@@ -424,6 +441,13 @@ impl Mailbox {
     /// Best effort on the already subscribed host inboxes, never peer discovery
     /// or ACK waits. These same inboxes are discoverable via the host's NIP-65.
     async fn publish_presence(&mut self, query: Option<&str>) {
+        self.publish_presence_for(query, None).await;
+    }
+    async fn publish_presence_for(
+        &mut self,
+        query: Option<&str>,
+        recipient: Option<&crate::secure::Peer>,
+    ) {
         let Some(publisher) = &self.presence else {
             return;
         };
@@ -439,23 +463,36 @@ impl Mailbox {
             return;
         };
         signal.expires = expires;
-        let Ok(event) = self.seal_signal(&signal) else {
-            return;
-        };
-        let message = Message::Text(serde_json::json!(["EVENT", event]).to_string().into());
-        let sends = self
-            .sinks
-            .iter_mut()
-            .zip(&self.live)
-            .filter(|(_, live)| **live)
-            .map(|(sink, _)| {
-                let message = message.clone();
-                async move {
-                    let _ =
-                        tokio::time::timeout(Duration::from_millis(100), sink.send(message)).await;
-                }
-            });
-        futures_util::future::join_all(sends).await;
+        let events: Vec<_> =
+            if let (Some(recipient), Some(protection)) = (recipient, &self.protection) {
+                protected_seal(&protection.identity, recipient, &signal)
+                    .into_iter()
+                    .collect()
+            } else if !self.allowed.is_empty() {
+                self.allowed
+                    .iter()
+                    .filter_map(|p| protected_seal(&p.identity, &p.peer, &signal).ok())
+                    .collect()
+            } else {
+                self.seal_signal(&signal).into_iter().collect()
+            };
+        for event in events {
+            let message = Message::Text(serde_json::json!(["EVENT", event]).to_string().into());
+            let sends = self
+                .sinks
+                .iter_mut()
+                .zip(&self.live)
+                .filter(|(_, live)| **live)
+                .map(|(sink, _)| {
+                    let message = message.clone();
+                    async move {
+                        let _ =
+                            tokio::time::timeout(Duration::from_millis(100), sink.send(message))
+                                .await;
+                    }
+                });
+            futures_util::future::join_all(sends).await;
+        }
     }
     fn report_health(&self) {
         if let Some(observer) = &self.observer {
@@ -587,8 +624,24 @@ impl Mailbox {
                 {
                     continue;
                 }
+                if self.locked_peer.is_some_and(|peer| {
+                    signal
+                        .authenticated_peer
+                        .as_ref()
+                        .is_some_and(|p| p.nostr != peer)
+                }) && !matches!(signal.body, Body::PresenceQuery)
+                {
+                    continue;
+                }
                 self.seen.retain(|(_, expires)| *expires > now);
-                let key = signal.replay_key();
+                let key = format!(
+                    "{}:{}",
+                    signal
+                        .authenticated_peer
+                        .as_ref()
+                        .map_or(self.peer, |p| p.nostr),
+                    signal.replay_key()
+                );
                 if self.seen.iter().any(|(seen, _)| seen == &key) {
                     continue;
                 }
@@ -599,7 +652,11 @@ impl Mailbox {
                 }
                 self.seen.push_back((key, signal.expires));
                 if matches!(signal.body, Body::PresenceQuery) && self.presence.is_some() {
-                    self.publish_presence(Some(&signal.session)).await;
+                    self.publish_presence_for(
+                        Some(&signal.session),
+                        signal.authenticated_peer.as_ref(),
+                    )
+                    .await;
                     continue;
                 }
                 return Ok(Received::Signal(Box::new(signal)));
@@ -751,11 +808,11 @@ mod tests {
         let signal = Signal::new(session_id().unwrap(), Body::Discover).unwrap();
         let legacy = seal(&a.keys, b.keys.public_key(), &signal).unwrap();
         sender.protection = Some(std::sync::Arc::new(Protection {
-            identity: a,
+            identity: a.into(),
             peer: bp,
         }));
         receiver.protection = Some(std::sync::Arc::new(Protection {
-            identity: b,
+            identity: b.into(),
             peer: ap,
         }));
         assert!(receiver

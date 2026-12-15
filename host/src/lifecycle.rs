@@ -3,6 +3,22 @@
 use anyhow::{ensure, Result};
 use std::path::{Path, PathBuf};
 
+pub fn parse_peers(text: &str) -> Result<Vec<String>> {
+    let peers: Vec<_> = text
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .take(evoparseq_core::config::MAX_PEERS + 1)
+        .map(|s| evoparseq_core::secure::Peer::parse(s).map(|p| p.to_string()))
+        .collect::<Result<_>>()?;
+    ensure!(
+        !peers.is_empty(),
+        "At least one permitted client key is required"
+    );
+    evoparseq_core::config::validate_peers(&peers[0], &peers[1..])?;
+    Ok(peers)
+}
+
 #[derive(Clone)]
 pub struct Profile {
     pub root: PathBuf,
@@ -27,10 +43,10 @@ impl Profile {
         evoparseq_core::identity::public_pairing_key(&identity)
     }
     pub fn pair(&self, key: &str) -> Result<()> {
-        let peer = evoparseq_core::secure::Peer::parse(key.trim())?;
+        let peers = parse_peers(key)?;
         self.public_key()?;
         let bytes = serde_json::to_vec_pretty(
-            &serde_json::json!({"identity":self.identity(),"peer":peer.to_string()}),
+            &serde_json::json!({"identity":self.identity(),"peer":peers[0],"peers":&peers[1..]}),
         )?;
         let temporary = self.root.join(format!(
             "pair-{}.json",
@@ -65,7 +81,12 @@ impl Profile {
         Ok(Some(settings))
     }
     pub fn peer(&self) -> Result<String> {
-        Ok(self.load()?.map_or_else(String::new, |s| s.peer))
+        Ok(self.load()?.map_or_else(String::new, |s| {
+            std::iter::once(s.peer)
+                .chain(s.peers)
+                .collect::<Vec<_>>()
+                .join("\r\n")
+        }))
     }
 }
 pub fn validate_event_name(name: &str) -> Result<()> {
@@ -92,6 +113,32 @@ pub fn worker_command(executable: &Path, event: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn multiple_permitted_clients_are_explicit_unique_and_bounded() {
+        let keys: Vec<_> = (0..evoparseq_core::config::MAX_PEERS)
+            .map(|_| {
+                evoparseq_core::secure::Identity::generate()
+                    .public
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            parse_peers(&format!("\n{}\n", keys.join("\r\n"))).unwrap(),
+            keys
+        );
+        for value in [
+            String::new(),
+            "invalid".into(),
+            format!("{}\n{}", keys[0], keys[0]),
+            format!(
+                "{}\n{}",
+                keys.join("\n"),
+                evoparseq_core::secure::Identity::generate().public
+            ),
+        ] {
+            assert!(parse_peers(&value).is_err());
+        }
+    }
     #[test]
     fn commands_and_launch_arguments_are_bounded_and_do_not_contain_pairing_secrets() {
         let event = format!("Global\\EvoParseq.Host.Stop.{}", "a".repeat(32));

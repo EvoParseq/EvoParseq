@@ -1,0 +1,83 @@
+# Native session input and image refresh
+
+Windows input now offers Off, Windows absolute, and Windows relative. The
+Alluno VHID option is hidden while its signed-driver backend is unresolved;
+its platform implementation is retained. Relative input uses foreground-only
+Win32 Raw Input and cumulative signed counters, delivered through the existing
+authenticated control snapshots to the ordinary Windows input adapter. It does
+not require the Alluno HID driver. Games that reject injected Windows input or
+require a particular signed driver may still reject this path.
+
+Settings saves a default capture choice (none, mouse, keyboard, both). Session
+controls can change it without changing the saved default. Mouse capture confines
+the pointer to the stream client area. Relative mode also confines it so camera
+motion does not stop at an edge. Keyboard capture forwards Escape, F11 and system
+key chords instead of applying the client's local Escape/F11 actions. Windows'
+secure attention sequence remains OS-owned. Focus loss, closing and disconnect
+release local capture and remote held keys/buttons.
+
+- Ctrl+Shift+G releases capture and returns to Windows absolute input.
+- Ctrl+Shift+H completely hides/restores both overlay windows.
+- Ctrl+Shift+O retains the existing compact/expanded overlay control.
+
+Settings can start sessions with the overlay completely hidden. This is separate
+from its compact, draggable form.
+
+Custom OS cursors use a bounded, lossless cursor channel inside the same DTLS
+session, with hotspot, premultiplied BGRA and exact monochrome AND/XOR masks.
+Only the latest image is retained; fragments are acknowledged and retried,
+bounded to 256x256 pixels, and use the existing sender pacer. Cursor transfer
+does not read decoded video or create a video-processing pass. Unavailable or
+oversized images retain the standard cursor fallback. A cursor drawn directly
+by a game into its framebuffer is part of the captured video, not a separate
+Windows cursor. These APIs cannot reconstruct a game cursor absent from both
+the OS cursor and captured framebuffer. Animated OS cursors are sampled at the
+existing control cadence, not at a promised display refresh rate.
+
+The removed Virtual 720p display value is rejected by session validation and has
+no host creation branch. Old client profiles migrate that saved value to Virtual
+stream size. Display values keep stable explicit identifiers for Automatic,
+Virtual stream size and Physical. No 720p cap remains in VDD creation/update.
+
+The host pairing window accepts up to six unique, explicitly permitted client
+keys, one per line. Each retains its P-384 authentication pins. The existing
+single session loop pins its admitted client for the whole connection and
+publishes busy presence to all permitted clients; another paired client cannot
+take over an active connection. Saving the list replaces the authorization list.
+
+## Static image refinement and Phaze comparison
+
+The inspected `dev` Phaze adapter implements bounded FEC, packet ordering and
+decoder/reference recovery. These protect compressed delivery, but the client
+source does not expose the closed host's encoder quantization or idle-refresh
+policy. Absence of artifacts there is not proof of a specific encoder algorithm.
+
+The native host previously stopped idle refinement after a small compressed
+sample, although a skipped-block predictive frame cannot prove image quality.
+It also retained idle input only for immediate-output native encoders, leaving
+asynchronous Media Foundation without this path. Refinement now retains the
+existing NV12 allocator lease for either kind, waits for pending output before
+resubmission, updates timestamps, performs a bounded eight-pass tail and requests
+a final keyframe. Real changing frames also request at most one periodic
+keyframe every two seconds, covering persistent low-motion references without
+an infinite GOP. Unsupported optional requests are logged; they do not terminate
+the session or imply that a keyframe was produced. Existing congestion, encoded
+frame deadlines, repair/FEC and bitrate limits remain authoritative.
+
+The retained host encoder texture is reused read-only. There is no additional
+decoded-frame copy, CPU readback, media thread or independent refinement timer.
+This encoder refinement is additional GPU encoder work, not the application's
+Zero copy presentation mode. Image quality and game-specific behavior require
+live validation on the target GPU/driver; synthetic CI does not establish them.
+
+## Documented Windows contracts
+
+- [Raw Input](https://learn.microsoft.com/en-us/windows/win32/inputdev/about-raw-input)
+  and [WM_INPUT cleanup](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-input).
+- [Using cursors](https://learn.microsoft.com/en-us/windows/win32/menurc/using-cursors),
+  [GetIconInfo ownership](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-geticoninfo)
+  and [CreateIconIndirect](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-createiconindirect).
+- [ClipCursor](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-clipcursor)
+  and [LowLevelKeyboardProc](https://learn.microsoft.com/en-us/windows/win32/winmsg/lowlevelkeyboardproc).
+
+These are platform APIs, not W3C/IETF protocols.

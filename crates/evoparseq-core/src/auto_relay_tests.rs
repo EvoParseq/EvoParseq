@@ -1542,11 +1542,11 @@ async fn host_accepts_two_sessions_after_rejection_and_releases_idle_capture() {
     let mut client = Mailbox::empty(a.keys.clone(), b.keys.public_key(), false);
     let mut host = Mailbox::empty(b.keys.clone(), a.keys.public_key(), false);
     client.protection = Some(Arc::new(super::super::Protection {
-        identity: a,
+        identity: a.into(),
         peer: bp,
     }));
     host.protection = Some(Arc::new(super::super::Protection {
-        identity: b,
+        identity: b.into(),
         peer: ap,
     }));
     for m in [&mut client, &mut host] {
@@ -1662,11 +1662,11 @@ async fn protected_startup_and_pool_replacement_never_accept_a_legacy_message() 
     let mut am = Mailbox::empty(a.keys.clone(), b.keys.public_key(), true);
     let mut bm = Mailbox::empty(b.keys.clone(), a.keys.public_key(), true);
     am.protection = Some(Arc::new(super::super::Protection {
-        identity: a,
+        identity: a.into(),
         peer: bp,
     }));
     bm.protection = Some(Arc::new(super::super::Protection {
-        identity: b,
+        identity: b.into(),
         peer: ap,
     }));
     let (apath, bpath) = (f.cache("protected-a"), f.cache("protected-b"));
@@ -1703,7 +1703,7 @@ async fn private_presence_tracks_busy_shutdown_without_advertising_or_opening_me
         .inbox(host.keys.clone(), client.keys.public_key(), "presence-host")
         .await;
     server.mailbox.protection = Some(Arc::new(super::super::Protection {
-        identity: host,
+        identity: host.into(),
         peer: client_peer,
     }));
     let public_lists = f

@@ -181,11 +181,11 @@ async fn exercise_carrier(directory: &Path, attempt: Attempt) -> Result<()> {
     let ap = crate::secure::Peer::parse(&a.public.to_string())?;
     let bp = crate::secure::Peer::parse(&b.public.to_string())?;
     client.secure(Some(&Arc::new(crate::signaling::Protection {
-        identity: a,
+        identity: a.into(),
         peer: bp,
     })))?;
     host.secure(Some(&Arc::new(crate::signaling::Protection {
-        identity: b,
+        identity: b.into(),
         peer: ap,
     })))?;
     let (cd, hd) = tokio::try_join!(

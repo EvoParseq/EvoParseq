@@ -2,6 +2,7 @@
 mod app;
 mod caption;
 mod icons;
+mod input_capture;
 mod platform;
 mod style;
 pub mod video_window;

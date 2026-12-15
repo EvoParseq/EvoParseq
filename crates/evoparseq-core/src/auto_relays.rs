@@ -50,6 +50,51 @@ pub(crate) enum Inbox {
     Automatic(Box<AutoMailbox>),
 }
 impl Inbox {
+    pub(crate) fn permit_clients(&mut self, additional: &[String]) -> Result<()> {
+        let mailbox = self.mailbox_mut();
+        let primary = mailbox
+            .protection
+            .as_ref()
+            .context("missing protected host identity")?
+            .clone();
+        crate::config::validate_peers(&primary.peer.to_string(), additional)?;
+        mailbox.allowed = vec![primary.clone()];
+        for key in additional {
+            mailbox.allowed.push(Arc::new(super::Protection {
+                identity: primary.identity.clone(),
+                peer: crate::secure::Peer::parse(key)?,
+            }));
+        }
+        Ok(())
+    }
+    fn select_sender(&mut self, signal: &Signal) -> Result<()> {
+        let Some(peer) = &signal.authenticated_peer else {
+            return Ok(());
+        };
+        let mailbox = self.mailbox_mut();
+        ensure!(
+            mailbox
+                .locked_peer
+                .is_none_or(|locked| locked == peer.nostr),
+            "another client already owns this session"
+        );
+        if mailbox.peer != peer.nostr {
+            let selected = mailbox
+                .allowed
+                .iter()
+                .find(|p| p.peer.nostr == peer.nostr)
+                .context("unpaired signal sender")?
+                .clone();
+            mailbox.peer = selected.peer.nostr;
+            mailbox.protection = Some(selected);
+        }
+        Ok(())
+    }
+    #[cfg(any(feature = "host-capture", test))]
+    pub(crate) fn lock_client(&mut self, locked: bool) {
+        let mailbox = self.mailbox_mut();
+        mailbox.locked_peer = locked.then_some(mailbox.peer);
+    }
     pub(crate) fn protection(&self) -> Option<&Arc<super::Protection>> {
         match self {
             Self::Manual(m) => m.protection.as_ref(),
@@ -62,7 +107,10 @@ impl Inbox {
         relays: Option<&[String]>,
         cache: &Path,
     ) -> Result<Self> {
-        let protection = Arc::new(super::Protection { identity, peer });
+        let protection = Arc::new(super::Protection {
+            identity: identity.into(),
+            peer,
+        });
         match relays {
             Some(urls) => {
                 let mut m = Mailbox::connect(
@@ -224,12 +272,14 @@ impl Inbox {
         mailbox.publish_presence(None).await;
     }
     pub(crate) async fn receive(&mut self, session: Option<&str>) -> Result<Signal> {
-        if session.is_some() {
+        let signal = if session.is_some() {
             tokio::time::timeout(Duration::from_secs(30), self.receive_with_presence(session))
                 .await?
         } else {
             self.receive_with_presence(None).await
-        }
+        }?;
+        self.select_sender(&signal)?;
+        Ok(signal)
     }
     async fn receive_with_presence(&mut self, session: Option<&str>) -> Result<Signal> {
         loop {
@@ -268,6 +318,65 @@ impl Inbox {
             }
             tokio::task::yield_now().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod permitted_client_tests {
+    use super::*;
+    #[test]
+    fn authenticated_clients_share_one_admission_and_preserve_distinct_pins() {
+        let host = crate::secure::Identity::generate();
+        let first = crate::secure::Identity::generate();
+        let second = crate::secure::Identity::generate();
+        let stranger = crate::secure::Identity::generate();
+        let host_peer = host.public.clone();
+        let mut mailbox = Mailbox::empty(host.keys.clone(), first.public.nostr, false);
+        mailbox.protection = Some(Arc::new(super::super::Protection {
+            identity: host.into(),
+            peer: first.public.clone(),
+        }));
+        let mut inbox = Inbox::Manual(Box::new(mailbox));
+        inbox.permit_clients(&[second.public.to_string()]).unwrap();
+        let signal = Signal::new(session_id().unwrap(), Body::Discover).unwrap();
+        let unseal = |inbox: &mut Inbox, identity: &crate::secure::Identity| {
+            let event = super::super::protected_seal(identity, &host_peer, &signal).unwrap();
+            inbox
+                .mailbox_mut()
+                .unseal_signal(&event, unix_seconds().unwrap())
+        };
+        assert!(unseal(&mut inbox, &stranger).is_err());
+        let accepted = unseal(&mut inbox, &first).unwrap();
+        inbox.select_sender(&accepted).unwrap();
+        inbox.lock_client(true);
+        let other = unseal(&mut inbox, &second).unwrap();
+        assert!(inbox.select_sender(&other).is_err());
+        assert_eq!(
+            inbox.protection().unwrap().peer.to_string(),
+            first.public.to_string()
+        );
+        inbox.lock_client(false);
+        inbox.select_sender(&other).unwrap();
+        assert_eq!(
+            inbox.protection().unwrap().peer.to_string(),
+            second.public.to_string()
+        );
+        inbox.lock_client(true);
+        assert!(inbox.select_sender(&accepted).is_err());
+        let serialized = serde_json::to_string(&other).unwrap();
+        assert!(!serialized.contains("authenticated_peer"));
+        assert!(serde_json::from_str::<Signal>(&serialized)
+            .unwrap()
+            .authenticated_peer
+            .is_none());
+        let mut duplicates = vec![first.public.to_string(); crate::config::MAX_PEERS];
+        assert!(crate::config::validate_peers(&second.public.to_string(), &duplicates).is_err());
+        duplicates.truncate(1);
+        assert!(crate::config::validate_peers(&first.public.to_string(), &duplicates).is_err());
+        assert!(crate::config::validate_peers("invalid", &duplicates).is_err());
+        assert!(
+            crate::config::validate_peers(&first.public.to_string(), &["invalid".into()]).is_err()
+        );
     }
 }
 
@@ -932,6 +1041,8 @@ impl AutoMailbox {
         }
         let mut next = Mailbox::empty(self.mailbox.keys.clone(), self.mailbox.peer, true);
         next.protection = self.mailbox.protection.clone();
+        next.allowed = self.mailbox.allowed.clone();
+        next.locked_peer = self.mailbox.locked_peer;
         next.presence = self.mailbox.presence.clone();
         next.observer = self.mailbox.observer.clone();
         next.instance = self.mailbox.instance.clone();
@@ -1208,6 +1319,15 @@ impl AutoMailbox {
     }
     async fn destinations(&mut self) -> Result<Vec<String>> {
         self.drain_ready();
+        if self
+            .cache
+            .peer
+            .as_ref()
+            .is_some_and(|event| event.pubkey != self.mailbox.peer)
+        {
+            self.cache.peer = None;
+            self.peer_observed = false;
+        }
         if self.peer_observed
             && self
                 .mailbox
@@ -1496,6 +1616,8 @@ impl AutoMailbox {
         self.expire_relays(Instant::now());
         let mut mailbox = Mailbox::empty(self.mailbox.keys.clone(), self.mailbox.peer, true);
         mailbox.protection = self.mailbox.protection.clone();
+        mailbox.allowed = self.mailbox.allowed.clone();
+        mailbox.locked_peer = self.mailbox.locked_peer;
         mailbox.presence = self.mailbox.presence.clone();
         mailbox.observer = self.mailbox.observer.clone();
         mailbox.instance = self.mailbox.instance.clone();
@@ -1549,6 +1671,9 @@ impl AutoMailbox {
             }
         }
         if !work.mailbox.sinks.is_empty() {
+            work.mailbox.protection = self.mailbox.protection.clone();
+            work.mailbox.peer = self.mailbox.peer;
+            work.mailbox.locked_peer = self.mailbox.locked_peer;
             self.mailbox = work.mailbox;
             self.urls = work.urls;
             self.advertised = work.advertised;

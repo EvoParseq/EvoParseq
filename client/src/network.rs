@@ -23,15 +23,15 @@ pub enum Route {
 impl Route {
     pub const LABELS: [&'static str; 4] = [
         "Automatic (direct preferred)",
-        "TURN test: UDP",
-        "TURN test: TCP",
-        "TURN test: TLS",
+        "TURN: UDP",
+        "TURN: TCP",
+        "TURN: TLS",
     ];
     pub fn explanation(self) -> &'static str {
         if self == Self::Automatic {
             "Direct preferred on LAN, VPN and Internet; optional Cloudflare TURN fallback."
         } else {
-            "TURN test mode: direct connections are skipped, including over a VPN."
+            "TURN-only mode: direct connections are skipped, including over a VPN."
         }
     }
     pub fn from_index(index: usize) -> Result<Self> {
@@ -96,7 +96,7 @@ impl Settings {
         );
         ensure!(
             self.route == Route::Automatic || self.enabled,
-            "TURN test mode requires Cloudflare TURN to be enabled"
+            "TURN-only mode requires Cloudflare TURN to be enabled"
         );
         if self.enabled {
             ensure!(

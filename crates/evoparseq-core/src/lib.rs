@@ -61,3 +61,5 @@ pub mod sound;
 pub mod transport;
 #[cfg(all(windows, feature = "host-capture"))]
 pub mod windows;
+
+pub mod cursor_image;

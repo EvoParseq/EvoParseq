@@ -26,6 +26,7 @@ const READY: u32 = WM_APP + 10;
 const CURSOR_CHANGED: u32 = WM_APP + 12;
 const APPEARANCE_CHANGED: u32 = WM_APP + 15;
 const OVERLAY_CHANGED: u32 = WM_APP + 14;
+const CAPTURE_CHANGED: u32 = WM_APP + 16;
 const DESTROY: u32 = WM_APP + 11;
 pub struct Window {
     pub panel: Arc<evoparseq_core::control::Panel>,
@@ -33,6 +34,9 @@ pub struct Window {
     pub overlay_collapsed: AtomicBool,
     pub caption_dark: AtomicBool,
     pub overlay_tracking: Mutex<super::platform::Tracking>,
+    controls: Mutex<crate::session_controls::Controls>,
+    custom_cursor: Mutex<(u32, Option<evoparseq_core::cursor_image::platform::Cursor>)>,
+    capture: Mutex<super::input_capture::Capture>,
     pointer_position: Mutex<Option<(i16, i16)>>,
     thread: u32,
     handle: AtomicUsize,
@@ -57,6 +61,9 @@ impl Window {
             overlay_collapsed: AtomicBool::new(false),
             caption_dark: AtomicBool::new(true),
             overlay_tracking: Default::default(),
+            controls: Default::default(),
+            custom_cursor: Default::default(),
+            capture: Default::default(),
             pointer_position: Default::default(),
             thread: unsafe { GetCurrentThreadId() },
             handle: AtomicUsize::new(0),
@@ -158,6 +165,20 @@ impl Window {
         self.overlay_collapsed.fetch_xor(true, Ordering::AcqRel);
         self.refresh_overlay();
     }
+    pub fn controls(&self) -> crate::session_controls::Controls {
+        *self.controls.lock().unwrap()
+    }
+    pub fn set_controls(&self, value: crate::session_controls::Controls) {
+        self.panel.release();
+        *self.controls.lock().unwrap() = value;
+        self.refresh_capture();
+        self.refresh_overlay();
+    }
+    pub fn refresh_capture(&self) {
+        unsafe {
+            PostMessageW(self.handle(), CAPTURE_CHANGED, 0, 0);
+        }
+    }
     pub fn refresh_cursor(&self) {
         unsafe {
             PostMessageW(self.handle(), CURSOR_CHANGED, 0, 0);
@@ -173,6 +194,37 @@ impl Window {
             .map(|s| (s.cursor, s.cursor_shape))
             .unwrap_or_default();
         let id = evoparseq_core::cursor::for_input(self.panel.state().input, cursor.0, cursor.1);
+        let mut custom = self.custom_cursor.lock().unwrap();
+        let image = self.panel.cursor_image.lock().unwrap();
+        let expected = self
+            .panel
+            .stats
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|s| s.cursor_revision);
+        if self.panel.state().input != 0 && id.is_some() && expected.is_some() {
+            if let Some((revision, image)) = image
+                .as_ref()
+                .filter(|(revision, _)| Some(*revision) == expected)
+            {
+                if custom.0 != *revision {
+                    if let Ok(cursor) =
+                        evoparseq_core::cursor_image::platform::Cursor::create(image)
+                    {
+                        // Never destroy a private cursor while it is selected.
+                        SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+                        *custom = (*revision, Some(cursor));
+                    }
+                }
+                if custom.0 == *revision {
+                    if let Some(cursor) = &custom.1 {
+                        SetCursor(cursor.0 as HCURSOR);
+                        return;
+                    }
+                }
+            }
+        }
         let cursor = id.map_or(null_mut(), |n| {
             LoadCursorW(null_mut(), n as usize as *const u16)
         });
@@ -471,7 +523,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 return 0;
             }
+            WM_INPUT => {
+                super::input_capture::mouse(window, lp);
+                return DefWindowProcW(hwnd, msg, wp, lp);
+            }
+            CAPTURE_CHANGED | WM_SETFOCUS => {
+                window.capture.lock().unwrap().update(window);
+                return 0;
+            }
             WM_CLOSE => {
+                window.capture.lock().unwrap().release();
                 window.request_stop();
                 ShowWindow(hwnd, SW_HIDE);
                 return 0;
@@ -480,29 +541,63 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if msg != WM_SIZE || wp != SIZE_MINIMIZED as usize {
                     layout(window);
                 }
+                window.capture.lock().unwrap().update(window);
                 super::platform::follow(window);
             }
             WM_SHOWWINDOW | WM_ACTIVATE | OVERLAY_CHANGED => {
                 super::platform::follow(window);
             }
-            WM_KEYDOWN
-                if wp == 0x4f
-                    && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) < 0
-                    && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x10) < 0 =>
+            WM_KEYDOWN | super::input_capture::SHORTCUT
+                if matches!(wp, 0x47 | 0x48 | 0x4f)
+                    && (msg == super::input_capture::SHORTCUT
+                        || (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
+                            0x11,
+                        ) < 0
+                            && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
+                                0x10,
+                            ) < 0)) =>
             {
-                window.panel.release();
-                window.toggle_overlay();
+                if lp as usize & (1 << 30) == 0 {
+                    window.panel.release();
+                    if wp == 0x4f {
+                        window.toggle_overlay();
+                    } else {
+                        let mut controls = window.controls();
+                        if wp == 0x48 {
+                            controls.overlay_hidden = !controls.overlay_hidden;
+                        } else {
+                            controls.capture = crate::session_controls::Capture::None;
+                            window.panel.change(|s| {
+                                s.release();
+                                s.input = evoparseq_core::control::ABSOLUTE;
+                            });
+                        }
+                        window.set_controls(controls);
+                    }
+                }
                 return 0;
             }
             FULLSCREEN => {
                 window.toggle_fullscreen();
                 return 0;
             }
-            WM_KEYDOWN if wp == 0x7a => {
+            WM_KEYDOWN
+                if wp == 0x7a
+                    && !crate::session_controls::forward_escape(
+                        window.controls(),
+                        window.panel.state().input,
+                    ) =>
+            {
                 window.toggle_fullscreen();
                 return 0;
             }
-            WM_KEYDOWN if wp == 0x1b => {
+            WM_KEYDOWN
+                if wp == 0x1b
+                    && !crate::session_controls::forward_escape(
+                        window.controls(),
+                        window.panel.state().input,
+                    ) =>
+            {
                 if window.fullscreen.load(Ordering::Acquire) {
                     window.toggle_fullscreen();
                 } else {
@@ -514,11 +609,23 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 window.panel.change(|s| s.buttons = 0);
             }
             WM_KILLFOCUS | WM_CANCELMODE => {
+                window.capture.lock().unwrap().release();
                 window.panel.release();
                 *window.pointer_position.lock().unwrap() = None;
             }
             WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP
-                if wp != 0x7a && wp != 0x1b && window.panel.state().input != 0 =>
+                if (wp != 0x7a
+                    || crate::session_controls::forward_escape(
+                        window.controls(),
+                        window.panel.state().input,
+                    ))
+                    && (wp != 0x1b
+                        || crate::session_controls::forward_escape(
+                            window.controls(),
+                            window.panel.state().input,
+                        ))
+                    && window.panel.state().input != 0
+                    && GetForegroundWindow() == hwnd =>
             {
                 let code = ((lp as usize >> 16) & 127) | (((lp as usize >> 24) & 1) << 7);
                 if code != 0 {
@@ -576,6 +683,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 if msg == WM_MOUSEWHEEL {
                     window.panel.wheel((wp >> 16) as i16);
+                } else if state.input == evoparseq_core::control::RELATIVE {
+                    window.panel.change(|s| s.buttons = buttons);
                 } else if state.input == 2 {
                     let point = (lp as i16, (lp >> 16) as i16);
                     let old = window.pointer_position.lock().unwrap().replace(point);
@@ -604,6 +713,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return 0;
             }
             WM_NCDESTROY => {
+                window.capture.lock().unwrap().release();
+                SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+                window.custom_cursor.lock().unwrap().1.take();
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 window.handle.store(0, Ordering::Release);
                 window.surface.store(0, Ordering::Release);

@@ -109,6 +109,8 @@ impl Host {
 #[serde(deny_unknown_fields)]
 pub struct Book {
     #[serde(default)]
+    pub controls: crate::session_controls::Controls,
+    #[serde(default)]
     pub logging: bool,
     #[serde(default)]
     pub defaults: evoparseq_core::control::SessionDefaults,
@@ -127,6 +129,7 @@ pub struct Book {
 impl Default for Book {
     fn default() -> Self {
         Self {
+            controls: Default::default(),
             defaults: Default::default(),
             version: 1,
             logging: false,
@@ -190,7 +193,13 @@ impl Book {
         let mut bytes = Vec::new();
         file.take(MAX_FILE as u64 + 1).read_to_end(&mut bytes)?;
         ensure!(bytes.len() <= MAX_FILE, "Saved host list is too large");
-        let book: Self = serde_json::from_slice(&bytes).context("Cannot read saved hosts")?;
+        let mut book: Self = serde_json::from_slice(&bytes).context("Cannot read saved hosts")?;
+        if book.defaults.display == 1 {
+            book.defaults.display = 2;
+        }
+        if book.defaults.input == 2 {
+            book.defaults.input = evoparseq_core::control::RELATIVE;
+        }
         book.validate()?;
         Ok(book)
     }

@@ -17,6 +17,8 @@ pub struct Settings {
     pub identity: PathBuf,
     pub peer: String,
     #[serde(default)]
+    pub peers: Vec<String>,
+    #[serde(default)]
     pub relays: Option<Vec<String>>,
     #[serde(default)]
     pub video: Video,
@@ -27,6 +29,22 @@ pub struct Settings {
 }
 fn default_route() -> String {
     "automatic".into()
+}
+pub const MAX_PEERS: usize = 6;
+pub fn validate_peers(first: &str, additional: &[String]) -> Result<()> {
+    ensure!(additional.len() < MAX_PEERS, "too many permitted clients");
+    if additional.is_empty() {
+        return Ok(());
+    }
+    let mut keys = std::collections::BTreeSet::new();
+    for key in std::iter::once(first).chain(additional.iter().map(String::as_str)) {
+        let peer = crate::secure::Peer::parse(key)?;
+        ensure!(
+            keys.insert(peer.nostr),
+            "duplicate permitted client identity"
+        );
+    }
+    Ok(())
 }
 impl Settings {
     pub fn stream(&self) -> Stream {
@@ -57,12 +75,15 @@ impl Settings {
             struct Authorization {
                 identity: PathBuf,
                 peer: String,
+                #[serde(default)]
+                peers: Vec<String>,
             }
             let auth: Authorization = serde_json::from_slice(&bytes)?;
             Self {
                 defaults: Default::default(),
                 identity: auth.identity,
                 peer: auth.peer,
+                peers: auth.peers,
                 relays: None,
                 permissions: crate::control::Permissions {
                     input: true,
@@ -99,6 +120,7 @@ impl Settings {
         self.stream().validate()?;
         self.mode()?;
         crate::secure::nostr_address(&self.peer)?;
+        validate_peers(&self.peer, &self.peers)?;
         if let Some(relays) = &self.relays {
             ensure!(
                 (2..=4).contains(&relays.len()),
@@ -153,7 +175,10 @@ impl From<Video> for Stream {
 }
 impl Stream {
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.display <= 3, "invalid initial display mode");
+        ensure!(
+            matches!(self.display, 0 | 2 | 3),
+            "invalid initial display mode"
+        );
         self.video.validate()?;
         ensure!(
             self.slice_rows <= self.video.height.div_ceil(16),

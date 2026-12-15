@@ -16,6 +16,7 @@ async fn cancelled_receiver_never_opens_identity_or_network() {
         permissions: Default::default(),
         identity: "missing-isolated-identity.dpapi".into(),
         peer: "00".repeat(32),
+        peers: Vec::new(),
         relays: Some(vec!["wss://one.invalid".into(), "wss://two.invalid".into()]),
         video: Video::default(),
         route: "automatic".into(),
@@ -99,12 +100,12 @@ async fn pair() -> (Endpoint, Endpoint, DTLSConn, DTLSConn) {
     let ap = crate::secure::Peer::parse(&ai.public.to_string()).unwrap();
     let bp = crate::secure::Peer::parse(&bi.public.to_string()).unwrap();
     a.secure(Some(&Arc::new(crate::signaling::Protection {
-        identity: ai,
+        identity: ai.into(),
         peer: bp,
     })))
     .unwrap();
     b.secure(Some(&Arc::new(crate::signaling::Protection {
-        identity: bi,
+        identity: bi.into(),
         peer: ap,
     })))
     .unwrap();
@@ -436,7 +437,7 @@ async fn authenticated_session_repairs_one_missing_part_and_reports_denied_devic
         );
         assert_eq!(assembly.push(h, p, 2)?.unwrap(), bytes);
         let request = State {
-            display: 1,
+            display: 2,
             input: 2,
             audio: true,
             ..Default::default()

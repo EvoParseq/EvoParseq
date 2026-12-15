@@ -52,3 +52,5 @@ pub mod viewport;
 pub use gui::video_window as window;
 #[path = "../../shared/src/connection_log.rs"]
 pub mod experimental_log;
+
+pub mod session_controls;

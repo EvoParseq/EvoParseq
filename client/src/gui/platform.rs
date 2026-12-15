@@ -71,6 +71,11 @@ pub fn material(raw: RawWindowHandle, dark: bool, overlay: bool) {
     if let RawWindowHandle::Win32(raw) = raw {
         unsafe {
             let hwnd = raw.hwnd.get() as HWND;
+            if !overlay {
+                let icon = crate::branding::icon();
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon as isize);
+                SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon as isize);
+            }
             suppress_border(hwnd);
             let mode = i32::from(dark);
             // The main window paints an opaque client area and uses a native
@@ -670,7 +675,9 @@ pub fn anchor(window: &Window, expanded: bool, offset: (i32, i32)) -> Option<Anc
             y,
             width: w,
             height: h,
-            visible: IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0,
+            visible: IsWindowVisible(hwnd) != 0
+                && IsIconic(hwnd) == 0
+                && !window.controls().overlay_hidden,
         })
     }
 }

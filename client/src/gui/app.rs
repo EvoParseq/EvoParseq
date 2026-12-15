@@ -90,6 +90,9 @@ pub enum Message {
     SliceRows(String),
     LiveSliceRows(String),
     DefaultInput(String),
+    DefaultCapture(crate::session_controls::Capture),
+    Capture(crate::session_controls::Capture),
+    DefaultOverlayHidden(bool),
     DefaultDisplay(String),
     DefaultAudio(bool),
     DefaultCodec(String),
@@ -330,6 +333,7 @@ impl App {
             encoder: host.encoder.clone(),
             identity: self.identity.clone(),
             peer: host.public_key.clone(),
+            peers: Vec::new(),
             relays: None,
             video: self.book.video,
             route: self.book.network.route.mode().into(),
@@ -437,6 +441,8 @@ impl App {
                 | Message::Fps(_)
                 | Message::Bitrate(_)
                 | Message::SliceRows(_)
+                | Message::DefaultCapture(_)
+                | Message::DefaultOverlayHidden(_)
                 | Message::DefaultInput(_)
                 | Message::DefaultDisplay(_)
                 | Message::DefaultAudio(_)
@@ -445,6 +451,15 @@ impl App {
             self.edit.settings_saved = false;
         }
         match message {
+            Message::DefaultCapture(value) => self.edit.controls.capture = value,
+            Message::DefaultOverlayHidden(value) => self.edit.controls.overlay_hidden = value,
+            Message::Capture(value) => {
+                if let Some(active) = &self.active {
+                    let mut controls = active.window.controls();
+                    controls.capture = value;
+                    active.window.set_controls(controls);
+                }
+            }
             Message::DefaultCodec(value) => {
                 if let Some(i) = evoparseq_core::audio::Codec::LABELS
                     .iter()
@@ -486,7 +501,7 @@ impl App {
             }
             Message::DefaultDisplay(value) => {
                 if let Some(mode) = desktop::DISPLAYS.iter().position(|v| *v == value) {
-                    self.edit.defaults.display = mode as u8;
+                    self.edit.defaults.display = desktop::display_mode(mode).unwrap();
                 }
             }
             Message::DefaultAudio(value) => self.edit.defaults.audio = value,
@@ -752,6 +767,7 @@ impl App {
                             if !self.quitting {
                                 platform::focus_stream_if_app_active(&session.window);
                             }
+                            session.window.set_controls(self.book.controls);
                             self.active = Some(session);
                             self.expanded = false;
                             self.stats = false;
@@ -802,7 +818,10 @@ impl App {
                                 s.x = 0;
                                 s.y = 0;
                                 s.input = mode;
-                            })
+                            });
+                            if let Some(active) = &self.active {
+                                active.window.refresh_capture();
+                            }
                         }
                     }
                 }
@@ -828,7 +847,7 @@ impl App {
                         .is_some_and(|s| s.permissions[2])
                     {
                         if let Some(mode) = desktop::DISPLAYS.iter().position(|s| *s == label) {
-                            p.change(|s| s.display = mode as u8)
+                            p.change(|s| s.display = desktop::display_mode(mode).unwrap())
                         }
                     }
                 }
@@ -1159,7 +1178,7 @@ mod tests {
         assert!(!app.is_active_host("other"));
         let _ = app.update(Message::Input("Windows absolute".into()));
         let _ = app.update(Message::Audio(true));
-        let _ = app.update(Message::Display("Virtual 720p".into()));
+        let _ = app.update(Message::Display("Virtual stream size".into()));
         assert_eq!(
             handle.panel.state().input,
             evoparseq_core::control::ABSOLUTE
@@ -1181,8 +1200,8 @@ mod tests {
         let _ = app.update(Message::Input("bad".into()));
         let _ = app.update(Message::Audio(true));
         assert!(handle.panel.state().audio);
-        let _ = app.update(Message::Display("Virtual 720p".into()));
-        assert_eq!(handle.panel.state().display, 1);
+        let _ = app.update(Message::Display("Virtual stream size".into()));
+        assert_eq!(handle.panel.state().display, 2);
         let _ = app.update(Message::Display("bad".into()));
         let _ = app.update(Message::ToggleOverlay);
         assert!(handle

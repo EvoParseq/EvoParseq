@@ -673,6 +673,19 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
         card(
             column![
                 title("Stream", 21),
+                device(
+                    "Capture input by default",
+                    pick_list(
+                        crate::session_controls::Capture::ALL,
+                        Some(app.edit.controls.capture),
+                        Message::DefaultCapture
+                    )
+                    .into()
+                ),
+                toggler(app.edit.controls.overlay_hidden)
+                    .label(crate::session_controls::OVERLAY_HINT)
+                    .on_toggle_maybe(enabled.then_some(Message::DefaultOverlayHidden)),
+                subtitle(crate::session_controls::RELEASE_HINT, p),
                 stream,
                 choice(
                     "Keyboard and mouse",
@@ -691,10 +704,7 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                 choice(
                     "Display",
                     desktop::DISPLAYS.iter().map(|s| s.to_string()).collect(),
-                    desktop::DISPLAYS
-                        .get(app.edit.defaults.display as usize)
-                        .unwrap_or(&"Automatic")
-                        .to_string(),
+                    desktop::display_label(app.edit.defaults.display).to_string(),
                     Message::DefaultDisplay,
                     enabled,
                     p
@@ -885,10 +895,7 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
                 })
                 .copied()
                 .unwrap_or("Off");
-            let display = desktop::DISPLAYS
-                .get(state.display as usize)
-                .copied()
-                .unwrap_or("Physical");
+            let display = desktop::display_label(state.display);
             let input_control: Element<'_, Message> = if permissions[0] {
                 pick_list(desktop::INPUTS, Some(input), |s| Message::Input(s.into()))
                     .padding(10)
@@ -917,6 +924,16 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
                         container(
                             column![
                                 title("Session controls", 18),
+                                device(
+                                    "Capture input",
+                                    pick_list(
+                                        crate::session_controls::Capture::ALL,
+                                        app.active.as_ref().map(|s| s.window.controls().capture),
+                                        Message::Capture
+                                    )
+                                    .into()
+                                ),
+                                subtitle(crate::session_controls::RELEASE_HINT, p),
                                 video_settings(
                                     &app.live_video,
                                     app.live_slice_rows,

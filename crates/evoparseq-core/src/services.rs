@@ -42,6 +42,13 @@ pub async fn controls(conn: &DTLSConn, panel: Option<Arc<Panel>>) -> Result<()> 
         let state = panel.next().await;
         send(conn, Channel::Control, seq, &state.encode()).await?;
         seq = seq.wrapping_add(1);
+        let revision = panel.cursor_ack.load(Ordering::Acquire);
+        if revision != 0 {
+            let mut ack = *b"ECA10000";
+            ack[4..].copy_from_slice(&revision.to_be_bytes());
+            send(conn, Channel::Control, seq, &ack).await?;
+            seq = seq.wrapping_add(1);
+        }
         let wanted = *panel.video.lock().unwrap();
         let status = panel.stats.lock().unwrap().as_ref().and_then(|s| s.video);
         if let Some(wanted) = wanted {
@@ -152,6 +159,11 @@ pub struct Host {
     next_stats: u64,
     last_cursor: crate::cursor::Sample,
     cursor: crate::cursor::Poll,
+    custom: Option<(u32, crate::cursor_image::Image, Vec<u8>)>,
+    cursor_serial: u32,
+    cursor_ack: u32,
+    next_image: u64,
+    cursor_offset: usize,
     #[cfg(feature = "devices")]
     input: Option<crate::devices::InputWorker>,
     audio: Option<sound::Task>,
@@ -167,6 +179,11 @@ impl Host {
         tx: &tokio::sync::mpsc::Sender<crate::audio::Packet>,
     ) -> Result<()> {
         if self.last.is_some_and(|last| !newer(seq, last)) {
+            return Ok(());
+        }
+        if bytes.len() == 8 && &bytes[..4] == b"ECA1" {
+            self.cursor_ack = u32::from_be_bytes(bytes[4..].try_into()?);
+            self.last = Some(seq);
             return Ok(());
         }
         if bytes.len() == 24 {
@@ -197,6 +214,35 @@ impl Host {
         }
         Ok(())
     }
+    pub fn cursor_pending(&self) -> bool {
+        self.custom.as_ref().is_some_and(|(revision, _, bytes)| {
+            *revision != self.cursor_ack && self.cursor_offset < bytes.len()
+        })
+    }
+    pub fn cursor_packet(&self, datagram: u16, packet: &mut Vec<u8>) -> Result<usize> {
+        let (revision, _, bytes) = self
+            .custom
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no cursor image"))?;
+        let limit = usize::from(datagram) - crate::protocol::HEADER;
+        let end = (self.cursor_offset + limit).min(bytes.len());
+        Header {
+            channel: Channel::Cursor,
+            keyframe: false,
+            sequence: (self.cursor_offset / limit) as u32,
+            frame: *revision,
+            part: (self.cursor_offset / limit) as u16,
+            parts: bytes.len().div_ceil(limit) as u16,
+            timestamp_us: 0,
+            generation: 0,
+            budget_10ms: 0,
+        }
+        .encode(&bytes[self.cursor_offset..end], packet)?;
+        Ok(end)
+    }
+    pub fn cursor_sent(&mut self, offset: usize) {
+        self.cursor_offset = offset;
+    }
     pub fn report(
         &mut self,
         now: u64,
@@ -206,8 +252,37 @@ impl Host {
     ) -> Option<(u32, Stats)> {
         let seq = self.last?;
         let cursor = self.cursor.read(now, crate::cursor::sample);
+        if now >= self.next_image {
+            self.next_image = now.saturating_add(50_000);
+            #[cfg(windows)]
+            let image = if cursor.shape.is_none() {
+                crate::cursor_image::platform::capture().ok()
+            } else {
+                None
+            };
+            #[cfg(not(windows))]
+            let image = None;
+            if self.custom.as_ref().map(|(_, image, _)| image) != image.as_ref() {
+                self.cursor_serial = self.cursor_serial.wrapping_add(1).max(1);
+                self.custom = image.and_then(|image| {
+                    image
+                        .encode()
+                        .ok()
+                        .map(|bytes| (self.cursor_serial, image, bytes))
+                });
+                self.cursor_offset = 0;
+                self.next_stats = now;
+            }
+        }
         if now < self.next_stats && cursor == self.last_cursor {
             return None;
+        }
+        if self
+            .custom
+            .as_ref()
+            .is_some_and(|(_, _, bytes)| self.cursor_offset >= bytes.len())
+        {
+            self.cursor_offset = 0;
         }
         self.last_cursor = cursor;
         self.next_stats = now.saturating_add(500_000);
@@ -235,6 +310,7 @@ impl Host {
                 input_health,
                 cursor: cursor.code,
                 cursor_shape: cursor.shape,
+                cursor_revision: self.custom.as_ref().map(|(revision, _, _)| *revision),
                 input,
                 display: worker.meters.active.load(Ordering::Relaxed),
                 audio: self
@@ -260,6 +336,7 @@ pub struct Receiver {
     last: Option<u32>,
     audio_seq: Option<u32>,
     audio_assembly: crate::audio::Assembly,
+    cursor_assembly: crate::cursor_image::Receiver,
     started: Option<std::time::Instant>,
 }
 impl Receiver {
@@ -268,6 +345,17 @@ impl Receiver {
             return Ok(());
         };
         match h.channel {
+            Channel::Cursor => {
+                let now = self
+                    .started
+                    .get_or_insert_with(std::time::Instant::now)
+                    .elapsed()
+                    .as_micros() as u64;
+                if let Some(image) = self.cursor_assembly.push(h, payload, now)? {
+                    *panel.cursor_image.lock().unwrap() = Some((h.frame, image));
+                    panel.cursor_ack.store(h.frame, Ordering::Release);
+                }
+            }
             Channel::Control => {
                 if self.last.is_none_or(|seq| newer(h.sequence, seq)) {
                     let report: Stats = serde_json::from_slice(payload)?;

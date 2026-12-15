@@ -23,6 +23,7 @@ pub struct State {
     pub wheel: i16,
 }
 pub const ABSOLUTE: u8 = 3;
+pub const RELATIVE: u8 = 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SessionDefaults {
@@ -182,7 +183,11 @@ impl State {
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
         ensure!(
-            b.len() == 42 && matches!(b[0], 0 | 2 | ABSOLUTE) && b[1] <= 3 && b[2] <= 3 && b[3] < 8,
+            b.len() == 42
+                && matches!(b[0], 0 | 2 | ABSOLUTE | RELATIVE)
+                && matches!(b[1], 0 | 2 | 3)
+                && b[2] <= 3
+                && b[3] < 8,
             "invalid controls"
         );
         let x = u16::from_be_bytes(b[36..38].try_into()?);
@@ -332,6 +337,8 @@ pub struct Stats {
     pub cursor: Option<u8>,
     #[serde(default, rename = "cs")]
     pub cursor_shape: Option<u8>,
+    #[serde(default, rename = "ci")]
+    pub cursor_revision: Option<u32>,
     #[serde(default)]
     #[serde(rename = "h")]
     pub input_health: Option<InputHealth>,
@@ -371,6 +378,8 @@ pub struct Panel {
     wheel_remainder: Mutex<i32>,
     pub(crate) wake: tokio::sync::Notify,
     pub stats: Mutex<Option<Stats>>,
+    pub cursor_image: Mutex<Option<(u32, crate::cursor_image::Image)>>,
+    pub cursor_ack: std::sync::atomic::AtomicU32,
     pub route: Mutex<String>,
     pub recovered: std::sync::atomic::AtomicU64,
     pub playback: std::sync::atomic::AtomicBool,
@@ -440,6 +449,30 @@ impl Panel {
 mod tests {
     use super::*;
     #[test]
+    fn windows_relative_state_preserves_cumulative_motion_and_rejects_removed_display() {
+        let mut state = State {
+            input: RELATIVE,
+            display: 2,
+            x: 65535,
+            y: 1,
+            buttons: 1,
+            ..Default::default()
+        };
+        state.key(1, true);
+        assert_eq!(State::decode(&state.encode()).unwrap(), state);
+        state.release();
+        assert_eq!((state.x, state.y, state.buttons), (65535, 1, 0));
+        assert!(!state.pressed(1));
+        state.display = 1;
+        assert!(State::decode(&state.encode()).is_err());
+        assert!(SessionDefaults {
+            display: 1,
+            ..Default::default()
+        }
+        .validate()
+        .is_err());
+    }
+    #[test]
     fn telemetry_fits_minimum_datagrams_and_unknown_optional_fields_are_ignored() {
         let live = LiveVideo {
             video: crate::config::Video::MAXIMUM,
@@ -460,6 +493,7 @@ mod tests {
             encoder: Some(u64::MAX),
             cursor: Some(4),
             cursor_shape: Some(14),
+            cursor_revision: Some(u32::MAX),
             input_health: Some(InputHealth {
                 failures: u64::MAX,
                 recoveries: u64::MAX,
@@ -678,7 +712,7 @@ mod tests {
                 s.key(256, true);
                 s.buttons = u8::from(down);
                 s.audio = true;
-                s.display = 1;
+                s.display = 2;
             });
         }
         let a = panel.next().await;

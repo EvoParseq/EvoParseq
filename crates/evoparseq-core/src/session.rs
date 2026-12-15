@@ -41,7 +41,7 @@ async fn mailbox(settings: &Settings) -> Result<Inbox> {
         crate::identity::load_secure(&settings.identity)
     })
     .await?;
-    step(
+    let mut inbox = step(
         "nostr_connect",
         Inbox::open_secure(
             keys,
@@ -50,7 +50,11 @@ async fn mailbox(settings: &Settings) -> Result<Inbox> {
             &settings.cache_path(),
         ),
     )
-    .await
+    .await?;
+    if !settings.peers.is_empty() {
+        inbox.permit_clients(&settings.peers)?;
+    }
+    Ok(inbox)
 }
 fn route_id(attempt: Attempt) -> u8 {
     match attempt {
@@ -234,6 +238,7 @@ pub(crate) async fn await_request(mailbox: &mut Inbox) -> Result<Signal> {
         }
         if request.targets_host(&instance) {
             log::info!(target:crate::diagnostics::TARGET,"connect_request=accepted trace={}",crate::diagnostics::trace(&request.session));
+            mailbox.lock_client(true);
             return Ok(request);
         }
         if matches!(request.body, Body::Connect { .. }) {
@@ -326,6 +331,7 @@ pub(crate) async fn serve_sessions<F: std::future::Future<Output = Result<Inbox>
 ) -> Result<()> {
     tokio::pin!(stop);
     loop {
+        inbox.lock_client(false);
         inbox.presence(crate::presence::State::Online).await;
         println!("Waiting for a paired EvoParseq client...");
         let request = tokio::select! { biased;
@@ -602,7 +608,7 @@ async fn send_worker(
                 pending=Some(Sending{queued_at_us,bytes,ends,retry_bits:Vec::new(),parity_rows:controller.parity_rows(),header:Header{channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:encoded.generation,budget_10ms},offset:0});
                 wake=Instant::now();frame=frame.wrapping_add(1);
             }
-            _=async{if wake>Instant::now(){tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;}},if pending.is_some()||!outbox.is_empty()=>{
+            _=async{if wake>Instant::now(){tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;}},if pending.is_some()||!outbox.is_empty()||services.cursor_pending()=>{
                 let now=start.elapsed().as_micros() as u64;
                 if let Some(queued)=outbox.next(now){
                     let at=pacer.schedule(now,queued.bytes().len()+64)?;
@@ -614,6 +620,13 @@ async fn send_worker(
                     controller.queued(began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
                     if sent{match queued.kind{Kind::Parity=>repair.parity+=1,Kind::Retry=>repair.retries+=1}}
                     outbox.pop();wake=Instant::now();continue;
+                }
+                if pending.is_none() && services.cursor_pending() {
+                    let offset=services.cursor_packet(datagram,&mut packet)?;
+                    let at=pacer.schedule(now,packet.len()+64)?;
+                    if at>now {wake=start+Duration::from_micros(at);continue;}
+                    let _=crate::deadline::send(connection,&packet,Instant::now()+Duration::from_millis(100)).await?;
+                    services.cursor_sent(offset);wake=Instant::now();continue;
                 }
                 let Some(sending)=pending.as_mut() else{continue;};
                 let Some(ttl)=crate::deadline::budget(now,sending.expires()) else{
@@ -745,7 +758,7 @@ async fn receive_frames(
         let (header, payload) = Header::decode(&packet[..length])?;
         let now=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
         if header.channel==Channel::Clipboard{let _=clip_tx.try_send((header.sequence,payload.to_vec()));continue;}
-        if matches!(header.channel,Channel::Control|Channel::Audio){services.receive(header,payload)?;continue;}
+        if matches!(header.channel,Channel::Control|Channel::Audio|Channel::Cursor){services.receive(header,payload)?;continue;}
         ensure!(matches!(header.channel,Channel::Video|Channel::Parity),"unexpected video channel");
         if first_packet && header.channel==Channel::Video {
             log::info!(target:crate::diagnostics::TARGET,"first_video_datagram parts={} keyframe={} budget_ms={}",header.parts,header.keyframe,u64::from(header.budget_10ms)*10);first_packet=false;

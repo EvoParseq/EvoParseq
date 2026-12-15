@@ -21,6 +21,7 @@ pub enum Channel {
     Parity = 3,
     Audio = 4,
     Clipboard = 5,
+    Cursor = 6,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,6 +51,9 @@ impl Header {
         ensure!(
             matches!(self.channel, Channel::Video | Channel::Parity)
                 || (self.channel == Channel::Audio && !self.keyframe && self.parts <= 16)
+                || (self.channel == Channel::Cursor
+                    && !self.keyframe
+                    && usize::from(self.parts) <= crate::cursor_image::MAX_FRAGMENTS)
                 || (!self.keyframe && self.parts == 1 && self.part == 0),
             "non-video fragmentation or keyframe flag"
         );
@@ -91,6 +95,7 @@ impl Header {
             3 => Channel::Parity,
             4 => Channel::Audio,
             5 => Channel::Clipboard,
+            6 => Channel::Cursor,
             _ => bail!("unknown channel"),
         };
         let read32 = |at| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());

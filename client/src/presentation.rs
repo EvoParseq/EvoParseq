@@ -2,9 +2,13 @@
 pub const SESSION_METRICS: &str = "Decode N/A | Encode N/A | RTT N/A";
 pub const STATS: &str = "Network N/A\nVideo N/A\nAudio N/A";
 pub fn input_mode(index: usize) -> Option<u8> {
-    [0, evoparseq_core::control::ABSOLUTE, 2]
-        .get(index)
-        .copied()
+    [
+        0,
+        evoparseq_core::control::ABSOLUTE,
+        evoparseq_core::control::RELATIVE,
+    ]
+    .get(index)
+    .copied()
 }
 pub fn local_metrics(snapshot: &crate::video_output::Snapshot) -> String {
     let t = &snapshot.local_timing;
@@ -109,7 +113,7 @@ fn stats_groups_at(
     let applied = host.and_then(|h| h.video).and_then(|v| v.applied);
     let health = host.and_then(|h| h.input_health);
     let input = |value: u8| {
-        ["Off", "N/A", "Alluno VHID relative", "Windows absolute"]
+        ["Off", "N/A", "Windows relative", "Windows absolute"]
             .get(value as usize)
             .unwrap_or(&"N/A")
             .to_string()

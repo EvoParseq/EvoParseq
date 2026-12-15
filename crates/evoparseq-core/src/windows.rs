@@ -663,7 +663,7 @@ impl Refinement {
     }
     fn due(&mut self, now: Instant) -> bool {
         let Some(last) = self.last else { return false };
-        if self.passes >= 4 || now.duration_since(last) < Duration::from_millis(90) {
+        if self.passes >= 8 || now.duration_since(last) < Duration::from_millis(90) {
             return false;
         }
         self.passes += 1;
@@ -677,6 +677,7 @@ impl Refinement {
 /// All COM and GPU ownership stays on the creating thread; no unsafe Send impl.
 pub struct Capture {
     refinement: Refinement,
+    quality_refresh: Instant,
     retained: Option<(IMFSample, ID3D11Texture2D)>,
     meters: Arc<crate::media::Meters>,
     submitted: std::collections::VecDeque<Instant>,
@@ -1010,6 +1011,7 @@ impl Capture {
             Ok(Self {
                 meters,
                 refinement: Default::default(),
+                quality_refresh: Instant::now(),
                 retained: None,
                 submitted: Default::default(),
                 encoder,
@@ -1048,7 +1050,10 @@ impl Capture {
     // Only synchronous native backends return immediate output. Retain the
     // allocator lease and resubmit read-only NV12, never a released DXGI frame.
     fn refine_idle(&mut self) -> Result<Option<Vec<u8>>> {
-        if self.retained.is_none() || !self.refinement.due(Instant::now()) {
+        if self.retained.is_none()
+            || !self.submitted.is_empty()
+            || !self.refinement.due(Instant::now())
+        {
             return Ok(None);
         }
         if self
@@ -1058,23 +1063,35 @@ impl Capture {
         {
             return Err(DesktopChanged.into());
         }
+        if self.refinement.finished() {
+            if let Err(error) = self.request_keyframe() {
+                log::warn!(target:crate::diagnostics::TARGET,"idle_refresh_request_failed {error}");
+            }
+        }
         let (sample, texture) = self.retained.as_ref().unwrap();
         let now = crate::clock::now_100ns()?;
         let start = Instant::now();
-        let Some((bytes, stamp)) = (unsafe { self.encoder.submit(sample, texture, now)? }) else {
+        unsafe {
+            sample.SetSampleTime(i64::try_from(now)?)?;
+            sample.SetSampleDuration(self.video.duration_100ns())?;
+        }
+        self.submitted.push_back(start);
+        let output = unsafe { self.encoder.submit(sample, texture, now)? };
+        self.input_ready = false;
+        self.refresh.set(false);
+        self.frames += 1;
+        if self.refinement.finished() {
+            self.retained = None;
+        }
+        let Some((bytes, stamp)) = output else {
             return Ok(None);
         };
+        self.submitted.pop_front();
         self.timestamp_us = Some(stamp);
         self.meters.encode.store(
             start.elapsed().as_micros().max(1) as u32,
             std::sync::atomic::Ordering::Relaxed,
         );
-        self.input_ready = false;
-        self.refresh.set(false);
-        self.frames += 1;
-        if self.refinement.finished(bytes.len()) {
-            self.retained = None;
-        }
         Ok(Some(bytes))
     }
     pub fn poll_access_unit(&mut self) -> Result<Option<Vec<u8>>> {
@@ -1212,14 +1229,20 @@ impl Capture {
                         );
                         ensure!(self.submitted.len() < 32, "excessive encoder backlog");
                         self.submitted.push_back(Instant::now());
+                        if self.quality_refresh.elapsed() >= Duration::from_secs(2) {
+                            self.quality_refresh = Instant::now();
+                            if let Err(error) = self.request_keyframe() {
+                                log::warn!(target:crate::diagnostics::TARGET,"periodic_refresh_request_failed {error}");
+                            }
+                        }
                         let immediate = self.encoder.submit(&sample, &texture, captured_at)?;
+                        self.retained = Some((sample, texture));
+                        self.refinement.changed(Instant::now());
                         self.input_ready = false;
                         self.refresh.set(false);
                         self.frames += 1;
                         if let Some((bytes, timestamp)) = immediate {
                             self.timestamp_us = Some(timestamp);
-                            self.retained = Some((sample, texture));
-                            self.refinement.changed(Instant::now());
                             if let Some(submitted) = self.submitted.pop_front() {
                                 self.meters.encode.store(
                                     submitted.elapsed().as_micros().max(1) as u32,
@@ -1317,15 +1340,15 @@ mod tests {
         let mut r = Refinement::default();
         assert!(!r.due(t));
         r.changed(t);
-        for i in 1..=4 {
+        for i in 1..=8 {
             let at = t + Duration::from_millis(i * 100);
             assert!(!r.due(at - Duration::from_millis(20)));
             assert!(r.due(at));
-            assert_eq!(r.finished(900), i == 4);
+            assert_eq!(r.finished(), i == 8);
         }
         assert!(!r.due(t + Duration::from_secs(8)));
         r.changed(t);
-        assert!(r.finished(100));
+        assert!(!r.finished());
         r.changed(t + Duration::from_millis(70));
         assert!(!r.due(t + Duration::from_millis(100)));
     }

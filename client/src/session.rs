@@ -80,7 +80,7 @@ pub fn run(
             let mut tick=tokio::time::interval(Duration::from_millis(50));let mut reported=false;let mut last=Instant::now();let mut cursor=None;
             loop{tick.tick().await;
                 if window.closing.load(Ordering::Acquire){return Ok(())}
-                let shape=window.panel.stats.lock().unwrap().as_ref().map(|s|(s.cursor,s.cursor_shape));
+                let shape=window.panel.stats.lock().unwrap().as_ref().map(|s|(s.cursor,s.cursor_shape,window.panel.cursor_ack.load(Ordering::Acquire)));
                 if shape!=cursor {cursor=shape;window.refresh_cursor();}
                 if let Some(stage)=pipeline.failure(){anyhow::bail!("EvoParseq video failed: {stage}");}
                 if last.elapsed()>=Duration::from_secs(1){
@@ -152,6 +152,7 @@ mod tests {
             permissions: Default::default(),
             identity: "absent-isolated-fixture.dpapi".into(),
             peer: nostr::prelude::Keys::generate().public_key().to_hex(),
+            peers: Vec::new(),
             relays: None,
             video: Default::default(),
             route: "automatic".into(),

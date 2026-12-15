@@ -123,14 +123,14 @@ struct Seat {
 }
 impl Seat {
     fn open(state: State) -> Result<Self> {
-        let desktop = if state.input == ABSOLUTE {
+        let desktop = if matches!(state.input, ABSOLUTE | crate::control::RELATIVE) {
             crate::desktop_access::Binding::input()?
         } else {
             crate::desktop_access::Binding::attach()?
         };
         let host = Input::open(Default::default())?;
         let (keyboard, mouse) = match state.input {
-            ABSOLUTE => (host.user_keyboard()?, host.user_mouse()?),
+            ABSOLUTE | crate::control::RELATIVE => (host.user_keyboard()?, host.user_mouse()?),
             2 => (host.bus_keyboard()?, host.bus_mouse()?),
             _ => anyhow::bail!("unknown input mode"),
         };
@@ -422,12 +422,8 @@ impl Drop for Monitor {
         }
     }
 }
-fn dimensions(v: Video, mode: u8) -> (u32, u32, u32) {
-    if mode == 1 {
-        (v.width.min(1280), v.height.min(720), v.fps.min(60))
-    } else {
-        (v.width, v.height, v.fps)
-    }
+fn dimensions(v: Video, _mode: u8) -> (u32, u32, u32) {
+    (v.width, v.height, v.fps)
 }
 pub struct Desktop {
     capture: Option<Capture>,
@@ -975,7 +971,6 @@ mod tests {
     }
     #[test]
     fn bounded_display_profiles_and_physical_keys() {
-        assert_eq!(dimensions(Video::default(), 1), (1280, 720, 60));
         assert_eq!(dimensions(Video::default(), 2), (1920, 1080, 60));
         assert_eq!(scan::of(Key::A), Some((30, false)));
         assert_eq!(scan::of(Key::ControlRight), Some((29, true)));

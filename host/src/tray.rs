@@ -186,14 +186,14 @@ impl State {
             INSTALL => (self.adapter.install)(self.hwnd)?,
             QUIT if !self.managed => self.quit = true,
             SAVE => {
-                let mut key = [0u16; 513];
+                let mut key = [0u16; 3073];
                 let len = unsafe { GetWindowTextW(self.peer, key.as_mut_ptr(), key.len() as i32) };
                 ensure!(len >= 0, "Cannot read client public key");
                 let key = String::from_utf16(&key[..len as usize])?;
-                let key = evoparseq_core::secure::Peer::parse(key.trim())?.to_string();
+                let key = super::lifecycle::parse_peers(&key)?.join("\r\n");
                 self.apply(Request::Pair { key })?;
                 unsafe {
-                    SetWindowTextW(self.status, wide("Client public key saved.").as_ptr());
+                    SetWindowTextW(self.status, wide("Permitted client keys saved.").as_ptr());
                 }
             }
             _ => {}
@@ -380,7 +380,7 @@ unsafe fn form(context: &Context, class: &[u16]) -> Result<HWND> {
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         760,
-        330,
+        370,
         null_mut(),
         null_mut(),
         instance,
@@ -436,7 +436,7 @@ unsafe fn form(context: &Context, class: &[u16]) -> Result<HWND> {
     );
     child(
         "STATIC",
-        "Permitted client public key",
+        "Permitted client public keys (one per line; one active session)",
         0,
         20,
         157,
@@ -447,20 +447,20 @@ unsafe fn form(context: &Context, class: &[u16]) -> Result<HWND> {
     state.peer = child(
         "EDIT",
         "",
-        WS_BORDER | ES_AUTOHSCROLL as u32,
+        WS_BORDER | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | WS_VSCROLL,
         20,
         183,
         700,
-        28,
+        65,
         0,
     );
-    SendMessageW(state.peer, EM_SETLIMITTEXT, 512, 0);
+    SendMessageW(state.peer, EM_SETLIMITTEXT, 3072, 0);
     child(
         "BUTTON",
-        "Save client key",
+        "Save client keys",
         BS_DEFPUSHBUTTON as u32,
         550,
-        223,
+        259,
         170,
         30,
         SAVE,
@@ -470,7 +470,7 @@ unsafe fn form(context: &Context, class: &[u16]) -> Result<HWND> {
         "Connecting to host service…",
         0,
         20,
-        263,
+        299,
         700,
         22,
         0,
