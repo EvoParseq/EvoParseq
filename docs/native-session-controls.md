@@ -80,3 +80,7 @@ live validation on the target GPU/driver; synthetic CI does not establish them.
   and [LowLevelKeyboardProc](https://learn.microsoft.com/en-us/windows/win32/winmsg/lowlevelkeyboardproc).
 
 These are platform APIs, not W3C/IETF protocols.
+
+### Host-guided mouse transitions
+
+Windows absolute follows authenticated host cursor visibility, matching the dev adapters' hidden-cursor policy. A hidden host cursor requests relative camera input. A visible cursor restores absolute desktop input with counters reset. Off and host input denial remain authoritative. Explicit Windows relative selection remains manual. Ctrl+Shift+G suspends automatic reacquisition until an input mode is selected again. Cursor visibility is a policy hint rather than proof that an application is a game.

@@ -131,3 +131,27 @@ mod tests {
         assert!(serde_json::from_str::<Controls>(r#"{"unknown":true}"#).is_err());
     }
 }
+
+/// Follow the same host-hidden cursor policy used by the dev desktop adapters.
+pub fn host_input_mode(input: u8, cursor: Option<u8>, allowed: bool, follow: bool) -> Option<u8> {
+    use evoparseq_core::control::{ABSOLUTE, RELATIVE};
+    if !allowed || !follow || !matches!(input, ABSOLUTE | RELATIVE) {
+        return None;
+    }
+    let mode = if cursor? == 0 { RELATIVE } else { ABSOLUTE };
+    (mode != input).then_some(mode)
+}
+#[cfg(test)]
+mod follow_tests {
+    #[test]
+    fn hidden_host_cursor_drives_camera_without_enabling_off_or_overriding_manual() {
+        use super::host_input_mode as mode;
+        assert_eq!(mode(3, Some(0), true, true), Some(4));
+        assert_eq!(mode(4, Some(1), true, true), Some(3));
+        assert_eq!(mode(3, Some(1), true, true), None);
+        assert_eq!(mode(0, Some(0), true, true), None);
+        assert_eq!(mode(3, None, true, true), None);
+        assert_eq!(mode(3, Some(0), false, true), None);
+        assert_eq!(mode(4, Some(1), true, false), None);
+    }
+}

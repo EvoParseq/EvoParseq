@@ -34,6 +34,7 @@ pub struct Window {
     pub overlay_collapsed: AtomicBool,
     pub caption_dark: AtomicBool,
     pub overlay_tracking: Mutex<super::platform::Tracking>,
+    automatic_input: AtomicBool,
     controls: Mutex<crate::session_controls::Controls>,
     custom_cursor: Mutex<(u32, Option<evoparseq_core::cursor_image::platform::Cursor>)>,
     capture: Mutex<super::input_capture::Capture>,
@@ -61,6 +62,7 @@ impl Window {
             overlay_collapsed: AtomicBool::new(false),
             caption_dark: AtomicBool::new(true),
             overlay_tracking: Default::default(),
+            automatic_input: AtomicBool::new(true),
             controls: Default::default(),
             custom_cursor: Default::default(),
             capture: Default::default(),
@@ -165,6 +167,44 @@ impl Window {
         self.overlay_collapsed.fetch_xor(true, Ordering::AcqRel);
         self.refresh_overlay();
     }
+    pub fn manual_input(&self, mode: u8) {
+        self.automatic_input
+            .store(mode != evoparseq_core::control::RELATIVE, Ordering::Release);
+    }
+    fn follow_host_input(&self) {
+        if unsafe { GetForegroundWindow() } != self.handle() {
+            return;
+        }
+        let report = self
+            .panel
+            .stats
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| (s.cursor, s.permissions[0]));
+        let Some((cursor, allowed)) = report else {
+            return;
+        };
+        if let Some(mode) = crate::session_controls::host_input_mode(
+            self.panel.state().input,
+            cursor,
+            allowed,
+            self.automatic_input.load(Ordering::Acquire),
+        ) {
+            self.panel.change(|s| {
+                s.x = 0;
+                s.y = 0;
+                s.input = mode;
+            });
+            *self.pointer_position.lock().unwrap() = None;
+            self.refresh_capture();
+            if mode == evoparseq_core::control::ABSOLUTE {
+                unsafe {
+                    self.synchronize_relative_cursor(true);
+                }
+            }
+        }
+    }
     pub fn controls(&self) -> crate::session_controls::Controls {
         *self.controls.lock().unwrap()
     }
@@ -184,8 +224,8 @@ impl Window {
             PostMessageW(self.handle(), CURSOR_CHANGED, 0, 0);
         }
     }
-    unsafe fn synchronize_relative_cursor(&self) {
-        if !crate::session_controls::relative(self.panel.state().input)
+    unsafe fn synchronize_relative_cursor(&self, restore_absolute: bool) {
+        if (!crate::session_controls::relative(self.panel.state().input) && !restore_absolute)
             || GetForegroundWindow() != self.handle()
         {
             return;
@@ -560,7 +600,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return 1;
             }
             CURSOR_CHANGED => {
-                window.synchronize_relative_cursor();
+                window.follow_host_input();
+                window.synchronize_relative_cursor(false);
                 let mut p = POINT::default();
                 if GetForegroundWindow() == hwnd
                     && GetCursorPos(&mut p) != 0
@@ -614,6 +655,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         if wp == 0x48 {
                             controls.overlay_hidden = !controls.overlay_hidden;
                         } else {
+                            window.automatic_input.store(false, Ordering::Release);
                             window.panel.change(|s| {
                                 crate::session_controls::release_capture(&mut controls, s)
                             });
