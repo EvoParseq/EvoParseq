@@ -1156,7 +1156,7 @@ impl Capture {
                             let composition = self.cursor_composition.update(
                                 info.LastMouseUpdateTime != 0,
                                 info.PointerPosition.Visible.as_bool(),
-                                crate::cursor::sample(),
+                                crate::cursor::sample,
                                 self.capture_bounds,
                             );
                             self.meters

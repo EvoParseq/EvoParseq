@@ -180,13 +180,17 @@ impl Composition {
         &mut self,
         mouse_updated: bool,
         separate: bool,
-        cursor: Sample,
+        sample: impl FnOnce() -> Sample,
         output: [i32; 4],
     ) -> u8 {
         if mouse_updated {
             self.separate = Some(separate);
         }
-        if self.separate == Some(true) || cursor.code == Some(0) {
+        if self.separate == Some(true) {
+            return 2;
+        }
+        let cursor = sample();
+        if cursor.code == Some(0) {
             return 2;
         }
         let Some(position) = cursor.position else {
@@ -215,33 +219,41 @@ mod composition_tests {
     fn desktop_only_frames_cannot_hide_a_separate_cursor() {
         let mut plane = Composition::default();
         let output = [0, 0, 1920, 1080];
-        assert_eq!(plane.update(false, false, visible(), output), 0);
+        assert_eq!(plane.update(false, false, visible, output), 0);
         // A pointer-only event establishes the separate plane before any
         // desktop content needs encoding. Later zeroed metadata is ignored.
-        assert_eq!(plane.update(true, true, visible(), output), 2);
+        assert_eq!(
+            plane.update(
+                true,
+                true,
+                || panic!("separate plane needs no cursor query"),
+                output
+            ),
+            2
+        );
         for _ in 0..120 {
-            assert_eq!(plane.update(false, false, visible(), output), 2);
+            assert_eq!(plane.update(false, false, visible, output), 2);
         }
-        assert_eq!(plane.update(true, false, visible(), output), 1);
-        assert_eq!(plane.update(false, true, visible(), output), 1);
-        assert_eq!(plane.update(true, true, visible(), output), 2);
+        assert_eq!(plane.update(true, false, visible, output), 1);
+        assert_eq!(plane.update(false, true, visible, output), 1);
+        assert_eq!(plane.update(true, true, visible, output), 2);
     }
     #[test]
     fn hidden_outside_and_unknown_samples_preserve_uncertainty() {
         let output = [0, 0, 1920, 1080];
         let mut plane = Composition::default();
-        assert_eq!(plane.update(false, false, Sample::default(), output), 0);
+        assert_eq!(plane.update(false, false, Sample::default, output), 0);
         assert_eq!(
-            plane.update(false, false, Sample::new(false, Some(1)), output),
+            plane.update(false, false, || Sample::new(false, Some(1)), output),
             2
         );
-        assert_eq!(plane.update(true, false, visible(), [-1920, 0, 0, 1080]), 2);
-        assert_eq!(plane.update(false, false, Sample::default(), output), 0);
+        assert_eq!(plane.update(true, false, visible, [-1920, 0, 0, 1080]), 2);
+        assert_eq!(plane.update(false, false, Sample::default, output), 0);
         assert_eq!(
             plane.update(
                 false,
                 false,
-                Sample {
+                || Sample {
                     code: None,
                     ..visible()
                 },
@@ -249,11 +261,11 @@ mod composition_tests {
             ),
             0
         );
-        assert_eq!(plane.update(false, false, visible(), output), 1);
-        assert_eq!(plane.update(true, true, Sample::default(), output), 2);
+        assert_eq!(plane.update(false, false, visible, output), 1);
+        assert_eq!(plane.update(true, true, Sample::default, output), 2);
         // Recreated duplication starts without a cached plane.
         assert_eq!(
-            Composition::default().update(false, false, visible(), output),
+            Composition::default().update(false, false, visible, output),
             0
         );
     }
