@@ -657,6 +657,7 @@ fn recovery_ready(retained: bool, pending: usize, requested: bool) -> bool {
 pub struct Capture {
     cursorless: Option<crate::cursorless_capture::Capture>,
     cursorless_attempted: bool,
+    cursor_composition: crate::cursor::Composition,
     retained: Option<(IMFSample, ID3D11Texture2D)>,
     meters: Arc<crate::media::Meters>,
     submitted: std::collections::VecDeque<Instant>,
@@ -994,6 +995,7 @@ impl Capture {
             Ok(Self {
                 cursorless,
                 cursorless_attempted: false,
+                cursor_composition: Default::default(),
                 meters,
                 retained: None,
                 submitted: Default::default(),
@@ -1120,6 +1122,7 @@ impl Capture {
                                 }
                                 Err(_) => {
                                     self.cursorless = None;
+                                    self.cursor_composition = Default::default();
                                     self.meters
                                         .cursor_composition
                                         .store(0, std::sync::atomic::Ordering::Relaxed);
@@ -1150,16 +1153,8 @@ impl Capture {
                                 })?,
                             }
                             acquired = Some(Acquired(duplication.clone()));
-                            if pointer_only(
-                                info.LastPresentTime,
-                                self.refresh.get(),
-                                self.submitted.len(),
-                            ) {
-                                self.next_frame = Instant::now();
-                                drop(acquired);
-                                return self.recover_idle();
-                            }
-                            let composition = crate::cursor::composition_for_output(
+                            let composition = self.cursor_composition.update(
+                                info.LastMouseUpdateTime != 0,
                                 info.PointerPosition.Visible.as_bool(),
                                 crate::cursor::sample(),
                                 self.capture_bounds,
@@ -1182,6 +1177,15 @@ impl Capture {
                                     log::info!(target:crate::diagnostics::TARGET,"capture_backend=windows_graphics_capture cursor_capture=false reason=embedded_pointer");
                                     return Ok(None);
                                 }
+                            }
+                            if pointer_only(
+                                info.LastPresentTime,
+                                self.refresh.get(),
+                                self.submitted.len(),
+                            ) {
+                                self.next_frame = Instant::now();
+                                drop(acquired);
+                                return self.recover_idle();
                             }
                             resource
                                 .context("desktop texture missing")?

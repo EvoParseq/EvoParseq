@@ -169,79 +169,92 @@ mod position_tests {
     }
 }
 
-/// Desktop Duplication reports separate pointer planes. Unknown capture data stays unknown.
-pub fn composition(separate: bool, cursor: Sample) -> u8 {
-    if separate || cursor.code == Some(0) {
-        2
-    } else if cursor.position.is_some() {
-        1
-    } else {
-        0
+/// DXGI pointer metadata is valid only on a nonzero LastMouseUpdateTime.
+/// Preserve the last valid plane across desktop-only frames; absence is unknown.
+#[derive(Default)]
+pub struct Composition {
+    separate: Option<bool>,
+}
+impl Composition {
+    pub fn update(
+        &mut self,
+        mouse_updated: bool,
+        separate: bool,
+        cursor: Sample,
+        output: [i32; 4],
+    ) -> u8 {
+        if mouse_updated {
+            self.separate = Some(separate);
+        }
+        if self.separate == Some(true) || cursor.code == Some(0) {
+            return 2;
+        }
+        let Some(position) = cursor.position else {
+            return 0;
+        };
+        if normalized(Some(position), Some(output)).is_none() {
+            return 2;
+        }
+        if self.separate == Some(false) && cursor.code.is_some() {
+            1
+        } else {
+            0
+        }
     }
 }
 #[cfg(test)]
 mod composition_tests {
-    #[test]
-    fn embedded_and_separate_pointers_never_create_two_client_cursors() {
-        use super::*;
-        let visible = Sample {
+    use super::*;
+    fn visible() -> Sample {
+        Sample {
             position: Some((10, 20)),
             ..Sample::new(true, Some(1))
-        };
-        assert_eq!(composition(true, visible), 2);
-        assert_eq!(composition(false, visible), 1);
-        assert_eq!(composition(false, Sample::default()), 0);
-        assert_eq!(composition(false, Sample::new(false, Some(1))), 2);
+        }
+    }
+    #[test]
+    fn desktop_only_frames_cannot_hide_a_separate_cursor() {
+        let mut plane = Composition::default();
+        let output = [0, 0, 1920, 1080];
+        assert_eq!(plane.update(false, false, visible(), output), 0);
+        // A pointer-only event establishes the separate plane before any
+        // desktop content needs encoding. Later zeroed metadata is ignored.
+        assert_eq!(plane.update(true, true, visible(), output), 2);
+        for _ in 0..120 {
+            assert_eq!(plane.update(false, false, visible(), output), 2);
+        }
+        assert_eq!(plane.update(true, false, visible(), output), 1);
+        assert_eq!(plane.update(false, true, visible(), output), 1);
+        assert_eq!(plane.update(true, true, visible(), output), 2);
+    }
+    #[test]
+    fn hidden_outside_and_unknown_samples_preserve_uncertainty() {
+        let output = [0, 0, 1920, 1080];
+        let mut plane = Composition::default();
+        assert_eq!(plane.update(false, false, Sample::default(), output), 0);
         assert_eq!(
-            composition(
+            plane.update(false, false, Sample::new(false, Some(1)), output),
+            2
+        );
+        assert_eq!(plane.update(true, false, visible(), [-1920, 0, 0, 1080]), 2);
+        assert_eq!(plane.update(false, false, Sample::default(), output), 0);
+        assert_eq!(
+            plane.update(
+                false,
                 false,
                 Sample {
                     code: None,
-                    ..visible
-                }
+                    ..visible()
+                },
+                output
             ),
-            1
-        );
-    }
-}
-
-/// A cursor on another monitor is not embedded in this captured output.
-pub fn composition_for_output(separate: bool, cursor: Sample, output: [i32; 4]) -> u8 {
-    if separate || cursor.code == Some(0) {
-        return 2;
-    }
-    if cursor.position.is_none() {
-        return 0;
-    }
-    if normalized(cursor.position, Some(output)).is_none() {
-        return 2;
-    }
-    composition(false, cursor)
-}
-#[cfg(test)]
-mod output_composition_tests {
-    #[test]
-    fn another_monitor_does_not_activate_cursorless_capture() {
-        use super::*;
-        let visible = Sample {
-            position: Some((10, 20)),
-            ..Sample::new(true, Some(1))
-        };
-        assert_eq!(
-            composition_for_output(false, visible, [0, 0, 1920, 1080]),
-            1
-        );
-        assert_eq!(
-            composition_for_output(false, visible, [-1920, 0, 0, 1080]),
-            2
-        );
-        assert_eq!(
-            composition_for_output(false, Sample::default(), [0, 0, 1920, 1080]),
             0
         );
+        assert_eq!(plane.update(false, false, visible(), output), 1);
+        assert_eq!(plane.update(true, true, Sample::default(), output), 2);
+        // Recreated duplication starts without a cached plane.
         assert_eq!(
-            composition_for_output(true, Sample::default(), [0, 0, 1920, 1080]),
-            2
+            Composition::default().update(false, false, visible(), output),
+            0
         );
     }
 }

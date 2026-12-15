@@ -673,8 +673,8 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
         card(
             column![
                 title("Stream", 21),
-                device(
-                    "Capture input by default",
+                column![
+                    text("Capture input by default").size(13),
                     pick_list(
                         crate::session_controls::Capture::ALL,
                         Some(app.edit.controls.capture),
@@ -684,8 +684,9 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                     .width(Length::Fill)
                     .style(|theme, status| Palette::for_theme(theme).pick(status))
                     .menu_style(|theme| Palette::for_theme(theme).menu())
-                    .into()
-                ),
+                ]
+                .spacing(8)
+                .width(Length::Fill),
                 toggler(app.edit.controls.overlay_hidden)
                     .label(crate::session_controls::OVERLAY_HINT)
                     .on_toggle_maybe(enabled.then_some(Message::DefaultOverlayHidden)),
@@ -928,8 +929,8 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
                         container(
                             column![
                                 title("Session controls", 18),
-                                device(
-                                    "Capture input",
+                                column![
+                                    text("Capture input").size(13),
                                     pick_list(
                                         crate::session_controls::Capture::ALL,
                                         app.active.as_ref().map(|s| s.window.controls().capture),
@@ -939,8 +940,9 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
                                     .width(Length::Fill)
                                     .style(|theme, status| Palette::for_theme(theme).pick(status))
                                     .menu_style(|theme| Palette::for_theme(theme).menu())
-                                    .into()
-                                ),
+                                ]
+                                .spacing(8)
+                                .width(Length::Fill),
                                 subtitle(crate::session_controls::RELEASE_HINT, p),
                                 video_settings(
                                     &app.live_video,
