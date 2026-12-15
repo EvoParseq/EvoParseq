@@ -105,6 +105,8 @@ pub struct Controller {
     fec_updated: u64,
     protection_until: u64,
     pacing_delay: u64,
+    pacing_latest: u64,
+    pacing_at: Option<u64>,
     queue_since: Option<u64>,
     audio_bps: u64,
     audio_sample: u64,
@@ -139,6 +141,8 @@ impl Controller {
             fec_updated: 0,
             protection_until: 0,
             pacing_delay: 0,
+            pacing_latest: 0,
+            pacing_at: None,
             queue_since: None,
             audio_bps: 0,
             audio_sample: 0,
@@ -171,8 +175,10 @@ impl Controller {
     pub fn parity_rows(&self) -> u8 {
         self.parity_rows
     }
-    pub fn queued(&mut self, delay: u64) {
-        self.pacing_delay = (self.pacing_delay * 7 + delay.min(100_000)) / 8;
+    pub fn queued(&mut self, delay: u64, now: u64) {
+        self.pacing_latest = delay.min(100_000);
+        self.pacing_at = Some(now);
+        self.pacing_delay = (self.pacing_delay * 7 + self.pacing_latest) / 8;
     }
     pub fn audio_rate(&mut self, bps: u64, now: u64) {
         let expired = now >= self.audio_until;
@@ -387,7 +393,14 @@ impl Controller {
                 self.queue_since = None;
                 false
             };
-            let constrained = standing_queue || self.pacing_delay > 5_000;
+            // The EWMA of one slow datagram must not keep reducing the rate
+            // after clean sends or when no fresh send-delay evidence exists.
+            let send_pressure = self.pacing_delay > 5_000
+                && self.pacing_latest > 5_000
+                && self
+                    .pacing_at
+                    .is_some_and(|at| now.saturating_sub(at) <= 200_000);
+            let constrained = standing_queue || send_pressure;
             self.rate = if self.pressure {
                 (u64::from(self.rate) * 7 / 10) as u32
             } else if constrained {
@@ -414,7 +427,7 @@ impl Controller {
             }
             self.rate = self.rate.clamp(self.min, self.cap);
             if self.rate < previous_rate {
-                log::info!(target:crate::diagnostics::TARGET,"congestion_rate_reduced previous_bps={} target_bps={} loss_pressure={} standing_queue={} send_delay_us={} measured_capacity_used={}",previous_rate,self.rate,self.pressure,standing_queue,self.pacing_delay,constrained&&saturated&&self.delivery_bps.is_some());
+                log::info!(target:crate::diagnostics::TARGET,"congestion_rate_reduced previous_bps={} target_bps={} loss_pressure={} standing_queue={} send_delay_us={} latest_send_delay_us={} fresh_send_pressure={} measured_capacity_used={}",previous_rate,self.rate,self.pressure,standing_queue,self.pacing_delay,self.pacing_latest,send_pressure,constrained&&saturated&&self.delivery_bps.is_some());
             }
             self.last_update = now;
             self.pressure = false;
@@ -764,7 +777,7 @@ mod tests {
         c.sent(0, 1000, 0).unwrap();
         c.feedback(report(0), 10_000).unwrap();
         c.delivery_bps = Some(100_000);
-        c.queued(100_000);
+        c.queued(100_000, 200_000);
         for sequence in 1..=32 {
             c.sent(sequence, 1000, 200_000).unwrap();
         }
@@ -798,7 +811,7 @@ mod tests {
             c.delivery_bps, None,
             "idle time is not a measured low-capacity path"
         );
-        c.queued(100_000);
+        c.queued(100_000, 5_020_000);
         assert!(c.pacing_delay > 5_000);
     }
     #[test]
@@ -827,6 +840,48 @@ mod tests {
 
 #[cfg(test)]
 mod jitter_tests {
+    #[test]
+    fn one_slow_send_cannot_keep_cutting_rate_after_clean_sends() {
+        use super::*;
+        let mut c = Controller::new(40_000_000, 0).unwrap();
+        c.sent(0, 1000, 0).unwrap();
+        c.feedback(super::tests::report(0), 10_000).unwrap();
+        c.rate = c.cap;
+        c.queued(100_000, 200_000);
+        c.sent(1, 1000, 200_000).unwrap();
+        c.feedback(super::tests::report(1), 210_000).unwrap();
+        assert_eq!(c.rate, 34_000_000); // Fresh real backpressure still responds.
+        for sequence in 2..12 {
+            let at = u64::from(sequence) * 210_000;
+            c.queued(20, at);
+            c.sent(sequence, 1000, at).unwrap();
+            let before = c.rate;
+            c.feedback(super::tests::report(sequence), at + 10_000)
+                .unwrap();
+            assert!(
+                c.rate >= before,
+                "a stale send EWMA must not collapse sparse content"
+            );
+        }
+        assert_eq!(c.rate, c.cap);
+    }
+    #[test]
+    fn expired_send_measurement_is_unknown_while_fresh_pressure_still_reduces() {
+        use super::*;
+        let mut c = Controller::new(40_000_000, 0).unwrap();
+        c.sent(0, 1000, 0).unwrap();
+        c.feedback(super::tests::report(0), 10_000).unwrap();
+        c.rate = c.cap;
+        c.queued(100_000, 200_000);
+        c.sent(1, 1000, 500_000).unwrap();
+        c.feedback(super::tests::report(1), 510_000).unwrap();
+        assert_eq!(c.rate, c.cap);
+        c.queued(100_000, 800_000);
+        c.sent(2, 1000, 800_000).unwrap();
+        c.feedback(super::tests::report(2), 810_000).unwrap();
+        assert_eq!(c.rate, 34_000_000);
+        assert!(c.wire_budget() <= u64::from(c.cap) * 12 / 10);
+    }
     #[test]
     fn a_transient_rtt_excursion_holds_rate_until_clean_feedback_clears_it() {
         use super::*;

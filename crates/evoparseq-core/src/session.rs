@@ -617,7 +617,7 @@ async fn send_worker(
                     if queued.kind==Kind::Retry{controller.retransmitted(queued.sequence);}
                     let began=Instant::now();
                     let sent=crate::deadline::send(connection,queued.bytes(),start+Duration::from_micros(queued.expires)).await?;
-                    controller.queued(began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
+                    controller.queued(began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,start.elapsed().as_micros() as u64);
                     if sent{match queued.kind{Kind::Parity=>repair.parity+=1,Kind::Retry=>repair.retries+=1}}
                     outbox.pop();wake=Instant::now();continue;
                 }
@@ -640,7 +640,7 @@ async fn send_worker(
                 Header{budget_10ms:ttl,..sending.header}.encode(&sending.bytes[sending.offset..end],&mut packet)?;
                 let began=Instant::now();
                 let sent=crate::deadline::send(connection,&packet,start+Duration::from_micros(sending.expires())).await?;
-                controller.queued(began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64);
+                controller.queued(began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,start.elapsed().as_micros() as u64);
                 if sent{controller.sent(sequence,packet.len()+64,start.elapsed().as_micros() as u64)?;}else{controller.abandoned(sequence)?;}
                 sequence=sequence.wrapping_add(1);
                 if !sent{pending=None;need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;}
