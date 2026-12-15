@@ -370,6 +370,63 @@ mod tests {
         assert!(run(vec![note], INSTALLED, Component::Client).is_err());
     }
     #[test]
+    fn pagination_requires_bounded_valid_assets_and_propagates_fetch_errors() {
+        let mut calls = 0;
+        let result = check_with(Component::Host, INSTALLED, |page| {
+            calls += 1;
+            Ok(serde_json::to_vec(&if page == 1 {
+                vec![release("v0.1.0"); PAGE_SIZE]
+            } else {
+                vec![release("v1.0.0")]
+            })
+            .unwrap())
+        })
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert!(matches!(result,Outcome::Available(a) if a.version == "1.0.0"));
+        assert!(check_with(Component::Host, "invalid", |_| panic!(
+            "must validate first"
+        ))
+        .is_err());
+        assert!(
+            check_with(Component::Host, INSTALLED, |_| Err(anyhow::anyhow!(
+                "isolated fetch failure"
+            )))
+            .is_err()
+        );
+        assert!(run(
+            vec![release("v1.0.0"); PAGE_SIZE + 1],
+            INSTALLED,
+            Component::Host
+        )
+        .is_err());
+        for (field, value) in [
+            ("state", serde_json::json!("new")),
+            ("size", serde_json::json!(0)),
+            (
+                "browser_download_url",
+                serde_json::json!("https://untrusted.invalid"),
+            ),
+        ] {
+            let mut r = release("v1.0.0");
+            r["assets"][1][field] = value;
+            assert!(run(vec![r], INSTALLED, Component::Host).is_err());
+        }
+        let mut r = release("v1.0.0");
+        r["html_url"] = "https://untrusted.invalid".into();
+        assert!(run(vec![r], INSTALLED, Component::Host).is_err());
+        let mut r = release("v1.0.0");
+        let a = r["assets"][0].clone();
+        r["assets"] = serde_json::json!(vec![a; 65]);
+        assert!(run(vec![r], INSTALLED, Component::Host).is_err());
+        let mut r = release("v1.0.0");
+        r["tag_name"] = "invalid".into();
+        assert_eq!(
+            run(vec![r], INSTALLED, Component::Host).unwrap(),
+            Outcome::NotPublished
+        );
+    }
+    #[test]
     fn network_and_catalog_limits_remain_unknown_and_ui_deduplicates() {
         assert!(check_with(Component::Client, INSTALLED, |_| Ok(vec![
             0;

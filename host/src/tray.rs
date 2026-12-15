@@ -763,6 +763,23 @@ mod tests {
             std::thread::yield_now();
         }
         assert_eq!(state.updates.phase, updates::Phase::NotPublished);
+        assert!(state.update_job.is_none());
+        state.updates.finish(Ok(Outcome::Available(updates::Available {
+            version:"2.0.0".into(),notes:"Fixture notes".into(),
+            download_url:"https://github.com/EvoParseq/EvoParseq/releases/download/v2.0.0/EvoParseq-Host-v2.0.0-win64.msi".into(),
+            release_url:"https://github.com/EvoParseq/EvoParseq/releases/tag/v2.0.0".into(),
+        })));
+        state.render_update();
+        let mut text = [0u16; 512];
+        let len =
+            unsafe { GetWindowTextW(state.update_status, text.as_mut_ptr(), text.len() as i32) };
+        assert!(String::from_utf16(&text[..len as usize])
+            .unwrap()
+            .contains("2.0.0 available"));
+        state
+            .updates
+            .finish(Err(anyhow::anyhow!("isolated fixture")));
+        state.render_update();
         state.action(DOWNLOAD_UPDATE).unwrap();
         assert!(open_release(hwnd, "https://untrusted.invalid").is_err());
         for action in [CONNECT, DISCONNECT, RECONNECT, STARTUP, INSTALL] {

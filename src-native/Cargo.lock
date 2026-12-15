@@ -910,6 +910,7 @@ dependencies = [
  "nostr",
  "rand 0.10.3",
  "rustls",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
