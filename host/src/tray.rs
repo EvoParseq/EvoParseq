@@ -785,7 +785,8 @@ mod tests {
     }
     #[test]
     fn compact_menu_keeps_settings_offline_and_install_requires_confirmed_absence() {
-        let cases: [(fn() -> Result<bool>, bool); 3] = [
+        type InstallationProbe = fn() -> Result<bool>;
+        let cases: [(InstallationProbe, bool); 3] = [
             (|| Ok(false), true),
             (|| Ok(true), false),
             (|| Err(anyhow::anyhow!("isolated SCM access error")), false),
