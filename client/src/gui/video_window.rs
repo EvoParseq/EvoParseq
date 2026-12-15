@@ -1025,6 +1025,20 @@ mod tests {
             });
             window.select_cursor();
             assert!(!GetCursor().is_null());
+            // Keep both tested viewport edges on the runner's desktop: Windows
+            // clamps SetCursorPos when a restored window extends off-screen.
+            assert_ne!(
+                SetWindowPos(
+                    hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    GetSystemMetrics(SM_CXSCREEN).min(800),
+                    GetSystemMetrics(SM_CYSCREEN).min(600),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                ),
+                0
+            );
             let mut original_position = POINT::default();
             GetCursorPos(&mut original_position);
             SetForegroundWindow(hwnd);
