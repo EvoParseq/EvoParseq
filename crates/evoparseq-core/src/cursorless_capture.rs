@@ -39,7 +39,9 @@ impl Drop for Apartment {
 }
 pub struct Capture {
     arrived: std::sync::Arc<Arrival>,
-    token: i64,
+    token: Option<i64>,
+    closed_token: Option<i64>,
+    item: GraphicsCaptureItem,
     session: GraphicsCaptureSession,
     pool: Direct3D11CaptureFramePool,
     size: SizeInt32,
@@ -75,34 +77,49 @@ impl Capture {
                 return Err(e.into());
             }
         };
-        let arrived = std::sync::Arc::new(Arrival::default());
-        let event = arrived.clone();
-        let token = pool.FrameArrived(&windows::Foundation::TypedEventHandler::<
-            Direct3D11CaptureFramePool,
-            windows::core::IInspectable,
-        >::new(move |_, _| {
-            event.signal();
-            Ok(())
-        }))?;
-        if let Err(error) = session
-            .SetIsCursorCaptureEnabled(false)
-            .and_then(|_| session.StartCapture())
-        {
-            let _ = session.Close();
-            let _ = pool.Close();
-            return Err(error.into());
-        }
-        Ok(Self {
-            arrived,
-            token,
+        let mut capture = Self {
+            arrived: std::sync::Arc::new(Arrival::default()),
+            token: None,
+            closed_token: None,
+            item,
             session,
             pool,
             size,
             _apartment: apartment,
-        })
+        };
+        let event = capture.arrived.clone();
+        capture.token = Some(capture.pool.FrameArrived(
+            &windows::Foundation::TypedEventHandler::<
+                Direct3D11CaptureFramePool,
+                windows::core::IInspectable,
+            >::new(move |_, _| {
+                event.signal();
+                Ok(())
+            }),
+        )?);
+        let closed = capture.arrived.clone();
+        capture.closed_token = Some(capture.item.Closed(
+            &windows::Foundation::TypedEventHandler::<
+                GraphicsCaptureItem,
+                windows::core::IInspectable,
+            >::new(move |_, _| {
+                closed.close();
+                Ok(())
+            }),
+        )?);
+        capture.session.SetIsCursorCaptureEnabled(false)?;
+        capture.session.StartCapture()?;
+        Ok(capture)
     }
     pub fn next(&self) -> Result<Option<(Frame, ID3D11Texture2D)>> {
         self.arrived.wait(std::time::Duration::from_millis(100));
+        ensure!(
+            !self
+                .arrived
+                .closed
+                .load(std::sync::atomic::Ordering::Acquire),
+            "capture source closed"
+        );
         let mut latest = None;
         for _ in 0..2 {
             match self.pool.TryGetNextFrame() {
@@ -121,7 +138,12 @@ impl Capture {
 }
 impl Drop for Capture {
     fn drop(&mut self) {
-        let _ = self.pool.RemoveFrameArrived(self.token);
+        if let Some(token) = self.closed_token {
+            let _ = self.item.RemoveClosed(token);
+        }
+        if let Some(token) = self.token {
+            let _ = self.pool.RemoveFrameArrived(token);
+        }
         let _ = self.session.Close();
         let _ = self.pool.Close();
     }
@@ -129,10 +151,16 @@ impl Drop for Capture {
 
 #[derive(Default)]
 struct Arrival {
+    closed: std::sync::atomic::AtomicBool,
     pending: std::sync::Mutex<bool>,
     wake: std::sync::Condvar,
 }
 impl Arrival {
+    fn close(&self) {
+        self.closed
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.signal();
+    }
     fn signal(&self) {
         if let Ok(mut pending) = self.pending.lock() {
             *pending = true;
@@ -178,6 +206,7 @@ mod tests {
         use super::Arrival;
         use std::time::Duration;
         let arrival = Arrival::default();
+        assert!(!arrival.closed.load(std::sync::atomic::Ordering::Acquire));
         arrival.signal();
         arrival.signal();
         assert!(*arrival.pending.lock().unwrap());
@@ -188,5 +217,9 @@ mod tests {
         arrival.signal();
         arrival.wait(Duration::ZERO);
         assert!(!*arrival.pending.lock().unwrap());
+        arrival.close();
+        assert!(*arrival.pending.lock().unwrap());
+        arrival.wait(Duration::ZERO);
+        assert!(arrival.closed.load(std::sync::atomic::Ordering::Acquire));
     }
 }
