@@ -107,7 +107,19 @@ pub fn material(raw: RawWindowHandle, dark: bool, overlay: bool) {
                     GWL_EXSTYLE,
                     GetWindowLongPtrW(hwnd, GWL_EXSTYLE) | WS_EX_LAYERED as isize,
                 );
-                if SetLayeredWindowAttributes(hwnd, 0, 245, LWA_ALPHA) == 0 {
+                let binding = GetPropW(hwnd, binding_key()) as *const Window;
+                let collapsed = !binding.is_null()
+                    && (*binding).overlay_tracking.lock().unwrap().bar == Some(hwnd as usize)
+                    && (*binding)
+                        .overlay_collapsed
+                        .load(std::sync::atomic::Ordering::Acquire);
+                if SetLayeredWindowAttributes(
+                    hwnd,
+                    0,
+                    crate::desktop::overlay_opacity(collapsed),
+                    LWA_ALPHA,
+                ) == 0
+                {
                     log::warn!("overlay_opacity=unavailable");
                 }
                 let native = native_corners(hwnd);
@@ -1153,6 +1165,8 @@ mod tests {
                 (proposed.left, proposed.top),
                 (client_origin.x, client_origin.y)
             );
+            // Theme changes reapply the material without changing compact alpha.
+            material(raw(bar), false, true);
             let mut alpha = 0;
             let mut color = 0;
             let mut flags = 0;
