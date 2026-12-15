@@ -663,6 +663,7 @@ pub struct Capture {
     encoder: Backend,
     duplication: Option<IDXGIOutputDuplication>,
     output: IDXGIOutput1,
+    capture_bounds: [i32; 4],
     video_device: ID3D11VideoDevice,
     context: ID3D11VideoContext1,
     enumerator: ID3D11VideoProcessorEnumerator,
@@ -999,6 +1000,7 @@ impl Capture {
                 encoder,
                 duplication,
                 output,
+                capture_bounds: [rect.left, rect.top, rect.right, rect.bottom],
                 video_device,
                 context: video_context,
                 enumerator,
@@ -1157,9 +1159,10 @@ impl Capture {
                                 drop(acquired);
                                 return self.recover_idle();
                             }
-                            let composition = crate::cursor::composition(
+                            let composition = crate::cursor::composition_for_output(
                                 info.PointerPosition.Visible.as_bool(),
                                 crate::cursor::sample(),
+                                self.capture_bounds,
                             );
                             self.meters
                                 .cursor_composition

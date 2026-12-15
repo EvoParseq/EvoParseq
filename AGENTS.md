@@ -6,7 +6,7 @@ The user's standing requirement is to keep current and future development standa
 
 - Builds, Clippy and tests that require compilation must run only in GitHub CI. Do not run local compilation or create local build caches; download tested binaries from GitHub Actions. Source editing, formatting and read-only checks remain local.
 
-## Direction of `codex/experimental-windows-host`
+## Direction of `evoparsec-next`
 
 - This branch is the foundation for EvoParseq's next evolution, not a disposable host experiment or an additional legacy protocol option. Design and name its product client as EvoParseq.
 - The client on this branch is EvoParseq-only: no Parsec/Phaze account login or legacy protocol selector. Its GUI manages host public keys and displays the client's own public key. Preserve the host's explicit permitted-client-key policy.

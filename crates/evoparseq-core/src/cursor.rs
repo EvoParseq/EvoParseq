@@ -204,3 +204,44 @@ mod composition_tests {
         );
     }
 }
+
+/// A cursor on another monitor is not embedded in this captured output.
+pub fn composition_for_output(separate: bool, cursor: Sample, output: [i32; 4]) -> u8 {
+    if separate || cursor.code == Some(0) {
+        return 2;
+    }
+    if cursor.position.is_none() {
+        return 0;
+    }
+    if normalized(cursor.position, Some(output)).is_none() {
+        return 2;
+    }
+    composition(false, cursor)
+}
+#[cfg(test)]
+mod output_composition_tests {
+    #[test]
+    fn another_monitor_does_not_activate_cursorless_capture() {
+        use super::*;
+        let visible = Sample {
+            position: Some((10, 20)),
+            ..Sample::new(true, Some(1))
+        };
+        assert_eq!(
+            composition_for_output(false, visible, [0, 0, 1920, 1080]),
+            1
+        );
+        assert_eq!(
+            composition_for_output(false, visible, [-1920, 0, 0, 1080]),
+            2
+        );
+        assert_eq!(
+            composition_for_output(false, Sample::default(), [0, 0, 1920, 1080]),
+            0
+        );
+        assert_eq!(
+            composition_for_output(true, Sample::default(), [0, 0, 1920, 1080]),
+            2
+        );
+    }
+}
