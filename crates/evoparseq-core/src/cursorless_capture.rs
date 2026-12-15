@@ -12,7 +12,7 @@ use windows::{
         Graphics::{
             Direct3D11::{ID3D11Device, ID3D11Texture2D},
             Dxgi::IDXGIDevice,
-            Gdi::HMONITOR,
+            Gdi::{GetMonitorInfoW, HMONITOR, MONITORINFO},
         },
         System::WinRT::{
             Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess},
@@ -55,6 +55,15 @@ impl Drop for Frame {
 }
 impl Capture {
     pub fn open(device: &ID3D11Device, monitor: HMONITOR) -> Result<Self> {
+        // Reject absent/stale handles before WinRT can select a default source.
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        ensure!(
+            !monitor.0.is_null() && unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool(),
+            "invalid monitor handle"
+        );
         let apartment = Apartment::open()?;
         let factory: IGraphicsCaptureItemInterop =
             windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
@@ -179,7 +188,9 @@ impl Arrival {
 mod tests {
     #[test]
     fn invalid_monitor_capture_never_opens_a_user_desktop_stream() {
-        use windows::Win32::Graphics::{Direct3D::D3D_DRIVER_TYPE_WARP, Direct3D11::*};
+        use windows::Win32::Graphics::{
+            Direct3D::D3D_DRIVER_TYPE_WARP, Direct3D11::*, Gdi::HMONITOR,
+        };
         let mut device = None;
         unsafe {
             D3D11CreateDevice(
@@ -195,11 +206,11 @@ mod tests {
             )
             .unwrap();
         }
-        assert!(super::Capture::open(
-            &device.unwrap(),
-            windows::Win32::Graphics::Gdi::HMONITOR::default()
-        )
-        .is_err());
+        let device = device.unwrap();
+        for monitor in [HMONITOR::default(), HMONITOR(usize::MAX as *mut _)] {
+            let error = super::Capture::open(&device, monitor).err().unwrap();
+            assert_eq!(error.to_string(), "invalid monitor handle");
+        }
     }
     #[test]
     fn frame_notifications_are_latched_and_coalesce_without_a_frame_queue() {
