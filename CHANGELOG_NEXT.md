@@ -5,6 +5,8 @@ Version & updates
 • Taller, full-width release notes with the scrollbar at the right edge.
 • Update actions follow the Settings layout and existing light/dark styling.
 • Removed the separate channel badge and simplified the unpublished-release message.
+• Compact host tray menu; pairing, startup and update controls are grouped in Settings.
+• Service installation is enabled only when Windows confirms the service is absent.
 
 EvoParseq Next — 1.0.0-next.1
 

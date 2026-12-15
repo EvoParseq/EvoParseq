@@ -17,7 +17,7 @@ use windows_sys::Win32::{
     Storage::FileSystem::SYNCHRONIZE,
     System::{LibraryLoader::GetModuleHandleW, Threading::*},
     UI::{
-        Controls::{EM_SETLIMITTEXT, EM_SETSEL},
+        Controls::{BST_CHECKED, BST_INDETERMINATE, BST_UNCHECKED, EM_SETLIMITTEXT, EM_SETSEL},
         Input::KeyboardAndMouse::EnableWindow,
         Shell::*,
         WindowsAndMessaging::*,
@@ -25,7 +25,7 @@ use windows_sys::Win32::{
 };
 const CALLBACK: u32 = WM_APP + 1;
 const TIMER: usize = 1;
-const PAIR: usize = 100;
+const SETTINGS: usize = 100;
 const COPY: usize = 101;
 const CONNECT: usize = 102;
 const DISCONNECT: usize = 103;
@@ -43,6 +43,7 @@ struct Adapter {
     start: fn() -> Result<()>,
     install: fn(HWND) -> Result<()>,
     check_update: fn() -> Result<Outcome>,
+    installed: fn() -> Result<bool>,
 }
 fn call(request: &Request) -> Result<Reply> {
     super::ipc::call(request, Duration::from_millis(500))
@@ -62,6 +63,14 @@ fn install(hwnd: HWND) -> Result<()> {
         );
         ensure!(result as isize > 32, "Service installation was not started");
         Ok(())
+    }
+}
+struct Menu(HMENU);
+impl Drop for Menu {
+    fn drop(&mut self) {
+        unsafe {
+            DestroyMenu(self.0);
+        }
     }
 }
 struct State {
@@ -192,23 +201,63 @@ impl State {
             SetWindowTextW(self.status, wide(label).as_ptr());
         }
         self.render_update();
+        self.render_settings();
         if self.tooltip != format!("EvoParseq Host — {label}") {
             let _ = self.notify(NIM_MODIFY);
         }
     }
-    fn show(&mut self) -> Result<()> {
-        let reply = (self.adapter.call)(&Request::PublicKey {})?;
-        if let Some(error) = &reply.error {
-            anyhow::bail!("{error}");
-        }
+    fn render_settings(&self) {
         unsafe {
-            SetWindowTextW(self.public, wide(&reply.public_key).as_ptr());
-            SetWindowTextW(self.peer, wide(&reply.peer).as_ptr());
+            for handle in [
+                self.public,
+                self.peer,
+                GetDlgItem(self.hwnd, COPY as i32),
+                GetDlgItem(self.hwnd, SAVE as i32),
+            ] {
+                EnableWindow(handle, self.last.is_some() as i32);
+            }
+            let startup = self.last.as_ref().and_then(|r| r.startup);
+            let control = GetDlgItem(self.hwnd, STARTUP as i32);
+            EnableWindow(control, startup.is_some() as i32);
+            SendMessageW(
+                control,
+                BM_SETCHECK,
+                match startup {
+                    Some(true) => BST_CHECKED,
+                    Some(false) => BST_UNCHECKED,
+                    None => BST_INDETERMINATE,
+                } as usize,
+                0,
+            );
+        }
+    }
+    fn show(&mut self) {
+        self.last = (self.adapter.call)(&Request::PublicKey {})
+            .ok()
+            .filter(|r| r.error.is_none());
+        unsafe {
+            SetWindowTextW(
+                self.public,
+                wide(self.last.as_ref().map_or("", |r| r.public_key.as_str())).as_ptr(),
+            );
+            SetWindowTextW(
+                self.peer,
+                wide(self.last.as_ref().map_or("", |r| r.peer.as_str())).as_ptr(),
+            );
+            SetWindowTextW(
+                self.status,
+                wide(
+                    self.last
+                        .as_ref()
+                        .map_or("Host service status unavailable", Reply::label),
+                )
+                .as_ptr(),
+            );
             ShowWindow(self.hwnd, SW_SHOW);
             SetForegroundWindow(self.hwnd);
         }
-        self.last = Some(reply);
-        Ok(())
+        self.render_settings();
+        self.render_update();
     }
     fn apply(&mut self, request: Request) -> Result<()> {
         let reply = (self.adapter.call)(&request)?;
@@ -231,7 +280,7 @@ impl State {
                 };
                 open_release(self.hwnd, url)?;
             }
-            PAIR => self.show()?,
+            SETTINGS => self.show(),
             COPY => unsafe {
                 SendMessageW(self.public, EM_SETSEL, 0, -1);
                 SendMessageW(self.public, WM_COPY, 0, 0);
@@ -260,7 +309,13 @@ impl State {
                     self.apply(Request::Autostart { enabled: !current })?;
                 }
             }
-            INSTALL => (self.adapter.install)(self.hwnd)?,
+            INSTALL => {
+                ensure!(
+                    matches!((self.adapter.installed)(), Ok(false)),
+                    "Host service is installed, or installation status is unavailable"
+                );
+                (self.adapter.install)(self.hwnd)?;
+            }
             QUIT if !self.managed => self.quit = true,
             SAVE => {
                 let mut key = [0u16; 3073];
@@ -275,99 +330,75 @@ impl State {
             }
             _ => {}
         }
+        self.render_settings();
         Ok(())
     }
-    unsafe fn menu(&mut self) {
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
-            return;
-        }
-        struct Menu(HMENU);
-        impl Drop for Menu {
-            fn drop(&mut self) {
-                unsafe {
-                    DestroyMenu(self.0);
+    fn menu_items(&self) -> Result<Menu> {
+        unsafe {
+            let raw = CreatePopupMenu();
+            ensure!(!raw.is_null(), "Cannot create host menu");
+            let menu = Menu(raw);
+            let installed = (self.adapter.installed)().ok();
+            let connected = self.last.as_ref().is_some_and(|r| r.desired);
+            let label = self
+                .last
+                .as_ref()
+                .map_or("Host service status unavailable", Reply::label);
+            let version = format!("EvoParseq Host {}", updates::version());
+            let disabled = |enabled| {
+                if enabled {
+                    MF_STRING
+                } else {
+                    MF_STRING | MF_GRAYED
                 }
+            };
+            for (id, flags, text) in [
+                (SETTINGS, MF_STRING, "Settings…"),
+                (0, MF_STRING | MF_GRAYED, version.as_str()),
+                (0, MF_SEPARATOR, ""),
+                (0, MF_STRING | MF_GRAYED, label),
+                (
+                    CONNECT,
+                    disabled(!connected && (self.last.is_some() || installed == Some(true))),
+                    "Connect",
+                ),
+                (DISCONNECT, disabled(connected), "Disconnect"),
+                (RECONNECT, disabled(connected), "Reconnect"),
+                (0, MF_SEPARATOR, ""),
+                (
+                    INSTALL,
+                    disabled(installed == Some(false)),
+                    "Install host service…",
+                ),
+            ] {
+                let text = wide(text);
+                check(AppendMenuW(
+                    menu.0,
+                    flags,
+                    id,
+                    if flags == MF_SEPARATOR {
+                        null()
+                    } else {
+                        text.as_ptr()
+                    },
+                ))?;
             }
+            Ok(menu)
         }
-        let _owned = Menu(menu);
-        let label = self
-            .last
-            .as_ref()
-            .map_or("Host service status unavailable", Reply::label);
-        AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, wide(label).as_ptr());
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        let connected = self.last.as_ref().is_some_and(|r| r.desired);
-        for (id, label, enabled) in [
-            (PAIR, "Pairing keys…", self.last.is_some()),
-            (CONNECT, "Connect", !connected),
-            (DISCONNECT, "Disconnect", connected),
-            (RECONNECT, "Reconnect", connected),
-        ] {
-            AppendMenuW(
-                menu,
-                MF_STRING | if enabled { 0 } else { MF_GRAYED },
-                id,
-                wide(label).as_ptr(),
-            );
-        }
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        AppendMenuW(
-            menu,
-            MF_STRING | MF_GRAYED,
-            0,
-            wide(format!("EvoParseq Host {}", updates::version())).as_ptr(),
-        );
-        AppendMenuW(
-            menu,
-            MF_STRING | MF_GRAYED,
-            0,
-            wide(self.updates.status()).as_ptr(),
-        );
-        for (id, label, enabled) in [
-            (
-                CHECK_UPDATE,
-                updates::CHECK,
-                self.updates.phase != updates::Phase::Checking,
-            ),
-            (
-                DOWNLOAD_UPDATE,
-                updates::DOWNLOAD,
-                self.updates.release.is_some(),
-            ),
-            (CHANGELOG, updates::CHANGELOG, true),
-        ] {
-            AppendMenuW(
-                menu,
-                MF_STRING | if enabled { 0 } else { MF_GRAYED },
-                id,
-                wide(label).as_ptr(),
-            );
-        }
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        let startup = self.last.as_ref().and_then(|r| r.startup);
-        AppendMenuW(
-            menu,
-            MF_STRING
-                | if startup == Some(true) { MF_CHECKED } else { 0 }
-                | if startup.is_none() { MF_GRAYED } else { 0 },
-            STARTUP,
-            wide("Start with Windows (before sign-in)").as_ptr(),
-        );
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            INSTALL,
-            wide("Install host service…").as_ptr(),
-        );
-        if !self.managed {
-            AppendMenuW(menu, MF_STRING, QUIT, wide("Close tray").as_ptr());
-        }
+    }
+    unsafe fn menu(&mut self) {
+        let menu = match self.menu_items() {
+            Ok(menu) => menu,
+            Err(error) => {
+                show_error(self.hwnd, &error);
+                return;
+            }
+        };
         let mut point = POINT::default();
         GetCursorPos(&mut point);
         SetForegroundWindow(self.hwnd);
         let selected = TrackPopupMenu(
-            menu,
+            menu.0,
             TPM_RETURNCMD | TPM_RIGHTBUTTON,
             point.x,
             point.y,
@@ -399,7 +430,12 @@ fn open_release(hwnd: HWND, url: &str) -> Result<()> {
     Ok(())
 }
 unsafe fn show_error(hwnd: HWND, error: &anyhow::Error) {
-    MessageBoxW(hwnd,wide(format!("{error}\n\nOnly public pairing keys belong in this window. Start/install the service if it is unavailable.")).as_ptr(),wide("EvoParseq Host").as_ptr(),MB_OK|MB_ICONERROR);
+    MessageBoxW(
+        hwnd,
+        wide(error.to_string()).as_ptr(),
+        wide("EvoParseq Host").as_ptr(),
+        MB_OK | MB_ICONERROR,
+    );
 }
 struct Context {
     state: RefCell<State>,
@@ -500,16 +536,12 @@ unsafe fn form(context: &Context, class: &[u16]) -> Result<HWND> {
     let hwnd = CreateWindowExW(
         WS_EX_APPWINDOW,
         class.as_ptr(),
-        wide(format!(
-            "EvoParseq Host {} — Pairing & updates",
-            updates::version()
-        ))
-        .as_ptr(),
+        wide(format!("EvoParseq Host {} — Settings", updates::version())).as_ptr(),
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         760,
-        510,
+        570,
         null_mut(),
         null_mut(),
         instance,
@@ -613,7 +645,30 @@ unsafe fn form(context: &Context, class: &[u16]) -> Result<HWND> {
         child("BUTTON", label, BS_PUSHBUTTON as u32, x, 390, w, 30, id);
     }
     child("STATIC", updates::MANUAL, 0, 20, 435, 700, 22, 0);
+    child(
+        "BUTTON",
+        "Start with Windows (before sign-in)",
+        BS_3STATE as u32,
+        20,
+        475,
+        500,
+        30,
+        STARTUP,
+    );
+    if !state.managed {
+        child(
+            "BUTTON",
+            "Close tray",
+            BS_PUSHBUTTON as u32,
+            550,
+            475,
+            170,
+            30,
+            QUIT,
+        );
+    }
     state.render_update();
+    state.render_settings();
     Ok(hwnd)
 }
 pub fn run(stop_event: Option<&str>) -> Result<()> {
@@ -621,6 +676,7 @@ pub fn run(stop_event: Option<&str>) -> Result<()> {
         call,
         start: super::service::start,
         install,
+        installed: super::service::installed,
         check_update: || evoparseq_core::update_http::check(Component::Host),
     };
     let sid = super::ipc::current_sid()?;
@@ -664,7 +720,7 @@ pub fn run(stop_event: Option<&str>) -> Result<()> {
             .as_ref()
             .is_some_and(|r| !r.configured);
         if unpaired {
-            context.state.borrow_mut().show()?;
+            context.state.borrow_mut().show();
         }
         let handles = stop.as_ref().map(|h| h.0).into_iter().collect::<Vec<_>>();
         while !context.done() {
@@ -728,6 +784,68 @@ mod tests {
     fn no_install(_: HWND) -> Result<()> {
         Ok(())
     }
+    fn unavailable(_: &Request) -> Result<Reply> {
+        anyhow::bail!("isolated unavailable controller")
+    }
+    #[test]
+    fn compact_menu_keeps_settings_offline_and_install_requires_confirmed_absence() {
+        let cases: [(fn() -> Result<bool>, bool); 3] = [
+            (|| Ok(false), true),
+            (|| Ok(true), false),
+            (|| Err(anyhow::anyhow!("isolated SCM access error")), false),
+        ];
+        for (installed, enabled) in cases {
+            let mut state = State::new(
+                Adapter {
+                    call: unavailable,
+                    start: no_privilege,
+                    install: |_| panic!("disabled installer must not run"),
+                    check_update: || Ok(Outcome::NotPublished),
+                    installed,
+                },
+                false,
+            );
+            let menu = state.menu_items().unwrap();
+            unsafe {
+                let commands = (0..GetMenuItemCount(menu.0))
+                    .map(|i| GetMenuItemID(menu.0, i))
+                    .filter(|id| *id != 0 && *id != u32::MAX)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    commands,
+                    vec![
+                        SETTINGS as u32,
+                        CONNECT as u32,
+                        DISCONNECT as u32,
+                        RECONNECT as u32,
+                        INSTALL as u32
+                    ]
+                );
+                assert_eq!(
+                    GetMenuState(menu.0, INSTALL as u32, MF_BYCOMMAND) & MF_GRAYED == 0,
+                    enabled
+                );
+                assert_eq!(
+                    GetMenuState(menu.0, SETTINGS as u32, MF_BYCOMMAND) & MF_GRAYED,
+                    0
+                );
+                let mut title = [0u16; 256];
+                let len = GetMenuStringW(
+                    menu.0,
+                    1,
+                    title.as_mut_ptr(),
+                    title.len() as i32,
+                    MF_BYPOSITION,
+                );
+                assert!(String::from_utf16(&title[..len as usize])
+                    .unwrap()
+                    .contains(env!("CARGO_PKG_VERSION")));
+            }
+            if !enabled {
+                assert!(state.action(INSTALL).is_err());
+            }
+        }
+    }
     #[test]
     fn pairing_form_and_tray_commands_use_isolated_adapters_not_profiles_or_services() {
         let state = State::new(
@@ -735,6 +853,7 @@ mod tests {
                 call: fake,
                 start: no_privilege,
                 install: no_install,
+                installed: || Ok(false),
                 check_update: || Ok(Outcome::NotPublished),
             },
             false,
@@ -753,7 +872,21 @@ mod tests {
         let mut state = context.state.borrow_mut();
         state.refresh();
         assert!(state.last.as_ref().unwrap().desired);
-        state.action(PAIR).unwrap();
+        state.adapter.call = unavailable;
+        state.action(SETTINGS).unwrap();
+        assert!(state.last.is_none());
+        unsafe {
+            assert_ne!(IsWindowVisible(hwnd), 0);
+            assert_eq!(
+                windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(GetDlgItem(
+                    hwnd,
+                    SAVE as i32
+                )),
+                0
+            );
+        }
+        state.adapter.call = fake;
+        state.action(SETTINGS).unwrap();
         assert_eq!(updates::version(), env!("CARGO_PKG_VERSION"));
         state.action(CHECK_UPDATE).unwrap();
         state.action(CHECK_UPDATE).unwrap();
@@ -786,6 +919,19 @@ mod tests {
             state.action(action).unwrap();
         }
         unsafe {
+            assert_eq!(
+                SendMessageW(GetDlgItem(hwnd, STARTUP as i32), BM_GETCHECK, 0, 0),
+                BST_UNCHECKED as isize
+            );
+        }
+        state.action(STARTUP).unwrap();
+        unsafe {
+            assert_eq!(
+                SendMessageW(GetDlgItem(hwnd, STARTUP as i32), BM_GETCHECK, 0, 0),
+                BST_CHECKED as isize
+            );
+        }
+        unsafe {
             SetWindowTextW(state.peer, wide("invalid fixture").as_ptr());
         }
         assert!(state.action(SAVE).is_err());
@@ -816,6 +962,7 @@ mod tests {
                 call: fake,
                 start: no_privilege,
                 install: no_install,
+                installed: || Ok(false),
                 check_update: || Ok(Outcome::NotPublished),
             },
             true,

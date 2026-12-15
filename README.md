@@ -188,7 +188,7 @@ and the relevant license/notice files.
 
 ## Native version and manual updates
 
-The Windows client and host share the independent product version in [VERSION_NEXT](VERSION_NEXT). The client shows it in the title area and Settings → Version & updates. The host shows the tray version and the running service's reported version in its pairing/update window; N/A means the service version is unavailable. The host tray menu includes the same update and changelog actions. Both use their existing UI controls and styling.
+The Windows client and host share the independent product version in [VERSION_NEXT](VERSION_NEXT). The client shows it in the title area and Settings → Version & updates. The host shows the tray version and the running service's reported version in its Settings window; N/A means the service version is unavailable. The host Settings window includes the same update and changelog actions. Both use their existing UI controls and styling.
 
 A background, metadata-only GitHub check runs once when the client or ordinary-user tray starts; Check for updates retries manually. Checks never install, execute or replace files, and do not run in the service/media path. Downloads and release notes open in the browser. Close the client before replacing its ZIP installation. Run the new host MSI to upgrade while preserving identities, pairing, settings and logs; uninstall remains destructive as documented.
 

@@ -267,7 +267,7 @@ Alternatively, from an elevated terminal belonging to the controlling user:
 
 Installation copies both binaries into the protected Program Files directory,
 registers the LocalSystem service, and enables automatic startup before sign-in.
-`install-manual` registers a demand-start service instead. The tray's **Start with
+`install-manual` registers a demand-start service instead. The tray's **Settings → Start with
 Windows** option changes the actual service startup type. Installation and removal
 require administrator rights; normal tray control does not.
 
@@ -480,4 +480,6 @@ dependency expiry, generation reset, memory bounds, selective retransmission,
 wire-budget sharing and encrypted transport backpressure. These establish
 behavior and bounds, not a measured live WAN/GPU performance improvement.
 
-Version and manual updates: the ordinary-user tray menu and Pairing & updates window display the product version, running service version and update status. Download opens the tested MSI on GitHub; installation is manual and preserves persistent state during upgrades. See [native update policy](../README.md#native-version-and-manual-updates) and [changelog](../CHANGELOG_NEXT.md).
+Version and manual updates: the ordinary-user tray menu and Settings window display the product version, running service version and update status. Download opens the tested MSI on GitHub; installation is manual and preserves persistent state during upgrades. See [native update policy](../README.md#native-version-and-manual-updates) and [changelog](../CHANGELOG_NEXT.md).
+
+The compact tray menu contains Settings, the product version, connection status, Connect/Disconnect/Reconnect and service installation. Pairing keys, startup preference and update/changelog actions live in Settings. Install is enabled only when the Windows service manager confirms the service is absent; stopped or unqueryable services do not enable installation. Settings stays accessible when the service is offline, with pairing controls disabled until the authenticated local controller is available.

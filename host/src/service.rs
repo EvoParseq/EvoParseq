@@ -58,6 +58,25 @@ fn open(access: u32) -> Result<Scm> {
     let manager = manager(SC_MANAGER_CONNECT)?;
     Scm::new(unsafe { OpenServiceW(manager.0, wide(platform::SERVICE).as_ptr(), access) })
 }
+pub(crate) fn installed() -> Result<bool> {
+    installed_named(platform::SERVICE)
+}
+// Only the documented service-not-found result establishes absence.
+// Access errors stay unknown; a stopped service still exists.
+fn installed_named(name: &str) -> Result<bool> {
+    let manager = manager(SC_MANAGER_CONNECT)?;
+    let raw = unsafe { OpenServiceW(manager.0, wide(name).as_ptr(), SERVICE_QUERY_STATUS) };
+    if raw.is_null() {
+        let error = unsafe { GetLastError() };
+        ensure!(
+            error == ERROR_SERVICE_DOES_NOT_EXIST,
+            "Cannot determine host service installation state ({error})"
+        );
+        return Ok(false);
+    }
+    let _service = Scm::new(raw)?;
+    Ok(true)
+}
 fn status(handle: SC_HANDLE) -> Result<SERVICE_STATUS_PROCESS> {
     unsafe {
         let mut value = SERVICE_STATUS_PROCESS::default();
@@ -848,6 +867,8 @@ mod observation_tests {
                 "EvoParseq.Test.{}",
                 evoparseq_core::signaling::session_id().unwrap()
             ));
+            let service_name = String::from_utf16_lossy(&name[..name.len() - 1]);
+            assert!(!installed_named(&service_name).unwrap());
             // Deliberately nonexistent binary: the fixture is never started and
             // cannot capture, connect, use credentials or launch a media worker.
             let image =
@@ -876,6 +897,10 @@ mod observation_tests {
                 }
             }
             let fixture = Fixture(Scm::new(raw).unwrap());
+            assert!(
+                installed_named(&service_name).unwrap(),
+                "a stopped service is still installed"
+            );
             assert_eq!(
                 status(fixture.0 .0).unwrap().dwCurrentState,
                 SERVICE_STOPPED
@@ -886,6 +911,8 @@ mod observation_tests {
             set_startup_for(&fixture.0, false).unwrap();
             assert!(!startup_for(&fixture.0).unwrap());
             assert_eq!(status(fixture.0 .0).unwrap().dwProcessId, 0);
+            drop(fixture);
+            assert!(!installed_named(&service_name).unwrap());
         }
     }
 }
