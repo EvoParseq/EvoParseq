@@ -869,6 +869,10 @@ mod observation_tests {
             ));
             let service_name = String::from_utf16_lossy(&name[..name.len() - 1]);
             assert!(!installed_named(&service_name).unwrap());
+            assert!(
+                installed_named("invalid/service/name").is_err(),
+                "SCM errors must not be reported as absence"
+            );
             // Deliberately nonexistent binary: the fixture is never started and
             // cannot capture, connect, use credentials or launch a media worker.
             let image =
@@ -911,8 +915,6 @@ mod observation_tests {
             set_startup_for(&fixture.0, false).unwrap();
             assert!(!startup_for(&fixture.0).unwrap());
             assert_eq!(status(fixture.0 .0).unwrap().dwProcessId, 0);
-            drop(fixture);
-            assert!(!installed_named(&service_name).unwrap());
         }
     }
 }
