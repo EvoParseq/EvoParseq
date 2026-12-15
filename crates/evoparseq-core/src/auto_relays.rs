@@ -1654,7 +1654,7 @@ impl AutoMailbox {
         // break. Old messages already seen by the live receiver are not replayed.
         let mut seen = std::mem::take(&mut self.mailbox.seen);
         for signal in work.pending.drain(..) {
-            let key = signal.replay_key();
+            let key = work.mailbox.replay_key(&signal);
             if !seen.iter().any(|(old, _)| *old == key) {
                 self.buffer_signal(signal);
             }

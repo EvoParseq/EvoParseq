@@ -310,6 +310,17 @@ pub(crate) struct Protection {
     pub peer: crate::secure::Peer,
 }
 impl Mailbox {
+    fn replay_key(&self, signal: &Signal) -> String {
+        format!(
+            "{}:{}",
+            signal
+                .authenticated_peer
+                .as_ref()
+                .map_or(self.peer, |p| p.nostr),
+            signal.replay_key()
+        )
+    }
+
     fn seal_signal(&self, signal: &Signal) -> Result<Event> {
         let Some(p) = &self.protection else {
             return seal(&self.keys, self.peer, signal);
@@ -634,14 +645,7 @@ impl Mailbox {
                     continue;
                 }
                 self.seen.retain(|(_, expires)| *expires > now);
-                let key = format!(
-                    "{}:{}",
-                    signal
-                        .authenticated_peer
-                        .as_ref()
-                        .map_or(self.peer, |p| p.nostr),
-                    signal.replay_key()
-                );
+                let key = self.replay_key(&signal);
                 if self.seen.iter().any(|(seen, _)| seen == &key) {
                     continue;
                 }
