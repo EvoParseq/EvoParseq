@@ -50,9 +50,11 @@ def sha256(path):
 
 
 def select_assets(release):
-    assets = [a for a in release["assets"] if a["name"].lower().endswith((".exe", ".apk", ".flatpak"))]
+    assets = [a for a in release["assets"]
+              if a["name"].lower().endswith((".exe", ".apk", ".flatpak", ".msi"))
+              or re.fullmatch(r"EvoParseq-Client-v[0-9]+\.[0-9]+\.[0-9]+(?:-next\.[1-9][0-9]*)?-win64\.zip", a["name"])]
     if not assets or len(assets) > 20:
-        raise ScanError("Expected between 1 and 20 EXE, APK or Flatpak release assets")
+        raise ScanError("Expected between 1 and 20 executable or native installer/package assets")
     for asset in assets:
         safe_name(asset["name"])
     if len({a["name"] for a in assets}) != len(assets):
@@ -194,7 +196,8 @@ def needs_attention(row):
 def markdown(report):
     lines = ["## Release malware scan", "", f"Report generated: {report['generated_at']} (UTC).", "",
              "Only the release assets listed below and the named Flatpak executable were submitted.",
-             "ZIP wrappers and external Flatpak runtimes/drivers are not separately scanned.", "",
+             "Native client ZIP and host MSI assets are scanned as containers; their Windows payloads are not separately submitted.",
+             "Legacy ZIP wrappers and external Flatpak runtimes/drivers are not separately scanned.", "",
              "No detection is not a safety guarantee or Google Play Protect approval.",
              "Unsupported engines, errors and timeouts are reported separately, not counted as clean.", "",
              "| File | SHA-256 / report | Status | Malicious | Suspicious | Undetected / harmless | Unsupported | Failed / timeout |",
