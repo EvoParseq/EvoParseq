@@ -272,6 +272,17 @@ impl Window {
         }
     }
     unsafe fn select_cursor(&self) {
+        if self
+            .panel
+            .stats
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|s| s.cursor_embedded == Some(true))
+        {
+            SetCursor(null_mut());
+            return;
+        }
         let cursor = self
             .panel
             .stats
@@ -996,6 +1007,18 @@ mod tests {
             window.panel.change(|s| s.input = 0);
             window.select_cursor();
             assert_eq!(GetCursor(), LoadCursorW(null_mut(), IDC_ARROW));
+            *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
+                cursor_embedded: Some(true),
+                ..Default::default()
+            });
+            window.select_cursor();
+            assert!(GetCursor().is_null());
+            *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
+                cursor_embedded: Some(false),
+                ..Default::default()
+            });
+            window.select_cursor();
+            assert!(!GetCursor().is_null());
             SetCursor(saved_cursor);
             window.panel.change(|s| s.input = 2);
             SetForegroundWindow(hwnd);

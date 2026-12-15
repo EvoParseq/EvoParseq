@@ -312,6 +312,11 @@ impl Host {
                 video: Some(worker.configuration.status()),
                 encoder: *worker.meters.active_gpu.lock().unwrap(),
                 input_health,
+                cursor_embedded: match worker.meters.cursor_composition.load(Ordering::Relaxed) {
+                    1 => Some(true),
+                    2 => Some(false),
+                    _ => None,
+                },
                 cursor_position: crate::cursor::normalized(
                     cursor.position,
                     *worker.meters.output.lock().unwrap(),

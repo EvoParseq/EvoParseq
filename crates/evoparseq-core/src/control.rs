@@ -341,6 +341,8 @@ pub struct Stats {
     pub cursor_revision: Option<u32>,
     #[serde(default, rename = "cp")]
     pub cursor_position: Option<[u16; 2]>,
+    #[serde(default, rename = "ce")]
+    pub cursor_embedded: Option<bool>,
     #[serde(default)]
     #[serde(rename = "h")]
     pub input_health: Option<InputHealth>,
@@ -497,6 +499,7 @@ mod tests {
             cursor_shape: Some(14),
             cursor_revision: Some(u32::MAX),
             cursor_position: Some([u16::MAX; 2]),
+            cursor_embedded: Some(true),
             input_health: Some(InputHealth {
                 failures: u64::MAX,
                 recoveries: u64::MAX,

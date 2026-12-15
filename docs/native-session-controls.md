@@ -84,3 +84,7 @@ These are platform APIs, not W3C/IETF protocols.
 ### Host-guided mouse transitions
 
 Windows absolute follows authenticated host cursor visibility, matching the dev adapters' hidden-cursor policy. A hidden host cursor requests relative camera input. A visible cursor restores absolute desktop input with counters reset. Off and host input denial remain authoritative. Explicit Windows relative selection remains manual. Ctrl+Shift+G suspends automatic reacquisition until an input mode is selected again. Cursor visibility is a policy hint rather than proof that an application is a game.
+
+### Cursor-free monitor frames
+
+On supported interactive desktops Windows Graphics Capture disables cursor capture and passes original BGRA textures to the existing GPU NV12 conversion. Its two-buffer pool is drained to the newest frame and its own capture timestamp is used. It requires Windows 10 version 2004 or later. Unsupported or restricted desktops retain Desktop Duplication. That API may already contain an OS-rendered pointer. In that case the host reports it and the client suppresses its additional cursor, leaving one host pointer. The fallback cannot promise a client-only pointer without modifying captured pixels. Neither path adds decoded-frame readback or an application-side decoded-frame copy.

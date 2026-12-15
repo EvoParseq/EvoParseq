@@ -676,6 +676,7 @@ impl Refinement {
 }
 /// All COM and GPU ownership stays on the creating thread; no unsafe Send impl.
 pub struct Capture {
+    cursorless: Option<crate::cursorless_capture::Capture>,
     refinement: Refinement,
     retained: Option<(IMFSample, ID3D11Texture2D)>,
     meters: Arc<crate::media::Meters>,
@@ -1004,10 +1005,24 @@ impl Capture {
                     )?)
                 }
             };
+            let cursorless = match crate::cursorless_capture::Capture::open(
+                &device,
+                output_desc.Monitor,
+            ) {
+                Ok(c) => {
+                    log::info!(target:crate::diagnostics::TARGET,"capture_backend=windows_graphics_capture cursor_capture=false");
+                    Some(c)
+                }
+                Err(_) => {
+                    log::info!(target:crate::diagnostics::TARGET,"capture_backend=desktop_duplication cursor_capture=driver_defined");
+                    None
+                }
+            };
             meters.capture_progress.waiting();
             *meters.active_gpu.lock().unwrap() = Some(identity.luid);
             *meters.output.lock().unwrap() = Some([rect.left, rect.top, rect.right, rect.bottom]);
             Ok(Self {
+                cursorless,
                 meters,
                 refinement: Default::default(),
                 retained: None,
@@ -1149,6 +1164,41 @@ impl Capture {
                         }
                         let desktop: ID3D11Texture2D =
                             desktop.context("desktop texture missing")?.cast()?;
+                        let mut cursorless_frame = None;
+                        let desktop = if let Some(source) = &self.cursorless {
+                            match source.next() {
+                                Ok(Some((frame, texture))) => {
+                                    cursorless_frame = Some(frame);
+                                    self.meters
+                                        .cursor_composition
+                                        .store(2, std::sync::atomic::Ordering::Relaxed);
+                                    texture
+                                }
+                                Ok(None) => {
+                                    drop(_acquired);
+                                    return self.refine_idle();
+                                }
+                                Err(_) => {
+                                    self.cursorless = None;
+                                    self.meters
+                                        .cursor_composition
+                                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                                    desktop
+                                }
+                            }
+                        } else {
+                            desktop
+                        };
+                        if cursorless_frame.is_none() {
+                            let cursor = crate::cursor::sample();
+                            self.meters.cursor_composition.store(
+                                crate::cursor::composition(
+                                    info.PointerPosition.Visible.as_bool(),
+                                    cursor,
+                                ),
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
                         self.retained = None;
                         let sample = self.allocator.AllocateSample()?;
                         let buffer: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
@@ -1206,7 +1256,9 @@ impl Capture {
                                 self._desktop.capture_changed(true)
                             })
                         })?;
-                        let captured_at = if info.LastPresentTime > 0 {
+                        let captured_at = if let Some(frame) = &cursorless_frame {
+                            u64::try_from(frame.0.SystemRelativeTime()?.Duration)?
+                        } else if info.LastPresentTime > 0 {
                             crate::clock::from_ticks(info.LastPresentTime)?
                         } else {
                             crate::clock::now_100ns()?

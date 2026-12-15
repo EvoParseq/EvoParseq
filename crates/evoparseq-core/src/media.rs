@@ -74,6 +74,7 @@ impl Configuration {
 }
 #[derive(Default)]
 pub struct Meters {
+    pub cursor_composition: std::sync::atomic::AtomicU8,
     pub slice_rows: AtomicU32,
     pub encoder: Option<crate::connection_settings::GpuPreference>,
     pub active_gpu: std::sync::Mutex<Option<u64>>,

@@ -157,3 +157,39 @@ mod position_tests {
         assert_eq!(n(Some((0, 0)), Some([0, 0, 1, 1])), Some([0, 0]));
     }
 }
+
+/// Desktop Duplication reports separate pointer planes. Unknown capture data stays unknown.
+pub fn composition(separate: bool, cursor: Sample) -> u8 {
+    if separate || cursor.code == Some(0) {
+        2
+    } else if cursor.position.is_some() {
+        1
+    } else {
+        0
+    }
+}
+#[cfg(test)]
+mod composition_tests {
+    #[test]
+    fn embedded_and_separate_pointers_never_create_two_client_cursors() {
+        use super::*;
+        let visible = Sample {
+            position: Some((10, 20)),
+            ..Sample::new(true, Some(1))
+        };
+        assert_eq!(composition(true, visible), 2);
+        assert_eq!(composition(false, visible), 1);
+        assert_eq!(composition(false, Sample::default()), 0);
+        assert_eq!(composition(false, Sample::new(false, Some(1))), 2);
+        assert_eq!(
+            composition(
+                false,
+                Sample {
+                    code: None,
+                    ..visible
+                }
+            ),
+            1
+        );
+    }
+}

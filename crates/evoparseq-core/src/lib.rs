@@ -17,6 +17,8 @@ pub mod congestion;
 pub mod connection_settings;
 pub mod control;
 pub mod cursor;
+#[cfg(all(windows, feature = "host-capture"))]
+mod cursorless_capture;
 pub mod deadline;
 #[cfg(all(windows, feature = "host-capture"))]
 mod desktop_access;
