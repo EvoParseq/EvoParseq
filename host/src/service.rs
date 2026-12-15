@@ -65,7 +65,8 @@ pub(crate) fn installed() -> Result<bool> {
 // Access errors stay unknown; a stopped service still exists.
 fn installed_named(name: &str) -> Result<bool> {
     let manager = manager(SC_MANAGER_CONNECT)?;
-    let raw = unsafe { OpenServiceW(manager.0, wide(name).as_ptr(), SERVICE_QUERY_STATUS) };
+    let service_name = wide(name);
+    let raw = unsafe { OpenServiceW(manager.0, service_name.as_ptr(), SERVICE_QUERY_STATUS) };
     if raw.is_null() {
         let error = unsafe { GetLastError() };
         ensure!(
