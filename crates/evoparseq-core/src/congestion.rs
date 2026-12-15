@@ -105,7 +105,8 @@ pub struct Controller {
     fec_updated: u64,
     protection_until: u64,
     pacing_delay: u64,
-    pacing_latest: u64,
+    pacing_sum: u64,
+    pacing_sends: u64,
     pacing_at: Option<u64>,
     queue_since: Option<u64>,
     audio_bps: u64,
@@ -141,7 +142,8 @@ impl Controller {
             fec_updated: 0,
             protection_until: 0,
             pacing_delay: 0,
-            pacing_latest: 0,
+            pacing_sum: 0,
+            pacing_sends: 0,
             pacing_at: None,
             queue_since: None,
             audio_bps: 0,
@@ -176,9 +178,18 @@ impl Controller {
         self.parity_rows
     }
     pub fn queued(&mut self, delay: u64, now: u64) {
-        self.pacing_latest = delay.min(100_000);
+        if self
+            .pacing_at
+            .is_none_or(|at| now.saturating_sub(at) > 200_000)
+        {
+            self.pacing_sum = 0;
+            self.pacing_sends = 0;
+        }
+        let sample = delay.min(100_000);
+        self.pacing_sum = self.pacing_sum.saturating_add(sample);
+        self.pacing_sends = self.pacing_sends.saturating_add(1);
         self.pacing_at = Some(now);
-        self.pacing_delay = (self.pacing_delay * 7 + self.pacing_latest) / 8;
+        self.pacing_delay = (self.pacing_delay * 7 + sample) / 8;
     }
     pub fn audio_rate(&mut self, bps: u64, now: u64) {
         let expired = now >= self.audio_until;
@@ -395,8 +406,9 @@ impl Controller {
             };
             // The EWMA of one slow datagram must not keep reducing the rate
             // after clean sends or when no fresh send-delay evidence exists.
+            let send_mean = self.pacing_sum.checked_div(self.pacing_sends).unwrap_or(0);
             let send_pressure = self.pacing_delay > 5_000
-                && self.pacing_latest > 5_000
+                && send_mean > 5_000
                 && self
                     .pacing_at
                     .is_some_and(|at| now.saturating_sub(at) <= 200_000);
@@ -427,10 +439,12 @@ impl Controller {
             }
             self.rate = self.rate.clamp(self.min, self.cap);
             if self.rate < previous_rate {
-                log::info!(target:crate::diagnostics::TARGET,"congestion_rate_reduced previous_bps={} target_bps={} loss_pressure={} standing_queue={} send_delay_us={} latest_send_delay_us={} fresh_send_pressure={} measured_capacity_used={}",previous_rate,self.rate,self.pressure,standing_queue,self.pacing_delay,self.pacing_latest,send_pressure,constrained&&saturated&&self.delivery_bps.is_some());
+                log::info!(target:crate::diagnostics::TARGET,"congestion_rate_reduced previous_bps={} target_bps={} loss_pressure={} standing_queue={} send_delay_us={} window_send_delay_us={} fresh_send_pressure={} measured_capacity_used={}",previous_rate,self.rate,self.pressure,standing_queue,self.pacing_delay,send_mean,send_pressure,constrained&&saturated&&self.delivery_bps.is_some());
             }
             self.last_update = now;
             self.pressure = false;
+            self.pacing_sum = 0;
+            self.pacing_sends = 0;
         }
         Ok(())
     }
@@ -840,6 +854,36 @@ mod tests {
 
 #[cfg(test)]
 mod jitter_tests {
+    #[test]
+    fn one_fast_tail_packet_does_not_hide_sustained_send_pressure() {
+        use super::*;
+        let mut c = Controller::new(40_000_000, 0).unwrap();
+        c.sent(0, 1000, 0).unwrap();
+        c.feedback(super::tests::report(0), 10_000).unwrap();
+        c.rate = c.cap;
+        for _ in 0..63 {
+            c.queued(10_000, 200_000);
+        }
+        c.queued(20, 200_001); // A small fast parity/retry can be last.
+        c.sent(1, 1000, 200_001).unwrap();
+        c.feedback(super::tests::report(1), 210_001).unwrap();
+        assert_eq!(c.rate, 34_000_000);
+        assert_eq!((c.pacing_sum, c.pacing_sends), (0, 0));
+    }
+    #[test]
+    fn a_fresh_clean_send_after_idle_does_not_resurrect_old_window_pressure() {
+        use super::*;
+        let mut c = Controller::new(40_000_000, 0).unwrap();
+        c.sent(0, 1000, 0).unwrap();
+        c.feedback(super::tests::report(0), 10_000).unwrap();
+        c.rate = c.cap;
+        c.queued(100_000, 200_000);
+        c.queued(20, 500_000);
+        assert_eq!((c.pacing_sum, c.pacing_sends), (20, 1));
+        c.sent(1, 1000, 500_000).unwrap();
+        c.feedback(super::tests::report(1), 510_000).unwrap();
+        assert_eq!(c.rate, c.cap);
+    }
     #[test]
     fn one_slow_send_cannot_keep_cutting_rate_after_clean_sends() {
         use super::*;
