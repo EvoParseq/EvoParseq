@@ -650,7 +650,7 @@ pub(crate) fn topology_transition(error: &anyhow::Error) -> bool {
             })
 }
 
-/// All COM and GPU ownership stays on the creating thread; no unsafe Send impl.
+/// Allow a short tail of predictive frames after motion stops.
 #[derive(Default)]
 struct Refinement {
     last: Option<Instant>,
@@ -674,6 +674,7 @@ impl Refinement {
         self.passes >= 4 || bytes < 256
     }
 }
+/// All COM and GPU ownership stays on the creating thread; no unsafe Send impl.
 pub struct Capture {
     refinement: Refinement,
     retained: Option<(IMFSample, ID3D11Texture2D)>,

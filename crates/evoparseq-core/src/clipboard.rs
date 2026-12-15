@@ -184,24 +184,40 @@ pub fn queue() -> (mpsc::Sender<Packet>, mpsc::Receiver<Packet>) {
 pub async fn run(
     conn: &dtls::conn::DTLSConn,
     panel: Option<Arc<Panel>>,
-    mut incoming: mpsc::Receiver<Packet>,
+    incoming: mpsc::Receiver<Packet>,
     host: bool,
     allowed: bool,
 ) {
     if !allowed || (!host && panel.is_none()) {
         return std::future::pending().await;
     }
+    exchange(conn, panel, incoming, host, os::Windows).await;
+}
+pub(crate) trait Desktop: Clone + Send + 'static {
+    fn active(&self, owner: usize) -> bool;
+    fn sequence(&self) -> u32;
+    fn read(&self, owner: usize) -> Option<String>;
+    fn write(&self, owner: usize, text: &str, expected: u32) -> Option<u32>;
+}
+pub(crate) async fn exchange(
+    conn: &dtls::conn::DTLSConn,
+    panel: Option<Arc<Panel>>,
+    mut incoming: mpsc::Receiver<Packet>,
+    host: bool,
+    desktop: impl Desktop,
+) {
     let fallback = Commands::default();
     let cmd = panel.as_ref().map_or(&fallback, |p| &p.clipboard);
     let mut serial = 0u32;
     let mut inbox = Inbox::default();
     let mut tx: Option<Transfer> = None;
-    let mut seen = os::sequence();
+    let mut seen = desktop.sequence();
     let mut pulse = Instant::now();
     let mut lease = Instant::now();
     let mut enabled = false;
     let mut epoch = 0;
     let mut check = Instant::now();
+    let mut read_failures = 0u8;
     loop {
         let delay = if tx.is_some() { 4 } else { 60 };
         let packet = tokio::select! {
@@ -211,7 +227,10 @@ pub async fn run(
         };
         let now = Instant::now();
         let owner = cmd.owner.load(SeqCst);
-        if host && packet.as_ref().is_some_and(|(_, b)| b == &[0]) {
+        if host && packet.as_ref().is_some_and(|(_, b)| b.as_slice() == [0]) {
+            if !enabled {
+                check = now;
+            }
             lease = now + Duration::from_secs(2);
         }
         let paste = cmd.paste.load(SeqCst);
@@ -223,14 +242,17 @@ pub async fn run(
             } else {
                 owner != 0 && panel.as_ref().is_some_and(|p| p.state().input != 0)
             };
-            let active = active && os::active(owner);
+            let active = active && desktop.active(owner);
             if !active || epoch != revision {
+                if !active && paste != 0 {
+                    let _ = cmd.paste.compare_exchange(paste, 0, SeqCst, SeqCst);
+                }
                 tx = None;
                 inbox = Inbox::default();
                 epoch = revision;
             }
             if host && !enabled && active {
-                seen = os::sequence();
+                seen = desktop.sequence();
             }
             enabled = active;
             if !enabled {
@@ -240,26 +262,33 @@ pub async fn run(
                 pulse = now + Duration::from_millis(500);
                 let _ = crate::services::send(conn, Channel::Clipboard, 0, &[0]).await;
             }
-            let seq = os::sequence();
+            let seq = desktop.sequence();
             if seq != seen || (paste != 0 && tx.as_ref().is_none_or(|t| t.paste != paste)) {
                 tx = None;
+                let reader = desktop.clone();
                 if let Ok(Some(value)) =
-                    tokio::task::spawn_blocking(move || os::read_text(owner)).await
+                    tokio::task::spawn_blocking(move || reader.read(owner)).await
                 {
-                    if seq != os::sequence()
-                        || !os::active(owner)
+                    if seq != desktop.sequence()
+                        || !desktop.active(owner)
                         || epoch != cmd.epoch.load(SeqCst)
                     {
                         continue;
                     }
+                    read_failures = 0;
                     serial = serial.wrapping_add(1);
                     tx = Transfer::new(serial, value, now, paste);
                     seen = seq;
                     if tx.is_none() && paste != 0 {
                         let _ = cmd.paste.compare_exchange(paste, 0, SeqCst, SeqCst);
                     }
-                } else if paste != 0 {
-                    let _ = cmd.paste.compare_exchange(paste, 0, SeqCst, SeqCst);
+                } else {
+                    read_failures += 1;
+                    if read_failures >= 5 {
+                        read_failures = 0;
+                        seen = seq;
+                        let _ = cmd.paste.compare_exchange(paste, 0, SeqCst, SeqCst);
+                    }
                 }
             }
         }
@@ -272,7 +301,7 @@ pub async fn run(
                     t.ack(u64::from_be_bytes(data[1..].try_into().unwrap()));
                     if t.missing == 0 {
                         if let Some(p) = &panel {
-                            if os::active(owner) && os::sequence() == seen {
+                            if desktop.active(owner) && desktop.sequence() == seen {
                                 p.finish_paste(t.paste);
                             }
                         }
@@ -281,14 +310,14 @@ pub async fn run(
                 }
             } else if let Some((mut bits, value)) = inbox.accept(id, &data) {
                 if let Some(value) = value {
-                    if (!host && tx.is_some()) || !os::active(owner) {
+                    if (!host && tx.is_some()) || !desktop.active(owner) {
                         continue;
                     }
                     let expected = seen;
-                    let result = tokio::task::spawn_blocking(move || {
-                        os::write_text(owner, &value, expected).then(os::sequence)
-                    })
-                    .await;
+                    let writer = desktop.clone();
+                    let result =
+                        tokio::task::spawn_blocking(move || writer.write(owner, &value, expected))
+                            .await;
                     let Ok(Some(written)) = result else { continue };
                     tx = None;
                     seen = written;

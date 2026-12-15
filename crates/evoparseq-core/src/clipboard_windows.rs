@@ -142,3 +142,20 @@ pub fn write_text(owner: usize, text: &str, expected: u32) -> bool {
         true
     }
 }
+
+#[derive(Clone, Copy)]
+pub struct Windows;
+impl crate::clipboard::Desktop for Windows {
+    fn sequence(&self) -> u32 {
+        sequence()
+    }
+    fn active(&self, owner: usize) -> bool {
+        active(owner)
+    }
+    fn read(&self, owner: usize) -> Option<String> {
+        read_text(owner)
+    }
+    fn write(&self, owner: usize, text: &str, expected: u32) -> Option<u32> {
+        write_text(owner, text, expected).then(sequence)
+    }
+}

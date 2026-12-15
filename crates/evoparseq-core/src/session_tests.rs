@@ -536,3 +536,76 @@ async fn encrypted_receiver_drains_interleaved_frames_and_recovers_two_erased_pa
     a.close().await;
     b.close().await;
 }
+
+#[tokio::test]
+async fn clipboard_round_trip_over_authenticated_datagrams() {
+    use crate::clipboard::{exchange, queue, Desktop};
+    #[derive(Clone, Default)]
+    struct Memory(Arc<std::sync::Mutex<(u32, String)>>);
+    impl Desktop for Memory {
+        fn active(&self, _: usize) -> bool {
+            true
+        }
+        fn sequence(&self) -> u32 {
+            self.0.lock().unwrap().0
+        }
+        fn read(&self, _: usize) -> Option<String> {
+            Some(self.0.lock().unwrap().1.clone())
+        }
+        fn write(&self, _: usize, value: &str, expected: u32) -> Option<u32> {
+            let mut state = self.0.lock().unwrap();
+            if state.0 != expected {
+                return None;
+            }
+            state.0 += 1;
+            state.1 = value.to_owned();
+            Some(state.0)
+        }
+    }
+    async fn route(conn: &DTLSConn, tx: tokio::sync::mpsc::Sender<crate::clipboard::Packet>) {
+        let mut buf = [0; 1100];
+        loop {
+            let len = conn.read(&mut buf, None).await.unwrap();
+            let (h, data) = Header::decode(&buf[..len]).unwrap();
+            assert_eq!(h.channel, Channel::Clipboard);
+            tx.send((h.sequence, data.to_vec())).await.unwrap();
+        }
+    }
+    let (a, b, ac, bc) = pair().await;
+    let left = Memory::default();
+    let right = Memory::default();
+    let panel = Arc::new(crate::control::Panel::default());
+    panel.change(|s| s.input = 3);
+    panel.clipboard_window(1);
+    let (l, lr) = queue();
+    let (r, rr) = queue();
+    let test = async {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let value = "Árvíztűrő 🖥️\r\n".repeat(90);
+        left.write(1, &value, 0).unwrap();
+        while right.sequence() == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(right.read(0).unwrap(), value);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        right.write(0, "return", 1).unwrap();
+        while left.sequence() == 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(left.read(1).unwrap(), "return");
+        assert_eq!((left.sequence(), right.sequence()), (2, 2));
+    };
+    tokio::select! {
+    _=exchange(&ac,Some(panel),lr,false,left.clone())=>panic!(),
+    _=exchange(&bc,None,rr,true,right.clone())=>panic!(),
+    _=route(&ac,l)=>panic!(),
+    _=route(&bc,r)=>panic!(),
+    _=test=>(),
+    _=tokio::time::sleep(Duration::from_secs(8))=>panic!("clipboard deadline")
+    }
+    let _ = ac.close().await;
+    let _ = bc.close().await;
+    a.close().await;
+    b.close().await;
+}
