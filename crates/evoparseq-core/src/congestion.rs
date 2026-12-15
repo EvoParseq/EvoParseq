@@ -407,8 +407,7 @@ impl Controller {
             // The EWMA of one slow datagram must not keep reducing the rate
             // after clean sends or when no fresh send-delay evidence exists.
             let send_mean = self.pacing_sum.checked_div(self.pacing_sends).unwrap_or(0);
-            let send_pressure = self.pacing_delay > 5_000
-                && send_mean > 5_000
+            let send_pressure = send_mean > 5_000
                 && self
                     .pacing_at
                     .is_some_and(|at| now.saturating_sub(at) <= 200_000);
@@ -861,14 +860,30 @@ mod jitter_tests {
         c.sent(0, 1000, 0).unwrap();
         c.feedback(super::tests::report(0), 10_000).unwrap();
         c.rate = c.cap;
-        for _ in 0..63 {
+        for _ in 0..32 {
             c.queued(10_000, 200_000);
+            c.queued(20, 200_001); // A small fast parity/retry can be last.
         }
-        c.queued(20, 200_001); // A small fast parity/retry can be last.
+        assert!(c.pacing_delay < 5_000); // EWMA phase is not the window mean.
         c.sent(1, 1000, 200_001).unwrap();
         c.feedback(super::tests::report(1), 210_001).unwrap();
         assert_eq!(c.rate, 34_000_000);
         assert_eq!((c.pacing_sum, c.pacing_sends), (0, 0));
+    }
+    #[test]
+    fn one_send_outlier_does_not_dominate_a_clean_busy_window() {
+        use super::*;
+        let mut c = Controller::new(40_000_000, 0).unwrap();
+        c.sent(0, 1000, 0).unwrap();
+        c.feedback(super::tests::report(0), 10_000).unwrap();
+        c.rate = c.cap;
+        for _ in 0..63 {
+            c.queued(20, 200_000);
+        }
+        c.queued(100_000, 200_001);
+        c.sent(1, 1000, 200_001).unwrap();
+        c.feedback(super::tests::report(1), 210_001).unwrap();
+        assert_eq!(c.rate, c.cap);
     }
     #[test]
     fn a_fresh_clean_send_after_idle_does_not_resurrect_old_window_pressure() {
