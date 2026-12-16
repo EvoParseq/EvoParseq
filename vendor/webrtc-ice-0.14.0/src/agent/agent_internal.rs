@@ -431,6 +431,9 @@ impl AgentInternal {
         }
 
         for (local, remote) in pairs {
+            if remote.is_probe() {
+                log::info!(target:"evoparseq.connection","nat_probe=check_scheduled");
+            }
             self.ping_candidate(&local, &remote).await;
         }
     }

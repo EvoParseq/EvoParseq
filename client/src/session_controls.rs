@@ -57,31 +57,58 @@ pub fn capture_rect(client: (i32, i32), inset: i32) -> Option<[i32; 4]> {
     ];
     (rect[0] < rect[2] && rect[1] < rect[3]).then_some(rect)
 }
-/// ClipCursor limits the hotspot. Reserve the rest of the bitmap on each side.
-pub fn fit_cursor(rect: [i32; 4], shape: Option<[i32; 4]>) -> Option<[i32; 4]> {
-    let Some([x, y, w, h]) = shape else {
-        return Some(rect);
-    };
-    if !(0..w).contains(&x) || !(0..h).contains(&y) {
-        return Some(rect);
+/// Clear only pixels outside the client, including both monochrome mask planes.
+pub fn mask_cursor(
+    image: &evoparseq_core::cursor_image::Image,
+    [l, t, r, b]: [i32; 4],
+) -> evoparseq_core::cursor_image::Image {
+    let mut out = image.clone();
+    let w = usize::from(image.width);
+    let h = usize::from(image.height);
+    let stride = w.div_ceil(32) * 4;
+    for y in 0..h {
+        for x in 0..w {
+            if (l..r).contains(&(x as i32)) && (t..b).contains(&(y as i32)) {
+                continue;
+            }
+            let i = y * stride + x / 8;
+            let bit = 0x80 >> (x % 8);
+            out.mask[i] |= bit;
+            if out.color.is_empty() {
+                out.mask[i + h * stride] &= !bit;
+            } else {
+                let p = (y * w + x) * 4;
+                out.color[p..p + 4].fill(0);
+            }
+        }
     }
-    let [l, t, r, b] = rect;
-    let fitted = [l + x, t + y, r - (w - 1 - x), b - (h - 1 - y)];
-    (fitted[0] < fitted[2] && fitted[1] < fitted[3]).then_some(fitted)
+    out
 }
 #[test]
-fn visible_cursor_keeps_all_four_edges_inside() {
-    let rect = [0, 0, 800, 600];
-    assert_eq!(
-        fit_cursor(rect, Some([2, 3, 32, 32])),
-        Some([2, 3, 771, 572])
-    );
-    assert_eq!(
-        fit_cursor(rect, Some([16, 16, 32, 32])),
-        Some([16, 16, 785, 585])
-    );
-    assert_eq!(fit_cursor(rect, None), Some(rect));
-    assert_eq!(fit_cursor(rect, Some([0, 0, 801, 600])), None);
+fn clipping_preserves_hotspot_and_visible_pixels() {
+    for mono in [false, true] {
+        let image = evoparseq_core::cursor_image::Image {
+            width: 3,
+            height: 3,
+            hotspot: (1, 1),
+            color: if mono { vec![] } else { vec![255; 36] },
+            mask: if mono {
+                [vec![0; 12], vec![255; 12]].concat()
+            } else {
+                vec![0; 12]
+            },
+        };
+        let m = mask_cursor(&image, [1, 1, 2, 2]);
+        assert_eq!(m.hotspot, (1, 1));
+        assert_eq!(m.mask[4], 0xa0);
+        assert_eq!(m.mask[0], 0xe0);
+        if mono {
+            assert_eq!(m.mask[16], 0x5f);
+        } else {
+            assert_eq!(&m.color[16..20], &[255; 4]);
+            assert_eq!(m.color[0], 0);
+        }
+    }
 }
 pub fn forward_escape(controls: Controls, input: u8) -> bool {
     input != 0 && controls.capture.keyboard()

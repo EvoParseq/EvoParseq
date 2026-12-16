@@ -299,6 +299,7 @@ impl Host {
         Some((
             seq,
             Stats {
+                host_probe: worker.host_probe,
                 capture_health: Some(worker.meters.capture_progress.snapshot()),
                 audio_codec: self
                     .audio
@@ -372,7 +373,7 @@ impl Receiver {
                     if !report.audio || !panel.state().audio {
                         self.playback = None;
                     }
-                    log::info!(target:crate::diagnostics::TARGET,"host_stats bitrate={} capture_us={:?} encode_us={:?} rtt_us={:?} jitter_us={:?} retries={} parity={} input={} audio={} display={} requested_input={} input_allowed={} input_failures={:?} input_recoveries={:?} capture_health={:?} cursor={:?} cursor_shape={:?} cursor_embedded={:?} cursor_position={:?}",report.bitrate,report.capture_us,report.encode_us,report.rtt_us,report.jitter_us,report.retries,report.parity,report.input,report.audio,report.display,panel.state().input,report.permissions[0],report.input_health.map(|h|h.failures),report.input_health.map(|h|h.recoveries),report.capture_health,report.cursor,report.cursor_shape,report.cursor_embedded,report.cursor_position);
+                    log::info!(target:crate::diagnostics::TARGET,"host_stats bitrate={} capture_us={:?} encode_us={:?} rtt_us={:?} jitter_us={:?} retries={} parity={} input={} audio={} display={} requested_input={} input_allowed={} input_failures={:?} input_recoveries={:?} capture_health={:?} cursor={:?} cursor_shape={:?} cursor_embedded={:?} host_selected_predicted={:?}",report.bitrate,report.capture_us,report.encode_us,report.rtt_us,report.jitter_us,report.retries,report.parity,report.input,report.audio,report.display,panel.state().input,report.permissions[0],report.input_health.map(|h|h.failures),report.input_health.map(|h|h.recoveries),report.capture_health,report.cursor,report.cursor_shape,report.cursor_embedded,report.host_probe);
                     panel.playback.store(
                         self.playback
                             .as_ref()

@@ -347,6 +347,8 @@ pub struct CaptureHealth {
 }
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct Stats {
+    #[serde(default, rename = "np", skip_serializing_if = "Option::is_none")]
+    pub host_probe: Option<bool>,
     #[serde(default, rename = "ch")]
     pub capture_health: Option<CaptureHealth>,
     #[serde(default)]
@@ -406,6 +408,34 @@ impl QueuedState {
         Self { state, edge }
     }
 }
+#[derive(Clone, Copy, Debug)]
+pub struct IcePath {
+    pub local: webrtc_ice::candidate::CandidateType,
+    pub remote: webrtc_ice::candidate::CandidateType,
+    pub predicted: bool,
+    pub ipv6: bool,
+}
+impl IcePath {
+    pub fn method(self, host_probe: Option<bool>) -> &'static str {
+        use webrtc_ice::candidate::CandidateType::*;
+        match (self.local, self.remote) {
+            (Relay, _) | (_, Relay) => "TURN",
+            (Unspecified, _) | (_, Unspecified) => "N/A",
+            _ if self.predicted || host_probe == Some(true) => "Predicted port",
+            (Host, Host) => "Host ↔ Host",
+            (PeerReflexive, _) | (_, PeerReflexive) => "Peer-reflexive",
+            _ => "STUN mapping",
+        }
+    }
+    pub fn pair(self) -> String {
+        format!(
+            "{} → {} · {}",
+            self.local,
+            self.remote,
+            if self.ipv6 { "IPv6" } else { "IPv4" }
+        )
+    }
+}
 #[derive(Default)]
 pub struct Panel {
     #[cfg(windows)]
@@ -422,6 +452,7 @@ pub struct Panel {
     pub cursor_image: Mutex<Option<(u32, crate::cursor_image::Image)>>,
     pub cursor_ack: std::sync::atomic::AtomicU32,
     pub route: Mutex<String>,
+    pub ice: Mutex<Option<IcePath>>,
     pub recovered: std::sync::atomic::AtomicU64,
     pub playback: std::sync::atomic::AtomicBool,
     pub audio_received_bytes: std::sync::atomic::AtomicU64,
@@ -612,12 +643,34 @@ mod tests {
         .is_err());
     }
     #[test]
+    fn selected_ice_evidence_distinguishes_probes_and_relay() {
+        use webrtc_ice::candidate::CandidateType::*;
+        let mut p = IcePath {
+            local: Host,
+            remote: ServerReflexive,
+            predicted: false,
+            ipv6: false,
+        };
+        assert_eq!(p.method(None), "STUN mapping");
+        assert_eq!(p.method(Some(true)), "Predicted port");
+        assert!(p.pair().contains("IPv4"));
+        p.remote = PeerReflexive;
+        assert_eq!(p.method(Some(false)), "Peer-reflexive");
+        p.predicted = true;
+        assert_eq!(p.method(None), "Predicted port");
+        p.local = Relay;
+        assert_eq!(p.method(Some(true)), "TURN");
+        p.local = Unspecified;
+        assert_eq!(p.method(None), "N/A");
+    }
+    #[test]
     fn telemetry_fits_minimum_datagrams_and_unknown_optional_fields_are_ignored() {
         let live = LiveVideo {
             video: crate::config::Video::MAXIMUM,
             slice_rows: 270,
         };
         let report = Stats {
+            host_probe: Some(false),
             capture_health: Some(CaptureHealth {
                 stage: CaptureStage::Captured,
                 timeouts: u32::MAX,

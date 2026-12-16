@@ -55,6 +55,30 @@ where
         (self.request)()
     }
 }
+// Explicit fields only. Snapshot also contains OS strings and adapter names.
+fn decoder_sample(s: &crate::video_output::Snapshot) -> serde_json::Value {
+    let timing = |t: &crate::video_output::Timing| (t.count > 0).then_some(t.latest_ms);
+    let t = &s.local_timing;
+    serde_json::json!({
+    "codec":s.codec,"initialized":s.decoder_initialized,"hardware":s.hardware_decode,
+    "d3d11_surface":s.d3d11_decoder_surface,"low_latency_accepted":s.low_latency_request_accepted,
+    "fallback":s.decoder_fallback.is_some(),"width":s.width,"height":s.height,
+    "bit_depth":s.decoded_bit_depth,"matrix":s.color_matrix,"range":s.nominal_range,
+    "throughput":s.throughput,"submitted":s.frames_submitted,"decoded":s.frames_decoded,
+    "presented":s.frames_presented,"dropped":s.frames_dropped,"queue_depth":s.queue_depth,
+    "queue_peak":s.queue_peak_depth,"queue_bytes":s.queue_bytes,"waiting_for_idr":s.waiting_for_idr,
+    "recovering":s.recovering,"busy":s.presentations_busy,"not_visible":s.presentations_not_visible,
+    "timing_ms":{"setup":timing(&t.decoder_setup),"queue":timing(&t.compressed_wait),
+    "service":timing(&t.decoder_service),"residence":timing(&t.decoder_residence),
+    "handoff":timing(&t.surface_dispatch),"prepare":timing(&t.presentation_prepare),
+    "present":timing(&t.present_call)}
+    })
+}
+fn decoder_diagnostics(s: &crate::video_output::Snapshot) {
+    if crate::event_log::enabled() {
+        crate::event_log::record("INFO", "decoder_sample", decoder_sample(s));
+    }
+}
 pub fn run(
     settings: Settings,
     network: crate::network::Settings,
@@ -82,9 +106,10 @@ pub fn run(
                 if window.closing.load(Ordering::Acquire){return Ok(())}
                 let shape=window.panel.stats.lock().unwrap().as_ref().map(|s|crate::session_controls::cursor_signature(s,window.panel.cursor_ack.load(Ordering::Acquire)));
                 if shape!=cursor {cursor=shape;window.refresh_cursor();}
-                if let Some(stage)=pipeline.failure(){anyhow::bail!("EvoParseq video failed: {stage}");}
+                if let Some(stage)=pipeline.failure(){decoder_diagnostics(&pipeline.snapshot());anyhow::bail!("EvoParseq video failed: {stage}");}
                 if last.elapsed()>=Duration::from_secs(1){
                     let snapshot=pipeline.snapshot();
+                    decoder_diagnostics(&snapshot);
                     let text=crate::presentation::local_metrics(&snapshot);
                     log::info!(target:evoparseq_core::diagnostics::TARGET,"client_timing {text}");
                     *window.local.lock().unwrap()=text;
@@ -110,6 +135,24 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn decoder_sample_excludes_private_strings_and_preserves_unknowns() {
+        let mut s = crate::video_output::Snapshot {
+            adapter: Some("PrivateUser".into()),
+            decoder_fallback: Some("PrivateUser".into()),
+            failure_hresult: Some("PrivateUser".into()),
+            ..Default::default()
+        };
+        s.local_timing
+            .decoder_service
+            .record(Duration::from_millis(3));
+        let sample = decoder_sample(&s);
+        assert!(!sample.to_string().contains("PrivateUser"));
+        assert_eq!(sample["fallback"], true);
+        assert!(sample["hardware"].is_null());
+        assert!(sample["timing_ms"]["queue"].is_null());
+        assert_eq!(sample["timing_ms"]["service"], 3.0);
+    }
     #[test]
     fn encoded_sink_retains_validation_and_backpressure() {
         let runtime = tokio::runtime::Builder::new_current_thread()

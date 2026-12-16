@@ -705,7 +705,7 @@ impl Queue {
             "WARN",
             "video_chroma_fallback_requested",
             serde_json::json!({"reason":"decoder_compatibility","requested_chroma":"4:4:4",
-                "fallback_chroma":"4:2:0","fallback_decoder":"Media Foundation","detail":detail}),
+                "fallback_chroma":"4:2:0","fallback_decoder":"Media Foundation"}),
         );
         self.recover_for(now, "codec_compatibility_420_mf")
     }

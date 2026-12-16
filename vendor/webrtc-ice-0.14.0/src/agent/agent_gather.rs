@@ -625,6 +625,9 @@ impl Agent {
                 let worker = wg.worker();
                 tokio::spawn(async move {
                     let _worker = worker;
+                    let began = Instant::now();
+                    let mut samples = 0;
+                    let mut mapping = "unknown";
                     let observe = async {
                         let socket: Arc<dyn Conn + Send + Sync> = listen_udp_in_port_range(
                             &network,
@@ -650,8 +653,10 @@ impl Agent {
                                     .await
                                     .ok()?;
                             observed[i] = SocketAddr::new(mapped.ip, mapped.port);
+                            samples += 1;
                         }
                         let step = super::mapping_step(observed)?;
+                        mapping = if step == 0 { "stable" } else { "sequential" };
                         if step == 0 {
                             return None;
                         }
@@ -673,9 +678,9 @@ impl Agent {
                         candidate.mapping_step = Some(step);
                         Some(candidate)
                     };
-                    if let Ok(Some(c)) =
-                        tokio::time::timeout(Duration::from_millis(850), observe).await
-                    {
+                    let outcome = tokio::time::timeout(Duration::from_millis(850), observe).await;
+                    log::info!(target:"evoparseq.connection","nat_mapping={mapping} samples={samples} timed_out={} elapsed_ms={} filtering=unknown",outcome.is_err(),began.elapsed().as_millis());
+                    if let Ok(Some(c)) = outcome {
                         let candidate: Arc<dyn Candidate + Send + Sync> = Arc::new(c);
                         let open = ai.done_tx.lock().await;
                         if ai.agent_conn.get_selected_pair().is_none() && open.is_some() {

@@ -6,7 +6,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::Gdi::{ClientToScreen, DeleteObject, GetObjectW, BITMAP},
+    Graphics::Gdi::ClientToScreen,
     System::LibraryLoader::GetModuleHandleW,
     UI::{Input::*, WindowsAndMessaging::*},
 };
@@ -19,7 +19,8 @@ static DOWN: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
 pub struct Capture {
     raw: bool,
     camera: bool,
-    footprint: Option<[i32; 4]>,
+    image: Option<evoparseq_core::cursor_image::Image>,
+    edge: Option<([i32; 4], evoparseq_core::cursor_image::platform::Cursor)>,
     last_cursor: usize,
     clipped: Option<[i32; 4]>,
     hook: usize,
@@ -49,37 +50,51 @@ impl Capture {
             self.hook = 0;
         }
     }
+    // Only the cursor bitmap is cropped. Keep the hotspot free to reach every pixel.
     pub unsafe fn shape(&mut self, window: &Window, cursor: HCURSOR) {
-        if cursor as usize == self.last_cursor {
+        if cursor.is_null() || !self.raw || self.camera || self.clipped.is_none() {
+            SetCursor(cursor);
             return;
         }
-        self.last_cursor = cursor as usize;
-        self.footprint = None;
-        let mut icon = ICONINFO::default();
-        if !cursor.is_null() && GetIconInfo(cursor, &mut icon) != 0 {
-            let mut bitmap = BITMAP::default();
-            let mono = icon.hbmColor.is_null();
-            let handle = if mono { icon.hbmMask } else { icon.hbmColor };
-            if GetObjectW(
-                handle.cast(),
-                size_of::<BITMAP>() as i32,
-                (&mut bitmap as *mut BITMAP).cast(),
-            ) != 0
+        if self.last_cursor != cursor as usize {
+            SetCursor(cursor);
+            self.last_cursor = cursor as usize;
+            self.edge = None;
+            self.image = evoparseq_core::cursor_image::platform::capture().ok();
+        }
+        let mut pos = POINT::default();
+        let mut bounds = RECT::default();
+        if let Some(image) = &self.image {
+            if GetCursorPos(&mut pos) != 0
+                && windows_sys::Win32::Graphics::Gdi::ScreenToClient(window.handle(), &mut pos) != 0
+                && GetClientRect(window.handle(), &mut bounds) != 0
             {
-                self.footprint = Some([
-                    icon.xHotspot as i32,
-                    icon.yHotspot as i32,
-                    bitmap.bmWidth,
-                    bitmap.bmHeight / if mono { 2 } else { 1 },
-                ]);
-            }
-            for h in [icon.hbmMask, icon.hbmColor] {
-                if !h.is_null() {
-                    DeleteObject(h.cast());
+                let x = pos.x - i32::from(image.hotspot.0);
+                let y = pos.y - i32::from(image.hotspot.1);
+                let clip = [
+                    (-x).max(0),
+                    (-y).max(0),
+                    (bounds.right - x).min(image.width.into()),
+                    (bounds.bottom - y).min(image.height.into()),
+                ];
+                if clip != [0, 0, image.width.into(), image.height.into()] {
+                    if self.edge.as_ref().is_none_or(|(last, _)| *last != clip) {
+                        let masked = crate::session_controls::mask_cursor(image, clip);
+                        if let Ok(next) =
+                            evoparseq_core::cursor_image::platform::Cursor::create(&masked)
+                        {
+                            SetCursor(next.0 as HCURSOR);
+                            self.edge = Some((clip, next));
+                            return;
+                        }
+                    } else if let Some((_, cached)) = &self.edge {
+                        SetCursor(cached.0 as HCURSOR);
+                        return;
+                    }
                 }
             }
         }
-        self.update(window);
+        SetCursor(cursor);
     }
     pub unsafe fn cursor_changed(&mut self, window: &Window) {
         let hidden = window
@@ -140,12 +155,6 @@ impl Capture {
                         .ceil() as i32
                 };
                 crate::session_controls::capture_rect((client.right, client.bottom), inset)
-                    .and_then(|rect| {
-                        crate::session_controls::fit_cursor(
-                            rect,
-                            self.footprint.filter(|_| relative && !self.camera),
-                        )
-                    })
                     .map(|[l, t, r, b]| [l + origin.x, t + origin.y, r + origin.x, b + origin.y])
             } else {
                 None

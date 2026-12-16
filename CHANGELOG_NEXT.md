@@ -1,3 +1,9 @@
+EvoParseq Next — 1.0.0-next.6
+
+• Connection stats show the authenticated ICE pair, address family and method, including peer-reported port prediction.
+• Opt-in diagnostics include mapping observations, ICE checks and encoder and decoder performance. New logs omit endpoint addresses and cursor coordinates. Older files may still contain these fields.
+• Relative desktop input can reach both edges. Only the part of the cursor outside the window is clipped.
+
 EvoParseq Next — 1.0.0-next.5
 
 • Camera capture resumes on click after release. Visible relative cursors stay inside the stream. Escape no longer disconnects a windowed session.

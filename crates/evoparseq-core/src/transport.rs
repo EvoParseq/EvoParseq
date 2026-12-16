@@ -36,12 +36,8 @@ fn ice_pair_note(
         candidates
             .iter()
             .find(|c| c.id == id)
-            .and_then(|c| {
-                c.ip.parse::<std::net::IpAddr>()
-                    .ok()
-                    .map(|ip| std::net::SocketAddr::new(ip, c.port).to_string())
-            })
-            .unwrap_or_else(|| "N/A".into())
+            .and_then(|c| c.ip.parse::<std::net::IpAddr>().ok())
+            .map_or("N/A", |ip| if ip.is_ipv4() { "IPv4" } else { "IPv6" })
     };
     // The pinned ICE getter does not populate requests_sent. Its default zero
     // is not a measurement; never report it as evidence that no check was sent.
@@ -217,7 +213,7 @@ impl Endpoint {
         self.agent.on_candidate(Box::new(move |candidate| {
             sender.send_modify(|snapshot| match candidate {
                 Some(candidate) => {
-                    log::info!(target:crate::diagnostics::TARGET,"ice_candidate side=local type={} address={} port={}",candidate.candidate_type(),candidate.address(),candidate.port());
+                    log::info!(target:crate::diagnostics::TARGET,"ice_candidate side=local type={} network={}",candidate.candidate_type(),candidate.network_type());
                     let candidate = candidate.marshal();
                     if snapshot.candidates.len() < 33 && !snapshot.candidates.contains(&candidate) {
                         snapshot.candidates.push(candidate);
@@ -371,7 +367,7 @@ impl Endpoint {
         for raw in candidates {
             let candidate: Arc<dyn webrtc_ice::candidate::Candidate + Send + Sync> =
                 Arc::new(unmarshal_candidate(raw)?);
-            log::info!(target:crate::diagnostics::TARGET,"ice_candidate side=remote type={} address={} port={}",candidate.candidate_type(),candidate.address(),candidate.port());
+            log::info!(target:crate::diagnostics::TARGET,"ice_candidate side=remote type={} network={}",candidate.candidate_type(),candidate.network_type());
             self.agent.add_remote_candidate(&candidate)?;
             if self.peer_p384.is_some()
                 && candidate.candidate_type() == CandidateType::ServerReflexive
@@ -389,6 +385,7 @@ impl Endpoint {
                         candidate_base::CandidateBaseConfig,
                         candidate_server_reflexive::CandidateServerReflexiveConfig,
                     };
+                    log::info!(target:crate::diagnostics::TARGET,"nat_prediction=sequential candidates={}",ports.len());
                     for port in ports {
                         let cfg = CandidateServerReflexiveConfig {
                             base_config: CandidateBaseConfig {
@@ -403,7 +400,9 @@ impl Endpoint {
                         if let Ok(hint) = cfg.new_candidate_server_reflexive() {
                             let probe: Arc<dyn webrtc_ice::candidate::Candidate + Send + Sync> =
                                 Arc::new(hint.tentative());
-                            let _ = self.agent.add_remote_candidate(&probe);
+                            if self.agent.add_remote_candidate(&probe).is_err() {
+                                log::warn!(target:crate::diagnostics::TARGET,"nat_candidate=registration_failed");
+                            }
                         }
                     }
                 }
@@ -416,6 +415,7 @@ impl Endpoint {
         remote: &Description,
         client: bool,
     ) -> Result<DTLSConn> {
+        let began = std::time::Instant::now();
         let (_cancel, rx) = mpsc::channel(1);
         log::info!(target:crate::diagnostics::TARGET,"remote_candidates={}",remote.candidates.len());
         let outcome = step("ice_connect", async {
@@ -497,9 +497,21 @@ impl Endpoint {
                 }
                 log::info!(target:crate::diagnostics::TARGET,"security_profile=ECDHE_P384_ECDSA_P384_AES256GCM_SHA384");
             }
+            log::info!(target:crate::diagnostics::TARGET,"ice_dtls_elapsed_ms={}",began.elapsed().as_millis());
             Ok(connection)
         })
         .await
+    }
+    pub fn report_selection(&self, attempt: Attempt) -> Option<crate::control::IcePath> {
+        let pair = self.agent.get_selected_candidate_pair()?;
+        let path = crate::control::IcePath {
+            local: pair.local.candidate_type(),
+            remote: pair.remote.candidate_type(),
+            predicted: pair.remote.is_probe(),
+            ipv6: pair.local.addr().is_ipv6(),
+        };
+        log::info!(target:crate::diagnostics::TARGET,"authenticated_route={} carrier={attempt:?} ice_local={} ice_remote={} network={} selected_predicted={} method={}",self.selected_route().unwrap_or("Unknown"),path.local,path.remote,pair.local.network_type(),path.predicted,path.method(None));
+        Some(path)
     }
     pub fn selected_route(&self) -> Option<&'static str> {
         self.agent.get_selected_candidate_pair().map(|pair| {
@@ -647,8 +659,11 @@ mod tests {
             ..Default::default()
         }];
         let note = ice_pair_note(&pair, &local, &remote);
-        assert!(note.contains("local=192.0.2.10:50000"));
-        assert!(note.contains("remote=[2001:db8::1]:50001"));
+        for secret in ["192.0.2.10", "2001:db8", "50000", "50001"] {
+            assert!(!note.contains(secret));
+        }
+        assert!(note.contains("local=IPv4"));
+        assert!(note.contains("remote=IPv6"));
         assert!(note.contains("validated_responses=3 requests_sent=N/A"));
         let unknown = ice_pair_note(&pair, &[], &[]);
         assert!(unknown.contains("local=N/A remote=N/A"));
@@ -704,6 +719,12 @@ mod tests {
         .await
         .expect("STUN gathering blocked host-candidate connectivity");
         let (ac, bc) = (ac.unwrap(), bc.unwrap());
+        assert_eq!(
+            a.report_selection(Attempt::Direct)
+                .unwrap()
+                .method(Some(false)),
+            "Host ↔ Host"
+        );
         assert!(!ag.snapshot().complete);
         ac.write(
             b"trickle before STUN completes",

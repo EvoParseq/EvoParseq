@@ -102,6 +102,7 @@ fn stats_groups_at(
             .map(|v| format!("{:.2}", v.latest_ms))
     };
     let route = panel.route.lock().unwrap().clone();
+    let ice = *panel.ice.lock().unwrap();
     let gpu = host.and_then(|h| h.encoder).and_then(|luid| {
         panel
             .gpus
@@ -129,6 +130,12 @@ fn stats_groups_at(
             title: "Connection",
             values: vec![
                 metric("Route", (!route.is_empty()).then_some(route), ""),
+                metric(
+                    "Method",
+                    ice.map(|p| p.method(host.and_then(|s| s.host_probe)).into()),
+                    "",
+                ),
+                metric("ICE pair", ice.map(|p| p.pair()), ""),
                 metric(
                     "Target bitrate",
                     host.map(|h| format!("{:.1}", h.bitrate as f64 / 1e6)),

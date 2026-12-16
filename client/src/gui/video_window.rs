@@ -376,7 +376,6 @@ impl Window {
                 }
                 if custom.0 == *revision {
                     if let Some(cursor) = &custom.1 {
-                        SetCursor(cursor.0 as HCURSOR);
                         self.capture
                             .lock()
                             .unwrap()
@@ -389,7 +388,6 @@ impl Window {
         let cursor = id.map_or(null_mut(), |n| {
             LoadCursorW(null_mut(), n as usize as *const u16)
         });
-        SetCursor(cursor);
         self.capture.lock().unwrap().shape(self, cursor);
     }
     pub fn handle(&self) -> HWND {
@@ -618,6 +616,22 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         match msg {
             WM_NCCALCSIZE => return super::caption::calculate(window, wp, lp),
             WM_NCHITTEST => {
+                if window.panel.state().input == evoparseq_core::control::RELATIVE
+                    && GetForegroundWindow() == hwnd
+                {
+                    let mut pt = POINT {
+                        x: i32::from(lp as i16),
+                        y: i32::from((lp >> 16) as i16),
+                    };
+                    let mut bounds = RECT::default();
+                    if ScreenToClient(hwnd, &mut pt) != 0
+                        && GetClientRect(hwnd, &mut bounds) != 0
+                        && (0..bounds.right).contains(&pt.x)
+                        && (0..bounds.bottom).contains(&pt.y)
+                    {
+                        return HTCLIENT as isize;
+                    }
+                }
                 if let Some(hit) = super::caption::hit(window, lp) {
                     return hit;
                 }
@@ -838,6 +852,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
                     GetCapture, ReleaseCapture, SetCapture, SetFocus,
                 };
+                if msg == WM_MOUSEMOVE
+                    && wp & 0x13 != 0
+                    && window.panel.state().input == evoparseq_core::control::RELATIVE
+                {
+                    window.select_cursor();
+                }
                 if msg == WM_LBUTTONDOWN {
                     let resume = window.released_input.lock().unwrap().take();
                     if let Some((capture, automatic, mode)) = resume {
@@ -1397,10 +1417,10 @@ mod tests {
             GetClipCursor(&mut visible_clip);
             let mut origin = POINT::default();
             ClientToScreen(hwnd, &mut origin);
-            assert!(visible_clip.left >= origin.x);
+            assert_eq!(visible_clip.left, origin.x);
             window.select_cursor();
             GetClipCursor(&mut visible_clip);
-            assert!(visible_clip.right < origin.x + bounds.right);
+            assert_eq!(visible_clip.right, origin.x + bounds.right);
             window.capture.lock().unwrap().release();
             // Local chrome/overlay hover is outside the remote pointer surface.
             let mut outer = RECT::default();

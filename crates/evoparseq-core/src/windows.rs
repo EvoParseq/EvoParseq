@@ -811,7 +811,7 @@ impl Capture {
             }
             let (adapter, output, identity) = found.context(OutputUnavailable)?;
             let adapter_desc = adapter.GetDesc1()?;
-            log::info!(target:crate::diagnostics::TARGET,"capture_gpu={} vendor_id=0x{:04X} device_id=0x{:04X} application_adapter_transfer=none provider_internal_copies=unverified", identity.name, identity.vendor_id, identity.device_id);
+            log::info!(target:crate::diagnostics::TARGET,"capture_vendor=0x{:04X} application_adapter_transfer=none provider_internal_copies=unverified", identity.vendor_id);
             // GetDesc may return DPI-virtualized bounds. Match the physical
             // duplication surface and physical input mapping, restoring the
             // caller's thread context before propagating a DXGI error.

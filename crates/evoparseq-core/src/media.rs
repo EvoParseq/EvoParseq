@@ -128,6 +128,7 @@ impl CaptureProgress {
     }
 }
 pub struct Worker {
+    pub host_probe: Option<bool>,
     pub permissions: crate::control::Permissions,
     pub meters: Arc<Meters>,
     pub frames: tokio::sync::mpsc::Receiver<Result<Frame>>,
@@ -248,6 +249,7 @@ impl Worker {
             }
         });
         Self {
+            host_probe: None,
             permissions: Default::default(),
             meters: Default::default(),
             frames,

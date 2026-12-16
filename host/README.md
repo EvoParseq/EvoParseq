@@ -238,7 +238,7 @@ Opt-in setup/backend diagnostics (stderr):
 For latency comparisons, run without verbose diagnostics. Logs redact secret
 keys, credentials and signaling payloads; avoid sharing private configuration
 or identity files. Client logs can be enabled with `EvoParseq.exe --log` and
-correlated using the shortened attempt trace. Stats show measured values and
+compared by timestamp and stage. Stats show measured values and
 N/A for missing telemetry, separately from requested settings.
 
 An isolated local recording command captures 1–600 submitted frames through
@@ -374,7 +374,7 @@ mode continues to honor explicit hiding. Unknown/custom shapes are not reported
 as recognized system shapes.
 
 Opt-in failed ICE diagnostics report the actual candidate-pair state and validated
-STUN response count, mapped to measured local/remote endpoint addresses. The pinned
+STUN response count, with local and remote address families only. The pinned
 ICE getter does not measure its advertised request-send counter, so that value is
 explicitly N/A, not a reported zero. At most 32 pairs are logged, and snapshot
 collection has a 100 ms diagnostic-only budget. Disabled logging skips collection.
@@ -394,7 +394,12 @@ are retained. The protected service profile ACL remains unchanged.
 
 This reuses the bounded asynchronous client diagnostic sink (128 pending events,
 5 MiB rotation) and controlled metadata whitelist. Upstream transport logs, secrets
-and media content are excluded; opt-in ICE diagnostics include endpoint addresses.
+and media content are excluded. New logs omit IPs, ports, cursor coordinates,
+device names and session identifiers. Older logs may contain these values.
+The selected ICE pair describes the authenticated transport. A host pair alone
+cannot distinguish LAN from VPN. A mapping observation or a scheduled check
+is not evidence that a predicted port was selected. Stats combines the local
+selection with the host's authenticated selection flag.
 A diagnostic setup failure does not prevent the host session.
 
 Windows 11 client windows request compositor-managed rounded corners, without a

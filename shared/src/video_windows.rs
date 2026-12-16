@@ -1061,7 +1061,7 @@ fn run(
                 "INFO",
                 "video_decoder_selected",
                 serde_json::json!({"decoder":native.name(frame.codec),
-                    "fallback":native.fallback.as_ref().or(vendor_fallback.as_ref()),
+                    "fallback":native.fallback.is_some() || vendor_fallback.is_some(),
                     "surface_generation":surface_generation}),
             );
             native.rotation = frame.rotation;
@@ -1203,7 +1203,7 @@ fn run(
                 .unwrap_or_else(|e| e.into_inner())
                 .report
                 .decoder_fallback
-                .clone();
+                .is_some();
             crate::event_log::record(
                 "WARN",
                 "video_decode_or_presentation_error",
@@ -1708,11 +1708,11 @@ impl Session {
         if !_allow_vendor && !verify_synthetic_pixels {
             fallback = Some("Using Media Foundation after vendor decoder recovery".into());
         }
-        if let Some(reason) = &fallback {
+        if fallback.is_some() {
             crate::event_log::record(
                 "WARN",
                 "video_mf_fallback_attempted",
-                serde_json::json!({"reason":reason,"bit_depth":hevc.map(|h|h.bit_depth),
+                serde_json::json!({"fallback":true,"bit_depth":hevc.map(|h|h.bit_depth),
                     "chroma":hevc.map(|h|h.chroma),"surface_generation":surface_generation}),
             );
         }
@@ -2664,13 +2664,13 @@ impl Renderer {
             Err(error) => self.disable_vsr(error),
         }
     }
-    fn disable_vsr(&mut self, error: impl std::fmt::Display) {
+    fn disable_vsr(&mut self, _error: impl std::fmt::Display) {
         self.vsr = None;
         self.vsr_status = Some("Unavailable; normal GPU rendering");
         crate::event_log::record(
             "WARN",
             "video_vsr_fallback",
-            serde_json::json!({"reason":error.to_string()}),
+            serde_json::json!({"failed":true}),
         );
     }
     unsafe fn create(
@@ -2773,7 +2773,7 @@ impl Renderer {
                 "video_vrr_configured",
                 serde_json::json!({
                     "dxgi_tearing_supported":tearing_supported,"swap_chain_allows_tearing":allow_tearing,
-                    "queue_control":latency_event.is_some(),"panel_activation_verified":false,"adapter":adapter_name,
+                    "queue_control":latency_event.is_some(),"panel_activation_verified":false,
                 }),
             );
         }

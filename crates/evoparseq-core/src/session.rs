@@ -166,7 +166,7 @@ pub async fn receive_into_with_turn(
     let mut plan = Plan::new(settings.mode()?, provider.available())?;
     while let Some(attempt) = plan.current() {
         let id = session_id()?;
-        log::info!(target:crate::diagnostics::TARGET,"connect_request=started trace={}",crate::diagnostics::trace(&id));
+        log::info!(target:crate::diagnostics::TARGET,"connect_request=started");
         let (offer, turn) = tokio::select! {result=&mut stop=>return result,
         result=request_offer(&mut mailbox,&id,attempt,settings.stream(),provider)=>result?};
         if matches!(offer.body, Body::Unavailable) {
@@ -201,8 +201,9 @@ pub async fn receive_into_with_turn(
             if let Some(p)=sink.panel(){p.absolute.store(agreed.features.contains(&crate::negotiation::FEATURE_ABSOLUTE),std::sync::atomic::Ordering::Relaxed);}
             plan.selected(attempt)?;
             println!("Authenticated EvoParseq H.264; route={}",endpoint.selected_route().unwrap_or("Unknown"));
-            if let Some(p)=sink.panel(){*p.route.lock().unwrap()=format!("{} ({attempt:?})",endpoint.selected_route().unwrap_or("Unknown"));}
-            log::info!(target:crate::diagnostics::TARGET,"authenticated_route={} carrier={attempt:?}",endpoint.selected_route().unwrap_or("Unknown"));
+            let path=endpoint.report_selection(attempt);
+            if let Some(p)=sink.panel(){*p.ice.lock().unwrap()=path;*p.route.lock().unwrap()=format!("{} ({attempt:?})",endpoint.selected_route().unwrap_or("Unknown"));}
+
             tokio::select! { result=step("video_receive",receive_frames(active.as_ref().unwrap(),sink,datagram))=>result,_=&mut control=>bail!("candidate driver stopped") }
         }=>result};
         if let Some(connection) = active {
@@ -237,12 +238,12 @@ pub(crate) async fn await_request(mailbox: &mut Inbox) -> Result<Signal> {
             continue;
         }
         if request.targets_host(&instance) {
-            log::info!(target:crate::diagnostics::TARGET,"connect_request=accepted trace={}",crate::diagnostics::trace(&request.session));
+            log::info!(target:crate::diagnostics::TARGET,"connect_request=accepted");
             mailbox.lock_client(true);
             return Ok(request);
         }
         if matches!(request.body, Body::Connect { .. }) {
-            log::info!(target:crate::diagnostics::TARGET,"connect_request=ignored reason=stale_host_instance trace={}",crate::diagnostics::trace(&request.session));
+            log::info!(target:crate::diagnostics::TARGET,"connect_request=ignored reason=stale_host_instance");
         }
     }
 }
@@ -495,8 +496,11 @@ impl HostSession {
             "Authenticated EvoParseq H.264; route={}; requested_client_carrier={attempt:?}",
             crate::route::host_route_evidence(endpoint.selected_route(), attempt)
         );
+        let path = endpoint.report_selection(attempt);
+        let mut worker = start(stream);
+        worker.host_probe = path.map(|p| p.predicted);
         tokio::select! {
-            result=send_worker(connection,video,datagram,start(stream))=>result,
+            result=send_worker(connection,video,datagram,worker)=>result,
             _=&mut control=>bail!("candidate driver stopped"),
             _=failed.notified()=>bail!("ICE connection failed"),
         }
@@ -560,6 +564,9 @@ async fn send_worker(
     let mut need_idr = false;
     let mut generation = None;
     let mut first_encoded = true;
+    let mut encoder_window = (0u64, 0u64, 0u64, 0u64);
+    let diagnostics = log::log_enabled!(target:crate::diagnostics::TARGET,log::Level::Info);
+    log::info!(target:crate::diagnostics::TARGET,"encoder_start codec=h264 width={} height={} fps={} cap_bps={} datagram={datagram}",video.width,video.height,video.fps,video.bitrate);
     let mut first_sent = true;
     let mut first_expired = true;
     let mut feedback = [0u8; 1100];
@@ -601,6 +608,18 @@ async fn send_worker(
                 let parts=if ends.is_empty(){bytes.len().div_ceil(payload_limit)}else{ends.len()};
                 ensure!(bytes.len()<=MAX_FRAME&&parts<=crate::protocol::MAX_PARTS,"encoded frame exceeds negotiated fragment budget");
                 let queued_at_us=start.elapsed().as_micros() as u64;
+                if diagnostics {
+                    let (since,count,size,idrs)=&mut encoder_window;
+                    *count+=1;
+                    *size+=bytes.len() as u64;
+                    *idrs+=u64::from(keyframe);
+                    let elapsed=queued_at_us.saturating_sub(*since);
+                    if elapsed>=1_000_000 {
+                        let sample=|n:u32|(n>0).then_some(n);
+                        log::info!(target:crate::diagnostics::TARGET,"encoder_window elapsed_us={elapsed} width={} height={} requested_fps={} frames={count} idr={idrs} payload_bytes={size} payload_bps={} target_bps={} cap_bps={} capture_us={:?} encode_us={:?} fec_rows={} wire_budget_bps={} retries={} parity={} rtt_us={:?} jitter_us={:?}",video.width,video.height,video.fps,size.saturating_mul(8_000_000)/elapsed,controller.bitrate(),video.bitrate,sample(worker.meters.capture.load(Ordering::Relaxed)),sample(worker.meters.encode.load(Ordering::Relaxed)),controller.parity_rows(),controller.wire_budget(),repair.retries,repair.parity,controller.rtt_us(),controller.jitter_us());
+                        encoder_window=(queued_at_us,0,0,0);
+                    }
+                }
                 let timestamp_us=encoded.timestamp_us.unwrap_or(queued_at_us);
                 let base=bytes.len()+(parts-bytes.len().div_ceil(payload_limit))*96;
                 let repair_wire=crate::fec::wire_cost(parts as u16,controller.parity_rows(),|part|{let i=usize::from(part);if ends.is_empty(){(bytes.len()-i*payload_limit).min(payload_limit)}else{ends[i]-if i==0{0}else{ends[i-1]}}});

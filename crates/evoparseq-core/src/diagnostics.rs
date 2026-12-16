@@ -1,18 +1,8 @@
-//! Opt-in setup and aggregate session diagnostics. Selected ICE observations include
-//! endpoint addresses; never log identities, credentials, event IDs, relay text, raw SDP or media.
+//! Opt-in setup and aggregate session diagnostics without endpoint or user identifiers.
 use anyhow::Result;
 use std::{future::Future, time::Instant};
 
 pub const TARGET: &str = "evoparseq.connection";
-/// A diagnostic correlation token, never used for authentication or routing.
-pub(crate) fn trace(session: &str) -> String {
-    use sha2::{Digest, Sha256};
-    Sha256::digest(session.as_bytes())[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
 pub async fn step<T>(name: &'static str, operation: impl Future<Output = Result<T>>) -> Result<T> {
     log::info!(target: TARGET, "stage={name} state=started");
     let start = Instant::now();
@@ -121,16 +111,6 @@ pub(crate) fn relay_control(index: usize, parts: &[serde_json::Value]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn attempt_trace_is_stable_bounded_and_does_not_log_the_session() {
-        let session = "0123456789abcdef0123456789abcdef";
-        let token = trace(session);
-        assert_eq!(token.len(), 16);
-        assert!(token.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        assert_eq!(token, trace(session));
-        assert_ne!(token, trace("1123456789abcdef0123456789abcdef"));
-        assert!(!session.contains(&token));
-    }
     thread_local! {static RECORDS:std::cell::RefCell<Option<Vec<String>>>=const {std::cell::RefCell::new(None)};}
     struct Capture;
     impl log::Log for Capture {
