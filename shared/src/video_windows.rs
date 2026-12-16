@@ -1997,13 +1997,14 @@ impl Session {
         }
     }
     unsafe fn output_type(&mut self) -> Result<()> {
+        let full = self.hevc.is_some_and(|h| h.chroma == 3);
         for index in 0..32 {
-            let media = api(
-                "video-output-enumerate",
-                self.mf()?.GetOutputAvailableType(0, index),
-            )?;
+            let media = match self.mf()?.GetOutputAvailableType(0, index) {
+                Err(e) if e.code() == MF_E_NO_MORE_TYPES => break,
+                other => api("video-output-enumerate", other)?,
+            };
             if api("video-output-subtype", media.GetGUID(&MF_MT_SUBTYPE))?
-                == if self.hevc.is_some_and(|h| h.chroma == 3) {
+                == if full {
                     MFVideoFormat_AYUV
                 } else if self.ten_bit {
                     MFVideoFormat_P010
@@ -2012,7 +2013,9 @@ impl Session {
                 }
             {
                 api(
-                    if self.ten_bit {
+                    if full {
+                        "video-output-set-ayuv"
+                    } else if self.ten_bit {
                         "video-output-set-p010"
                     } else {
                         "video-output-set-nv12"
@@ -2037,7 +2040,9 @@ impl Session {
                 return Ok(());
             }
         }
-        Err(unavailable(if self.ten_bit {
+        Err(unavailable(if full {
+            "video-output-ayuv-unavailable"
+        } else if self.ten_bit {
             "video-output-p010-unavailable"
         } else {
             "video-output-nv12-unavailable"

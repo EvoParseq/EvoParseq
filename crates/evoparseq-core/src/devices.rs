@@ -407,18 +407,8 @@ impl Monitor {
             log::warn!(target:crate::diagnostics::TARGET,"vdd_watchdog=disabled crash_cleanup=unavailable");
         }
         let (w, h, hz) = dimensions(video, mode);
-        let added = driver.add_display(
-            w,
-            h,
-            hz,
-            "EvoParseq",
-            if video.hdr { 10 } else { 8 },
-            if video.hdr {
-                alluno_vdd::ALLUNO_VDD_HDR_HDR10
-            } else {
-                alluno_vdd::ALLUNO_VDD_HDR_OFF
-            },
-        )?;
+        let (depth, hdr) = display_color(video);
+        let added = driver.add_display(w, h, hz, "EvoParseq", depth, hdr)?;
         Ok(Self {
             driver,
             added,
@@ -439,6 +429,13 @@ impl Drop for Monitor {
         {
             log::warn!(target:crate::diagnostics::TARGET,"vdd_remove=failed");
         }
+    }
+}
+fn display_color(video: Video) -> (u32, u32) {
+    if video.hdr {
+        (10, alluno_vdd::ALLUNO_VDD_HDR_HDR10)
+    } else {
+        (8, alluno_vdd::ALLUNO_VDD_HDR_OFF)
     }
 }
 fn dimensions(v: Video, _mode: u8) -> (u32, u32, u32) {
@@ -713,9 +710,10 @@ impl Source for Desktop {
                 let mode = self.meters.active.load(Ordering::Relaxed);
                 let (w, h, hz) = dimensions(value.video, mode);
                 monitor.driver.ping()?;
+                let (depth, hdr) = display_color(value.video);
                 monitor
                     .driver
-                    .update_mode(&monitor.added.monitor_guid, w, h, hz, 8, 0)?;
+                    .update_mode(&monitor.added.monitor_guid, w, h, hz, depth, hdr)?;
                 monitor.last_ping = Instant::now();
                 monitor.pending_mode = Some((w, h, hz));
             }
@@ -993,6 +991,18 @@ mod tests {
     }
     #[test]
     fn bounded_display_profiles_and_physical_keys() {
+        assert_eq!(
+            display_color(Video::default()),
+            (8, alluno_vdd::ALLUNO_VDD_HDR_OFF)
+        );
+        assert_eq!(
+            display_color(Video {
+                hdr: true,
+                codec: crate::config::VideoCodec::Av1,
+                ..Default::default()
+            }),
+            (10, alluno_vdd::ALLUNO_VDD_HDR_HDR10)
+        );
         assert_eq!(dimensions(Video::default(), 2), (1920, 1080, 60));
         assert_eq!(scan::of(Key::A), Some((30, false)));
         assert_eq!(scan::of(Key::ControlRight), Some((29, true)));

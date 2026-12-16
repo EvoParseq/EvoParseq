@@ -893,6 +893,7 @@ impl Capture {
             let _ = context
                 .cast::<ID3D10Multithread>()?
                 .SetMultithreadProtected(true);
+            log::info!(target:crate::diagnostics::TARGET,"video_adapter vendor={:#x} codec={:?} hdr={} full_chroma={}",identity.vendor_id,video.codec,video.hdr,video.full_chroma);
             ensure!(
                 !video.full_chroma
                     || (matches!(identity.vendor_id, 0x10de | 0x8086)
@@ -1052,49 +1053,28 @@ impl Capture {
             } else {
                 0
             };
-            #[cfg(feature = "nvenc")]
-            let nvidia = identity.vendor_id == 0x10de;
-            #[cfg(not(feature = "nvenc"))]
-            let nvidia = false;
-            let encoder = (|| -> Result<Backend> { Ok(if nvidia {
+            let encoder = match identity.vendor_id {
                 #[cfg(feature = "nvenc")]
-                {
-                    Backend::Nvidia(Box::new(crate::nvenc::Encoder::open(&device, video, rows)?))
-                }
-                #[cfg(not(feature = "nvenc"))]
-                {
-                    unreachable!()
-                }
-            } else {
+                0x10de => crate::nvenc::Encoder::open(&device, video, rows)
+                    .map(Box::new)
+                    .map(Backend::Nvidia),
                 #[cfg(feature = "native-encoders")]
-                if identity.vendor_id == 0x1002 {
-                    Backend::Amd(Box::new(crate::amf::Encoder::open(&device, video, rows)?))
-                } else if identity.vendor_id == 0x8086 {
-                    Backend::Intel(Box::new(crate::quicksync::Encoder::open(
-                        &device, video, rows,
-                    )?))
+                0x1002 => crate::amf::Encoder::open(&device, video, rows)
+                    .map(Box::new)
+                    .map(Backend::Amd),
+                #[cfg(feature = "native-encoders")]
+                0x8086 => crate::quicksync::Encoder::open(&device, video, rows)
+                    .map(Box::new)
+                    .map(Backend::Intel),
+                _ => Encoder::create(video, &manager, adapter_desc.AdapterLuid, rows)
+                    .map(Backend::MediaFoundation),
+            }
+            .map_err(|error| {
+                if error.is::<crate::config::EncoderIssue>() {
+                    error
                 } else {
-                    // Other vendors retain the existing hardware-only MFT
-                    // path. AMD/Intel errors above propagate without fallback.
-                    Backend::MediaFoundation(Encoder::create(
-                        video,
-                        &manager,
-                        adapter_desc.AdapterLuid,
-                        rows,
-                    )?)
+                    error.context(crate::config::EncoderIssue::startup(video, true))
                 }
-                #[cfg(not(feature = "native-encoders"))]
-                {
-                    log::info!(target:crate::diagnostics::TARGET,"encoder_backend=media_foundation");
-                    Backend::MediaFoundation(Encoder::create(
-                        video,
-                        &manager,
-                        adapter_desc.AdapterLuid,
-                        rows,
-                    )?)
-                }
-            }) })().map_err(|error| {
-                if error.is::<crate::config::EncoderIssue>() {error} else {error.context(crate::config::EncoderIssue::startup(video,true))}
             })?;
             let cursorless = None;
             let duplication = Some(duplication);
@@ -1298,7 +1278,7 @@ impl Capture {
                             desktop.GetDesc(&mut d);
                             ensure!(
                                 d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT,
-                                "HDR capture requires FP16"
+                                crate::config::EncoderIssue::HdrFormat
                             );
                         }
                         if self.frames == 0 {

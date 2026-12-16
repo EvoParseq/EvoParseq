@@ -3,6 +3,13 @@ pub const SESSION_METRICS: &str = "Decode N/A | Encode N/A | RTT N/A";
 pub const STATS: &str = "Network N/A\nVideo N/A\nAudio N/A";
 pub fn video_error(stage: &str) -> String {
     match stage {
+        "video-output-ayuv-unavailable" | "video-output-set-ayuv" => {
+            "The client decoder could not provide 4:4:4 video. Turn off full chroma in Settings."
+                .into()
+        }
+        "video-output-p010-unavailable" | "video-output-set-p010" => {
+            "The client decoder could not provide 10-bit video. Turn off HDR in Settings.".into()
+        }
         "video-hevc-unavailable" => {
             "No compatible HEVC decoder. Check the Windows HEVC extension and selected format."
                 .into()
@@ -475,6 +482,8 @@ mod tests {
     #[test]
     fn card_metrics_keep_unknowns_units_and_requested_vs_effective_status() {
         for (stage, label) in [
+            ("video-output-set-ayuv", "4:4:4"),
+            ("video-output-p010-unavailable", "HDR"),
             ("video-av1-unavailable", "AV1"),
             ("video-hevc-unavailable", "HEVC"),
             ("video-hdr-conversion", "HDR"),

@@ -21,6 +21,15 @@ fn check(code: AMF_RESULT, step: &str) -> Result<()> {
     ensure!(code == AMF_OK, "AMF {step} failed (status={code})");
     Ok(())
 }
+fn check_codec(code: AMF_RESULT, step: &str, codec: VideoCodec) -> Result<()> {
+    check(code, step).map_err(|error| {
+        if code == AMF_CODEC_NOT_SUPPORTED {
+            error.context(crate::config::EncoderIssue::Unsupported(codec))
+        } else {
+            error
+        }
+    })
+}
 macro_rules! call {
     ($object:expr, $method:ident $(, $arg:expr)*) => {{
         let object = $object;
@@ -325,7 +334,7 @@ impl Encoder {
                 "attach_d3d11_device",
             )?;
             let mut component = null_mut();
-            check(
+            check_codec(
                 call!(
                     factory,
                     CreateComponent,
@@ -339,6 +348,7 @@ impl Encoder {
                     &mut component
                 ),
                 "create_encoder",
+                video.codec,
             )?;
             let mut encoder = Self {
                 component: Owned::new(component)?,
@@ -378,7 +388,7 @@ impl Encoder {
                 self.set(w!("HevcOutputMode"), integer(1))?;
             }
         }
-        check(
+        check_codec(
             call!(
                 self.component.0,
                 Init,
@@ -391,6 +401,7 @@ impl Encoder {
                 self.video.height as i32
             ),
             "encoder_init",
+            self.video.codec,
         )
     }
     unsafe fn set(&self, name: PCWSTR, value: AMFVariantStruct) -> Result<()> {
@@ -503,7 +514,7 @@ impl Encoder {
             }
             check(
                 call!(self.component.0, SubmitInput, surface.0.cast()),
-                "submit_nv12",
+                "submit_picture",
             )?;
             self.idr.set(false);
             drop(surface);
@@ -530,10 +541,7 @@ impl Encoder {
                 result == AMF_REPEAT || result == AMF_OK,
                 "AMF output failed (status={result})"
             );
-            ensure!(
-                Instant::now() < deadline,
-                "AMF H.264 output deadline elapsed"
-            );
+            ensure!(Instant::now() < deadline, "AMF output deadline elapsed");
             std::thread::sleep(Duration::from_millis(1));
         };
         ensure!(
@@ -984,6 +992,16 @@ mod tests {
         bad.pVtbl = &table;
         assert!(Owned::new(&mut bad).is_err());
         assert!(check(AMF_FAIL, "failure").is_err());
+    }
+    #[test]
+    fn only_explicit_codec_failure_means_unsupported() {
+        for status in [AMF_CODEC_NOT_SUPPORTED, AMF_FAIL] {
+            let error = check_codec(status, "test", VideoCodec::Av1).unwrap_err();
+            assert_eq!(
+                error.is::<crate::config::EncoderIssue>(),
+                status == AMF_CODEC_NOT_SUPPORTED
+            );
+        }
     }
     #[test]
     fn always_prefer_working_split_output_over_full_frames() {

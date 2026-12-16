@@ -274,14 +274,14 @@ impl EncoderIssue {
 impl std::fmt::Display for EncoderIssue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-Self::HdrDisplay=>f.write_str("HDR is not active on the selected host display. Enable Windows HDR on that display or turn off HDR in Settings."),
-Self::HdrFormat=>f.write_str("The host video path does not support the requested 10-bit HDR format. Choose another GPU or turn off HDR."),
-Self::Chroma=>f.write_str("The host video path does not support HEVC 4:4:4. Choose another GPU or turn off full chroma."),
-Self::HdrInit=>f.write_str("The host could not start HDR capture or encoding. Check the display and GPU settings or turn off HDR."),
-Self::ChromaInit=>f.write_str("The host could not start HEVC 4:4:4 encoding. Check the GPU driver or turn off full chroma."),
-Self::Capture=>f.write_str("The host could not start desktop capture. Check the selected display and GPU."),
- Self::Unsupported(c)=>write!(f,"The selected host GPU does not support {} encoding with this driver. Choose another GPU or codec in Settings.",c.label()),
-            Self::Initialization(c)=>write!(f,"The host could not start the {} encoder with these settings. Check the GPU driver or try a different video format.",c.label()),
+            Self::HdrDisplay => f.write_str("Enable Windows HDR on the selected host display or turn off HDR in Settings."),
+            Self::HdrFormat => f.write_str("The host video path does not support 10-bit HDR. Choose another GPU or turn off HDR."),
+            Self::Chroma => f.write_str("The host cannot use HEVC 4:4:4 on this GPU. Turn off full chroma or change GPU."),
+            Self::HdrInit => f.write_str("HDR startup failed on the host. Check the display and GPU settings or turn off HDR."),
+            Self::ChromaInit => f.write_str("HEVC 4:4:4 startup failed on the host. Check the GPU driver or turn off full chroma."),
+            Self::Capture => f.write_str("The host could not start desktop capture. Check the selected display and GPU."),
+            Self::Unsupported(c) => write!(f,"The host GPU does not support {} encoding with this driver. Choose another GPU or codec.",c.label()),
+            Self::Initialization(c) => write!(f,"The host could not start {} encoding. Check the GPU driver or try another format.",c.label()),
         }
     }
 }

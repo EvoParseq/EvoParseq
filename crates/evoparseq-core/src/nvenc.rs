@@ -1025,6 +1025,39 @@ mod tests {
         assert!(Api::validate(&incomplete.table).is_err());
     }
     #[test]
+    fn missing_codec_is_rejected_before_preset_query() {
+        unsafe extern "C" fn count(_: *mut c_void, n: *mut u32) -> NVENCSTATUS {
+            *n = 1;
+            NVENCSTATUS::SUCCESS
+        }
+        unsafe extern "C" fn list(
+            _: *mut c_void,
+            g: *mut GUID,
+            _: u32,
+            n: *mut u32,
+        ) -> NVENCSTATUS {
+            *n = 1;
+            *g = NV_ENC_CODEC_H264_GUID;
+            NVENCSTATUS::SUCCESS
+        }
+        reset(None);
+        let mut a = api();
+        a.table.nvEncGetEncodeGUIDCount = Some(count);
+        a.table.nvEncGetEncodeGUIDs = Some(list);
+        let video = Video {
+            codec: VideoCodec::Av1,
+            ..Default::default()
+        };
+        let Some(error) = Encoder::with_api(a, &device(), video, 0).err() else {
+            panic!("missing AV1 must be reported")
+        };
+        assert_eq!(
+            error.downcast_ref::<crate::config::EncoderIssue>(),
+            Some(&crate::config::EncoderIssue::Unsupported(video.codec))
+        );
+        assert!(!calls().contains(&"preset"));
+    }
+    #[test]
     fn reports_completed_split_without_reusing_driver_memory() {
         reset(None);
         TRACE.with(|t| t.borrow_mut().malformed = 5);

@@ -559,13 +559,22 @@ impl Encoder {
             log::info!(target:crate::diagnostics::TARGET,"qsv_partial_requested={partial} query_status={status}");
         }
         if !partial {
-            check(
-                (encoder.api.init)(encoder.session, &mut encoder.parameters.raw),
-                "encoder_init",
-            )?;
+            let rc = (encoder.api.init)(encoder.session, &mut encoder.parameters.raw);
+            if rc == MFX_ERR_UNSUPPORTED {
+                // A failed profile probe alone doesn't establish codec support.
+                let mut caps = mfxVideoParam::default();
+                caps.__bindgen_anon_1.mfx.CodecId = codec_id(video.codec);
+                let support = (encoder.api.query)(encoder.session, null_mut(), &mut caps);
+                log::warn!(target:crate::diagnostics::TARGET,"qsv_init={rc} codec_query={support}");
+                ensure!(
+                    support != MFX_ERR_UNSUPPORTED,
+                    crate::config::EncoderIssue::Unsupported(video.codec)
+                );
+            }
+            check(rc, "encoder_init")?;
         }
         encoder.read_parameters()?;
-        log::info!(target:crate::diagnostics::TARGET, "encoder_backend=intel_quicksync gpu_input=d3d11_nv12 async_depth=1 b_frames=0");
+        log::info!(target:crate::diagnostics::TARGET, "encoder_backend=intel_quicksync gpu_input=d3d11 async_depth=1 b_frames=0");
         Ok(encoder)
     }
     unsafe fn filter(&self, name: &[u8], value: mfxVariant) -> Result<()> {
@@ -579,7 +588,7 @@ impl Encoder {
     unsafe fn read_parameters(&mut self) -> Result<()> {
         check(
             (self.api.params)(self.session, &mut self.parameters.raw),
-            "read_h264_parameters",
+            "read_encoder_parameters",
         )?;
         self.parameters.verify(self.video)
     }
@@ -694,7 +703,7 @@ impl Encoder {
                     std::thread::sleep(Duration::from_millis(1));
                     continue;
                 }
-                check(code, "submit_nv12")?;
+                check(code, "submit_picture")?;
                 break;
             }
             ensure!(
