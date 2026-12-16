@@ -2,8 +2,8 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::sync::Arc;
 
-use util::Conn;
 use util::vnet::net::*;
+use util::Conn;
 use waitgroup::WaitGroup;
 
 #[path = "turn_preference.rs"]
@@ -616,6 +616,76 @@ impl Agent {
         } = params;
 
         let wg = WaitGroup::new();
+        if let (Some(extra), [primary]) = (&agent_internal.mapping_servers, urls.as_slice()) {
+            if network_types.contains(&NetworkType::Udp4) {
+                let primary = format!("{}:{}", primary.host, primary.port);
+                let servers = [primary, extra[0].clone(), extra[1].clone()];
+                let ai = agent_internal.clone();
+                let network = net.clone();
+                let worker = wg.worker();
+                tokio::spawn(async move {
+                    let _worker = worker;
+                    let observe = async {
+                        let socket: Arc<dyn Conn + Send + Sync> = listen_udp_in_port_range(
+                            &network,
+                            port_max,
+                            port_min,
+                            SocketAddr::from(([0, 0, 0, 0], 0)),
+                        )
+                        .await
+                        .ok()?;
+                        let mut observed = [SocketAddr::from(([0, 0, 0, 0], 0)); 3];
+                        let mut destinations = observed;
+                        for (i, name) in servers.iter().enumerate() {
+                            let addr = network.resolve_addr(true, name).await.ok()?;
+                            if destinations[..i].contains(&addr)
+                                || ai.agent_conn.get_selected_pair().is_some()
+                                || ai.done_tx.lock().await.is_none()
+                            {
+                                return None;
+                            }
+                            destinations[i] = addr;
+                            let mapped =
+                                get_xormapped_addr(&socket, addr, Duration::from_millis(250))
+                                    .await
+                                    .ok()?;
+                            observed[i] = SocketAddr::new(mapped.ip, mapped.port);
+                        }
+                        let step = super::mapping_step(observed)?;
+                        if step == 0 {
+                            return None;
+                        }
+                        let local = socket.local_addr().ok()?;
+                        let mut candidate = CandidateServerReflexiveConfig {
+                            base_config: CandidateBaseConfig {
+                                network: NetworkType::Udp4.to_string(),
+                                address: observed[2].ip().to_string(),
+                                port: observed[2].port(),
+                                component: COMPONENT_RTP,
+                                conn: Some(socket),
+                                ..Default::default()
+                            },
+                            rel_addr: local.ip().to_string(),
+                            rel_port: local.port(),
+                        }
+                        .new_candidate_server_reflexive()
+                        .ok()?;
+                        candidate.mapping_step = Some(step);
+                        Some(candidate)
+                    };
+                    if let Ok(Some(c)) =
+                        tokio::time::timeout(Duration::from_millis(850), observe).await
+                    {
+                        let candidate: Arc<dyn Candidate + Send + Sync> = Arc::new(c);
+                        if ai.agent_conn.get_selected_pair().is_none()
+                            && ai.done_tx.lock().await.is_some()
+                        {
+                            let _ = ai.add_candidate(&candidate).await;
+                        }
+                    }
+                });
+            }
+        }
         for network_type in network_types {
             if network_type.is_tcp() {
                 continue;
@@ -703,12 +773,11 @@ impl Agent {
                         rel_port: laddr.port(),
                     };
 
-                    let candidate: Arc<dyn Candidate + Send + Sync> = match srflx_config
-                        .new_candidate_server_reflexive()
-                    {
-                        Ok(candidate) => Arc::new(candidate),
-                        Err(err) => {
-                            log::warn!(
+                    let candidate: Arc<dyn Candidate + Send + Sync> =
+                        match srflx_config.new_candidate_server_reflexive() {
+                            Ok(candidate) => Arc::new(candidate),
+                            Err(err) => {
+                                log::warn!(
                                 "[{}]: Failed to create server reflexive candidate: {} {} {}: {:?}",
                                 agent_internal2.get_name(),
                                 network,
@@ -716,9 +785,9 @@ impl Agent {
                                 port,
                                 err
                             );
-                            return Ok(());
-                        }
-                    };
+                                return Ok(());
+                            }
+                        };
 
                     {
                         if let Err(err) = agent_internal2.add_candidate(&candidate).await {

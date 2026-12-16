@@ -49,11 +49,11 @@ fn field<'a>(
     .spacing(8)
     .into()
 }
-fn choice<'a>(
+fn choice<'a, T: Clone + Eq + std::fmt::Display + 'a>(
     label: &'static str,
-    options: Vec<String>,
-    selected: String,
-    send: fn(String) -> Message,
+    options: Vec<T>,
+    selected: T,
+    send: fn(T) -> Message,
     enabled: bool,
     p: Palette,
 ) -> Element<'a, Message> {
@@ -65,7 +65,7 @@ fn choice<'a>(
             .menu_style(|theme| Palette::for_theme(theme).menu())
             .into()
     } else {
-        container(text(selected).size(15).color(p.muted))
+        container(text(selected.to_string()).size(15).color(p.muted))
             .padding(12)
             .width(Length::Fill)
             .style(move |_| p.well())

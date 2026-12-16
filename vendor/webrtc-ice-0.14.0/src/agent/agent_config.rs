@@ -58,6 +58,8 @@ pub type IpFilterFn = Box<dyn (Fn(IpAddr) -> bool) + Send + Sync>;
 /// future-proofness of the interface.
 #[derive(Default)]
 pub struct AgentConfig {
+    /// Optional additional destinations for a bounded IPv4 mapping observation.
+    pub mapping_servers: Option<[String; 2]>,
     /// Local opt-in UDP > TLS > TCP TURN gathering policy.
     pub prefer_turn_udp: bool,
     /// Optional outgoing TURN TCP/TLS QoS, default off. Linux also marks native UDP sockets.

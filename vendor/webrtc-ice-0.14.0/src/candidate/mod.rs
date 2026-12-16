@@ -79,6 +79,9 @@ pub trait Candidate: fmt::Display {
     fn relay_protocol(&self) -> String {
         String::new()
     }
+    fn is_probe(&self) -> bool {
+        false
+    }
     fn tcp_type(&self) -> TcpType;
 
     fn marshal(&self) -> String;

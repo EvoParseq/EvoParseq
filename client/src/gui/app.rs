@@ -87,7 +87,7 @@ pub enum Message {
     Manage(usize),
     Resized(window::Id),
     RememberSize(Option<desktop::WindowSize>),
-    Encoder(String),
+    Encoder(desktop::EncoderChoice),
     LiveResolution(String),
     LiveFps(String),
     LiveBitrate(String),
@@ -577,15 +577,14 @@ impl App {
             }
             Message::Encoder(label) => {
                 if let Some(i) = self.edit.selected.filter(|i| *i < self.book.hosts.len()) {
-                    let encoder = if label == "Automatic" {
-                        Some(None)
-                    } else {
-                        self.book.hosts[i]
+                    let encoder = match label.0 {
+                        None => Some(None),
+                        Some(g) => self.book.hosts[i]
                             .gpus
                             .iter()
-                            .find(|g| desktop::gpu_label(g) == label)
+                            .find(|item| **item == g)
                             .cloned()
-                            .map(Some)
+                            .map(Some),
                     };
                     if let Some(encoder) = encoder {
                         let mut next = self.book.clone();
@@ -1107,12 +1106,22 @@ mod tests {
             luid: 99,
         };
         app.book.hosts[0].gpus = vec![gpu.clone()];
-        let _ = app.update(Message::Encoder(desktop::gpu_label(&gpu)));
+        let mut other = gpu.clone();
+        other.luid += 1;
+        app.book.hosts[0].gpus.insert(0, other);
+        let (choices, _) = desktop::encoder_choices(&app.book.hosts[0]);
+        assert_eq!(choices[2].to_string(), gpu.name);
+        let _ = app.update(Message::Encoder(choices[2].clone()));
         assert_eq!(
             Book::load(&app.path).unwrap().hosts[0].encoder,
             Some(gpu.clone())
         );
-        let _ = app.update(Message::Encoder("not a host GPU".into()));
+        let _ = app.update(Message::Encoder(desktop::EncoderChoice(Some(
+            crate::connection_settings::GpuPreference {
+                luid: 123,
+                ..gpu.clone()
+            },
+        ))));
         assert_eq!(app.book.hosts[0].encoder, Some(gpu.clone()));
         for event in [
             Message::DefaultDisplay("Virtual stream size".into()),

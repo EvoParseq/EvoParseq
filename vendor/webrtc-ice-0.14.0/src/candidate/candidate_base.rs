@@ -32,6 +32,8 @@ pub struct CandidateBaseConfig {
 }
 
 pub struct CandidateBase {
+    pub(crate) mapping_step: Option<i16>,
+    pub(crate) probe: bool,
     pub(crate) relay_url: String,
     pub(crate) relay_protocol: String,
     pub(crate) id: String,
@@ -64,6 +66,8 @@ pub struct CandidateBase {
 impl Default for CandidateBase {
     fn default() -> Self {
         Self {
+            mapping_step: None,
+            probe: false,
             relay_url: String::new(),
             relay_protocol: String::new(),
             id: String::new(),
@@ -209,6 +213,9 @@ impl Candidate for CandidateBase {
         self.candidate_type
     }
 
+    fn is_probe(&self) -> bool {
+        self.probe
+    }
     fn tcp_type(&self) -> TcpType {
         self.tcp_type
     }
@@ -238,6 +245,9 @@ impl Candidate for CandidateBase {
             .as_str();
         }
 
+        if let Some(step) = self.mapping_step {
+            val.push_str(&format!(" epq-step {step}"));
+        }
         val
     }
 
@@ -321,6 +331,12 @@ impl Candidate for CandidateBase {
 }
 
 impl CandidateBase {
+    /// Lower-priority tentative address. It must pass ordinary authenticated checks.
+    pub fn tentative(mut self) -> Self {
+        self.probe = true;
+        self.priority_override = 1;
+        self
+    }
     pub fn set_last_received(&self, d: Duration) {
         #[allow(clippy::cast_possible_truncation)]
         self.last_received

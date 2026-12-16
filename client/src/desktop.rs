@@ -92,19 +92,21 @@ pub fn display_label(mode: u8) -> &'static str {
         .position(|v| *v == mode)
         .map_or("Automatic", |i| DISPLAYS[i])
 }
-pub fn gpu_label(gpu: &crate::connection_settings::GpuPreference) -> String {
-    format!("{} · {:016X}", gpu.name, gpu.luid)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EncoderChoice(pub Option<crate::connection_settings::GpuPreference>);
+impl std::fmt::Display for EncoderChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.as_ref().map_or("Automatic", |g| g.name.as_str()))
+    }
 }
-pub fn encoder_choices(host: &Host) -> (Vec<String>, String) {
-    let mut choices = vec!["Automatic".to_string()];
-    choices.extend(host.gpus.iter().map(gpu_label));
-    let selected = host.encoder.as_ref().map_or_else(
-        || "Automatic".into(),
-        |gpu| {
-            gpu.match_index(&host.gpus)
-                .map_or_else(|| gpu_label(gpu), |i| gpu_label(&host.gpus[i]))
-        },
-    );
+pub fn encoder_choices(host: &Host) -> (Vec<EncoderChoice>, EncoderChoice) {
+    let mut choices = vec![EncoderChoice(None)];
+    choices.extend(host.gpus.iter().cloned().map(|g| EncoderChoice(Some(g))));
+    let selected = EncoderChoice(host.encoder.as_ref().map(|g| {
+        g.match_index(&host.gpus)
+            .map_or(g, |i| &host.gpus[i])
+            .clone()
+    }));
     if !choices.contains(&selected) {
         choices.push(selected.clone());
     }

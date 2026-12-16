@@ -103,6 +103,8 @@ pub struct Controller {
     parity_rows: u8,
     fec_percent: u64,
     fec_updated: u64,
+    fec_data: u64,
+    fec_repair: u64,
     protection_until: u64,
     pacing_delay: u64,
     pacing_sum: u64,
@@ -140,6 +142,8 @@ impl Controller {
             parity_rows: 0,
             fec_percent: 0,
             fec_updated: 0,
+            fec_data: 0,
+            fec_repair: 0,
             protection_until: 0,
             pacing_delay: 0,
             pacing_sum: 0,
@@ -161,17 +165,29 @@ impl Controller {
             .min(u64::from(self.cap)) as u32
     }
     pub fn protection_cost(&mut self, data_wire: usize, repair_wire: usize, now: u64) {
-        let percent = if self.parity_rows == 0 {
-            0
-        } else {
-            (repair_wire as u64)
+        if self.parity_rows == 0 {
+            return;
+        }
+        // Account repair bytes over a window. A tiny delta frame may need
+        // almost its own size in parity, but uses little of the wire budget.
+        self.fec_data = self.fec_data.saturating_add(data_wire as u64);
+        self.fec_repair = self.fec_repair.saturating_add(repair_wire as u64);
+        let elapsed = now.saturating_sub(self.fec_updated);
+        if elapsed >= 200_000 {
+            let percent = self
+                .fec_repair
                 .saturating_mul(100)
-                .div_ceil((data_wire as u64).max(1))
-                .min(200)
-        };
-        if percent > self.fec_percent || now.saturating_sub(self.fec_updated) >= 200_000 {
-            self.fec_percent = percent;
+                .div_ceil(self.fec_data.max(1))
+                .min(200);
+            let budget = u64::from(self.rate) * elapsed.min(500_000) / 8_000_000;
+            self.fec_percent = if self.fec_data < budget / 2 {
+                percent.min(u64::from(self.parity_rows) * 10)
+            } else {
+                percent
+            };
             self.fec_updated = now;
+            self.fec_data = 0;
+            self.fec_repair = 0;
         }
     }
     pub fn parity_rows(&self) -> u8 {
@@ -340,6 +356,9 @@ impl Controller {
         }
         if old_rows != self.parity_rows {
             self.fec_percent = u64::from(self.parity_rows) * 10;
+            self.fec_updated = now;
+            self.fec_data = 0;
+            self.fec_repair = 0;
         }
         if !delivered {
             return Ok(());
@@ -394,6 +413,14 @@ impl Controller {
                 self.rtt = self.rtt.saturating_mul(7).saturating_add(sample) / 8;
             }
         }
+        // A queue must persist between evaluations. A clean intervening ACK
+        // invalidates confirmation even when the next frame arrives in a burst.
+        if sample
+            .zip(self.min_rtt)
+            .is_some_and(|(recent, base)| recent <= base.saturating_add((base / 4).max(5_000)))
+        {
+            self.queue_since = None;
+        }
         if now.saturating_sub(self.last_update) >= 200_000 {
             let smoothed_queue = self.min_rtt.is_some_and(|base| {
                 self.rtt
@@ -415,6 +442,9 @@ impl Controller {
             let standing_queue = if queued {
                 let since = *self.queue_since.get_or_insert(now);
                 now.saturating_sub(since) >= 200_000
+                    && (saturated
+                        || sample
+                            .is_some_and(|v| v > self.min_rtt.unwrap_or(v).saturating_add(50_000)))
             } else {
                 self.queue_since = None;
                 false
@@ -431,7 +461,7 @@ impl Controller {
                 (u64::from(self.rate) * 7 / 10) as u32
             } else if constrained {
                 (u64::from(self.rate) * 85 / 100) as u32
-            } else if smoothed_queue {
+            } else if queued || (smoothed_queue && sample.is_none()) {
                 self.rate
             } else {
                 self.rate.saturating_add((self.rate / 10).max(100_000))
@@ -800,6 +830,31 @@ mod tests {
         assert!(c.wire_budget() <= u64::from(c.cap) * 12 / 10);
     }
     #[test]
+    fn vpn_bursts_with_intervening_clean_samples_do_not_compound() {
+        let mut c = Controller::new(40_000_000, 0).unwrap();
+        c.rate = c.cap;
+        for seq in 0..80u32 {
+            let at = u64::from(seq) * 100_000;
+            c.sent(seq, 1000, at).unwrap();
+            c.feedback(
+                report(seq),
+                at + if seq == 0 || seq % 2 == 1 {
+                    10_000
+                } else {
+                    30_000
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(c.rate, c.cap);
+        c.parity_rows = 1;
+        c.protection_cost(1000, 1000, 9_000_000);
+        assert!(c.bitrate() > 36_000_000);
+        c.protection_cost(950_000, 95_000, 9_100_000);
+        c.protection_cost(1000, 1000, 9_200_000);
+        assert!(c.bitrate() > 35_000_000);
+    }
+    #[test]
     fn application_limited_delivery_is_not_a_capacity_ceiling() {
         let mut c = Controller::new(40_000_000, 0).unwrap();
         c.sent(0, 1000, 0).unwrap();
@@ -900,6 +955,12 @@ mod tests {
         let wire = c.wire_budget();
         let before = c.bitrate();
         c.protection_cost(2000, 1900, 2);
+        assert_eq!(
+            c.bitrate(),
+            before,
+            "one short frame cannot halve the encoder target"
+        );
+        c.protection_cost(100_000, 30_000, 200_002);
         assert!(c.bitrate() < before);
         assert_eq!(c.wire_budget(), wire);
         c.audio_rate(160_000, 1000);

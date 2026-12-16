@@ -21,6 +21,8 @@ pub(crate) struct UfragPwd {
 }
 
 pub struct AgentInternal {
+    pub(crate) mapping_servers: Option<[String; 2]>,
+    pub(crate) probe_started: SyncMutex<Option<Instant>>,
     // State owned by the taskLoop
     pub(crate) on_connected_tx: Mutex<Option<mpsc::Sender<()>>>,
     pub(crate) on_connected_rx: Mutex<Option<mpsc::Receiver<()>>>,
@@ -101,6 +103,8 @@ impl AgentInternal {
         let (started_ch_tx, _) = broadcast::channel(1);
 
         let ai = AgentInternal {
+            mapping_servers: config.mapping_servers.clone(),
+            probe_started: SyncMutex::new(None),
             on_connected_tx: Mutex::new(Some(on_connected_tx)),
             on_connected_rx: Mutex::new(Some(on_connected_rx)),
 
@@ -194,6 +198,7 @@ impl AgentInternal {
         );
         self.set_remote_credentials(remote_ufrag, remote_pwd)
             .await?;
+        *self.probe_started.lock() = Some(Instant::now());
         self.is_controlling.store(is_controlling, Ordering::SeqCst);
         self.start().await;
         {
@@ -390,6 +395,17 @@ impl AgentInternal {
             }
             for p in &mut *checklist {
                 let p_state = p.state.load(Ordering::SeqCst);
+                if p.remote.is_probe()
+                    && p_state != CandidatePairState::Succeeded as u8
+                    && (p.binding_request_count.load(Ordering::SeqCst) >= 2
+                        || self
+                            .probe_started
+                            .lock()
+                            .as_ref()
+                            .is_none_or(|t| t.elapsed() >= Duration::from_millis(1200)))
+                {
+                    continue;
+                }
                 if p_state == CandidatePairState::Waiting as u8 {
                     p.state
                         .store(CandidatePairState::InProgress as u8, Ordering::SeqCst);
@@ -425,6 +441,13 @@ impl AgentInternal {
         remote: Arc<dyn Candidate + Send + Sync>,
     ) {
         if !self.allows_connectivity(&local) {
+            return;
+        }
+        if remote.is_probe()
+            && (self.mapping_servers.is_none()
+                || local.candidate_type() != CandidateType::ServerReflexive
+                || self.agent_conn.get_selected_pair().is_some())
+        {
             return;
         }
         let p = Arc::new(CandidatePair::new(
@@ -940,7 +963,7 @@ impl AgentInternal {
             }
 
             if remote_candidate.is_none() {
-                let (ip, port, network_type) = (remote.ip(), remote.port(), NetworkType::Udp4);
+                let (ip, port, network_type) = (remote.ip(), remote.port(), local.network_type());
 
                 let prflx_candidate_config = CandidatePeerReflexiveConfig {
                     base_config: CandidateBaseConfig {

@@ -57,6 +57,32 @@ pub fn capture_rect(client: (i32, i32), inset: i32) -> Option<[i32; 4]> {
     ];
     (rect[0] < rect[2] && rect[1] < rect[3]).then_some(rect)
 }
+/// ClipCursor limits the hotspot. Reserve the rest of the bitmap on each side.
+pub fn fit_cursor(rect: [i32; 4], shape: Option<[i32; 4]>) -> Option<[i32; 4]> {
+    let Some([x, y, w, h]) = shape else {
+        return Some(rect);
+    };
+    if !(0..w).contains(&x) || !(0..h).contains(&y) {
+        return Some(rect);
+    }
+    let [l, t, r, b] = rect;
+    let fitted = [l + x, t + y, r - (w - 1 - x), b - (h - 1 - y)];
+    (fitted[0] < fitted[2] && fitted[1] < fitted[3]).then_some(fitted)
+}
+#[test]
+fn visible_cursor_keeps_all_four_edges_inside() {
+    let rect = [0, 0, 800, 600];
+    assert_eq!(
+        fit_cursor(rect, Some([2, 3, 32, 32])),
+        Some([2, 3, 771, 572])
+    );
+    assert_eq!(
+        fit_cursor(rect, Some([16, 16, 32, 32])),
+        Some([16, 16, 785, 585])
+    );
+    assert_eq!(fit_cursor(rect, None), Some(rect));
+    assert_eq!(fit_cursor(rect, Some([0, 0, 801, 600])), None);
+}
 pub fn forward_escape(controls: Controls, input: u8) -> bool {
     input != 0 && controls.capture.keyboard()
 }

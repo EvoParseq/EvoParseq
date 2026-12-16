@@ -35,6 +35,7 @@ pub struct Window {
     pub caption_dark: AtomicBool,
     pub overlay_tracking: Mutex<super::platform::Tracking>,
     automatic_input: AtomicBool,
+    released_input: Mutex<Option<(crate::session_controls::Capture, bool, u8)>>,
     controls: Mutex<crate::session_controls::Controls>,
     custom_cursor: Mutex<(u32, Option<evoparseq_core::cursor_image::platform::Cursor>)>,
     capture: Mutex<super::input_capture::Capture>,
@@ -64,6 +65,7 @@ impl Window {
             caption_dark: AtomicBool::new(true),
             overlay_tracking: Default::default(),
             automatic_input: AtomicBool::new(true),
+            released_input: Default::default(),
             controls: Default::default(),
             custom_cursor: Default::default(),
             capture: Default::default(),
@@ -170,6 +172,7 @@ impl Window {
         self.refresh_overlay();
     }
     pub fn manual_input(&self, mode: u8) {
+        self.released_input.lock().unwrap().take();
         self.automatic_input
             .store(mode != evoparseq_core::control::RELATIVE, Ordering::Release);
     }
@@ -321,6 +324,10 @@ impl Window {
         self.panel.change(|s| s.desktop_pointer = target);
     }
     unsafe fn select_cursor(&self) {
+        if self.released_input.lock().unwrap().is_some() {
+            SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+            return;
+        }
         if self
             .panel
             .stats
@@ -367,6 +374,10 @@ impl Window {
                 if custom.0 == *revision {
                     if let Some(cursor) = &custom.1 {
                         SetCursor(cursor.0 as HCURSOR);
+                        self.capture
+                            .lock()
+                            .unwrap()
+                            .shape(self, cursor.0 as HCURSOR);
                         return;
                     }
                 }
@@ -376,6 +387,7 @@ impl Window {
             LoadCursorW(null_mut(), n as usize as *const u16)
         });
         SetCursor(cursor);
+        self.capture.lock().unwrap().shape(self, cursor);
     }
     pub fn handle(&self) -> HWND {
         self.handle.load(Ordering::Acquire) as HWND
@@ -713,7 +725,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 super::platform::follow(window);
             }
-            WM_KEYDOWN | super::input_capture::SHORTCUT
+            WM_KEYDOWN | WM_SYSKEYDOWN | super::input_capture::SHORTCUT
                 if matches!(wp, 0x47 | 0x48 | 0x4f)
                     && (msg == super::input_capture::SHORTCUT
                         || (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
@@ -721,7 +733,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         ) < 0
                             && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
                                 0x10,
-                            ) < 0)) =>
+                            ) < 0
+                            || wp == 0x47
+                                && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
+                                    0x11,
+                                ) < 0
+                                && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
+                                    0x12,
+                                ) < 0)) =>
             {
                 if lp as usize & (1 << 30) == 0 {
                     window.panel.release();
@@ -732,7 +751,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         if wp == 0x48 {
                             controls.overlay_hidden = !controls.overlay_hidden;
                         } else {
-                            window.automatic_input.store(false, Ordering::Release);
+                            window
+                                .released_input
+                                .lock()
+                                .unwrap()
+                                .get_or_insert_with(|| {
+                                    (
+                                        controls.capture,
+                                        window.automatic_input.swap(false, Ordering::AcqRel),
+                                        window.panel.state().input,
+                                    )
+                                });
                             window.panel.change(|s| {
                                 crate::session_controls::release_capture(&mut controls, s)
                             });
@@ -765,8 +794,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             {
                 if window.fullscreen.load(Ordering::Acquire) {
                     window.toggle_fullscreen();
-                } else {
-                    window.request_stop();
                 }
                 return 0;
             }
@@ -816,6 +843,26 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
                     GetCapture, ReleaseCapture, SetCapture, SetFocus,
                 };
+                if msg == WM_LBUTTONDOWN {
+                    let resume = window.released_input.lock().unwrap().take();
+                    if let Some((capture, automatic, mode)) = resume {
+                        window.controls.lock().unwrap().capture = capture;
+                        if !automatic && mode == evoparseq_core::control::RELATIVE {
+                            window.panel.change(|s| {
+                                if s.input == evoparseq_core::control::ABSOLUTE {
+                                    s.input = mode;
+                                    s.x = 0;
+                                    s.y = 0;
+                                }
+                            });
+                        }
+                        window.automatic_input.store(automatic, Ordering::Release);
+                        window.follow_host_input();
+                        window.select_cursor();
+                        window.capture.lock().unwrap().update(window);
+                        window.refresh_overlay();
+                    }
+                }
                 let state = window.panel.state();
                 let absolute = state.input == evoparseq_core::control::ABSOLUTE;
                 let desktop = absolute || window.relative_desktop_pointer(&state);
@@ -1233,6 +1280,17 @@ mod tests {
                     evoparseq_core::control::RELATIVE
                 );
             }
+            for preference in [3, 4] {
+                window.manual_input(preference);
+                window.panel.change(|s| s.input = 4);
+                SendMessageW(hwnd, super::super::input_capture::SHORTCUT, 0x47, 0);
+                assert_eq!(window.panel.state().input, 3);
+                SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+                SendMessageW(hwnd, WM_LBUTTONDOWN, 1, (100 << 16) | 100);
+                assert_eq!(window.panel.state().input, 4);
+                assert!(GetCursor().is_null());
+                SendMessageW(hwnd, WM_LBUTTONUP, 0, (100 << 16) | 100);
+            }
             // Both native preferences confine camera input to the client,
             // strictly inside the same resize zones used by native hit testing.
             let mut previous_clip = RECT::default();
@@ -1344,7 +1402,10 @@ mod tests {
             GetClipCursor(&mut visible_clip);
             let mut origin = POINT::default();
             ClientToScreen(hwnd, &mut origin);
-            assert_eq!(visible_clip.left, origin.x);
+            assert!(visible_clip.left >= origin.x);
+            window.select_cursor();
+            GetClipCursor(&mut visible_clip);
+            assert!(visible_clip.right < origin.x + bounds.right);
             window.capture.lock().unwrap().release();
             // Local chrome/overlay hover is outside the remote pointer surface.
             let mut outer = RECT::default();
@@ -1396,6 +1457,8 @@ mod tests {
             assert!(window.fullscreen.load(Ordering::Acquire));
             SendMessageW(hwnd, WM_KEYDOWN, 0x1b, 0);
             assert!(!window.fullscreen.load(Ordering::Acquire));
+            SendMessageW(hwnd, WM_KEYDOWN, 0x1b, 0);
+            assert!(!window.closing.load(Ordering::Acquire));
             SendMessageW(hwnd, WM_SIZE, 0, 0);
             SendMessageW(hwnd, WM_MOVE, 0, 0);
             SendMessageW(hwnd, WM_CLOSE, 0, 0);

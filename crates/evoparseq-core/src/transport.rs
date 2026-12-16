@@ -101,7 +101,45 @@ impl TurnProvider for EnvironmentTurn {
         Turn::from_environment()
     }
 }
+// Only a paired peer's fresh, measured server-reflexive address may supply
+// a hint. No arbitrary ranges or additional target addresses are accepted.
+fn predicted_ports(address: std::net::SocketAddr, raw: &str) -> Vec<u16> {
+    let std::net::IpAddr::V4(ip) = address.ip() else {
+        return vec![];
+    };
+    let [a, b, ..] = ip.octets();
+    if a == 0
+        || a >= 224
+        || ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_documentation()
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 198 && (18..=19).contains(&b))
+        || address.port() < 1024
+    {
+        return vec![];
+    }
+    let Some(step) = raw
+        .rsplit_once(" epq-step ")
+        .and_then(|(_, v)| v.parse::<i32>().ok())
+        .filter(|s| matches!(s,-8..=-1|1..=8))
+    else {
+        return vec![];
+    };
+    let base = i32::from(address.port());
+    let mut ports = Vec::with_capacity(3);
+    for delta in [step, step * 2, step + step.signum()] {
+        if let Ok(port @ 1024..) = u16::try_from(base + delta) {
+            if !ports.contains(&port) {
+                ports.push(port);
+            }
+        }
+    }
+    ports
+}
 pub struct Endpoint {
+    probe_available: std::sync::atomic::AtomicBool,
     pub agent: Agent,
     certificate: Certificate,
     peer_p384: Option<Vec<u8>>,
@@ -227,7 +265,14 @@ impl Endpoint {
         candidate_types: Vec<CandidateType>,
         loopback: bool,
     ) -> Result<Self> {
+        let direct = !loopback && candidate_types.contains(&CandidateType::ServerReflexive);
         let agent = Agent::new(AgentConfig {
+            mapping_servers: direct.then(|| {
+                [
+                    "stun.l.google.com:19302".into(),
+                    "global.stun.twilio.com:3478".into(),
+                ]
+            }),
             urls,
             candidate_types,
             network_types: vec![NetworkType::Udp4, NetworkType::Udp6],
@@ -237,6 +282,7 @@ impl Endpoint {
         .await?;
         let certificate = Certificate::generate_self_signed(vec!["evoparseq.invalid".into()])?;
         Ok(Self {
+            probe_available: direct.into(),
             agent,
             certificate,
             peer_p384: None,
@@ -311,11 +357,46 @@ impl Endpoint {
         self.add_candidates(&remote.candidates)
     }
     pub(crate) fn add_candidates(&self, candidates: &[String]) -> Result<()> {
-        for candidate in candidates {
+        for raw in candidates {
             let candidate: Arc<dyn webrtc_ice::candidate::Candidate + Send + Sync> =
-                Arc::new(unmarshal_candidate(candidate)?);
+                Arc::new(unmarshal_candidate(raw)?);
             log::info!(target:crate::diagnostics::TARGET,"ice_candidate side=remote type={} address={} port={}",candidate.candidate_type(),candidate.address(),candidate.port());
             self.agent.add_remote_candidate(&candidate)?;
+            if self.peer_p384.is_some()
+                && candidate.candidate_type() == CandidateType::ServerReflexive
+                && candidate.network_type() == NetworkType::Udp4
+                && candidate.component() == 1
+                && self.agent.get_selected_candidate_pair().is_none()
+            {
+                let ports = predicted_ports(candidate.addr(), raw);
+                if !ports.is_empty()
+                    && self
+                        .probe_available
+                        .swap(false, std::sync::atomic::Ordering::Relaxed)
+                {
+                    use webrtc_ice::candidate::{
+                        candidate_base::CandidateBaseConfig,
+                        candidate_server_reflexive::CandidateServerReflexiveConfig,
+                    };
+                    for port in ports {
+                        let cfg = CandidateServerReflexiveConfig {
+                            base_config: CandidateBaseConfig {
+                                network: "udp4".into(),
+                                address: candidate.address(),
+                                port,
+                                component: 1,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        };
+                        if let Ok(hint) = cfg.new_candidate_server_reflexive() {
+                            let probe: Arc<dyn webrtc_ice::candidate::Candidate + Send + Sync> =
+                                Arc::new(hint.tentative());
+                            let _ = self.agent.add_remote_candidate(&probe);
+                        }
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -429,6 +510,43 @@ impl Endpoint {
 mod tests {
     use super::*;
     #[test]
+    fn mapping_observations_are_socket_scoped_and_predictions_are_bounded() {
+        use webrtc_ice::agent::mapping_step;
+        let ip = std::net::Ipv4Addr::new(11, 12, 13, 14);
+        let addr = |p| std::net::SocketAddr::from((ip, p));
+        for (ports, step) in [
+            ([2000, 2000, 2000], Some(0)),
+            ([2000, 2002, 2004], Some(2)),
+            ([2000, 1999, 1998], Some(-1)),
+            ([0, 1, 2], None),
+            ([5000, 9000, 13000], None),
+            ([2000, 2001, 2004], None),
+        ] {
+            assert_eq!(mapping_step(ports.map(addr)), step);
+        }
+        assert_eq!(
+            mapping_step([addr(2000), addr(2001), "10.0.0.1:2002".parse().unwrap()]),
+            None
+        );
+        assert_eq!(
+            predicted_ports(addr(5000), "x epq-step 2"),
+            [5002, 5004, 5003]
+        );
+        assert_eq!(predicted_ports(addr(5000), "x epq-step -1"), [4999, 4998]);
+        for hint in ["", "x epq-step 0", "x epq-step 9", "x epq-step -2147483648"] {
+            assert!(predicted_ports(addr(5000), hint).is_empty());
+        }
+        for endpoint in [
+            "127.0.0.1:5000",
+            "[::1]:5000",
+            "192.168.1.1:5000",
+            "100.64.1.1:5000",
+            "11.12.13.14:65535",
+        ] {
+            assert!(predicted_ports(endpoint.parse().unwrap(), "x epq-step 2").is_empty());
+        }
+    }
+    #[test]
     fn failed_pair_diagnostics_preserve_unknown_counters_and_resolve_only_measured_endpoints() {
         let pair = CandidatePairStats {
             local_candidate_id: "local".into(),
@@ -481,6 +599,7 @@ mod tests {
         .await
         .unwrap();
         let a = Endpoint {
+            probe_available: false.into(),
             peer_p384: None,
             agent,
             certificate: Certificate::generate_self_signed(vec!["fixture.invalid".into()]).unwrap(),

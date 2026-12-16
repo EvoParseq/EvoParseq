@@ -98,6 +98,17 @@ struct ChanReceivers {
     chan_candidate_pair_rx: mpsc::Receiver<()>,
 }
 
+/// A stable mapping says nothing about inbound filtering. Inconsistent or
+/// incomplete observations cannot justify predicting a port.
+pub fn mapping_step(samples: [std::net::SocketAddr; 3]) -> Option<i16> {
+    let [a, b, c] = samples;
+    if !a.is_ipv4() || a.ip() != b.ip() || a.ip() != c.ip() || samples.iter().any(|a| a.port() == 0)
+    {
+        return None;
+    }
+    let step = i32::from(b.port()) - i32::from(a.port());
+    (step.abs() <= 8 && i32::from(c.port()) - i32::from(b.port()) == step).then_some(step as i16)
+}
 /// Represents the ICE agent.
 pub struct Agent {
     pub(crate) internal: Arc<AgentInternal>,

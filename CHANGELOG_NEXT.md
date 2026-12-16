@@ -1,3 +1,10 @@
+EvoParseq Next — 1.0.0-next.5
+
+• Camera capture resumes on click after release. Visible relative cursors stay inside the stream. Escape no longer disconnects a windowed session.
+• Host GPU selection displays adapter names and keeps device identities internally.
+• Direct ICE can check a small set of predicted addresses after consistent socket mapping observations. Additional STUN destinations are Google and Twilio.
+• Video rate control averages repair bytes and rechecks queue persistence between bitrate updates.
+
 EvoParseq Next — 1.0.0-next.4
 
 Relative desktop pointer alignment

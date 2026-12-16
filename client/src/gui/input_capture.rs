@@ -6,7 +6,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::Gdi::ClientToScreen,
+    Graphics::Gdi::{ClientToScreen, DeleteObject, GetObjectW, BITMAP},
     System::LibraryLoader::GetModuleHandleW,
     UI::{Input::*, WindowsAndMessaging::*},
 };
@@ -19,6 +19,8 @@ static DOWN: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
 pub struct Capture {
     raw: bool,
     camera: bool,
+    footprint: Option<[i32; 4]>,
+    last_cursor: usize,
     clipped: Option<[i32; 4]>,
     hook: usize,
 }
@@ -46,6 +48,38 @@ impl Capture {
             UnhookWindowsHookEx(self.hook as HHOOK);
             self.hook = 0;
         }
+    }
+    pub unsafe fn shape(&mut self, window: &Window, cursor: HCURSOR) {
+        if cursor as usize == self.last_cursor {
+            return;
+        }
+        self.last_cursor = cursor as usize;
+        self.footprint = None;
+        let mut icon = ICONINFO::default();
+        if !cursor.is_null() && GetIconInfo(cursor, &mut icon) != 0 {
+            let mut bitmap = BITMAP::default();
+            let mono = icon.hbmColor.is_null();
+            let handle = if mono { icon.hbmMask } else { icon.hbmColor };
+            if GetObjectW(
+                handle.cast(),
+                size_of::<BITMAP>() as i32,
+                (&mut bitmap as *mut BITMAP).cast(),
+            ) != 0
+            {
+                self.footprint = Some([
+                    icon.xHotspot as i32,
+                    icon.yHotspot as i32,
+                    bitmap.bmWidth,
+                    bitmap.bmHeight / if mono { 2 } else { 1 },
+                ]);
+            }
+            for h in [icon.hbmMask, icon.hbmColor] {
+                if !h.is_null() {
+                    DeleteObject(h.cast());
+                }
+            }
+        }
+        self.update(window);
     }
     pub unsafe fn cursor_changed(&mut self, window: &Window) {
         let hidden = window
@@ -106,6 +140,12 @@ impl Capture {
                         .ceil() as i32
                 };
                 crate::session_controls::capture_rect((client.right, client.bottom), inset)
+                    .and_then(|rect| {
+                        crate::session_controls::fit_cursor(
+                            rect,
+                            self.footprint.filter(|_| relative && !self.camera),
+                        )
+                    })
                     .map(|[l, t, r, b]| [l + origin.x, t + origin.y, r + origin.x, b + origin.y])
             } else {
                 None
@@ -170,7 +210,7 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
             if down
                 && matches!(key.vkCode, 0x47 | 0x48 | 0x4f)
                 && held(&[0x11, 0xa2, 0xa3])
-                && held(&[0x10, 0xa0, 0xa1])
+                && (held(&[0x10, 0xa0, 0xa1]) || key.vkCode == 0x47 && held(&[0x12, 0xa4, 0xa5]))
                 && PostMessageW(hwnd, SHORTCUT, key.vkCode as usize, data) != 0
             {
                 return 1;
