@@ -15,6 +15,7 @@ struct Video<S, R, B> {
     rebuild: B,
     inspector: Inspector,
     codec: evoparseq_core::config::VideoCodec,
+    need_sequence: bool,
     panel: Option<Arc<evoparseq_core::control::Panel>>,
 }
 impl<S, R, B> VideoSink for Video<S, R, B>
@@ -24,6 +25,7 @@ where
     B: FnMut(),
 {
     fn configuration_changed(&mut self) {
+        self.need_sequence = true;
         (self.rebuild)();
     }
     fn panel(&self) -> Option<Arc<evoparseq_core::control::Panel>> {
@@ -38,6 +40,12 @@ where
         let info = if self.codec == VideoCodec::Av1 {
             let (idr, parameters) = evoparseq_core::h264::av1_picture(bytes)
                 .context(evoparseq_core::h264::InvalidAv1)?;
+            if self.need_sequence && !(idr && parameters) {
+                return Err(anyhow::anyhow!(
+                    "AV1 startup requires a sequence header and key picture"
+                )
+                .context(evoparseq_core::h264::InvalidAv1));
+            }
             PacketInfo {
                 codec: Codec::Av1,
                 idr,
@@ -64,7 +72,11 @@ where
         if let Some(panel) = &self.panel {
             panel.synchronizing.store(at.is_some(), Ordering::Relaxed);
         }
-        Ok((self.submit)(bytes, info, at))
+        let accepted = (self.submit)(bytes, info, at);
+        if accepted {
+            self.need_sequence = false;
+        }
+        Ok(accepted)
     }
     fn request_idr(&mut self) -> bool {
         (self.request)()
@@ -114,7 +126,7 @@ pub fn run(
     );
     let start = Instant::now();
     let result=runtime.block_on(async {
-        let mut video=Video{submit:|bytes:&[u8],info,at|pipeline.submit_at(bytes,info,at),request:||pipeline.take_keyframe_request().is_some(),rebuild:||pipeline.encoder_rebuilt(),inspector:Inspector::default(),codec:settings.video.codec,panel:Some(window.panel.clone())};
+        let mut video=Video{submit:|bytes:&[u8],info,at|pipeline.submit_at(bytes,info,at),request:||pipeline.take_keyframe_request().is_some(),rebuild:||pipeline.encoder_rebuilt(),inspector:Inspector::default(),codec:settings.video.codec,need_sequence:true,panel:Some(window.panel.clone())};
         let stop=async {
             if window.closing.load(Ordering::Acquire){return Ok(())}
             let mut tick=tokio::time::interval(Duration::from_millis(50));let mut reported=false;let mut last=Instant::now();let mut cursor=None;let mut dimensions=None;
@@ -175,6 +187,35 @@ mod tests {
         assert_eq!(sample["timing_ms"]["service"], 3.0);
     }
     #[test]
+    fn av1_requires_a_valid_key_picture_after_each_rebuild() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let mut video = Video {
+            submit: |_: &[u8], _: crate::video_stream::PacketInfo, _: Option<Instant>| true,
+            request: || false,
+            rebuild: || (),
+            inspector: Inspector::default(),
+            codec: evoparseq_core::config::VideoCodec::Av1,
+            need_sequence: true,
+            panel: None,
+        };
+        let delta = [50, 1, 48];
+        for _ in 0..2 {
+            for bad in [&delta[..], &[50, 1, 16], &[10, 1, 0, 50, 1, 48]] {
+                assert!(runtime
+                    .block_on(video.frame(bad))
+                    .unwrap_err()
+                    .is::<evoparseq_core::h264::InvalidAv1>());
+            }
+            assert!(runtime
+                .block_on(video.frame(&[10, 1, 0, 26, 1, 16, 34, 1, 1, 34, 1, 2]))
+                .unwrap());
+            assert!(runtime.block_on(video.frame(&delta)).unwrap());
+            video.configuration_changed();
+        }
+    }
+    #[test]
     fn encoded_sink_retains_validation_and_backpressure() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -191,6 +232,7 @@ mod tests {
                 rebuild: || (),
                 inspector: Inspector::default(),
                 codec: Default::default(),
+                need_sequence: true,
                 panel: None,
             };
             assert!(runtime

@@ -781,6 +781,80 @@ async fn manual_inbox_uses_authenticated_challenge_before_connecting() {
 }
 
 #[tokio::test]
+async fn early_reply_inboxes_survive_one_rate_limited_relay() {
+    let f = Fixture::new(4).await;
+    let a = Keys::generate();
+    let b = Keys::generate();
+    let mut host = f.inbox(b.clone(), a.public_key(), "reply-host").await;
+    let mut client = AutoMailbox::start(
+        a.clone(),
+        b.public_key(),
+        &f.cache("reply-client"),
+        f.network.clone(),
+        f.urls[..2].to_vec(),
+        vec![],
+    )
+    .await
+    .unwrap();
+    // Model a second socket that finished during metadata lookup. A slow
+    // probe must not block sending the signed reply paths on Connect.
+    let network = f.network.clone();
+    let url = f.urls[3].clone();
+    let (rtt, socket) = probe_connected(&network, &url, 1).await.unwrap();
+    client
+        .startup_probes
+        .spawn(async move { StartupResult::Probe(url, Ok((rtt, Box::new(socket)))) });
+    client.startup_probes.spawn(std::future::pending());
+    tokio::task::yield_now().await;
+    let id = session_id().unwrap();
+    let signal = client
+        .with_reply_inbox(
+            Signal::new(
+                id.clone(),
+                Body::Connect {
+                    host_instance: host.mailbox.instance.clone().unwrap(),
+                    route: 0,
+                    stream: crate::config::Video::default().into(),
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let event = client.mailbox.seal_signal(&signal).unwrap();
+    let received = host
+        .mailbox
+        .unseal_signal(&event, unix_seconds().unwrap())
+        .unwrap();
+    let urls = policy::inbox_list(
+        received.reply_inbox.as_ref().unwrap(),
+        a.public_key(),
+        unix_seconds().unwrap(),
+    )
+    .unwrap();
+    assert!(urls.len() >= 2 && urls.contains(&f.urls[3]));
+    assert_eq!(urls, client.active_urls());
+    host.observe_reply_inbox(&received);
+    let known = host.cache.peer.as_ref().unwrap().id;
+    let mut forged = received.clone();
+    forged.reply_inbox = Some(Box::new(
+        policy::announce(&Keys::generate(), &urls, unix_seconds().unwrap() + 10).unwrap(),
+    ));
+    host.observe_reply_inbox(&forged);
+    assert_eq!(known, host.cache.peer.as_ref().unwrap().id);
+    host.pause_writes(urls[0].clone());
+    tokio::time::timeout(Duration::from_secs(2), async {
+        host.send(&Signal::new(id.clone(), Body::Unavailable).unwrap())
+            .await
+            .unwrap();
+        assert!(matches!(
+            client.receive(Some(&id)).await.unwrap().body,
+            Body::Unavailable
+        ));
+    })
+    .await
+    .unwrap();
+}
+#[tokio::test]
 async fn first_verified_anchor_does_not_wait_for_a_slow_anchor_or_catalogue() {
     let f = Fixture::new(4).await;
     f.stores[1].lock().unwrap().probe_delay = Duration::from_secs(3);
@@ -981,7 +1055,9 @@ async fn cached_standbys_do_not_delay_a_reachable_bootstrap_and_are_expanded_lat
     .await
     .expect("cached standby probe held up reachable shared inboxes")
     .unwrap();
-    assert_eq!(am.active_urls().len(), 1);
+    let ready = am.active_urls();
+    assert!(!ready.is_empty() && ready.iter().all(|u| f.urls[..2].contains(u)));
+    assert!(!ready.contains(&f.urls[3]));
     assert!(
         am.healthy.values().all(|(_, stamp)| stamp.is_none()),
         "startup samples require background measurement without backdating Instant"

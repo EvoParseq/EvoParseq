@@ -258,7 +258,7 @@ pub(crate) struct Encoder {
     bitstream: NV_ENC_OUTPUT_PTR,
     resources: Vec<Resource>,
     offsets: Vec<u32>,
-    retry: crate::subframe::retry::Retry,
+    whole_output: bool,
     tail: Option<Vec<u8>>,
     config: Box<NV_ENC_CONFIG>,
     video: Video,
@@ -285,7 +285,7 @@ impl Encoder {
             bitstream: null_mut(),
             resources: Vec::with_capacity(2),
             offsets: Vec::new(),
-            retry: Default::default(),
+            whole_output: false,
             tail: None,
             config: Box::new(pod()),
             video,
@@ -419,7 +419,7 @@ impl Encoder {
     // NVENC has already completed the bitstream at lock. Preserve the
     // configured offsets buffer but hand the transport the entire picture.
     pub(crate) fn ensure_full(&mut self) {
-        self.retry.schedule(std::time::Instant::now());
+        self.whole_output = true;
     }
     pub(crate) fn request_keyframe(&self) {
         self.force.set(true);
@@ -458,10 +458,6 @@ impl Encoder {
         texture: &ID3D11Texture2D,
         timestamp: u64,
     ) -> Result<(Vec<u8>, u64)> {
-        if self.retry.ready(std::time::Instant::now) {
-            self.request_keyframe();
-            log::info!(target:crate::diagnostics::TARGET,"av1_recovery=resume_completed_split backend=nvenc");
-        }
         // SAFETY: GPU samples belong to the same device as this session. They
         // are held by the caller until blocking bitstream completion and unmap.
         unsafe {
@@ -595,19 +591,18 @@ impl Encoder {
             );
             // Synchronous offsets are transport boundaries only. Do not poll
             // the device or retain a pointer after unlocking the bitstream.
-            let bytes =
-                if !self.retry.full_output() && locked.numSlices == 2 && self.offsets.len() > 1 {
-                    let (head, tail) = crate::subframe::split_completed(
-                        data,
-                        self.offsets[1] as usize,
-                        locked.pictureType == NV_ENC_PIC_TYPE::IDR
-                            || picture.encodePicFlags & NV_ENC_PIC_FLAG_FORCEIDR != 0,
-                    )?;
-                    self.tail = tail;
-                    head
-                } else {
-                    data.to_vec()
-                };
+            let bytes = if !self.whole_output && locked.numSlices == 2 && self.offsets.len() > 1 {
+                let (head, tail) = crate::subframe::split_completed(
+                    data,
+                    self.offsets[1] as usize,
+                    locked.pictureType == NV_ENC_PIC_TYPE::IDR
+                        || picture.encodePicFlags & NV_ENC_PIC_FLAG_FORCEIDR != 0,
+                )?;
+                self.tail = tail;
+                head
+            } else {
+                data.to_vec()
+            };
             lock.release()?;
             mapped.release()?;
             Ok((bytes, timestamp / 10))
@@ -1093,12 +1088,10 @@ mod tests {
         let (whole, _) = encoder.encode(&texture, 12340).unwrap();
         assert_eq!(whole, BYTES);
         assert!(encoder.drain_picture().is_none());
-        assert!(encoder
-            .retry
-            .ready(|| std::time::Instant::now() + std::time::Duration::from_secs(6)));
-        let (head, _) = encoder.encode(&texture, 12340).unwrap();
-        assert!(crate::subframe::flags(&head).unwrap().is_some());
-        assert!(encoder.drain_picture().is_some());
+        encoder.request_keyframe();
+        let (whole, _) = encoder.encode(&texture, 12340).unwrap();
+        assert_eq!(whole, BYTES);
+        assert!(encoder.drain_picture().is_none());
     }
     #[test]
     fn nvenc_d3d11_registration_timestamps_keyframes_bitrate_and_cleanup() {

@@ -419,7 +419,6 @@ pub(crate) struct Encoder {
     video: Video,
     rows: u32,
     idr: Cell<bool>,
-    retry: crate::subframe::retry::Retry,
     order: u32,
     pending: Option<(mfxSyncPoint, u64, u8, usize, usize)>,
     // Last: all runtime work/handles/callbacks end before unloading the DLL.
@@ -431,10 +430,7 @@ impl Encoder {
     }
     pub fn ensure_full(&mut self, device: &ID3D11Device) -> Result<()> {
         if self.parameters.raw.NumExtParam == 3 {
-            let mut full = Self::open_mode(device, self.video, self.rows, false)?;
-            full.retry = self.retry;
-            full.retry.schedule(Instant::now());
-            *self = full;
+            *self = Self::open_mode(device, self.video, self.rows, false)?;
             log::info!(target:crate::diagnostics::TARGET,"qsv_av1_output=full_frame recovery=true");
         }
         Ok(())
@@ -506,7 +502,6 @@ impl Encoder {
             video,
             rows,
             idr: Cell::new(true),
-            retry: Default::default(),
             order: 0,
             pending: None,
             api,
@@ -649,46 +644,7 @@ impl Encoder {
         }
         Ok(())
     }
-    fn try_split(
-        &mut self,
-        sample: &IMFSample,
-        texture: &ID3D11Texture2D,
-        timestamp: u64,
-    ) -> Result<(Self, Vec<u8>, u64)> {
-        // SAFETY: the capture worker holds the submitted texture and its device.
-        let device = unsafe { texture.GetDevice()? };
-        let mut trial = Self::open(&device, self.video, self.rows)?;
-        ensure!(
-            trial.parameters.raw.NumExtParam == 3,
-            "Quick Sync partial output unavailable"
-        );
-        let (first, stamp) = trial.encode_picture(sample, texture, timestamp)?;
-        ensure!(
-            trial.pending.is_some(),
-            "Quick Sync did not produce early AV1 output"
-        );
-        let bytes = crate::subframe::probe_tiles(first, || trial.drain_picture())?;
-        trial.retry = self.retry;
-        Ok((trial, bytes, stamp))
-    }
     pub fn encode(
-        &mut self,
-        sample: &IMFSample,
-        texture: &ID3D11Texture2D,
-        timestamp: u64,
-    ) -> Result<(Vec<u8>, u64)> {
-        if self.retry.ready(Instant::now) {
-            let started = Instant::now();
-            let trial = self.try_split(sample, texture, timestamp);
-            log::info!(target:crate::diagnostics::TARGET,"av1_split_probe elapsed_us={} accepted={}",started.elapsed().as_micros(),trial.is_ok());
-            if let Some(output) = crate::subframe::retry::finish(self, trial, "qsv") {
-                return Ok(output);
-            }
-            self.retry.schedule(Instant::now());
-        }
-        self.encode_picture(sample, texture, timestamp)
-    }
-    fn encode_picture(
         &mut self,
         sample: &IMFSample,
         texture: &ID3D11Texture2D,

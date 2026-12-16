@@ -746,6 +746,14 @@ fn av1_recovery_only_handles_split_framing_errors() {
     assert!(state.accept(Ok(true), false, true).unwrap());
     assert!(!state.request_full());
     assert!(!state.accept(invalid(), true, true).unwrap());
+    assert!(!state.request_full());
+    assert!(!state.skip(true, true));
+    assert!(state.skip(true, false));
+    assert!(state.accept(Ok(true), true, true).unwrap());
+    assert!(!state.waiting);
+    assert!(!state.accept(invalid(), true, false).unwrap());
+    assert!(!state.request_full());
+    assert!(!state.accept(invalid(), true, true).unwrap());
     for _ in 0..3 {
         assert!(state.skip(true, true));
         assert!(state.request_full());
@@ -759,31 +767,40 @@ fn av1_recovery_only_handles_split_framing_errors() {
 #[derive(Default)]
 struct Av1Recovery {
     waiting: bool,
+    retry_split: bool,
     requests: u8,
 }
 impl Av1Recovery {
     // At the normal 100 ms IDR cadence, allow a validated split IDR again
     // after three unanswered requests. Never discard good recovery frames indefinitely.
     fn request_full(&mut self) -> bool {
-        if !self.waiting || self.requests >= 3 {
+        if !self.waiting || self.retry_split || self.requests >= 3 {
             return false;
         }
         self.requests += 1;
         true
     }
     fn skip(&self, split: bool, key: bool) -> bool {
-        self.waiting && (!key || (split && self.requests < 3))
+        self.waiting && (!key || (split && !self.retry_split && self.requests < 3))
     }
     fn accept(&mut self, result: Result<bool>, split: bool, key: bool) -> Result<bool> {
         match result {
             Err(e) if split && e.is::<crate::h264::InvalidAv1>() => {
-                log::warn!(target:crate::diagnostics::TARGET,"av1_recovery=invalid_split_obu request=full_frame");
+                // Try one clean key picture before treating repeated invalid
+                // framing as incompatible with this session.
+                self.retry_split = !self.waiting;
+                let request = if self.retry_split {
+                    "split_keyframe"
+                } else {
+                    "full_frame"
+                };
+                log::warn!(target:crate::diagnostics::TARGET,"av1_recovery=invalid_split_obu request={request}");
                 self.requests = 0;
                 self.waiting = true;
                 Ok(false)
             }
             Ok(true) if self.waiting && key => {
-                self.waiting = false;
+                *self = Self::default();
                 log::info!(target:crate::diagnostics::TARGET,"av1_recovery=keyframe_accepted split={split}");
                 Ok(true)
             }

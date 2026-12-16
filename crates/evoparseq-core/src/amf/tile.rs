@@ -114,8 +114,8 @@ impl Picture {
             0
         };
         let framing = inspect(bytes, expected_reserve, self.aligned_output);
-        // Only learn from the startup picture. It must pass probe_tiles
-        // before any further tiles can be delivered by this encoder.
+        // Learn from the first TILE_LAST without holding earlier tiles.
+        // The receiver checks the assembled picture before decoding.
         if probe
             && expected_reserve != 0
             && matches!(framing, Layout::Padded {end} if bytes.len()-end == expected_reserve)
@@ -123,13 +123,13 @@ impl Picture {
             self.aligned_output = true;
         }
         self.fragmented = matches!(framing, Layout::Unrecognized { .. });
-        if !self.reported && !probe && index == 0 && !last {
+        if !self.reported && index == 0 && !last {
             log::info!(target:crate::diagnostics::TARGET,"amf_av1_output=early_tile");
             self.reported = true;
         }
         if probe || !self.reported_last || (self.fragmented && !self.reported_unknown) {
             self.reported_unknown |= self.fragmented;
-            self.reported_last |= last && !probe;
+            self.reported_last |= last;
             log::info!(target:crate::diagnostics::TARGET,"amf_av1_tile index={index} last={last} bytes={} framing={framing:?} expected_reserve={expected_reserve} aligned_output={} discarded={}",bytes.len(),self.aligned_output,match framing { Layout::Padded{end}=>bytes.len()-end,_=>0 });
         }
         match framing {

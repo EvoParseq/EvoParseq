@@ -175,19 +175,15 @@ impl Inbox {
                     .as_ref()
                     .context("missing signed peer metadata")?;
                 let instance = policy::host_instance(peer, mailbox.mailbox.peer, unix_seconds()?)?;
-                mailbox
-                    .send_to(
-                        destinations,
-                        &Signal::new(
-                            id.into(),
-                            Body::Connect {
-                                host_instance: instance,
-                                route,
-                                stream,
-                            },
-                        )?,
-                    )
-                    .await
+                let signal = mailbox.with_reply_inbox(Signal::new(
+                    id.into(),
+                    Body::Connect {
+                        host_instance: instance,
+                        route,
+                        stream,
+                    },
+                )?)?;
+                mailbox.send_to(destinations, &signal).await
             }
             Self::Manual(mailbox) => {
                 mailbox
@@ -224,8 +220,13 @@ impl Inbox {
             )
             .await?;
         }
-        self.retry_offer(id, route, stream, Duration::from_secs(4))
-            .await
+        let result = self
+            .retry_offer(id, route, stream, Duration::from_secs(4))
+            .await;
+        if let Self::Automatic(m) = self {
+            m.startup_probes = JoinSet::new();
+        }
+        result
     }
     async fn retry_offer(
         &mut self,
@@ -286,15 +287,19 @@ impl Inbox {
             self.receive(Some(id)).await?
         };
         if let Body::Challenge { host_instance } = first.body {
-            self.send(&Signal::new(
+            let signal = Signal::new(
                 id.into(),
                 Body::Connect {
                     host_instance,
                     route,
                     stream,
                 },
-            )?)
-            .await?;
+            )?;
+            let signal = match self {
+                Self::Automatic(m) => m.with_reply_inbox(signal)?,
+                Self::Manual(_) => signal,
+            };
+            self.send(&signal).await?;
             self.receive(Some(id)).await
         } else {
             Ok(first)
@@ -354,6 +359,9 @@ impl Inbox {
             self.receive_with_presence(None).await
         }?;
         self.select_sender(&signal)?;
+        if let Self::Automatic(m) = self {
+            m.observe_reply_inbox(&signal);
+        }
         Ok(signal)
     }
     async fn receive_with_presence(&mut self, session: Option<&str>) -> Result<Signal> {
@@ -797,6 +805,7 @@ pub(crate) struct AutoMailbox {
     next_catalogue: Instant,
     advertised: Vec<String>,
     write_pause: BTreeMap<String, Instant>,
+    startup_probes: JoinSet<StartupResult>,
     publications: JoinSet<Publication>,
     outbound: Option<(String, Socket, Instant)>,
     pending: VecDeque<Box<Signal>>,
@@ -867,6 +876,7 @@ impl AutoMailbox {
             next_tick: now,
             next_catalogue: now,
             advertised: Vec::new(),
+            startup_probes: JoinSet::new(),
             publications: JoinSet::new(),
             outbound: None,
             pending: VecDeque::new(),
@@ -877,8 +887,8 @@ impl AutoMailbox {
         };
         this.mailbox.instance = Some(session_id()?);
         // One deadline for the entire cold start, including catalogue fallback.
-        // A verified socket advances immediately; dropping the probe stream
-        // cancels losing work. Pool expansion remains on the existing runtime.
+        // Start on the first verified socket. Additional probes overlap the
+        // advertisement and peer lookup without a collection timeout.
         tokio::time::timeout(IO_TIMEOUT, this.initialize())
             .await
             .context("automatic relay startup deadline elapsed")??;
@@ -931,10 +941,17 @@ impl AutoMailbox {
                 Ok(StartupResult::Probe(url, Ok((rtt, socket)))) => {
                     self.healthy.insert(url.clone(), (rtt, None));
                     self.cooldown.remove(&url);
-                    // Do not keep losing probe/catalogue tasks alive while the
-                    // signed announcement is published over the winning socket.
-                    drop(tasks);
-                    return self.replace_with(BTreeMap::from([(url, *socket)])).await;
+                    self.startup_probes = tasks;
+                    self.urls.push(url);
+                    ensure!(
+                        self.mailbox.attach(0, *socket).await,
+                        "no public inbox subscription could be opened"
+                    );
+                    self.add_ready_inboxes();
+                    let actual = self.active_urls();
+                    self.advertise(&actual).await?;
+                    log::info!(target:crate::diagnostics::TARGET,"automatic_inbox_relays={} target={TARGET}",actual.len());
+                    return Ok(());
                 }
                 Ok(StartupResult::Probe(url, Err(_))) => {
                     probing -= 1;
@@ -958,6 +975,66 @@ impl AutoMailbox {
                 }
                 _ => {}
             }
+        }
+    }
+    // Do not wait for a slow standby or publish an address before both
+    // subscription writes succeed. Pending writes drop with the unused socket.
+    fn add_ready_inboxes(&mut self) {
+        while self.urls.len() < TARGET {
+            let Some(result) = self.startup_probes.try_join_next() else {
+                break;
+            };
+            let Ok(StartupResult::Probe(url, Ok((rtt, socket)))) = result else {
+                continue;
+            };
+            if self.urls.contains(&url) {
+                continue;
+            }
+            if self.mailbox.attach(self.urls.len(), *socket).now_or_never() == Some(true) {
+                self.cooldown.remove(&url);
+                self.healthy.insert(url.clone(), (rtt, None));
+                self.urls.push(url);
+            }
+        }
+        if self.urls.len() >= TARGET {
+            self.startup_probes = JoinSet::new();
+        }
+    }
+    fn with_reply_inbox(&mut self, mut signal: Signal) -> Result<Signal> {
+        self.add_ready_inboxes();
+        let urls = self.active_urls();
+        if urls.len() > 1 {
+            let stamp = unix_seconds()?.max(self.cache.published_at.saturating_add(1));
+            let instance = self
+                .mailbox
+                .instance
+                .as_deref()
+                .context("missing local instance")?;
+            signal.reply_inbox = Some(Box::new(policy::announce_instance(
+                &self.mailbox.keys,
+                &urls,
+                stamp,
+                instance,
+            )?));
+        }
+        log::info!(target:crate::diagnostics::TARGET,"reply_inbox_count={} target={TARGET}",urls.len());
+        Ok(signal)
+    }
+    fn observe_reply_inbox(&mut self, signal: &Signal) {
+        if !matches!(signal.body, Body::Connect { .. } | Body::Discover) {
+            return;
+        }
+        let Some(event) = signal.reply_inbox.as_deref() else {
+            return;
+        };
+        let peer = self.mailbox.peer;
+        let old = self.cache.peer.as_ref().filter(|e| e.pubkey == peer);
+        if newer_event(event, old)
+            && policy::inbox_list(event, peer, unix_seconds().unwrap_or_default())
+                .is_ok_and(|urls| !urls.is_empty())
+        {
+            self.cache.peer = Some(event.clone());
+            self.peer_observed = true;
         }
     }
     async fn measure(&mut self, urls: Vec<String>) {
@@ -1439,7 +1516,8 @@ impl AutoMailbox {
         result
     }
     fn queue_discovery(&mut self, id: &str) -> Result<()> {
-        self.queue_peer(&Signal::new(id.into(), Body::Discover)?)
+        let probe = self.with_reply_inbox(Signal::new(id.into(), Body::Discover)?)?;
+        self.queue_peer(&probe)
     }
     fn queue_peer(&mut self, signal: &Signal) -> Result<()> {
         let event = self
@@ -1696,6 +1774,9 @@ impl AutoMailbox {
         }
     }
     async fn receive(&mut self, session: Option<&str>) -> Result<Signal> {
+        if session.is_none() {
+            self.startup_probes = JoinSet::new();
+        }
         if let Some(signal) = self.take_pending(session)? {
             return Ok(signal);
         }
@@ -1771,6 +1852,7 @@ impl AutoMailbox {
             next_tick: self.next_tick,
             next_catalogue: self.next_catalogue,
             advertised: self.advertised.clone(),
+            startup_probes: JoinSet::new(),
             publications: JoinSet::new(),
             outbound: None,
             pending: VecDeque::new(),

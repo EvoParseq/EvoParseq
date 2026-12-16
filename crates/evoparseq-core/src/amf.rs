@@ -292,6 +292,7 @@ fn negotiate<T>(codec: VideoCodec, mut open: impl FnMut(bool, bool) -> Result<T>
         full
     }
 }
+#[cfg(test)]
 use crate::subframe::probe_tiles;
 pub(crate) struct Encoder {
     component: Owned<AMFComponent>,
@@ -301,7 +302,6 @@ pub(crate) struct Encoder {
     rows: u32,
     idr: Cell<bool>,
     split: bool,
-    retry: crate::subframe::retry::Retry,
     tuned: bool,
     pending: Option<(u64, u8)>,
     probe_av1: bool,
@@ -381,7 +381,6 @@ impl Encoder {
                 video,
                 rows,
                 split,
-                retry: Default::default(),
                 tuned,
                 pending: None,
                 probe_av1: split && video.codec == VideoCodec::Av1,
@@ -489,82 +488,13 @@ impl Encoder {
                     }
                 })
                 .context(crate::config::EncoderIssue::Initialization(VideoCodec::Av1))?;
-            let mut retry = self.retry;
-            retry.schedule(Instant::now());
             *self = full;
-            self.retry = retry;
             self.request_keyframe();
             log::warn!(target:crate::diagnostics::TARGET,"amf_av1_output=full_frame recovery=true");
         }
         Ok(())
     }
-    fn try_split(
-        &mut self,
-        sample: &IMFSample,
-        texture: &ID3D11Texture2D,
-        timestamp: u64,
-    ) -> Result<(Self, Vec<u8>, u64)> {
-        // SAFETY: the capture worker holds the submitted texture and its device.
-        let device = unsafe { texture.GetDevice()? };
-        let mut trial = Self::open_mode(&device, self.video, self.rows, true, self.tuned)?;
-        let (first, stamp) = trial.encode_picture(sample, texture, timestamp)?;
-        ensure!(
-            trial.pending.is_some(),
-            "AMF did not produce early AV1 output"
-        );
-        let bytes = probe_tiles(first, || trial.drain_picture())?;
-        trial.probe_av1 = false;
-        trial.retry = self.retry;
-        Ok((trial, bytes, stamp))
-    }
     pub fn encode(
-        &mut self,
-        sample: &IMFSample,
-        texture: &ID3D11Texture2D,
-        timestamp: u64,
-    ) -> Result<(Vec<u8>, u64)> {
-        if self.retry.ready(Instant::now) {
-            let started = Instant::now();
-            let trial = self.try_split(sample, texture, timestamp);
-            log::info!(target:crate::diagnostics::TARGET,"av1_split_probe elapsed_us={} accepted={}",started.elapsed().as_micros(),trial.is_ok());
-            if let Some(output) = crate::subframe::retry::finish(self, trial, "amf") {
-                return Ok(output);
-            }
-            self.retry.schedule(Instant::now());
-        }
-        let (first, stamp) = self.encode_picture(sample, texture, timestamp)?;
-        if !self.probe_av1 {
-            return Ok((first, stamp));
-        }
-        let mut output_error = false;
-        let probe = probe_tiles(first, || {
-            self.drain_picture().inspect_err(|_| output_error = true)
-        });
-        match probe {
-            Ok(bytes) => {
-                self.probe_av1 = false;
-                log::info!(target:crate::diagnostics::TARGET,"amf_av1_probe=accepted startup_bytes={}",bytes.len());
-                Ok((bytes, stamp))
-            }
-            Err(error) if output_error => Err(error),
-            Err(_) => {
-                // Keep the original sample alive across the one-time retry.
-                // No desktop recapture, pixel readback or GPU texture copy.
-                log::warn!(target:crate::diagnostics::TARGET,"amf_av1_probe=invalid_tile_stream retry=full_frame");
-                // SAFETY: the capture worker owns this live D3D11 texture.
-                let device = unsafe { texture.GetDevice()? };
-                self.ensure_full(&device)?;
-                let (bytes, pts) = self.encode_picture(sample, texture, timestamp)?;
-                ensure!(
-                    crate::h264::av1_picture(&bytes).is_ok_and(|info| info == (true, true)),
-                    crate::config::EncoderIssue::Initialization(VideoCodec::Av1)
-                );
-                log::info!(target:crate::diagnostics::TARGET,"amf_av1_full_frame=accepted");
-                Ok((bytes, pts))
-            }
-        }
-    }
-    fn encode_picture(
         &mut self,
         sample: &IMFSample,
         texture: &ID3D11Texture2D,
@@ -730,7 +660,12 @@ impl Encoder {
             )?;
             ensure!(kind.type_ == AMF_VARIANT_INT64, "missing AMF output type");
             match kind.__bindgen_anon_1.int64Value {
-                0 if index == 0 => {}
+                0 if index == 0 => {
+                    if self.probe_av1 {
+                        log::info!(target:crate::diagnostics::TARGET,"amf_av1_output=driver_full_frame");
+                        self.probe_av1 = false;
+                    }
+                }
                 k @ (1 | 2) => {
                     let chunk = if self.video.codec == VideoCodec::Av1 {
                         self.av1_tiles
@@ -738,6 +673,9 @@ impl Encoder {
                     } else {
                         crate::subframe::pack(data_bytes, index, k == 2, key)?
                     };
+                    if k == 2 {
+                        self.probe_av1 = false;
+                    }
                     if k == 1 {
                         self.pending = Some((timestamp, index + 1));
                     }
@@ -1064,7 +1002,6 @@ mod tests {
                 video: Video::default(),
                 rows: 8,
                 split: false,
-                retry: Default::default(),
                 tuned: true,
                 pending: None,
                 probe_av1: false,

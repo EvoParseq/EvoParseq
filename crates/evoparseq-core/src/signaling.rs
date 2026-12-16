@@ -117,11 +117,15 @@ pub struct Signal {
     pub session: String,
     pub expires: u64,
     pub body: Body,
+    /// Signed NIP-65 reply paths inside the encrypted connection envelope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) reply_inbox: Option<Box<Event>>,
 }
 impl Signal {
     pub fn new(session: String, body: Body) -> Result<Self> {
         Ok(Self {
             authenticated_peer: None,
+            reply_inbox: None,
             protocol: "evoparseq".into(),
             version: 5,
             session,

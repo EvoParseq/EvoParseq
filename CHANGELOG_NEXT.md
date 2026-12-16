@@ -1,3 +1,9 @@
+EvoParseq Next — 1.0.0-next.15
+
+• Send AMD AV1 tiles from the first key picture and validate the assembled picture before decoding.
+• Request a new split key picture after a framing error. Keep full output after repeated failures without periodic encoder replacements.
+• Share additional verified Nostr reply relays inside the encrypted connection request. Update both endpoints together.
+
 EvoParseq Next — 1.0.0-next.14
 
 • Retry AV1 split delivery at intervals of 5, 10 and 20 seconds. Keep full pictures if all three probes fail.

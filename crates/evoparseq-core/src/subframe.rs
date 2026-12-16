@@ -2,9 +2,8 @@
 //! access unit or a low-overhead AV1 OBU. Each chunk has its own FEC window.
 use crate::{protocol::MAX_FRAME, reassembly::Complete};
 use anyhow::{ensure, Result};
-#[cfg(all(windows, feature = "native-encoders"))]
-/// Validate a single AV1 random access picture before committing an encoder.
-/// Join only compressed probe bytes. Live pictures bypass this function.
+#[cfg(all(test, windows, feature = "native-encoders"))]
+/// Test fixture for complete and fragmented startup key pictures.
 pub(crate) fn probe_tiles(
     mut first: Vec<u8>,
     mut next: impl FnMut() -> Result<Option<Vec<u8>>>,
@@ -35,120 +34,6 @@ pub(crate) fn probe_tiles(
     Ok(first)
 }
 
-#[cfg(any(
-    test,
-    all(windows, any(feature = "native-encoders", feature = "nvenc"))
-))]
-pub(crate) mod retry {
-    use std::time::{Duration, Instant};
-    /// Capture-thread only. No wakeup or clock read during normal streaming.
-    #[derive(Default, Clone, Copy)]
-    pub(crate) struct Retry {
-        due: Option<Instant>,
-        previous: Option<Instant>,
-        failures: usize,
-        exhausted: bool,
-    }
-    const DELAYS: [u64; 3] = [5, 10, 20];
-    impl Retry {
-        pub(crate) fn pending(&self) -> bool {
-            self.due.is_some()
-        }
-        #[cfg(any(test, feature = "nvenc"))]
-        pub(crate) fn full_output(&self) -> bool {
-            self.pending() || self.exhausted
-        }
-        pub(crate) fn schedule(&mut self, now: Instant) {
-            if self.pending() || self.exhausted {
-                return;
-            }
-            if self
-                .previous
-                .is_some_and(|last| now.saturating_duration_since(last) >= Duration::from_secs(120))
-            {
-                self.failures = 0;
-            }
-            let Some(&delay) = DELAYS.get(self.failures) else {
-                self.exhausted = true;
-                log::warn!(target:crate::diagnostics::TARGET,"av1_recovery=retry_exhausted output=full");
-                return;
-            };
-            self.failures += 1;
-            self.due = Some(now + Duration::from_secs(delay));
-            log::info!(target:crate::diagnostics::TARGET,"av1_recovery=retry_scheduled delay_s={delay}");
-        }
-        pub(crate) fn ready(&mut self, clock: impl FnOnce() -> Instant) -> bool {
-            let Some(due) = self.due else { return false };
-            let now = clock();
-            if now < due {
-                return false;
-            }
-            self.previous = Some(now);
-            self.due = None;
-            true
-        }
-    }
-    #[cfg(any(test, feature = "native-encoders"))]
-    pub(crate) fn finish<T>(
-        active: &mut T,
-        trial: anyhow::Result<(T, Vec<u8>, u64)>,
-        backend: &str,
-    ) -> Option<(Vec<u8>, u64)> {
-        match trial {
-            Ok((candidate, bytes, stamp)) => {
-                *active = candidate;
-                log::info!(target:crate::diagnostics::TARGET,"av1_recovery=split_probe_accepted backend={backend}");
-                Some((bytes, stamp))
-            }
-            Err(_) => {
-                log::warn!(target:crate::diagnostics::TARGET,"av1_recovery=keep_full backend={backend}");
-                None
-            }
-        }
-    }
-    #[test]
-    fn only_a_validated_candidate_replaces_full_output() {
-        let mut active = "full";
-        assert!(finish(
-            &mut active,
-            Err(anyhow::anyhow!("bad key picture")),
-            "fixture"
-        )
-        .is_none());
-        assert_eq!(active, "full");
-        assert_eq!(
-            finish(&mut active, Ok(("tiles", vec![1, 2], 99)), "fixture"),
-            Some((vec![1, 2], 99))
-        );
-        assert_eq!(active, "tiles");
-    }
-    #[test]
-    fn one_probe_per_deadline_with_backoff_and_stable_reset() {
-        let mut now = Instant::now();
-        let mut retry = Retry::default();
-        for delay in [5, 10, 20] {
-            assert!(!retry.ready(|| panic!("no clock on split path")));
-            retry.schedule(now);
-            retry.schedule(now + Duration::from_secs(1));
-            assert!(retry.pending());
-            now += Duration::from_secs(delay);
-            assert!(!retry.ready(|| now - Duration::from_millis(1)));
-            assert!(retry.ready(|| now));
-            assert!(!retry.pending());
-        }
-        let mut broken = retry;
-        broken.schedule(now);
-        assert!(broken.full_output());
-        assert!(!broken.pending());
-        broken.schedule(now + Duration::from_secs(300));
-        assert!(!broken.ready(|| panic!("no polling after budget exhausted")));
-        assert!(broken.full_output());
-        assert!(!retry.full_output());
-        now += Duration::from_secs(120);
-        retry.schedule(now);
-        assert!(retry.ready(|| now + Duration::from_secs(5)));
-    }
-}
 const MAGIC: u8 = 0xff;
 const LAST: u8 = 0x80;
 const KEY: u8 = 0x40;
