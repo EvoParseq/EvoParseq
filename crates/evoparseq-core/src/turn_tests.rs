@@ -174,7 +174,8 @@ async fn exercise_carrier(directory: &Path, attempt: Attempt) -> Result<()> {
     let mut url = Url::parse_url(&url)?;
     url.username = "fixture-user".into();
     url.password = "fixture-password".into();
-    let mut client = Endpoint::configured(vec![url], vec![CandidateType::Relay], true).await?;
+    let mut client =
+        Endpoint::configured(vec![url], vec![CandidateType::Relay], true, false).await?;
     let mut host = Endpoint::new(Attempt::Direct, None, true).await?;
     let a = crate::secure::Identity::generate();
     let b = crate::secure::Identity::generate();

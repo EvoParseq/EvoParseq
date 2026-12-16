@@ -194,6 +194,19 @@ impl Capture {
         }
     }
 }
+pub fn shortcut(key: usize, held: impl Fn(usize) -> bool) -> bool {
+    matches!(key, 0x47 | 0x48 | 0x4f)
+        && !held(0xa5)
+        && [0x11, 0xa2, 0xa3].into_iter().any(&held)
+        && ([0x10, 0xa0, 0xa1].into_iter().any(&held) || key == 0x47 && held(0xa4))
+}
+#[test]
+fn altgr_is_not_a_release_chord() {
+    assert!(!shortcut(0x47, |k| matches!(k, 0xa2 | 0xa5)));
+    assert!(shortcut(0x47, |k| matches!(k, 0xa2 | 0xa4)));
+    assert!(shortcut(0x47, |k| matches!(k, 0x11 | 0x10)));
+    assert!(!shortcut(0x48, |k| matches!(k, 0xa2 | 0xa4)));
+}
 unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let hwnd = TARGET.load(Ordering::Acquire) as HWND;
     if code == HC_ACTION as i32 && !hwnd.is_null() && GetForegroundWindow() == hwnd {
@@ -206,11 +219,8 @@ unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 | (usize::from(key.flags & LLKHF_EXTENDED != 0) << 24)
                 | (usize::from(repeated) << 30)
                 | (usize::from(!down) << 31)) as isize;
-            let held = |keys: &[usize]| keys.iter().any(|key| DOWN[*key].load(Ordering::Relaxed));
             if down
-                && matches!(key.vkCode, 0x47 | 0x48 | 0x4f)
-                && held(&[0x11, 0xa2, 0xa3])
-                && (held(&[0x10, 0xa0, 0xa1]) || key.vkCode == 0x47 && held(&[0x12, 0xa4, 0xa5]))
+                && shortcut(key.vkCode as usize, |k| DOWN[k].load(Ordering::Relaxed))
                 && PostMessageW(hwnd, SHORTCUT, key.vkCode as usize, data) != 0
             {
                 return 1;

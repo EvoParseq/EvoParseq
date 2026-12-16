@@ -211,6 +211,9 @@ impl Window {
         *self.controls.lock().unwrap()
     }
     pub fn set_controls(&self, value: crate::session_controls::Controls) {
+        if value.capture != crate::session_controls::Capture::None {
+            self.released_input.lock().unwrap().take();
+        }
         self.panel.release();
         *self.controls.lock().unwrap() = value;
         self.refresh_capture();
@@ -728,19 +731,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_KEYDOWN | WM_SYSKEYDOWN | super::input_capture::SHORTCUT
                 if matches!(wp, 0x47 | 0x48 | 0x4f)
                     && (msg == super::input_capture::SHORTCUT
-                        || (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
-                            0x11,
-                        ) < 0
-                            && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
-                                0x10,
+                        || super::input_capture::shortcut(wp, |key| {
+                            windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
+                                key as i32,
                             ) < 0
-                            || wp == 0x47
-                                && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
-                                    0x11,
-                                ) < 0
-                                && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
-                                    0x12,
-                                ) < 0)) =>
+                        })) =>
             {
                 if lp as usize & (1 << 30) == 0 {
                     window.panel.release();

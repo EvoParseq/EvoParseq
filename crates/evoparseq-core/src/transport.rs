@@ -231,6 +231,14 @@ impl Endpoint {
         Ok(Gathering { updates })
     }
     pub async fn new(attempt: Attempt, turn: Option<&Turn>, loopback: bool) -> Result<Self> {
+        Self::for_route(attempt, turn, loopback, attempt == Attempt::Direct).await
+    }
+    pub(crate) async fn for_route(
+        attempt: Attempt,
+        turn: Option<&Turn>,
+        loopback: bool,
+        measure_mapping: bool,
+    ) -> Result<Self> {
         let mut urls = Vec::new();
         let candidate_types = if attempt == Attempt::Direct {
             if !loopback {
@@ -258,14 +266,17 @@ impl Endpoint {
             urls.push(url);
             vec![CandidateType::Relay]
         };
-        Self::configured(urls, candidate_types, loopback).await
+        Self::configured(urls, candidate_types, loopback, measure_mapping).await
     }
     async fn configured(
         urls: Vec<Url>,
         candidate_types: Vec<CandidateType>,
         loopback: bool,
+        measure_mapping: bool,
     ) -> Result<Self> {
-        let direct = !loopback && candidate_types.contains(&CandidateType::ServerReflexive);
+        let direct = measure_mapping
+            && !loopback
+            && candidate_types.contains(&CandidateType::ServerReflexive);
         let agent = Agent::new(AgentConfig {
             mapping_servers: direct.then(|| {
                 [
@@ -509,6 +520,75 @@ impl Endpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn auxiliary_mapping_uses_one_socket_and_only_trickles_a_consistent_step() {
+        use tokio::net::UdpSocket;
+        for (ports, expected) in [
+            ([41000u16, 41002, 41004], true),
+            ([41000; 3], false),
+            ([41000, 41555, 41001], false),
+        ] {
+            let main = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let third = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let agent = Agent::new(AgentConfig {
+                urls: vec![
+                    Url::parse_url(&format!("stun:{}", main.local_addr().unwrap())).unwrap(),
+                ],
+                mapping_servers: Some([
+                    second.local_addr().unwrap().to_string(),
+                    third.local_addr().unwrap().to_string(),
+                ]),
+                candidate_types: vec![CandidateType::ServerReflexive],
+                network_types: vec![NetworkType::Udp4],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let endpoint = Endpoint {
+                agent,
+                certificate: Certificate::generate_self_signed(vec!["fixture.invalid".into()])
+                    .unwrap(),
+                peer_p384: None,
+                probe_available: false.into(),
+            };
+            let fixture = async {
+                let mut sources = Vec::new();
+                for (socket, port) in [
+                    (&main, ports[0]),
+                    (&main, ports[0]),
+                    (&second, ports[1]),
+                    (&third, ports[2]),
+                ] {
+                    let mut request = [0; 512];
+                    let (len, src) = socket.recv_from(&mut request).await.unwrap();
+                    assert!(len >= 20);
+                    sources.push(src);
+                    let mut response = vec![1, 1, 0, 12];
+                    response.extend_from_slice(&request[4..20]);
+                    response.extend_from_slice(&[0, 32, 0, 8, 0, 1]);
+                    response.extend_from_slice(&(port ^ 0x2112u16).to_be_bytes());
+                    response.extend_from_slice(&(0x7f000001u32 ^ 0x2112a442).to_be_bytes());
+                    socket.send_to(&response, src).await.unwrap();
+                }
+                assert_ne!(sources[0], sources[1]);
+                assert!(sources[..2].contains(&sources[2]));
+                assert_eq!(sources[2], sources[3]);
+            };
+            let (description, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+                tokio::join!(endpoint.description(), fixture)
+            })
+            .await
+            .unwrap();
+            let candidates = description.unwrap().candidates;
+            assert_eq!(candidates.len(), 1 + usize::from(expected));
+            assert_eq!(
+                candidates.iter().any(|c| c.ends_with(" epq-step 2")),
+                expected
+            );
+            endpoint.close().await;
+        }
+    }
     #[test]
     fn mapping_observations_are_socket_scoped_and_predictions_are_bounded() {
         use webrtc_ice::agent::mapping_step;

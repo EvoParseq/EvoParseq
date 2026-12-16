@@ -430,7 +430,9 @@ impl HostSession {
                 .await;
         }
         // TURN allocation belongs to the receiver alone.
-        let mut transport = Endpoint::new(Attempt::Direct, None, loopback).await?;
+        let mut transport =
+            Endpoint::for_route(Attempt::Direct, None, loopback, attempt == Attempt::Direct)
+                .await?;
         transport.secure(mailbox.protection())?;
         let endpoint = &*self.transport.insert(transport);
         let failed = ice_failure(endpoint);

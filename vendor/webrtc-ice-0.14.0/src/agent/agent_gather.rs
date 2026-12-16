@@ -677,9 +677,8 @@ impl Agent {
                         tokio::time::timeout(Duration::from_millis(850), observe).await
                     {
                         let candidate: Arc<dyn Candidate + Send + Sync> = Arc::new(c);
-                        if ai.agent_conn.get_selected_pair().is_none()
-                            && ai.done_tx.lock().await.is_some()
-                        {
+                        let open = ai.done_tx.lock().await;
+                        if ai.agent_conn.get_selected_pair().is_none() && open.is_some() {
                             let _ = ai.add_candidate(&candidate).await;
                         }
                     }
