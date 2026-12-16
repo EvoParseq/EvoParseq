@@ -140,7 +140,9 @@ See [security and latency](docs/evoparseq-security-and-latency.md).
 
 Select a codec before connecting and update both endpoints together. The default is H.264. NVIDIA clients need the corresponding Windows codec transform. Native Intel decoding requires the oneVPL dispatcher. Media Foundation requires a compatible Windows transform for the requested codec and pixel format. A codec choice requires support on both machines.
 
-AMF requests two HEVC slices or AV1 tiles and retries full-frame initialization if the request fails. Stats report split delivery only after receiving multiple parts of the same picture. Each part uses the WAN recovery path. Decoders receive complete pictures. Other encoders currently use full-frame delivery.
+AMF requests two HEVC slices or AV1 tiles. The AV1 path tries fewer optional settings before switching to full pictures. Quick Sync requests partial output through MFXVideoENCODE_Query and uses the same sync point until the picture completes. NVENC uses synchronous slice or tile offsets after encoding to avoid continuous CPU polling. Stats distinguishes this split transport from early output. Each part has its own recovery window.
+
+Decoder submission uses complete pictures. Intel oneVPL accepts fragments but assembles them internally before decoding. AMF and the Windows transforms used here expose no verified early slice decoding contract. The client joins compressed data before validation. There is no additional decoded surface copy or polling thread. See the [oneVPL decoding guide](https://intel.github.io/libvpl/latest/programming_guide/VPL_prg_decoding.html) and [NVENC API](https://github.com/FFmpeg/nv-codec-headers/blob/master/include/ffnvcodec/nvEncodeAPI.h).
 
 HDR requests a 10-bit virtual display or requires an active physical HDR display. GPU support for FP16 capture, PQ conversion, P010 and RGB10 presentation is required. HEVC 4:4:4 uses 8-bit AYUV on compatible NVIDIA or Intel hardware. AV1 Main uses 4:2:0. HDR and full chroma are mutually exclusive in this release.
 

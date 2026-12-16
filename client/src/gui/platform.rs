@@ -827,7 +827,10 @@ impl Session {
                     },
                 ))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("Video window stopped unexpectedly")));
-                *done.lock().unwrap() = Some(outcome.map_err(|e| format!("{e:#}")));
+                *done.lock().unwrap() = Some(outcome.map_err(|e| {
+                    e.downcast_ref::<evoparseq_core::config::EncoderIssue>()
+                        .map_or_else(|| format!("{e:#}"), ToString::to_string)
+                }));
             })?;
         match rx.recv() {
             Ok(window) => Ok(Self {

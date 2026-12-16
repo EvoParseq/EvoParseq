@@ -569,7 +569,7 @@ async fn send_worker(
     let mut first_encoded = true;
     let mut encoder_window = (0u64, 0u64, 0u64, 0u64);
     let diagnostics = log::log_enabled!(target:crate::diagnostics::TARGET,log::Level::Info);
-    log::info!(target:crate::diagnostics::TARGET,"encoder_start codec={:?} width={} height={} fps={} cap_bps={} datagram={datagram}",video.codec,video.width,video.height,video.fps,video.bitrate);
+    log::info!(target:crate::diagnostics::TARGET,"encoder_start codec={:?} hdr={} full_chroma={} width={} height={} fps={} cap_bps={} datagram={datagram}",video.codec,video.hdr,video.full_chroma,video.width,video.height,video.fps,video.bitrate);
     let mut first_sent = true;
     let mut first_expired = true;
     let mut feedback = [0u8; 1100];
@@ -598,7 +598,16 @@ async fn send_worker(
                 audio_frame=audio_frame.wrapping_add(1);
             }
             next=worker.frames.recv(),if pending.is_none()=>{
-                let encoded=next.ok_or_else(||anyhow!("capture worker stopped"))??;
+                let encoded=match next.ok_or_else(||anyhow!("capture worker stopped"))? {
+                    Ok(frame)=>frame,
+                    Err(error)=>{
+                        if let Some(issue)=error.downcast_ref::<crate::config::EncoderIssue>().copied().or_else(||first_encoded.then(||crate::config::EncoderIssue::startup(video,false))){
+                            log::warn!(target:crate::diagnostics::TARGET,"host_encoder_issue={issue:?}");
+                            let _=crate::services::send_encoder_issue(connection,issue).await;
+                        }
+                        return Err(error);
+                    }
+                };
                 if let Some(configuration)=encoded.configuration {
                     if configuration.video.bitrate!=video.bitrate{controller.set_cap(configuration.video.bitrate)?;worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);pacer.set_bitrate(controller.wire_budget())?;}
                     video=configuration.video;
@@ -607,7 +616,7 @@ async fn send_worker(
                 let bytes=encoded.bytes;
                 let chunk=crate::subframe::flags(&bytes)?;
                 let (keyframe,ends)=if let Some((_,_,key))=chunk{(key,Vec::new())}else{crate::h264::video_layout(&bytes,payload_limit,video.codec)?};
-                if first_encoded{log::info!(target:crate::diagnostics::TARGET,"first_encoded_frame bytes={} keyframe={keyframe} slice_aligned={}",bytes.len(),!ends.is_empty());first_encoded=false;}
+                if first_encoded{log::info!(target:crate::diagnostics::TARGET,"video_output chunked={} codec={:?}",chunk.is_some(),video.codec);log::info!(target:crate::diagnostics::TARGET,"first_encoded_frame bytes={} keyframe={keyframe} slice_aligned={}",bytes.len(),!ends.is_empty());first_encoded=false;}
                 if need_idr&&!keyframe{continue;}else if keyframe{need_idr=false;}
                 let parts=if ends.is_empty(){bytes.len().div_ceil(payload_limit)}else{ends.len()};
                 ensure!(bytes.len()<=MAX_FRAME&&parts<=crate::protocol::MAX_PARTS,"encoded frame exceeds negotiated fragment budget");
@@ -807,8 +816,9 @@ async fn receive_frames(
             if let Some(panel)=&services.panel{panel.recovered.fetch_add(1,Ordering::Relaxed);}
         }
         while let Some(complete)=assembly.ready(){
+            let after_encode=crate::subframe::completed_split(&complete.bytes);
             let (complete,split)=match picture.push(complete,now){Ok(Some(value))=>value,Ok(None)=>continue,Err(_)=>{picture=Default::default();assembly.require_keyframe();want_idr=true;cadence.force(now);break;}};
-            if let Some(panel)=&services.panel{panel.split_picture.store(split,Ordering::Relaxed);}
+            if let Some(panel)=&services.panel{if panel.split_picture.load(Ordering::Relaxed)!=split || panel.split_after_encode.load(Ordering::Relaxed)!=after_encode {log::info!(target:crate::diagnostics::TARGET,"video_split={split} after_encode={after_encode}");}panel.split_picture.store(split,Ordering::Relaxed);panel.split_after_encode.store(after_encode,Ordering::Relaxed);}
             let header=complete.header;
             if generation.is_some_and(|previous|previous!=header.generation){sink.configuration_changed();}
             generation=Some(header.generation);

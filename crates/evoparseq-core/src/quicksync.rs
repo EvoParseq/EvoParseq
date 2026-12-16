@@ -30,6 +30,9 @@ fn codec_id(codec: VideoCodec) -> u32 {
     }
 }
 fn check(code: mfxStatus, step: &str) -> Result<()> {
+    if code != MFX_ERR_NONE {
+        log::warn!(target:crate::diagnostics::TARGET,"qsv_stage={step} status={code}");
+    }
     // Positive warnings are inspected by the caller through GetVideoParam;
     // IN_EXECUTION/DEVICE_BUSY are not successful completion.
     ensure!(
@@ -62,6 +65,7 @@ api! {
     handle: unsafe extern "C" fn(mfxSession, mfxHandleType, *mut mfxHDL) -> mfxStatus => "MFXVideoCORE_GetHandle",
     allocator: unsafe extern "C" fn(mfxSession, *mut mfxFrameAllocator) -> mfxStatus => "MFXVideoCORE_SetFrameAllocator",
     init: unsafe extern "C" fn(mfxSession, *mut mfxVideoParam) -> mfxStatus => "MFXVideoENCODE_Init",
+    query: unsafe extern "C" fn(mfxSession, *mut mfxVideoParam, *mut mfxVideoParam) -> mfxStatus => "MFXVideoENCODE_Query",
     params: unsafe extern "C" fn(mfxSession, *mut mfxVideoParam) -> mfxStatus => "MFXVideoENCODE_GetVideoParam",
     reset: unsafe extern "C" fn(mfxSession, *mut mfxVideoParam) -> mfxStatus => "MFXVideoENCODE_Reset",
     encode: unsafe extern "C" fn(mfxSession, *mut mfxEncodeCtrl, *mut mfxFrameSurface1, *mut mfxBitstream, *mut mfxSyncPoint) -> mfxStatus => "MFXVideoENCODE_EncodeFrameAsync",
@@ -72,7 +76,8 @@ struct Parameters {
     raw: mfxVideoParam,
     coding: Box<mfxExtCodingOption2>,
     signal: Box<mfxExtVideoSignalInfo>,
-    _extensions: Box<[*mut mfxExtBuffer; 2]>,
+    partial: Box<mfxExtPartialBitstreamParam>,
+    _extensions: Box<[*mut mfxExtBuffer; 3]>,
 }
 impl Parameters {
     fn new(video: Video, rows: u32) -> Self {
@@ -157,18 +162,41 @@ impl Parameters {
             signal.ColourPrimaries = if video.hdr { 9 } else { 1 };
             signal.TransferCharacteristics = if video.hdr { 16 } else { 1 };
             signal.MatrixCoefficients = if video.hdr { 9 } else { 1 };
-            let mut extensions =
-                Box::new([&mut coding.Header as *mut _, &mut signal.Header as *mut _]);
+            let mut partial = Box::<mfxExtPartialBitstreamParam>::default();
+            partial.Header = mfxExtBuffer {
+                BufferId: MFX_EXTBUFF_PARTIAL_BITSTREAM_PARAM as u32,
+                BufferSz: std::mem::size_of::<mfxExtPartialBitstreamParam>() as u32,
+            };
+            partial.Granularity = MFX_PARTIAL_BITSTREAM_SLICE as u16;
+            let mut extensions = Box::new([
+                &mut coding.Header as *mut _,
+                &mut signal.Header as *mut _,
+                &mut partial.Header as *mut _,
+            ]);
             raw.ExtParam = extensions.as_mut_ptr();
             raw.NumExtParam = 2;
             let mut result = Self {
                 raw,
                 coding,
                 signal,
+                partial,
                 _extensions: extensions,
             };
             result.bitrate(video);
             result
+        }
+    }
+    fn enable_partial(&mut self) {
+        self.raw.NumExtParam = 3;
+        // SAFETY: the encoder option union is the same member used by new().
+        unsafe {
+            let options = &mut self
+                .raw
+                .__bindgen_anon_1
+                .mfx
+                .__bindgen_anon_1
+                .__bindgen_anon_1;
+            options.NumSlice = 2;
         }
     }
     fn bitrate(&mut self, video: Video) {
@@ -392,6 +420,7 @@ pub(crate) struct Encoder {
     rows: u32,
     idr: Cell<bool>,
     order: u32,
+    pending: Option<(mfxSyncPoint, u64, u8, usize, usize)>,
     // Last: all runtime work/handles/callbacks end before unloading the DLL.
     api: Api,
 }
@@ -451,6 +480,7 @@ impl Encoder {
             rows,
             idr: Cell::new(true),
             order: 0,
+            pending: None,
             api,
         };
         for (name, value) in [
@@ -507,10 +537,33 @@ impl Encoder {
             (encoder.api.allocator)(encoder.session, &mut *encoder.callbacks),
             "set_gpu_allocator",
         )?;
-        check(
-            (encoder.api.init)(encoder.session, &mut encoder.parameters.raw),
-            "h264_init",
-        )?;
+        let mut partial = false;
+        if video.codec != VideoCodec::H264 {
+            let mut request = Parameters::new(video, rows);
+            request.enable_partial();
+            let mut answer = Parameters::new(video, rows);
+            answer.enable_partial();
+            let status = (encoder.api.query)(encoder.session, &mut request.raw, &mut answer.raw);
+            if status == MFX_ERR_NONE
+                && answer.partial.Granularity == MFX_PARTIAL_BITSTREAM_SLICE as u16
+                && answer.verify(video).is_ok()
+            {
+                let initialized = (encoder.api.init)(encoder.session, &mut request.raw);
+                if initialized == MFX_ERR_NONE || initialized == MFX_WRN_INCOMPATIBLE_VIDEO_PARAM {
+                    encoder.parameters = request;
+                    partial = true;
+                } else {
+                    ensure!(initialized < 0, "unexpected partial initialization status");
+                }
+            }
+            log::info!(target:crate::diagnostics::TARGET,"qsv_partial_requested={partial} query_status={status}");
+        }
+        if !partial {
+            check(
+                (encoder.api.init)(encoder.session, &mut encoder.parameters.raw),
+                "encoder_init",
+            )?;
+        }
         encoder.read_parameters()?;
         log::info!(target:crate::diagnostics::TARGET, "encoder_backend=intel_quicksync gpu_input=d3d11_nv12 async_depth=1 b_frames=0");
         Ok(encoder)
@@ -565,6 +618,7 @@ impl Encoder {
         texture: &ID3D11Texture2D,
         timestamp: u64,
     ) -> Result<(Vec<u8>, u64)> {
+        ensure!(self.pending.is_none(), "undrained Quick Sync output");
         let ticks = timestamp
             .checked_mul(9)
             .context("Quick Sync timestamp overflow")?
@@ -647,10 +701,36 @@ impl Encoder {
                 !sync.is_null(),
                 "Quick Sync buffered input despite the low-latency contract"
             );
-            check(
-                (self.api.sync)(self.session, sync, 2000),
-                "synchronize_h264",
-            )?;
+            let result = self.read_chunk(sync, ticks, 0, 0, 0)?;
+            self.idr.set(false);
+            self.order = self.order.wrapping_add(1);
+            Ok((result, timestamp))
+        }
+    }
+    pub fn drain_picture(&mut self) -> Result<Option<Vec<u8>>> {
+        let Some((sync, ticks, index, base, used)) = self.pending.take() else {
+            return Ok(None);
+        };
+        // SAFETY: only this worker drives the same outstanding operation.
+        unsafe { self.read_chunk(sync, ticks, index, base, used).map(Some) }
+    }
+    unsafe fn read_chunk(
+        &mut self,
+        sync: mfxSyncPoint,
+        ticks: u64,
+        index: u8,
+        base: usize,
+        used: usize,
+    ) -> Result<Vec<u8>> {
+        let status = (self.api.sync)(self.session, sync, 2000);
+        let last = status == MFX_ERR_NONE;
+        ensure!(
+            last || (status == MFX_ERR_NONE_PARTIAL_OUTPUT
+                && self.parameters.raw.NumExtParam == 3
+                && index < 15),
+            "invalid Quick Sync output status {status}"
+        );
+        if last {
             ensure!(
                 self.bitstream.TimeStamp == ticks,
                 "Quick Sync output timestamp mismatch"
@@ -659,30 +739,58 @@ impl Encoder {
                 self.bitstream.FrameType as i32 & MFX_FRAMETYPE_B == 0,
                 "Quick Sync returned a B-frame"
             );
-            let start = self.bitstream.DataOffset as usize;
-            let length = self.bitstream.DataLength as usize;
-            ensure!(
-                length > 0
-                    && start
-                        .checked_add(length)
-                        .is_some_and(|end| end <= self.bytes.len() * 32),
-                "Quick Sync invalid compressed output bounds"
-            );
-            self.idr.set(false);
-            self.order = self.order.wrapping_add(1);
-            let result =
-                std::slice::from_raw_parts(self.bytes.as_ptr().cast::<u8>().add(start), length)
-                    .to_vec();
-            if self
-                .input
-                .as_ref()
-                .is_some_and(|i| i.frame.Data.Locked == 0)
-            {
-                self.input.as_mut().unwrap()._sample.take();
-            }
-            Ok((result, timestamp))
         }
+        let start = self.bitstream.DataOffset as usize;
+        let length = self.bitstream.DataLength as usize;
+        let range = output_range(start, length, base, used, self.bytes.len() * 32)?;
+        // Only the synchronized compressed prefix is read. The driver owns the rest.
+        let bytes = std::slice::from_raw_parts(
+            self.bytes.as_ptr().cast::<u8>().add(range.start),
+            range.len(),
+        );
+        let result = if index == 0 && last {
+            bytes.to_vec()
+        } else {
+            crate::subframe::pack(bytes, index, last, index == 0 && self.idr.get())?
+        };
+        if !last {
+            self.pending = Some((
+                sync,
+                ticks,
+                index + 1,
+                range.start - used,
+                used + range.len(),
+            ));
+            return Ok(result);
+        }
+        if self
+            .input
+            .as_ref()
+            .is_some_and(|i| i.frame.Data.Locked == 0)
+        {
+            self.input.as_mut().unwrap()._sample.take();
+        }
+        Ok(result)
     }
+}
+fn output_range(
+    start: usize,
+    length: usize,
+    base: usize,
+    used: usize,
+    capacity: usize,
+) -> Result<std::ops::Range<usize>> {
+    let end = start.checked_add(length).context("bitstream overflow")?;
+    let next = if used == 0 {
+        start
+    } else {
+        base.checked_add(used).context("partial overflow")?
+    };
+    ensure!(
+        (used == 0 || start == base || start == next) && next < end && end <= capacity,
+        "invalid Quick Sync output bounds"
+    );
+    Ok(next..end)
 }
 fn variant_u32(value: u32) -> mfxVariant {
     let mut result = mfxVariant {
@@ -825,6 +933,22 @@ mod tests {
             MFX_ERR_NONE
         }
     }
+    #[test]
+    fn synchronized_parts_do_not_repeat_or_skip_bytes() {
+        assert_eq!(output_range(3, 5, 0, 0, 12).unwrap(), 3..8);
+        assert_eq!(output_range(3, 9, 3, 5, 12).unwrap(), 8..12);
+        assert_eq!(output_range(8, 4, 3, 5, 12).unwrap(), 8..12);
+        for (start, len) in [(3, 5), (9, 2), (4, 6), (3, 10), (usize::MAX, 1)] {
+            assert!(output_range(start, len, 3, 5, 12).is_err());
+        }
+    }
+    unsafe extern "C" fn query(
+        _: mfxSession,
+        _: *mut mfxVideoParam,
+        _: *mut mfxVideoParam,
+    ) -> mfxStatus {
+        MFX_ERR_NONE
+    }
     unsafe extern "C" fn init(_: mfxSession, _: *mut mfxVideoParam) -> mfxStatus {
         if failing("init") {
             MFX_ERR_UNSUPPORTED
@@ -909,6 +1033,10 @@ mod tests {
     }
     unsafe extern "C" fn sync(_: mfxSession, _: mfxSyncPoint, wait: u32) -> mfxStatus {
         assert_eq!(wait, 2000);
+        if failing("partial") {
+            TRACE.with(|t| t.borrow_mut().fail = "");
+            return MFX_ERR_NONE_PARTIAL_OUTPUT;
+        }
         if failing("sync") {
             MFX_WRN_IN_EXECUTION
         } else {
@@ -925,6 +1053,7 @@ mod tests {
             close,
             handle: device,
             allocator,
+            query,
             init,
             params,
             reset,
@@ -932,6 +1061,39 @@ mod tests {
             sync,
             _library: None,
         }
+    }
+    #[test]
+    fn quicksync_sends_the_first_slice_before_final_sync() {
+        let _runtime = unsafe { crate::windows::Runtime::start().unwrap() };
+        let (device, texture) = crate::encoder_test::texture();
+        let sample = unsafe { MFCreateSample().unwrap() };
+        TRACE.with(|t| {
+            *t.borrow_mut() = Trace {
+                fail: "partial",
+                ..Default::default()
+            }
+        });
+        let video = Video {
+            codec: VideoCodec::Hevc,
+            ..Default::default()
+        };
+        let mut encoder = unsafe { Encoder::with_api(api(), &device, 7, video, 0) }.unwrap();
+        let (head, pts) = encoder.encode(&sample, &texture, 123456).unwrap();
+        assert_eq!(pts, 123456);
+        assert_eq!(
+            crate::subframe::flags(&head).unwrap(),
+            Some((0, false, true))
+        );
+        assert!(encoder.encode(&sample, &texture, 123457).is_err());
+        encoder.bytes[0].0[5] = 77;
+        encoder.bitstream.DataLength = 6;
+        let last = encoder.drain_picture().unwrap().unwrap();
+        assert_eq!(
+            crate::subframe::flags(&last).unwrap(),
+            Some((1, true, false))
+        );
+        assert_eq!(&last[2..], &[77]);
+        assert!(encoder.drain_picture().unwrap().is_none());
     }
     #[test]
     fn quicksync_adapter_filters_encode_controls_and_failure_cleanup() {

@@ -15,6 +15,9 @@ use windows::{
 };
 
 fn check(code: AMF_RESULT, step: &str) -> Result<()> {
+    if code != AMF_OK {
+        log::warn!(target:crate::diagnostics::TARGET,"amf_stage={step} status={code}");
+    }
     ensure!(code == AMF_OK, "AMF {step} failed (status={code})");
     Ok(())
 }
@@ -220,6 +223,51 @@ static OBSERVER: AMFSurfaceObserverVtbl = AMFSurfaceObserverVtbl {
     OnSurfaceDataRelease: Some(surface_released),
 };
 
+fn startup_settings(video: Video, rows: u32, tuned: bool) -> Vec<(PCWSTR, AMFVariantStruct)> {
+    let mut properties = settings(video, rows);
+    if video.codec == VideoCodec::Av1 && !tuned {
+        properties.retain(|(name, _)| {
+            // SAFETY: settings only returns static, nul-terminated Windows literals.
+            let name = unsafe { name.to_string() }.unwrap_or_default();
+            matches!(
+                name.as_str(),
+                "Av1Usage"
+                    | "Av1FrameSize"
+                    | "Av1FrameRate"
+                    | "Av1RateControlMethod"
+                    | "Av1TargetBitrate"
+            ) || (video.hdr
+                && matches!(
+                    name.as_str(),
+                    "Av1ColorBitDepth"
+                        | "Av1OutputColorPrimaries"
+                        | "Av1OutputColorTransferChar"
+                        | "Av1OutMatrixCoeff"
+                ))
+        });
+    }
+    properties
+}
+
+fn negotiate<T>(codec: VideoCodec, mut open: impl FnMut(bool, bool) -> Result<T>) -> Result<T> {
+    if codec != VideoCodec::H264 {
+        if let Ok(encoder) = open(true, true) {
+            return Ok(encoder);
+        }
+        if codec == VideoCodec::Av1 {
+            if let Ok(encoder) = open(true, false) {
+                return Ok(encoder);
+            }
+        }
+        log::info!(target:crate::diagnostics::TARGET,"amf_subframe=unavailable");
+    }
+    let full = open(false, true);
+    if codec == VideoCodec::Av1 && full.is_err() {
+        open(false, false)
+    } else {
+        full
+    }
+}
 pub(crate) struct Encoder {
     component: Owned<AMFComponent>,
     context: Owned<AMFContext>,
@@ -228,6 +276,7 @@ pub(crate) struct Encoder {
     rows: u32,
     idr: Cell<bool>,
     split: bool,
+    tuned: bool,
     pending: Option<(u64, u8)>,
     // Last: all vendor objects and callback payloads must die before unloading.
     _library: Option<libloading::os::windows::Library>,
@@ -235,15 +284,18 @@ pub(crate) struct Encoder {
 impl Encoder {
     pub fn open(device: &ID3D11Device, video: Video, rows: u32) -> Result<Self> {
         video.validate()?;
-        if video.codec != VideoCodec::H264 {
-            if let Ok(encoder) = Self::open_mode(device, video, rows, true) {
-                return Ok(encoder);
-            }
-            log::info!(target:crate::diagnostics::TARGET,"amf_subframe=unavailable");
-        }
-        Self::open_mode(device, video, rows, false)
+        negotiate(video.codec, |split, tuned| {
+            log::info!(target:crate::diagnostics::TARGET,"amf_init codec={:?} split={split} tuned={tuned}",video.codec);
+            Self::open_mode(device, video, rows, split, tuned)
+        })
     }
-    fn open_mode(device: &ID3D11Device, video: Video, rows: u32, split: bool) -> Result<Self> {
+    fn open_mode(
+        device: &ID3D11Device,
+        video: Video,
+        rows: u32,
+        split: bool,
+        tuned: bool,
+    ) -> Result<Self> {
         // SAFETY: documented public AMF C entry point from the installed driver,
         // restricted to System32. No current-directory or PATH DLL search.
         unsafe {
@@ -286,7 +338,7 @@ impl Encoder {
                     .as_ptr(),
                     &mut component
                 ),
-                "create_h264",
+                "create_encoder",
             )?;
             let mut encoder = Self {
                 component: Owned::new(component)?,
@@ -300,17 +352,20 @@ impl Encoder {
                 video,
                 rows,
                 split,
+                tuned,
                 pending: None,
                 idr: Cell::new(true),
                 _library: Some(library),
             };
             encoder.initialize()?;
-            log::info!(target:crate::diagnostics::TARGET, "encoder_backend=amd_amf gpu_input=d3d11_nv12 b_frames=0");
+            log::info!(target:crate::diagnostics::TARGET, "encoder_backend=amd_amf gpu_input=d3d11 b_frames=0");
             Ok(encoder)
         }
     }
     unsafe fn initialize(&mut self) -> Result<()> {
-        for (name, value) in settings(self.video, self.rows) {
+        // Older AMF runtimes can reject optional AV1 latency and VUI hints.
+        // On retry keep the requested codec, rate and pixel format intact.
+        for (name, value) in startup_settings(self.video, self.rows, self.tuned) {
             self.set(name, value)?;
         }
         if self.split {
@@ -335,15 +390,16 @@ impl Encoder {
                 self.video.width as i32,
                 self.video.height as i32
             ),
-            "h264_init",
+            "encoder_init",
         )
     }
     unsafe fn set(&self, name: PCWSTR, value: AMFVariantStruct) -> Result<()> {
-        check(
-            call!(self.component.0, SetProperty, name.as_ptr(), value),
-            "set_property",
-        )
-        .with_context(|| format!("AMF property {}", name.to_string().unwrap_or_default()))
+        let status = call!(self.component.0, SetProperty, name.as_ptr(), value);
+        if status != AMF_OK {
+            log::warn!(target:crate::diagnostics::TARGET,"amf_property={} status={status}",name.to_string().unwrap_or_default());
+        }
+        check(status, "set_property")
+            .with_context(|| format!("AMF property {}", name.to_string().unwrap_or_default()))
     }
     pub fn slice_rows(&self) -> u32 {
         self.rows
@@ -366,10 +422,12 @@ impl Encoder {
                     VideoCodec::Hevc => (w!("HevcTargetBitrate"), w!("HevcVBVBufferSize")),
                 };
                 self.set(target, integer(bitrate as i64))?;
-                self.set(
-                    buffer,
-                    integer(bitrate.div_ceil(self.video.fps).max(1000) as i64),
-                )?;
+                if self.tuned {
+                    self.set(
+                        buffer,
+                        integer(bitrate.div_ceil(self.video.fps).max(1000) as i64),
+                    )?;
+                }
             }
             self.video.bitrate = bitrate;
         }
@@ -873,6 +931,7 @@ mod tests {
                 video: Video::default(),
                 rows: 8,
                 split: false,
+                tuned: true,
                 pending: None,
                 idr: Cell::new(true),
                 _library: None,
@@ -925,6 +984,57 @@ mod tests {
         bad.pVtbl = &table;
         assert!(Owned::new(&mut bad).is_err());
         assert!(check(AMF_FAIL, "failure").is_err());
+    }
+    #[test]
+    fn always_prefer_working_split_output_over_full_frames() {
+        for (codec, attempts) in [
+            (
+                VideoCodec::Av1,
+                &[(true, true), (true, false), (false, true), (false, false)][..],
+            ),
+            (VideoCodec::Hevc, &[(true, true), (false, true)][..]),
+            (VideoCodec::H264, &[(false, true)][..]),
+        ] {
+            for success in 0..=attempts.len() {
+                let mut seen = Vec::new();
+                let result = negotiate(codec, |a, b| {
+                    seen.push((a, b));
+                    anyhow::ensure!(seen.len() == success + 1, "not supported");
+                    Ok(())
+                });
+                assert_eq!(seen, attempts[..(success + 1).min(attempts.len())]);
+                assert_eq!(result.is_ok(), success < attempts.len());
+            }
+        }
+    }
+    #[test]
+    fn av1_retry_keeps_required_properties_and_hdr() {
+        for hdr in [false, true] {
+            let video = Video {
+                codec: VideoCodec::Av1,
+                hdr,
+                ..Default::default()
+            };
+            let names = |split| {
+                startup_settings(video, 0, split)
+                    .into_iter()
+                    .map(|(n, _)| unsafe { n.to_string() }.unwrap())
+                    .collect::<Vec<_>>()
+            };
+            assert!(names(true).contains(&"Av1EncodingLatencyMode".to_owned()));
+            let retry = names(false);
+            assert_eq!(retry.len(), if hdr { 9 } else { 5 });
+            for key in [
+                "Av1Usage",
+                "Av1FrameSize",
+                "Av1FrameRate",
+                "Av1RateControlMethod",
+                "Av1TargetBitrate",
+            ] {
+                assert!(retry.iter().any(|k| k == key));
+            }
+            assert_eq!(retry.iter().any(|k| k == "Av1ColorBitDepth"), hdr);
+        }
     }
     #[test]
     fn amf_frame_budget_and_settings_follow_client_values() {

@@ -313,11 +313,14 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
     if let Some(error) = &app.edit.error {
         body = body.push(
             container(
-                text(error)
-                    .size(14)
-                    .color(iced::Color::from_rgb8(235, 111, 111)),
+                column![
+                    text("Attention required").size(16).color(p.fg),
+                    text(error).size(14).color(p.muted),
+                ]
+                .spacing(6),
             )
-            .padding(14)
+            .width(Length::Fill)
+            .padding([16, 20])
             .style(move |_| p.card()),
         );
     }

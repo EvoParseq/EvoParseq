@@ -74,7 +74,7 @@ fn decoder_sample(s: &crate::video_output::Snapshot) -> serde_json::Value {
     let timing = |t: &crate::video_output::Timing| (t.count > 0).then_some(t.latest_ms);
     let t = &s.local_timing;
     serde_json::json!({
-    "codec":s.codec,"initialized":s.decoder_initialized,"hardware":s.hardware_decode,
+    "decode_submission":s.decoder_initialized.then_some("complete_picture"),"codec":s.codec,"initialized":s.decoder_initialized,"hardware":s.hardware_decode,
     "d3d11_surface":s.d3d11_decoder_surface,"low_latency_accepted":s.low_latency_request_accepted,
     "fallback":s.decoder_fallback.is_some(),"width":s.width,"height":s.height,
     "bit_depth":s.decoded_bit_depth,"matrix":s.color_matrix,"range":s.nominal_range,
@@ -102,6 +102,7 @@ pub fn run(
     settings.validate()?;
     network.validate()?;
     log::info!(target:evoparseq_core::diagnostics::TARGET,"connection_policy route={} direct_preferred={} turn_enabled={}",settings.route,network.route == crate::network::Route::Automatic,network.enabled);
+    log::info!(target:evoparseq_core::diagnostics::TARGET,"video_request codec={:?} hdr={} full_chroma={} width={} height={} fps={}",settings.video.codec,settings.video.hdr,settings.video.full_chroma,settings.video.width,settings.video.height,settings.video.fps);
     let mut provider = service.provider(network);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -166,6 +167,9 @@ mod tests {
         assert!(!sample.to_string().contains("PrivateUser"));
         assert_eq!(sample["fallback"], true);
         assert!(sample["hardware"].is_null());
+        assert!(sample["decode_submission"].is_null());
+        s.decoder_initialized = true;
+        assert_eq!(decoder_sample(&s)["decode_submission"], "complete_picture");
         assert!(sample["timing_ms"]["queue"].is_null());
         assert_eq!(sample["timing_ms"]["service"], 3.0);
     }

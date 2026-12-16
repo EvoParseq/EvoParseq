@@ -220,6 +220,102 @@ impl VideoCodec {
             .ok_or_else(|| anyhow::anyhow!("unknown video codec"))
     }
 }
+/// Only these fixed codes cross the authenticated control channel. Driver
+/// text, adapter names and machine details stay on the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncoderIssue {
+    Unsupported(VideoCodec),
+    Initialization(VideoCodec),
+    HdrDisplay,
+    HdrFormat,
+    Chroma,
+    HdrInit,
+    ChromaInit,
+    Capture,
+}
+impl EncoderIssue {
+    pub fn startup(video: Video, encoder: bool) -> Self {
+        if video.hdr {
+            Self::HdrInit
+        } else if video.full_chroma {
+            Self::ChromaInit
+        } else if encoder {
+            Self::Initialization(video.codec)
+        } else {
+            Self::Capture
+        }
+    }
+    pub fn packet(self) -> [u8; 2] {
+        match self {
+            Self::Unsupported(c) => [1, c as u8],
+            Self::Initialization(c) => [2, c as u8],
+            Self::HdrDisplay => [3, 0],
+            Self::HdrFormat => [4, 0],
+            Self::Chroma => [5, 0],
+            Self::HdrInit => [6, 0],
+            Self::ChromaInit => [7, 0],
+            Self::Capture => [8, 0],
+        }
+    }
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        match bytes {
+            [1, c] => Ok(Self::Unsupported(VideoCodec::from_id((*c).into())?)),
+            [2, c] => Ok(Self::Initialization(VideoCodec::from_id((*c).into())?)),
+            [3, 0] => Ok(Self::HdrDisplay),
+            [4, 0] => Ok(Self::HdrFormat),
+            [5, 0] => Ok(Self::Chroma),
+            [6, 0] => Ok(Self::HdrInit),
+            [7, 0] => Ok(Self::ChromaInit),
+            [8, 0] => Ok(Self::Capture),
+            _ => anyhow::bail!("invalid host encoder report"),
+        }
+    }
+}
+impl std::fmt::Display for EncoderIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+Self::HdrDisplay=>f.write_str("HDR is not active on the selected host display. Enable Windows HDR on that display or turn off HDR in Settings."),
+Self::HdrFormat=>f.write_str("The host video path does not support the requested 10-bit HDR format. Choose another GPU or turn off HDR."),
+Self::Chroma=>f.write_str("The host video path does not support HEVC 4:4:4. Choose another GPU or turn off full chroma."),
+Self::HdrInit=>f.write_str("The host could not start HDR capture or encoding. Check the display and GPU settings or turn off HDR."),
+Self::ChromaInit=>f.write_str("The host could not start HEVC 4:4:4 encoding. Check the GPU driver or turn off full chroma."),
+Self::Capture=>f.write_str("The host could not start desktop capture. Check the selected display and GPU."),
+ Self::Unsupported(c)=>write!(f,"The selected host GPU does not support {} encoding with this driver. Choose another GPU or codec in Settings.",c.label()),
+            Self::Initialization(c)=>write!(f,"The host could not start the {} encoder with these settings. Check the GPU driver or try a different video format.",c.label()),
+        }
+    }
+}
+impl std::error::Error for EncoderIssue {}
+#[test]
+fn encoder_reports_are_bounded_and_distinguish_unsupported_from_init() {
+    for c in VideoCodec::ALL {
+        for issue in [
+            EncoderIssue::Unsupported(c),
+            EncoderIssue::Initialization(c),
+        ] {
+            assert_eq!(EncoderIssue::parse(&issue.packet()).unwrap(), issue);
+            assert!(issue.to_string().contains(c.label()));
+            assert_eq!(
+                issue.to_string().contains("does not support"),
+                matches!(issue, EncoderIssue::Unsupported(_))
+            );
+        }
+    }
+    for issue in [
+        EncoderIssue::HdrDisplay,
+        EncoderIssue::HdrFormat,
+        EncoderIssue::Chroma,
+        EncoderIssue::HdrInit,
+        EncoderIssue::ChromaInit,
+        EncoderIssue::Capture,
+    ] {
+        assert_eq!(EncoderIssue::parse(&issue.packet()).unwrap(), issue);
+        assert!(!issue.to_string().is_empty());
+    }
+    for bytes in [&[][..], &[1], &[1, 0], &[2, 4], &[0, 1], &[2, 1, 1]] {
+        assert!(EncoderIssue::parse(bytes).is_err());
+    }
+}
 /// Encoding policy is shared; Windows only translates it to documented APIs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

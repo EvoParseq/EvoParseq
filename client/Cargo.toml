@@ -1,6 +1,6 @@
 [package]
 name = "evoparseq-client"
-version = "1.0.0-next.7"
+version = "1.0.0-next.8"
 edition = "2021"
 rust-version = "1.98"
 publish = false

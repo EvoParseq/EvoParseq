@@ -11,6 +11,9 @@ type Library = libloading::os::windows::Library;
 type Create = unsafe extern "C" fn(*mut NV_ENCODE_API_FUNCTION_LIST) -> NVENCSTATUS;
 type Maximum = unsafe extern "C" fn(*mut u32) -> NVENCSTATUS;
 fn status(code: NVENCSTATUS, step: &str) -> Result<()> {
+    if code != NVENCSTATUS::SUCCESS {
+        log::warn!(target:crate::diagnostics::TARGET,"nvenc_stage={step} status={}",code.0);
+    }
     ensure!(
         code == NVENCSTATUS::SUCCESS,
         "NVENC {step} failed (status={})",
@@ -40,7 +43,8 @@ zero_abi!(
     NV_ENC_REGISTER_RESOURCE,
     NV_ENC_MAP_INPUT_RESOURCE,
     NV_ENC_PIC_PARAMS,
-    NV_ENC_LOCK_BITSTREAM
+    NV_ENC_LOCK_BITSTREAM,
+    NV_ENC_CAPS_PARAM
 );
 fn pod<T: ZeroAbi>() -> T {
     // SAFETY: restricted to the explicitly audited zero-valid ABI types above.
@@ -128,6 +132,25 @@ fn codec_guid(codec: VideoCodec) -> GUID {
         VideoCodec::H264 => NV_ENC_CODEC_H264_GUID,
         VideoCodec::Hevc => NV_ENC_CODEC_HEVC_GUID,
         VideoCodec::Av1 => NV_ENC_CODEC_AV1_GUID,
+    }
+}
+fn split_config(config: &mut NV_ENC_CONFIG, codec: VideoCodec) {
+    // SAFETY: configuration() selected this codec union member.
+    unsafe {
+        match codec {
+            VideoCodec::Hevc => {
+                let h = &mut config.encodeCodecConfig.hevcConfig;
+                h.sliceMode = 3;
+                h.sliceModeData = 2;
+            }
+            VideoCodec::Av1 => {
+                let a = &mut config.encodeCodecConfig.av1Config;
+                a.set_enableCustomTileConfig(0);
+                a.numTileColumns = 1;
+                a.numTileRows = 2;
+            }
+            VideoCodec::H264 => {}
+        }
     }
 }
 fn configuration(mut config: NV_ENC_CONFIG, video: Video, rows: u32) -> NV_ENC_CONFIG {
@@ -234,6 +257,8 @@ pub(crate) struct Encoder {
     session: *mut c_void,
     bitstream: NV_ENC_OUTPUT_PTR,
     resources: Vec<Resource>,
+    offsets: Vec<u32>,
+    tail: Option<Vec<u8>>,
     config: Box<NV_ENC_CONFIG>,
     video: Video,
     rows: u32,
@@ -258,6 +283,8 @@ impl Encoder {
             session: null_mut(),
             bitstream: null_mut(),
             resources: Vec::with_capacity(2),
+            offsets: Vec::new(),
+            tail: None,
             config: Box::new(pod()),
             video,
             rows,
@@ -280,6 +307,7 @@ impl Encoder {
                 "open_session",
             )?;
             ensure!(!this.session.is_null(), "NVENC returned an empty session");
+            this.verify_format()?;
             let mut preset: NV_ENC_PRESET_CONFIG = pod();
             preset.version = VERSION.preset_config_ver();
             preset.presetCfg.version = VERSION.config_ver();
@@ -294,11 +322,25 @@ impl Encoder {
                 "preset",
             )?;
             *this.config = configuration(preset.presetCfg, video, rows);
-            let mut init = initialization(video, &mut this.config);
-            status(
-                (this.api.table.nvEncInitializeEncoder.unwrap())(this.session, &mut init),
-                "initialize",
-            )?;
+            let initialize = this.api.table.nvEncInitializeEncoder.unwrap();
+            let original = *this.config;
+            if video.codec != VideoCodec::H264 {
+                split_config(&mut this.config, video.codec);
+                let mut init = initialization(video, &mut this.config);
+                init.set_reportSliceOffsets(1);
+                let result = initialize(this.session, &mut init);
+                log::info!(target:crate::diagnostics::TARGET,"nvenc_split_init status={}",result.0);
+                if result == NVENCSTATUS::SUCCESS {
+                    this.offsets =
+                        vec![0; (video.width.div_ceil(16) * video.height.div_ceil(16)) as usize];
+                } else {
+                    *this.config = original;
+                }
+            }
+            if this.offsets.is_empty() {
+                let mut init = initialization(video, &mut this.config);
+                status(initialize(this.session, &mut init), "initialize")?;
+            }
             this.initialized = true;
             let mut output = NV_ENC_CREATE_BITSTREAM_BUFFER {
                 version: VERSION.create_bitstream_buffer_ver(),
@@ -314,8 +356,60 @@ impl Encoder {
                 "NVENC returned an empty bitstream buffer"
             );
         }
-        log::info!(target:crate::diagnostics::TARGET,"encoder_backend=nvenc api=13.0 profile=high b_frames=0 lookahead=0 tuning=ultra_low_latency");
+        log::info!(target:crate::diagnostics::TARGET,"encoder_backend=nvenc api=13.0 b_frames=0 lookahead=0 tuning=ultra_low_latency");
         Ok(this)
+    }
+    unsafe fn verify_format(&self) -> Result<()> {
+        use crate::config::EncoderIssue;
+        let table = &self.api.table;
+        let codec = self.video.codec;
+        if let (Some(count), Some(list)) =
+            (table.nvEncGetEncodeGUIDCount, table.nvEncGetEncodeGUIDs)
+        {
+            let mut n = 0;
+            if count(self.session, &mut n) == NVENCSTATUS::SUCCESS && (1..=128).contains(&n) {
+                let mut codecs = vec![NV_ENC_CODEC_H264_GUID; n as usize];
+                let mut written = 0;
+                if list(self.session, codecs.as_mut_ptr(), n, &mut written) == NVENCSTATUS::SUCCESS
+                    && (1..=n).contains(&written)
+                {
+                    let supported = codecs[..written as usize].contains(&codec_guid(codec));
+                    log::info!(target:crate::diagnostics::TARGET,"nvenc_codec={codec:?} supported={supported}");
+                    ensure!(supported, EncoderIssue::Unsupported(codec));
+                }
+            }
+        }
+        if let Some(query) = table.nvEncGetEncodeCaps {
+            for (requested, cap, issue) in [
+                (
+                    self.video.hdr,
+                    NV_ENC_CAPS::SUPPORT_10BIT_ENCODE,
+                    EncoderIssue::HdrFormat,
+                ),
+                (
+                    self.video.full_chroma,
+                    NV_ENC_CAPS::SUPPORT_YUV444_ENCODE,
+                    EncoderIssue::Chroma,
+                ),
+            ] {
+                if !requested {
+                    continue;
+                }
+                let mut p = NV_ENC_CAPS_PARAM {
+                    version: VERSION.caps_param_ver(),
+                    capsToQuery: cap,
+                    ..pod()
+                };
+                let mut supported = 0;
+                let rc = query(self.session, codec_guid(codec), &mut p, &mut supported);
+                log::info!(target:crate::diagnostics::TARGET,"nvenc_cap={} status={} value={supported}",cap.0,rc.0);
+                ensure!(rc != NVENCSTATUS::SUCCESS || supported != 0, issue);
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn drain_picture(&mut self) -> Option<Vec<u8>> {
+        self.tail.take()
     }
     pub(crate) fn slice_rows(&self) -> u32 {
         self.rows
@@ -338,6 +432,9 @@ impl Encoder {
             reInitEncodeParams: initialization(video, &mut config),
             ..pod()
         };
+        params
+            .reInitEncodeParams
+            .set_reportSliceOffsets(u32::from(!self.offsets.is_empty()));
         // SAFETY: session/configuration remain alive through this synchronous call.
         unsafe {
             status(
@@ -446,6 +543,12 @@ impl Encoder {
             );
             status(encoded, "encode_picture")?;
             let mut locked = NV_ENC_LOCK_BITSTREAM {
+                sliceOffsets: if self.offsets.is_empty() {
+                    null_mut()
+                } else {
+                    self.offsets[1] = 0;
+                    self.offsets.as_mut_ptr()
+                },
                 version: VERSION.lock_bitstream_ver(),
                 outputBitstream: self.bitstream,
                 ..pod()
@@ -475,11 +578,24 @@ impl Encoder {
                     && locked.pictureType != NV_ENC_PIC_TYPE::BI,
                 "NVENC returned a reordered B-frame"
             );
-            let bytes = std::slice::from_raw_parts(
+            let data = std::slice::from_raw_parts(
                 locked.bitstreamBufferPtr.cast::<u8>(),
                 locked.bitstreamSizeInBytes as usize,
-            )
-            .to_vec();
+            );
+            // Synchronous offsets are transport boundaries only. Do not poll
+            // the device or retain a pointer after unlocking the bitstream.
+            let bytes = if locked.numSlices == 2 && self.offsets.len() > 1 {
+                let (head, tail) = crate::subframe::split_completed(
+                    data,
+                    self.offsets[1] as usize,
+                    locked.pictureType == NV_ENC_PIC_TYPE::IDR
+                        || picture.encodePicFlags & NV_ENC_PIC_FLAG_FORCEIDR != 0,
+                )?;
+                self.tail = tail;
+                head
+            } else {
+                data.to_vec()
+            };
             lock.release()?;
             mapped.release()?;
             Ok((bytes, timestamp / 10))
@@ -603,6 +719,18 @@ mod tests {
                 initialization(video, &mut config).encodeGUID,
                 codec_guid(codec)
             );
+            split_config(&mut config, codec);
+            unsafe {
+                match codec {
+                    VideoCodec::Av1 => {
+                        assert_eq!(config.encodeCodecConfig.av1Config.numTileRows, 2)
+                    }
+                    VideoCodec::Hevc => {
+                        assert_eq!(config.encodeCodecConfig.hevcConfig.sliceModeData, 2)
+                    }
+                    VideoCodec::H264 => {}
+                }
+            }
             assert_eq!(config.frameIntervalP, 1);
             assert_eq!(config.rcParams.lookaheadDepth, 0);
             assert_eq!(surface(video).0, DXGI_FORMAT_NV12);
@@ -681,7 +809,14 @@ mod tests {
         tuning: NV_ENC_TUNING_INFO,
         out: *mut NV_ENC_PRESET_CONFIG,
     ) -> NVENCSTATUS {
-        assert_eq!(codec, NV_ENC_CODEC_H264_GUID);
+        assert_eq!(
+            codec,
+            if TRACE.with(|t| t.borrow().malformed == 5) {
+                NV_ENC_CODEC_HEVC_GUID
+            } else {
+                NV_ENC_CODEC_H264_GUID
+            }
+        );
         assert_eq!(tuning, NV_ENC_TUNING_INFO::ULTRA_LOW_LATENCY);
         assert_eq!((*out).version, VERSION.preset_config_ver());
         (*out).presetCfg = pod();
@@ -695,7 +830,12 @@ mod tests {
         assert_eq!((*params).enablePTD, 1);
         let config = &*(*params).encodeConfig;
         assert_eq!(config.frameIntervalP, 1);
-        assert_eq!(config.profileGUID, NV_ENC_H264_PROFILE_HIGH_GUID);
+        if (*params).encodeGUID == NV_ENC_CODEC_HEVC_GUID {
+            assert_eq!(config.profileGUID, NV_ENC_HEVC_PROFILE_MAIN_GUID);
+            assert_eq!((*params).reportSliceOffsets(), 1);
+        } else {
+            assert_eq!(config.profileGUID, NV_ENC_H264_PROFILE_HIGH_GUID);
+        }
         assert_eq!(config.rcParams.enableLookahead(), 0);
         assert_eq!(config.rcParams.multiPass, NV_ENC_MULTI_PASS::DISABLED);
         call("init")
@@ -756,6 +896,10 @@ mod tests {
                 2 => (*out).bitstreamSizeInBytes = (crate::protocol::MAX_FRAME + 1) as u32,
                 3 => (*out).outputTimeStamp += 1,
                 4 => (*out).pictureType = NV_ENC_PIC_TYPE::B,
+                5 => {
+                    (*out).numSlices = 2;
+                    *(*out).sliceOffsets.add(1) = 3;
+                }
                 _ => {}
             }
         });
@@ -879,6 +1023,28 @@ mod tests {
         let mut incomplete = api();
         incomplete.table.nvEncLockBitstream = None;
         assert!(Api::validate(&incomplete.table).is_err());
+    }
+    #[test]
+    fn reports_completed_split_without_reusing_driver_memory() {
+        reset(None);
+        TRACE.with(|t| t.borrow_mut().malformed = 5);
+        let device = device();
+        let texture = texture(&device);
+        let mut encoder = Encoder::with_api(
+            api(),
+            &device,
+            Video {
+                codec: VideoCodec::Hevc,
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+        let (head, _) = encoder.encode(&texture, 12340).unwrap();
+        let tail = encoder.drain_picture().unwrap();
+        assert_eq!([&head[2..], &tail[2..]].concat(), BYTES);
+        assert!(crate::subframe::completed_split(&tail));
+        assert!(encoder.drain_picture().is_none());
     }
     #[test]
     fn nvenc_d3d11_registration_timestamps_keyframes_bitrate_and_cleanup() {

@@ -18,6 +18,11 @@ use std::{
 pub async fn send(conn: &DTLSConn, channel: Channel, sequence: u32, bytes: &[u8]) -> Result<()> {
     send_tagged(conn, channel, sequence, 0, bytes).await
 }
+const ENCODER_ISSUE: u32 = 0x45505112;
+#[cfg(any(feature = "host-capture", test))]
+pub async fn send_encoder_issue(conn: &DTLSConn, issue: crate::config::EncoderIssue) -> Result<()> {
+    send_tagged(conn, Channel::Control, 0, ENCODER_ISSUE, &issue.packet()).await
+}
 // Only host -> client Control status uses this reserved frame field.
 // Legacy and unknown tags never assert a selected probe.
 #[cfg(any(feature = "host-capture", test))]
@@ -45,6 +50,31 @@ fn status_probe(tag: u32) -> Option<bool> {
         0x45505111 => Some(true),
         _ => None,
     }
+}
+#[test]
+fn encoder_errors_require_a_tagged_control_packet() {
+    use crate::config::EncoderIssue;
+    let mut receiver = Receiver::default();
+    let mut h = Header {
+        channel: Channel::Control,
+        keyframe: false,
+        sequence: 0,
+        frame: ENCODER_ISSUE,
+        part: 0,
+        parts: 1,
+        timestamp_us: 0,
+        generation: 0,
+        budget_10ms: 0,
+    };
+    let packet = EncoderIssue::HdrDisplay.packet();
+    let err = receiver.receive(h, &packet).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<EncoderIssue>(),
+        Some(&EncoderIssue::HdrDisplay)
+    );
+    assert!(receiver.receive(h, &[2, 0]).is_err());
+    h.channel = Channel::Cursor;
+    assert!(receiver.receive(h, &packet).is_ok());
 }
 #[test]
 fn route_metadata_preserves_unknown_legacy_and_future_tags() {
@@ -397,6 +427,11 @@ pub struct Receiver {
 }
 impl Receiver {
     pub fn receive(&mut self, h: Header, payload: &[u8]) -> Result<()> {
+        if h.channel == Channel::Control && h.frame == ENCODER_ISSUE {
+            let issue = crate::config::EncoderIssue::parse(payload)?;
+            log::warn!(target:crate::diagnostics::TARGET,"remote_encoder_issue={issue:?}");
+            return Err(issue.into());
+        }
         let Some(panel) = &self.panel else {
             return Ok(());
         };

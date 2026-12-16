@@ -650,9 +650,9 @@ impl Backend {
             #[cfg(feature = "nvenc")]
             Self::Nvidia(encoder) => encoder.encode(texture, timestamp).map(Some),
             #[cfg(feature = "native-encoders")]
-            Self::Amd(encoder) => encoder.encode(sample, texture, timestamp).map(Some),
+            Self::Amd(encoder) => encoder.encode(sample, texture, timestamp / 10).map(Some),
             #[cfg(feature = "native-encoders")]
-            Self::Intel(encoder) => encoder.encode(sample, texture, timestamp).map(Some),
+            Self::Intel(encoder) => encoder.encode(sample, texture, timestamp / 10).map(Some),
         }
     }
 }
@@ -716,6 +716,14 @@ impl crate::media::Source for Capture {
         #[cfg(feature = "native-encoders")]
         if let Backend::Amd(encoder) = &mut self.encoder {
             return encoder.drain_picture();
+        }
+        #[cfg(feature = "native-encoders")]
+        if let Backend::Intel(encoder) = &mut self.encoder {
+            return encoder.drain_picture();
+        }
+        #[cfg(feature = "nvenc")]
+        if let Backend::Nvidia(encoder) = &mut self.encoder {
+            return Ok(encoder.drain_picture());
         }
         Ok(None)
     }
@@ -889,13 +897,13 @@ impl Capture {
                 !video.full_chroma
                     || (matches!(identity.vendor_id, 0x10de | 0x8086)
                         && video.codec == crate::config::VideoCodec::Hevc),
-                "selected encoder does not support full chroma"
+                crate::config::EncoderIssue::Chroma
             );
             let duplication = if video.hdr {
                 let hdr_output: IDXGIOutput6 = output.cast()?;
                 ensure!(
                     hdr_output.GetDesc1()?.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
-                    "enable HDR on the selected host display"
+                    crate::config::EncoderIssue::HdrDisplay
                 );
                 hdr_output.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_R16G16B16A16_FLOAT])?
             } else {
@@ -944,7 +952,13 @@ impl Capture {
                     DXGI_FORMAT_NV12
                 })? & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32
                     != 0,
-                "NV12 video output unsupported"
+                if video.hdr {
+                    crate::config::EncoderIssue::HdrFormat
+                } else if video.full_chroma {
+                    crate::config::EncoderIssue::Chroma
+                } else {
+                    crate::config::EncoderIssue::Capture
+                }
             );
             if video.hdr {
                 ensure!(
@@ -957,7 +971,7 @@ impl Capture {
                             DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020
                         )?
                         .as_bool(),
-                    "GPU cannot convert scRGB to HDR10"
+                    crate::config::EncoderIssue::HdrFormat
                 );
             }
             let processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
@@ -1042,7 +1056,7 @@ impl Capture {
             let nvidia = identity.vendor_id == 0x10de;
             #[cfg(not(feature = "nvenc"))]
             let nvidia = false;
-            let encoder = if nvidia {
+            let encoder = (|| -> Result<Backend> { Ok(if nvidia {
                 #[cfg(feature = "nvenc")]
                 {
                     Backend::Nvidia(Box::new(crate::nvenc::Encoder::open(&device, video, rows)?))
@@ -1079,7 +1093,9 @@ impl Capture {
                         rows,
                     )?)
                 }
-            };
+            }) })().map_err(|error| {
+                if error.is::<crate::config::EncoderIssue>() {error} else {error.context(crate::config::EncoderIssue::startup(video,true))}
+            })?;
             let cursorless = None;
             let duplication = Some(duplication);
             meters.capture_progress.waiting();

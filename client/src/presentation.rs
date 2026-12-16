@@ -183,7 +183,9 @@ fn stats_groups_at(
                 metric(
                     "Encode subframe",
                     applied.map(|v| {
-                        if panel.split_picture.load(Ordering::Relaxed) {
+                        if panel.split_after_encode.load(Ordering::Relaxed) {
+                            "Off · split transport"
+                        } else if panel.split_picture.load(Ordering::Relaxed) {
                             if v.video.codec == evoparseq_core::config::VideoCodec::Av1 {
                                 "On · tiles"
                             } else {
@@ -537,6 +539,16 @@ mod tests {
                 label
             );
         }
+        panel
+            .split_after_encode
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            metric(stats_groups(&panel, Some(&host), None), "Encode subframe").value,
+            "Off · split transport"
+        );
+        panel
+            .split_after_encode
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         host.video.as_mut().unwrap().applied = Some(live);
         panel
             .split_picture

@@ -5,6 +5,28 @@ use anyhow::{ensure, Result};
 const MAGIC: u8 = 0xff;
 const LAST: u8 = 0x80;
 const KEY: u8 = 0x40;
+const COMPLETED: u8 = 0x20;
+/// The driver returned a complete picture with a verified slice/tile offset.
+/// Distinguish split transport from early encoder output on the receiver.
+pub fn split_completed(
+    bytes: &[u8],
+    offset: usize,
+    key: bool,
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
+    ensure!(
+        !bytes.is_empty() && bytes.len() <= MAX_FRAME,
+        "invalid picture"
+    );
+    if offset == 0 || offset >= bytes.len() || offset.max(bytes.len() - offset) > MAX_FRAME - 2 {
+        return Ok((bytes.to_vec(), None));
+    }
+    let mut last = pack(&bytes[offset..], 1, true, false)?;
+    last[1] |= COMPLETED;
+    Ok((pack(&bytes[..offset], 0, false, key)?, Some(last)))
+}
+pub fn completed_split(data: &[u8]) -> bool {
+    data.first() == Some(&MAGIC) && data.get(1).is_some_and(|v| v & COMPLETED != 0)
+}
 const MAX_CHUNKS: u8 = 16;
 pub fn pack(data: &[u8], index: u8, last: bool, key: bool) -> Result<Vec<u8>> {
     ensure!(
@@ -27,7 +49,11 @@ pub fn flags(data: &[u8]) -> Result<Option<(u8, bool, bool)>> {
         return Ok(None);
     }
     ensure!(data.len() > 2, "short video chunk");
-    let index = data[1] & 0x3f;
+    let index = data[1] & 0x1f;
+    ensure!(
+        !completed_split(data) || data[1] == (COMPLETED | LAST | 1),
+        "invalid split marker"
+    );
     let key = data[1] & KEY != 0;
     ensure!(
         index < MAX_CHUNKS && (!key || index == 0),
@@ -113,6 +139,29 @@ mod tests {
             },
             bytes: pack(&[index, 9], index, last, index == 0).unwrap(),
         }
+    }
+    #[test]
+    fn completed_output_splits_only_at_valid_offsets() {
+        let bytes = [1, 2, 3, 4, 5];
+        for i in [0, 5, 6, usize::MAX] {
+            assert_eq!(
+                split_completed(&bytes, i, false).unwrap(),
+                (bytes.to_vec(), None)
+            );
+        }
+        for i in 1..5 {
+            let (head, tail) = split_completed(&bytes, i, true).unwrap();
+            let mut j = Join::default();
+            let mut a = unit(0, false);
+            a.bytes = head;
+            let mut b = unit(1, true);
+            b.bytes = tail.unwrap();
+            assert!(!completed_split(&a.bytes) && completed_split(&b.bytes));
+            assert!(j.push(a, 0).unwrap().is_none());
+            assert_eq!(j.push(b, 1).unwrap().unwrap().0.bytes, bytes);
+        }
+        assert!(flags(&[MAGIC, COMPLETED, 1]).is_err());
+        assert!(split_completed(&[], 0, true).is_err());
     }
     #[test]
     fn chunks_drain_in_order_and_recover() {

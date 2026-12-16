@@ -1,3 +1,10 @@
+EvoParseq Next — 1.0.0-next.8
+
+• Retry AMD AV1 with reduced optional settings and prefer tile output when available.
+• Request Intel partial bitstreams and split NVIDIA transport at reported slice or tile offsets.
+• Distinguish split transport from early encoder output in Stats. Update both endpoints together.
+• Show host codec, HDR and full chroma errors in the client.
+
 EvoParseq Next — 1.0.0-next.7
 
 • Select H.264, HEVC or AV1 before connecting. Update both endpoints together.
