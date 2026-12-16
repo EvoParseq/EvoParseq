@@ -286,11 +286,10 @@ impl Window {
                 .unwrap()
                 .as_ref()
                 .and_then(|s| s.cursor),
-        ) && self
-            .cursor_anchor
-            .lock()
-            .unwrap()
-            .allows_desktop(state.buttons)
+        ) && self.cursor_anchor.lock().unwrap().allows_desktop(
+            state.buttons,
+            state.desktop_pointer.is_some_and(|[x, y]| x != 0 && y != 0),
+        )
     }
     unsafe fn update_desktop_pointer(&self) {
         let state = self.panel.state();
@@ -835,6 +834,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     if !down {
                         buttons &= state.buttons;
                     }
+                    if !absolute {
+                        // Explicit desktop input owns the mapped local position;
+                        // do not later warp it to a delayed host observation.
+                        window.cursor_anchor.lock().unwrap().aligned();
+                    }
                     window.panel.change(|s| {
                         if absolute {
                             s.x = x;
@@ -1291,6 +1295,31 @@ mod tests {
                 window.panel.state().wire_state().input,
                 evoparseq_core::control::ABSOLUTE
             );
+            // A new desktop drag remains mapped if no host position was available
+            // to complete the initial one-time anchor before the user acted.
+            window.cursor_anchor.lock().unwrap().reset();
+            window.panel.change(|s| s.desktop_pointer = None);
+            *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
+                cursor: Some(1),
+                permissions: [true, false, false],
+                ..Default::default()
+            });
+            SendMessageW(hwnd, CURSOR_CHANGED, 0, 0);
+            let first = ((bounds.bottom as usize / 2) << 16) | (bounds.right as usize / 2);
+            SendMessageW(hwnd, WM_LBUTTONDOWN, 1, first as isize);
+            let down = window.panel.state().wire_state();
+            let next = first + 10;
+            SendMessageW(hwnd, WM_MOUSEMOVE, 1, next as isize);
+            let dragged = window.panel.state().wire_state();
+            assert_eq!(
+                (dragged.input, dragged.buttons),
+                (evoparseq_core::control::ABSOLUTE, 1)
+            );
+            assert_ne!(dragged.x, down.x);
+            SendMessageW(hwnd, CURSOR_CHANGED, 0, 0);
+            assert_eq!(window.panel.state().wire_state().x, dragged.x);
+            SendMessageW(hwnd, WM_LBUTTONUP, 0, next as isize);
+            assert_eq!(window.panel.state().buttons, 0);
             // Visible desktop pointing retains access to the full video edge.
             *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
                 cursor: Some(1),
