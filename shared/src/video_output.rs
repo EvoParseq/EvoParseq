@@ -87,12 +87,6 @@ pub struct SampleTime {
     pub count: u64,
     pub latest_ms: f64,
 }
-impl SampleTime {
-    pub fn record(&mut self, elapsed: Duration) {
-        self.count = self.count.saturating_add(1);
-        self.latest_ms = elapsed.as_secs_f64() * 1000.;
-    }
-}
 #[derive(Clone, Default, Serialize)]
 pub struct LocalTiming {
     pub vpl_submit: SampleTime,
@@ -1074,9 +1068,6 @@ mod tests {
             (6., 4., 6.)
         );
         assert_eq!(timing.total_ns, 8_000_000);
-        let mut sample = SampleTime::default();
-        sample.record(Duration::from_millis(5));
-        assert_eq!((sample.count, sample.latest_ms), (1, 5.));
         assert!(std::mem::size_of::<LocalTiming>() <= 512);
         assert!(std::mem::size_of::<InFlight>() <= 4096);
     }

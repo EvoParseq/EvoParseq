@@ -376,6 +376,20 @@ impl Drop for WorkerWake {
         }
     }
 }
+#[cfg(evoparseq_product)]
+impl crate::video_output::SampleTime {
+    pub fn record(&mut self, elapsed: Duration) {
+        self.count = self.count.saturating_add(1);
+        self.latest_ms = elapsed.as_secs_f64() * 1000.;
+    }
+}
+#[cfg(all(test, evoparseq_product))]
+#[test]
+fn compact_wait_samples() {
+    let mut sample = crate::video_output::SampleTime::default();
+    sample.record(Duration::from_millis(5));
+    assert_eq!((sample.count, sample.latest_ms), (1, 5.));
+}
 // The session receiver rejects deltas until a fresh key after a false
 // return. Queue pressure invalidates compressed references only. Keep the
 // worker and any in-flight initialization alive, including the first feed.
