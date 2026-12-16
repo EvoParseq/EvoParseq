@@ -138,8 +138,20 @@ mod tests {
         j.push(unit(0, false), 0).unwrap();
         assert!(j.expire(20000));
         assert!(j.push(unit(1, true), 1).is_err());
+        // Two payload bytes plus MAX_FRAME minus the two-byte chunk header.
+        j.push(unit(0, false), 0).unwrap();
+        let mut largest = unit(1, true);
+        largest.bytes.resize(MAX_FRAME, 1);
+        assert_eq!(
+            j.push(largest, 5).unwrap().unwrap().0.bytes.len(),
+            MAX_FRAME
+        );
         for i in 0..5 {
-            j.push(unit(0, false), 0).unwrap();
+            let mut first = unit(0, false);
+            if i == 4 {
+                first.bytes.push(1);
+            }
+            j.push(first, 0).unwrap();
             let mut bad = unit(1, true);
             match i {
                 0 => bad.header.timestamp_us += 1,
@@ -148,7 +160,8 @@ mod tests {
                 3 => bad.bytes[1] = 7,
                 _ => bad.bytes.resize(MAX_FRAME, 1),
             }
-            assert!(j.push(bad, 5).is_err());
+            assert!(j.push(bad, 5).is_err(), "case {i}");
+            assert!(j.deadline().is_none());
         }
         assert!(pack(&[], 0, true, true).is_err());
         assert!(pack(&[1], 1, true, true).is_err());
