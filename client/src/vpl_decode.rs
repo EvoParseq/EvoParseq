@@ -229,3 +229,93 @@ fn check(status: mfxStatus, step: &str) -> Result<()> {
     ensure!(status == MFX_ERR_NONE, "oneVPL {step}: {status}");
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    thread_local! {static COUNTS:Cell<(usize,usize,usize)>=const {Cell::new((0,0,0))};}
+    unsafe extern "C" fn load() -> mfxLoader {
+        std::ptr::dangling_mut()
+    }
+    unsafe extern "C" fn unload(_: mfxLoader) {}
+    unsafe extern "C" fn config(_: mfxLoader) -> mfxConfig {
+        std::ptr::dangling_mut()
+    }
+    unsafe extern "C" fn filter(_: mfxConfig, _: *const u8, _: mfxVariant) -> mfxStatus {
+        MFX_ERR_NONE
+    }
+    unsafe extern "C" fn create(_: mfxLoader, _: u32, _: *mut mfxSession) -> mfxStatus {
+        MFX_ERR_UNSUPPORTED
+    }
+    unsafe extern "C" fn close(_: mfxSession) -> mfxStatus {
+        MFX_ERR_NONE
+    }
+    unsafe extern "C" fn header(
+        _: mfxSession,
+        b: *mut mfxBitstream,
+        p: *mut mfxVideoParam,
+    ) -> mfxStatus {
+        let c = (*p).__bindgen_anon_1.mfx.CodecId;
+        COUNTS.with(|v| v.set((c as usize, 0, 0)));
+        (*b).DataOffset = 1;
+        MFX_ERR_NONE
+    }
+    unsafe extern "C" fn init(_: mfxSession, p: *mut mfxVideoParam) -> mfxStatus {
+        if (*p).AsyncDepth != 1 || (*p).IOPattern != MFX_IOPATTERN_OUT_VIDEO_MEMORY as u16 {
+            return MFX_ERR_UNSUPPORTED;
+        }
+        MFX_ERR_NONE
+    }
+    unsafe extern "C" fn decode(
+        _: mfxSession,
+        b: *mut mfxBitstream,
+        _: *mut mfxFrameSurface1,
+        _: *mut *mut mfxFrameSurface1,
+        _: *mut mfxSyncPoint,
+    ) -> mfxStatus {
+        if (*b).DataOffset != 0 || !((*b).Data as usize).is_multiple_of(32) {
+            return MFX_ERR_UNSUPPORTED;
+        }
+        COUNTS.with(|v| v.set((v.get().0, v.get().1 + 1, (*b).DataLength as usize)));
+        MFX_ERR_MORE_DATA
+    }
+    #[test]
+    fn headers_use_selected_codec_and_keep_input_aligned() {
+        for (codec, id) in [
+            (Codec::H264, MFX_CODEC_AVC),
+            (Codec::Hevc, MFX_CODEC_HEVC),
+            (Codec::Av1, MFX_CODEC_AV1),
+        ] {
+            let api = Api {
+                load,
+                unload,
+                config,
+                filter,
+                create,
+                close,
+                header,
+                init,
+                decode,
+                _library: None,
+            };
+            let mut d = Decoder {
+                api,
+                session: std::ptr::dangling_mut(),
+                loader: std::ptr::dangling_mut(),
+                codec,
+                buffer: vec![],
+                initialized: false,
+            };
+            unsafe {
+                assert!(d.decode(&[], |_, _, _| Ok(())).is_err());
+                for n in [65, 4, 256] {
+                    d.decode(&vec![1; n], |_, _, _| panic!("no output expected"))
+                        .unwrap();
+                }
+                assert_eq!(COUNTS.with(Cell::get), (id as usize, 3, 256));
+                assert!(check(MFX_WRN_PARTIAL_ACCELERATION, "test").is_err());
+            }
+        }
+    }
+}

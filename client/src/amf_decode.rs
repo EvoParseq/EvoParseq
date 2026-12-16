@@ -68,7 +68,7 @@ fn boolean(value: bool) -> AMFVariantStruct {
 pub(super) struct Decoder {
     component: Owned<AMFComponent>,
     context: Owned<AMFContext>,
-    _library: libloading::os::windows::Library,
+    _library: Option<libloading::os::windows::Library>,
 }
 impl Decoder {
     pub(super) unsafe fn open(
@@ -155,7 +155,7 @@ impl Decoder {
         Ok(Self {
             component,
             context,
-            _library: library,
+            _library: Some(library),
         })
     }
     pub(super) unsafe fn decode(
@@ -175,6 +175,7 @@ impl Decoder {
             "input",
         )?;
         let input = Owned::new(input)?;
+        ensure!(call!(input.0, GetSize) >= bytes.len(), "short AMF buffer");
         let ptr = call!(input.0, GetNative).cast::<u8>();
         ensure!(!ptr.is_null(), "empty AMF input");
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
@@ -236,5 +237,96 @@ impl Drop for Decoder {
                 close(self.component.0);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static RELEASED: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn release_context(_: *mut AMFContext) -> amf_long {
+        0
+    }
+    unsafe extern "C" fn release_component(_: *mut AMFComponent) -> amf_long {
+        0
+    }
+    #[repr(C)]
+    struct Buffer {
+        base: AMFBuffer,
+        bytes: [u8; 8],
+    }
+    unsafe extern "C" fn release_buffer(b: *mut AMFBuffer) -> amf_long {
+        drop(Box::from_raw(b.cast::<Buffer>()));
+        RELEASED.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+    unsafe extern "C" fn size(_: *mut AMFBuffer) -> usize {
+        8
+    }
+    unsafe extern "C" fn native(b: *mut AMFBuffer) -> *mut c_void {
+        (*b.cast::<Buffer>()).bytes.as_mut_ptr().cast()
+    }
+    unsafe extern "C" fn alloc(
+        _: *mut AMFContext,
+        _: AMF_MEMORY_TYPE,
+        _: usize,
+        out: *mut *mut AMFBuffer,
+    ) -> AMF_RESULT {
+        static VT: std::sync::LazyLock<AMFBufferVtbl> =
+            std::sync::LazyLock::new(|| AMFBufferVtbl {
+                Release: Some(release_buffer),
+                GetSize: Some(size),
+                GetNative: Some(native),
+                ..Default::default()
+            });
+        *out = Box::into_raw(Box::new(Buffer {
+            base: AMFBuffer { pVtbl: &*VT },
+            bytes: [0; 8],
+        }))
+        .cast();
+        AMF_OK
+    }
+    unsafe extern "C" fn submit(_: *mut AMFComponent, data: *mut AMFData) -> AMF_RESULT {
+        if (*data.cast::<Buffer>()).bytes == [9; 8] {
+            AMF_OK
+        } else {
+            AMF_FAIL
+        }
+    }
+    unsafe extern "C" fn output(_: *mut AMFComponent, _: *mut *mut AMFData) -> AMF_RESULT {
+        AMF_FAIL
+    }
+    #[test]
+    fn driver_errors_release_compressed_input_and_never_present() {
+        let c = AMFComponentVtbl {
+            Release: Some(release_component),
+            SubmitInput: Some(submit),
+            QueryOutput: Some(output),
+            ..Default::default()
+        };
+        let x = AMFContextVtbl {
+            Release: Some(release_context),
+            AllocBuffer: Some(alloc),
+            ..Default::default()
+        };
+        let mut component = AMFComponent { pVtbl: &c };
+        let mut context = AMFContext { pVtbl: &x };
+        let mut decoder = Decoder {
+            component: Owned::new(&mut component).unwrap(),
+            context: Owned::new(&mut context).unwrap(),
+            _library: None,
+        };
+        for (bytes, step) in [
+            (&[0; 9][..], "short"),
+            (&[1; 8], "submit"),
+            (&[9; 8], "stalled"),
+        ] {
+            let err = unsafe { decoder.decode(bytes, |_, _, _| panic!("unexpected presentation")) }
+                .unwrap_err();
+            assert!(err.to_string().contains(step));
+        }
+        assert_eq!(RELEASED.load(Ordering::Relaxed), 3);
+        assert!(Owned::<AMFContext>::new(null_mut()).is_err());
     }
 }
