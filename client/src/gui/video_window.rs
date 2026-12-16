@@ -29,6 +29,7 @@ const OVERLAY_CHANGED: u32 = WM_APP + 14;
 const CAPTURE_CHANGED: u32 = WM_APP + 16;
 const DESTROY: u32 = WM_APP + 11;
 pub struct Window {
+    decoder: Option<GpuPreference>,
     pub panel: Arc<evoparseq_core::control::Panel>,
     pub local: Mutex<String>,
     pub overlay_collapsed: AtomicBool,
@@ -54,12 +55,17 @@ pub struct Window {
     placement: Mutex<WINDOWPLACEMENT>,
 }
 impl Window {
+    #[cfg(any(test, feature = "ui-preview"))]
     pub fn create_native() -> Result<Arc<Self>> {
+        Self::create_for_gpu(None)
+    }
+    pub fn create_for_gpu(decoder: Option<GpuPreference>) -> Result<Arc<Self>> {
         // State::default remains the fail-safe released/off state. Only a new
         // product session requests input; host authorization still gates use.
         let panel = Arc::new(evoparseq_core::control::Panel::default());
         panel.change(|s| s.input = evoparseq_core::control::ABSOLUTE);
         let window = Arc::new(Self {
+            decoder,
             panel,
             local: Default::default(),
             overlay_collapsed: AtomicBool::new(false),
@@ -435,7 +441,7 @@ impl Window {
         PresentationMode::LowLatency
     }
     pub fn video_gpu(&self) -> Option<GpuPreference> {
-        None
+        self.decoder.clone()
     }
     pub fn ai_upscale_quality(&self) -> u8 {
         0

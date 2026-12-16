@@ -525,6 +525,7 @@ unsafe fn form(context: &Context, class: &[u16]) -> Result<HWND> {
     let instance = GetModuleHandleW(null());
     let definition = WNDCLASSW {
         lpfnWndProc: Some(procedure),
+        hIcon: LoadIconW(instance, 1usize as _),
         hInstance: instance,
         lpszClassName: class.as_ptr(),
         hCursor: LoadCursorW(null_mut(), IDC_ARROW),

@@ -108,6 +108,8 @@ impl Host {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Book {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decoder: Option<crate::connection_settings::GpuPreference>,
     #[serde(default)]
     pub controls: crate::session_controls::Controls,
     #[serde(default)]
@@ -129,6 +131,7 @@ pub struct Book {
 impl Default for Book {
     fn default() -> Self {
         Self {
+            decoder: None,
             controls: Default::default(),
             defaults: Default::default(),
             version: 1,
@@ -145,6 +148,14 @@ impl Default for Book {
 impl Book {
     pub fn validate(&self) -> Result<()> {
         self.defaults.validate()?;
+        if let Some(gpu) = &self.decoder {
+            ensure!(
+                !gpu.name.is_empty()
+                    && gpu.name.len() <= 256
+                    && !gpu.name.chars().any(char::is_control),
+                "Invalid local decoder GPU"
+            );
+        }
         ensure!(
             self.version == 1 && self.hosts.len() <= MAX_HOSTS,
             "Unsupported or oversized host list"

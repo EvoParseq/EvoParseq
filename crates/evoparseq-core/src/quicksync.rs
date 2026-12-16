@@ -414,6 +414,29 @@ unsafe extern "C" fn free(this: mfxHDL, response: *mut mfxFrameAllocResponse) ->
         MFX_ERR_NONE
     }
 }
+// Display-order AVC accepts forced key pictures only. GopRefDist=1
+// still disables B frames; oneVPL picks the inter type after each reset.
+fn picture_type(codec: VideoCodec, key: bool) -> u16 {
+    if key {
+        (MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF) as u16
+    } else if codec == VideoCodec::H264 {
+        MFX_FRAMETYPE_UNKNOWN as u16
+    } else {
+        (MFX_FRAMETYPE_P | MFX_FRAMETYPE_REF) as u16
+    }
+}
+#[test]
+fn avc_uses_display_order_without_forcing_inter_frames() {
+    for codec in [VideoCodec::H264, VideoCodec::Av1, VideoCodec::Hevc] {
+        assert_ne!(picture_type(codec, true) & MFX_FRAMETYPE_IDR as u16, 0);
+        let inter = picture_type(codec, false);
+        if codec == VideoCodec::H264 {
+            assert_eq!(inter, 0);
+        } else {
+            assert_eq!(inter, (MFX_FRAMETYPE_P | MFX_FRAMETYPE_REF) as u16);
+        }
+    }
+}
 struct Input {
     frame: Box<mfxFrameSurface1>,
     _sample: Option<IMFSample>,
@@ -755,11 +778,7 @@ impl Encoder {
             };
             let idr = self.idr.get();
             *self.control = mfxEncodeCtrl {
-                FrameType: if idr {
-                    (MFX_FRAMETYPE_I | MFX_FRAMETYPE_IDR | MFX_FRAMETYPE_REF) as u16
-                } else {
-                    (MFX_FRAMETYPE_P | MFX_FRAMETYPE_REF) as u16
-                },
+                FrameType: picture_type(self.video.codec, idr),
                 ..Default::default()
             };
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -780,6 +799,9 @@ impl Encoder {
                     );
                     std::thread::sleep(Duration::from_millis(1));
                     continue;
+                }
+                if code < 0 {
+                    log::warn!(target:crate::diagnostics::TARGET,"qsv_submit_error codec={:?} status={code} key={idr} order={} target_bps={} locked={}",self.video.codec,self.order,self.video.bitrate,input.frame.Data.Locked);
                 }
                 check(code, "submit_picture")?;
                 break;

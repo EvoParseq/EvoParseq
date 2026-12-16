@@ -1,3 +1,8 @@
+EvoParseq Next — 1.0.0-next.20
+
+• Select the local decoder GPU in Stream settings independently of the remote encoder.
+• Let Quick Sync choose inter pictures in display-order H.264 and use the EvoParseq icon on the host settings window.
+
 EvoParseq Next — 1.0.0-next.19
 
 • Retain Intel Quick Sync buffer settings during bitrate changes. Reinitialize the encoder when oneVPL requires a new allocation.

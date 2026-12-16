@@ -3,6 +3,10 @@ pub const SESSION_METRICS: &str = "Decode N/A | Encode N/A | RTT N/A";
 pub const STATS: &str = "Network N/A\nVideo N/A\nAudio N/A";
 pub fn video_error(stage: &str) -> String {
     match stage {
+        "video-selected-gpu-unavailable-select-automatic-in-settings" => {
+            "Selected decoder GPU is unavailable. Choose Automatic or another GPU in Settings."
+                .into()
+        }
         "video-output-ayuv-unavailable" | "video-output-set-ayuv" => {
             "The client decoder could not provide 4:4:4 video. Turn off full chroma in Settings."
                 .into()

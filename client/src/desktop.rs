@@ -93,25 +93,28 @@ pub fn display_label(mode: u8) -> &'static str {
         .map_or("Automatic", |i| DISPLAYS[i])
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EncoderChoice(pub Option<crate::connection_settings::GpuPreference>);
-impl std::fmt::Display for EncoderChoice {
+pub struct GpuChoice(pub Option<crate::connection_settings::GpuPreference>);
+impl std::fmt::Display for GpuChoice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.0.as_ref().map_or("Automatic", |g| g.name.as_str()))
     }
 }
-pub fn encoder_choices(host: &Host) -> (Vec<EncoderChoice>, EncoderChoice) {
-    let mut choices = vec![EncoderChoice(None)];
-    choices.extend(host.gpus.iter().cloned().map(|g| EncoderChoice(Some(g))));
-    let selected = EncoderChoice(host.encoder.as_ref().map(|g| {
-        g.match_index(&host.gpus)
-            .map_or(g, |i| &host.gpus[i])
-            .clone()
-    }));
+pub fn encoder_choices(host: &Host) -> (Vec<GpuChoice>, GpuChoice) {
+    gpu_choices(&host.gpus, host.encoder.as_ref())
+}
+pub fn gpu_choices(
+    gpus: &[crate::connection_settings::GpuPreference],
+    saved: Option<&crate::connection_settings::GpuPreference>,
+) -> (Vec<GpuChoice>, GpuChoice) {
+    let mut choices = vec![GpuChoice(None)];
+    choices.extend(gpus.iter().cloned().map(|g| GpuChoice(Some(g))));
+    let selected = GpuChoice(saved.map(|g| g.match_index(gpus).map_or(g, |i| &gpus[i]).clone()));
     if !choices.contains(&selected) {
         choices.push(selected.clone());
     }
     (choices, selected)
 }
+pub const DECODER_GPU: &str = "Decoder GPU · applies on next connection";
 pub const ROUTES: [&str; 4] = network::Route::LABELS;
 pub const RESOLUTIONS: [&str; 5] = [
     "1280 × 720",
@@ -215,6 +218,8 @@ impl VideoDraft {
     }
 }
 pub struct Editor {
+    pub decoder: Option<crate::connection_settings::GpuPreference>,
+    pub local_gpus: Vec<crate::connection_settings::GpuPreference>,
     pub controls: crate::session_controls::Controls,
     pub defaults: evoparseq_core::control::SessionDefaults,
     pub page: Page,
@@ -230,6 +235,8 @@ pub struct Editor {
 impl Editor {
     pub fn new(book: &Book) -> Self {
         Self {
+            decoder: book.decoder.clone(),
+            local_gpus: Vec::new(),
             controls: book.controls,
             defaults: book.defaults,
             page: Page::Hosts,
@@ -270,6 +277,7 @@ impl Editor {
         protect: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
     ) -> Result<Book> {
         let mut next = book.clone();
+        next.decoder = self.decoder.clone();
         next.video = self.video.video()?;
         next.slice_rows = self.slice_rows;
         next.defaults = self.defaults;

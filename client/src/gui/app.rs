@@ -87,7 +87,8 @@ pub enum Message {
     Manage(usize),
     Resized(window::Id),
     RememberSize(Option<desktop::WindowSize>),
-    Encoder(desktop::EncoderChoice),
+    Encoder(desktop::GpuChoice),
+    Decoder(desktop::GpuChoice),
     LiveResolution(String),
     LiveFps(String),
     LiveBitrate(String),
@@ -359,12 +360,13 @@ impl App {
         self.rate_sampler = Default::default();
         self.throughput = None;
         self.edit.error = None;
+        let decoder = self.book.decoder.clone();
         let network = self.book.network.clone();
         let turn = self.turn.clone();
         Ok(Task::perform(
             async move {
                 let result = tokio::task::spawn_blocking(move || {
-                    platform::Session::start(settings, network, turn)
+                    platform::Session::start(settings, network, turn, decoder)
                 })
                 .await
                 .map_err(|e| e.to_string())
@@ -608,6 +610,17 @@ impl App {
                     }
                 }
             }
+            Message::Decoder(choice) => {
+                if !self.busy()
+                    && choice
+                        .0
+                        .as_ref()
+                        .is_none_or(|gpu| self.edit.local_gpus.contains(gpu))
+                {
+                    self.edit.decoder = choice.0;
+                    self.edit.settings_saved = false;
+                }
+            }
             Message::Encoder(label) => {
                 if let Some(i) = self.edit.selected.filter(|i| *i < self.book.hosts.len()) {
                     let encoder = match label.0 {
@@ -735,6 +748,13 @@ impl App {
             Message::Minimize => return window::minimize(self.main, true),
             Message::Maximize => return window::toggle_maximize(self.main),
             Message::Navigate(page) => {
+                if page == Page::Settings {
+                    self.edit.local_gpus = crate::gpu_windows::enumerate()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|gpu| gpu.preference)
+                        .collect();
+                }
                 self.edit.page = page;
                 self.edit.error = None
             }
@@ -1149,13 +1169,25 @@ mod tests {
             Book::load(&app.path).unwrap().hosts[0].encoder,
             Some(gpu.clone())
         );
-        let _ = app.update(Message::Encoder(desktop::EncoderChoice(Some(
+        let _ = app.update(Message::Encoder(desktop::GpuChoice(Some(
             crate::connection_settings::GpuPreference {
                 luid: 123,
                 ..gpu.clone()
             },
         ))));
         assert_eq!(app.book.hosts[0].encoder, Some(gpu.clone()));
+        let mut local = gpu.clone();
+        local.vendor_id = 0x1002;
+        local.name = "Local AMD".into();
+        let _ = app.update(Message::Decoder(desktop::GpuChoice(Some(local.clone()))));
+        assert!(app.edit.decoder.is_none());
+        app.edit.local_gpus = vec![local.clone()];
+        let (decoders, selected) = desktop::gpu_choices(&app.edit.local_gpus, None);
+        assert_eq!(selected.to_string(), "Automatic");
+        assert_eq!(decoders[1].to_string(), "Local AMD");
+        let _ = app.update(Message::Decoder(decoders[1].clone()));
+        assert!(app.book.decoder.is_none());
+        assert_eq!(app.edit.decoder.as_ref(), Some(&local));
         for event in [
             Message::DefaultDisplay("Virtual stream size".into()),
             Message::DefaultInput("Windows absolute".into()),
@@ -1172,12 +1204,15 @@ mod tests {
             let _ = app.update(event);
         }
         let saved = Book::load(&app.path).unwrap();
+        assert_eq!(saved.decoder.as_ref(), Some(&local));
+        assert_eq!(saved.hosts[0].encoder.as_ref(), Some(&gpu));
         assert_eq!(saved.defaults.display, 2);
         assert!(saved.defaults.audio);
         assert_eq!(saved.defaults.codec, evoparseq_core::audio::Codec::Pcm);
         assert_eq!(saved.video.codec, evoparseq_core::config::VideoCodec::Av1);
         assert_eq!(saved.slice_rows, 2);
-        let window = super::super::video_window::Window::create_native().unwrap();
+        let window = super::super::video_window::Window::create_for_gpu(saved.decoder).unwrap();
+        assert_eq!(window.video_gpu(), Some(local));
         app.peer = Some(peer);
         let _ = app.update(Message::Started(Arc::new(std::sync::Mutex::new(Some(Ok(
             platform::Session::fixture(window.clone()),

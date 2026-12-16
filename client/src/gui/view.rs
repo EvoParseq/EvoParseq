@@ -659,6 +659,7 @@ fn version_updates(app: &App, p: Palette) -> Element<'_, Message> {
     )
 }
 fn settings(app: &App, p: Palette) -> Element<'_, Message> {
+    let (decoders, decoder) = desktop::gpu_choices(&app.edit.local_gpus, app.edit.decoder.as_ref());
     let enabled = !app.busy();
     let draft = &app.edit.network;
     let appearance = row![
@@ -776,6 +777,14 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                     .label(crate::session_controls::OVERLAY_HINT)
                     .on_toggle_maybe(enabled.then_some(Message::DefaultOverlayHidden)),
                 subtitle(crate::session_controls::RELEASE_HINT, p),
+                choice(
+                    desktop::DECODER_GPU,
+                    decoders,
+                    decoder,
+                    Message::Decoder,
+                    enabled,
+                    p
+                ),
                 choice(
                     "Video codec",
                     evoparseq_core::config::VideoCodec::ALL
