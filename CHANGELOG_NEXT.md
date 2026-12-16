@@ -1,3 +1,8 @@
+EvoParseq Next — 1.0.0-next.18
+
+• Keep the Windows AV1 decoder alive across compressed queue overflow and resume with a fresh key picture.
+• Distinguish Intel decode submission, synchronization and audio scheduling waits in client diagnostics.
+
 EvoParseq Next — 1.0.0-next.17
 
 • Report AMD output timeouts with codec and chunk index. Recover a stalled AV1 encoder within the active session, with at most two restarts.

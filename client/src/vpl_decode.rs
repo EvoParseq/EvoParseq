@@ -64,6 +64,7 @@ pub(super) struct Decoder {
     session: mfxSession,
     codec: Codec,
     initialized: bool,
+    pub(super) timings: Option<(std::time::Duration, std::time::Duration)>,
     pending_pictures: u8,
     damaged: u8,
     buffer: Vec<Block>,
@@ -119,6 +120,7 @@ impl Decoder {
             session: null_mut(),
             codec,
             initialized: false,
+            timings: None,
             pending_pictures: 0,
             damaged: 0,
             buffer: Vec::new(),
@@ -204,7 +206,10 @@ impl Decoder {
         }
         let mut frame = null_mut();
         let mut sync = null_mut();
+        self.timings = None;
+        let before = crate::event_log::enabled().then(std::time::Instant::now);
         let code = (self.api.decode)(self.session, &mut bs, null_mut(), &mut frame, &mut sync);
+        let submit = before.map(|at| at.elapsed());
         if code == MFX_ERR_MORE_DATA {
             // Complete low-delay pictures only. Allow startup buffering but
             // never keep a selected decoder indefinitely without output.
@@ -221,10 +226,12 @@ impl Decoder {
             .context("missing VPL interface")?;
         let _lease = Lease(frame, interface.Release.context("missing release")?);
         check(code, "decode")?;
+        let sync_start = submit.map(|_| std::time::Instant::now());
         check(
             interface.Synchronize.context("missing sync")?(frame, 2000),
             "sync",
         )?;
+        self.timings = submit.zip(sync_start.map(|at| at.elapsed()));
         // Synchronize completes before reading status. Do not map the surface
         // or hand damaged AV1 output to the presenter.
         validate_output(self.codec, (*frame).Data.Corrupted, &mut self.damaged)?;
@@ -367,6 +374,7 @@ mod tests {
                 codec,
                 buffer: vec![],
                 initialized: false,
+                timings: None,
                 pending_pictures: 0,
                 damaged: 0,
             };

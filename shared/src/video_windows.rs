@@ -376,6 +376,65 @@ impl Drop for WorkerWake {
         }
     }
 }
+// The session receiver rejects deltas until a fresh key after a false
+// return. Queue pressure invalidates compressed references only. Keep the
+// worker and any in-flight initialization alive, including the first feed.
+#[cfg(evoparseq_product)]
+fn av1_backlog(q: &mut Queue, bytes: usize, key: bool) -> bool {
+    use crate::video_output::{MAX_BYTES, MAX_FRAMES};
+    if q.report.codec != Some(crate::video_stream::Codec::Av1)
+        || q.stopped
+        || q.report.failure_stage.is_some()
+    {
+        return false;
+    }
+    if q.report.queue_depth >= MAX_FRAMES || q.report.queue_bytes.saturating_add(bytes) > MAX_BYTES
+    {
+        crate::event_log::record(
+            "WARN",
+            "av1_queue_resync",
+            serde_json::json!({
+                "depth":q.report.queue_depth,"bytes":q.report.queue_bytes,
+                "first_output_pending":q.report.frames_decoded==0,"incoming_key":key
+            }),
+        );
+        q.clear();
+        q.report.waiting_for_idr = true;
+    }
+    if !key && q.report.waiting_for_idr {
+        q.report.frames_dropped = q.report.frames_dropped.saturating_add(1);
+        return true;
+    }
+    false
+}
+#[cfg(all(test, evoparseq_product))]
+#[test]
+fn av1_pressure_keeps_the_decoder_and_waits_for_a_fresh_key() {
+    use crate::video_output::{MAX_BYTES, MAX_FRAMES};
+    use crate::video_stream::Codec::Av1;
+    let mut q = Queue::default();
+    assert!(!av1_backlog(&mut q, 10, true));
+    q.begin_native_call(NativeOperation::Setup, Instant::now());
+    for _ in 0..5 {
+        for i in 0..MAX_FRAMES {
+            assert!(!av1_backlog(&mut q, 1, i == 0));
+            assert!(q.submit_codec(vec![1], i == 0, i == 0, i as i64, Av1));
+        }
+        assert!(av1_backlog(&mut q, 2, false));
+        assert_eq!(q.report.queue_depth, 0);
+        assert!(av1_backlog(&mut q, 1, false));
+        assert!(q.report.failure_stage.is_none());
+        assert_eq!(q.reset_generation, 0);
+        assert!(!q.report.recovering);
+    }
+    q.finish_native_call(Instant::now());
+    assert!(q.submit_codec(vec![3], true, true, 0, Av1));
+    assert!(!av1_backlog(&mut q, MAX_BYTES, true));
+    assert_eq!(q.report.queue_depth, 0);
+    assert!(q.submit_codec(vec![4], true, true, 1, Av1));
+    assert_eq!(q.pop().unwrap().bytes, [4]);
+    assert!(!q.report.waiting_for_idr);
+}
 type WorkerState = (Mutex<Queue>, Condvar, Option<WorkerWake>);
 type Shared = Arc<WorkerState>;
 static PREVIOUS_WORKER: Mutex<[Option<std::sync::Weak<WorkerState>>; 3]> =
@@ -578,6 +637,13 @@ impl Pipeline {
                 q.recycle(buffer);
                 false
             } else {
+                #[cfg(evoparseq_product)]
+                if info.codec == crate::video_stream::Codec::Av1
+                    && av1_backlog(&mut q, buffer.len(), info.idr)
+                {
+                    q.recycle(buffer);
+                    return false;
+                }
                 let accepted =
                     q.submit_codec(buffer, info.idr, info.parameters, timestamp, info.codec);
 
@@ -715,6 +781,8 @@ fn run(
                 && !window.closing.load(std::sync::atomic::Ordering::Acquire)
             {
                 if let Some(wait) = q.decode_wait(Instant::now()) {
+                    #[cfg(evoparseq_product)]
+                    let waited = crate::event_log::enabled().then(Instant::now);
                     q = shared
                         .1
                         .wait_timeout(
@@ -723,6 +791,10 @@ fn run(
                         )
                         .unwrap_or_else(|e| e.into_inner())
                         .0;
+                    #[cfg(evoparseq_product)]
+                    if let Some(at) = waited {
+                        q.report.local_timing.audio_wait.record(at.elapsed());
+                    }
                     if retry_display {
                         break;
                     }
@@ -1205,6 +1277,9 @@ fn run(
             }
             if q.reset_generation == generation
                 && !awaiting_random_access
+                && !(cfg!(evoparseq_product)
+                    && frame.codec == crate::video_stream::Codec::Av1
+                    && q.report.waiting_for_idr)
                 && q.report.frames_decoded > decoded_before
             {
                 q.recovered(feed_finished);
@@ -2180,7 +2255,17 @@ impl Session {
                     unavailable("video-vendor-process")
                 })
             })?;
-            update(shared, |s| s.record_decoder_input(frame.bytes.len()));
+            update(shared, |s| {
+                s.record_decoder_input(frame.bytes.len());
+                let timings = match vendor {
+                    Hardware::Intel(d) => d.timings.take(),
+                    Hardware::Amd(_) => None,
+                };
+                if let Some((submit, sync)) = timings {
+                    s.local_timing.vpl_submit.record(submit);
+                    s.local_timing.vpl_sync.record(sync);
+                }
+            });
             return Ok(());
         }
         self.in_flight.begin(frame.timestamp_100ns);

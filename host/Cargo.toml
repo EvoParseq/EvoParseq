@@ -1,6 +1,6 @@
 [package]
 name = "evoparseq-host"
-version = "1.0.0-next.17"
+version = "1.0.0-next.18"
 edition = "2021"
 rust-version = "1.98"
 license = "MIT"

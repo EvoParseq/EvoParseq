@@ -84,6 +84,9 @@ impl Timing {
 
 #[derive(Clone, Default, Serialize)]
 pub struct LocalTiming {
+    pub vpl_submit: Timing,
+    pub vpl_sync: Timing,
+    pub audio_wait: Timing,
     pub decoder_setup: Timing,
     pub compressed_wait: Timing,
     pub decoder_service: Timing,
