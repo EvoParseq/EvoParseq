@@ -7,8 +7,8 @@ mod session;
 mod surface_usage;
 mod sync;
 
-use anyhow::{ensure, Context as _, Result};
-pub use device::{adapters, create, Context};
+use anyhow::{Context as _, Result, ensure};
+pub use device::{Context, adapters, create};
 use eframe::{egui, egui_wgpu};
 use lowlat_decode::h264::{Read, Stream};
 use std::sync::Arc;
