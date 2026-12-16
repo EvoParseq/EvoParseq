@@ -616,9 +616,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         match msg {
             WM_NCCALCSIZE => return super::caption::calculate(window, wp, lp),
             WM_NCHITTEST => {
-                if window.panel.state().input == evoparseq_core::control::RELATIVE
-                    && GetForegroundWindow() == hwnd
-                {
+                if crate::session_controls::confine(
+                    window.controls(),
+                    window.panel.state().input,
+                    GetForegroundWindow() == hwnd,
+                ) {
                     let mut pt = POINT {
                         x: i32::from(lp as i16),
                         y: i32::from((lp >> 16) as i16),
@@ -861,8 +863,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if msg == WM_LBUTTONDOWN {
                     let resume = window.released_input.lock().unwrap().take();
                     if let Some((capture, automatic, mode)) = resume {
-                        window.controls.lock().unwrap().capture = capture;
-                        if !automatic && mode == evoparseq_core::control::RELATIVE {
+                        window.controls.lock().unwrap().capture = capture.resumed(automatic, mode);
+                        if mode == evoparseq_core::control::RELATIVE {
                             window.panel.change(|s| {
                                 if s.input == evoparseq_core::control::ABSOLUTE {
                                     s.input = mode;
@@ -873,8 +875,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         }
                         window.automatic_input.store(automatic, Ordering::Release);
                         window.follow_host_input();
-                        window.select_cursor();
                         window.capture.lock().unwrap().update(window);
+                        window.select_cursor();
                         window.refresh_overlay();
                     }
                 }
@@ -1296,6 +1298,37 @@ mod tests {
                     evoparseq_core::control::RELATIVE
                 );
             }
+            // The game can show its menu, or publish no new cursor hint until
+            // after the click. The absolute desktop must still capture immediately.
+            for hint in [Some(1), None] {
+                window.manual_input(3);
+                window.controls.lock().unwrap().capture = crate::session_controls::Capture::None;
+                window.panel.change(|s| s.input = 3);
+                *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
+                    cursor: hint,
+                    permissions: [true, false, false],
+                    ..Default::default()
+                });
+                SendMessageW(hwnd, super::super::input_capture::SHORTCUT, 0x47, 0);
+                SendMessageW(hwnd, CAPTURE_CHANGED, 0, 0);
+                let centre = (((bounds.bottom / 2) as usize) << 16) | (bounds.right / 2) as usize;
+                SendMessageW(hwnd, WM_LBUTTONDOWN, 1, centre as isize);
+                SendMessageW(hwnd, WM_LBUTTONUP, 0, centre as isize);
+                assert!(window.controls().capture.mouse());
+                assert_eq!(window.panel.state().input, 3);
+                let mut clip = RECT::default();
+                let mut origin = POINT::default();
+                ClientToScreen(hwnd, &mut origin);
+                assert_ne!(GetClipCursor(&mut clip), 0);
+                assert_eq!((clip.left, clip.right), (origin.x, origin.x + bounds.right));
+                window.capture.lock().unwrap().release();
+            }
+            window.controls.lock().unwrap().capture = crate::session_controls::Capture::None;
+            *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
+                cursor: Some(0),
+                permissions: [true, false, false],
+                ..Default::default()
+            });
             for preference in [3, 4] {
                 window.manual_input(preference);
                 window.panel.change(|s| s.input = 4);
