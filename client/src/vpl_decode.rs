@@ -29,9 +29,10 @@ api! {
     create: unsafe extern "C" fn(mfxLoader, u32, *mut mfxSession) -> mfxStatus => "MFXCreateSession",
     close: unsafe extern "C" fn(mfxSession) -> mfxStatus => "MFXClose",
 
-header:unsafe extern "C" fn(mfxSession,*mut mfxBitstream,*mut mfxVideoParam)->mfxStatus=>"MFXVideoDECODE_DecodeHeader",
-init:unsafe extern "C" fn(mfxSession,*mut mfxVideoParam)->mfxStatus=>"MFXVideoDECODE_Init",
-decode:unsafe extern "C" fn(mfxSession,*mut mfxBitstream,*mut mfxFrameSurface1,*mut *mut mfxFrameSurface1,*mut mfxSyncPoint)->mfxStatus=>"MFXVideoDECODE_DecodeFrameAsync",
+    header: unsafe extern "C" fn(mfxSession, *mut mfxBitstream, *mut mfxVideoParam) -> mfxStatus => "MFXVideoDECODE_DecodeHeader",
+    query: unsafe extern "C" fn(mfxSession, *mut mfxVideoParam, *mut mfxVideoParam) -> mfxStatus => "MFXVideoDECODE_Query",
+    init: unsafe extern "C" fn(mfxSession, *mut mfxVideoParam) -> mfxStatus => "MFXVideoDECODE_Init",
+    decode: unsafe extern "C" fn(mfxSession, *mut mfxBitstream, *mut mfxFrameSurface1, *mut *mut mfxFrameSurface1, *mut mfxSyncPoint) -> mfxStatus => "MFXVideoDECODE_DecodeFrameAsync",
 }
 fn variant_u32(value: u32) -> mfxVariant {
     let mut result = mfxVariant {
@@ -63,6 +64,7 @@ pub(super) struct Decoder {
     session: mfxSession,
     codec: Codec,
     initialized: bool,
+    pending_pictures: u8,
     buffer: Vec<Block>,
 }
 impl Drop for Decoder {
@@ -116,6 +118,7 @@ impl Decoder {
             session: null_mut(),
             codec,
             initialized: false,
+            pending_pictures: 0,
             buffer: Vec::new(),
         };
 
@@ -186,6 +189,12 @@ impl Decoder {
             )?;
             p.IOPattern = MFX_IOPATTERN_OUT_VIDEO_MEMORY as u16;
             p.AsyncDepth = 1;
+            let mut supported = mfxVideoParam::default();
+            supported.__bindgen_anon_1.mfx.CodecId = p.__bindgen_anon_1.mfx.CodecId;
+            check(
+                (self.api.query)(self.session, &mut p, &mut supported),
+                "query",
+            )?;
             check((self.api.init)(self.session, &mut p), "initialize")?;
             self.initialized = true;
             bs.DataOffset = 0;
@@ -195,8 +204,13 @@ impl Decoder {
         let mut sync = null_mut();
         let code = (self.api.decode)(self.session, &mut bs, null_mut(), &mut frame, &mut sync);
         if code == MFX_ERR_MORE_DATA {
+            // Complete low-delay pictures only. Allow startup buffering but
+            // never keep a selected decoder indefinitely without output.
+            ensure!(self.pending_pictures < 3, "oneVPL produced no picture");
+            self.pending_pictures += 1;
             return Ok(());
         }
+        self.pending_pictures = 0;
         ensure!(!frame.is_null(), "missing decoded frame");
         let interface = (*frame)
             .__bindgen_anon_1
@@ -261,6 +275,16 @@ mod tests {
         (*b).DataOffset = 1;
         MFX_ERR_NONE
     }
+    unsafe extern "C" fn query(
+        session: mfxSession,
+        p: *mut mfxVideoParam,
+        out: *mut mfxVideoParam,
+    ) -> mfxStatus {
+        if (*out).__bindgen_anon_1.mfx.CodecId != (*p).__bindgen_anon_1.mfx.CodecId {
+            return MFX_ERR_UNSUPPORTED;
+        }
+        init(session, p)
+    }
     unsafe extern "C" fn init(_: mfxSession, p: *mut mfxVideoParam) -> mfxStatus {
         if (*p).AsyncDepth != 1 || (*p).IOPattern != MFX_IOPATTERN_OUT_VIDEO_MEMORY as u16 {
             return MFX_ERR_UNSUPPORTED;
@@ -295,6 +319,7 @@ mod tests {
                 create,
                 close,
                 header,
+                query,
                 init,
                 decode,
                 _library: None,
@@ -306,6 +331,7 @@ mod tests {
                 codec,
                 buffer: vec![],
                 initialized: false,
+                pending_pictures: 0,
             };
             unsafe {
                 assert!(d.decode(&[], |_, _, _| Ok(())).is_err());
@@ -314,6 +340,7 @@ mod tests {
                         .unwrap();
                 }
                 assert_eq!(COUNTS.with(Cell::get), (id as usize, 3, 256));
+                assert!(d.decode(&[1; 64], |_, _, _| panic!("no picture")).is_err());
                 assert!(check(MFX_WRN_PARTIAL_ACCELERATION, "test").is_err());
             }
         }

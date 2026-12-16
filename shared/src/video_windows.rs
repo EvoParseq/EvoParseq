@@ -85,7 +85,7 @@ unsafe fn create_decoder(
     let mut list = std::ptr::null_mut();
     let mut count = 0;
     api(
-        "video-hevc-enumeration",
+        "video-decoder-enumeration",
         MFTEnumEx(
             MFT_CATEGORY_VIDEO_DECODER,
             MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER,
@@ -1387,7 +1387,7 @@ struct OutputFormat {
     nominal: Option<u32>,
 }
 impl OutputFormat {
-    unsafe fn read(media: &IMFMediaType) -> Result<Self> {
+    unsafe fn read(media: &IMFMediaType, hdr: bool) -> Result<Self> {
         let size = api("video-output-size", media.GetUINT64(&MF_MT_FRAME_SIZE))?;
         let width = (size >> 32) as u32;
         let height = size as u32;
@@ -1444,7 +1444,7 @@ impl OutputFormat {
             .GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE)
             .ok()
             .filter(|v| *v != 0);
-        if matrix.is_some_and(|v| v > 2 && v != 4) || nominal.is_some_and(|v| v > 2) {
+        if matrix.is_some_and(|v| v > 2 && !(hdr && v == 4)) || nominal.is_some_and(|v| v > 2) {
             return Err(unavailable("video-unsupported-color-space"));
         }
         let color = crate::video_color::processor_color(matrix, nominal);
@@ -2427,7 +2427,10 @@ impl Session {
                     "video-output-current-type",
                     self.mf()?.GetOutputCurrentType(0),
                 )?;
-                self.output_format = Some(OutputFormat::read(&media)?);
+                self.output_format = Some(OutputFormat::read(
+                    &media,
+                    self.renderer.as_ref().is_some_and(|r| r.hdr),
+                )?);
             }
             let OutputFormat {
                 source,
