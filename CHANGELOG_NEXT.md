@@ -6,6 +6,11 @@ Mouse input
 • Anchor the relative pointer only at mode or visibility transitions, avoiding rewinds to delayed host coordinates.
 • Preserve held-button input and retry pending alignment after release, focus restoration or first-frame readiness.
 
+Streaming stability
+
+• Discard application-limited throughput history before applying a capacity ceiling to a later busy frame.
+• Exclude the idle gap preceding a measured batch while retaining queue, loss and missing-feedback backoff.
+
 EvoParseq Next — 1.0.0-next.2
 
 Version & updates

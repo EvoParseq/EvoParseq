@@ -288,6 +288,7 @@ impl Controller {
                 .front()
                 .zip(self.pending.back())
                 .is_some_and(|(first, last)| last.at.saturating_sub(first.at) >= self.rtt);
+        let first_sent_at = self.pending.front().map_or(now, |packet| packet.at);
         let mut sample = None;
         let mut delivered = false;
         let mut pressure = false;
@@ -343,23 +344,33 @@ impl Controller {
         if !delivered {
             return Ok(());
         }
-        self.delivered_bytes = self.delivered_bytes.saturating_add(delivered_bytes);
-        let elapsed = now.saturating_sub(self.delivery_at);
-        // Tiny/application-limited ACK batches cannot establish path capacity.
-        if (20_000..=500_000).contains(&elapsed) && self.delivered_bytes >= 16_000 {
-            let measured = self.delivered_bytes.saturating_mul(8_000_000) / elapsed.max(1);
-            self.delivery_bps = Some(
-                self.delivery_bps
-                    .map_or(measured, |old| (old * 3 + measured) / 4),
-            );
-            self.delivery_at = now;
-            self.delivered_bytes = 0;
-        } else if elapsed > 500_000 {
+        // An application-limited batch measures content volume, not link capacity.
+        // Discard its history before a later busy frame can use that estimate.
+        if !saturated {
             self.delivery_at = now;
             self.delivered_bytes = 0;
             self.delivery_bps = None;
+        } else {
+            if self.delivered_bytes == 0 {
+                // Exclude the idle gap preceding the first packet of this batch.
+                self.delivery_at = self.delivery_at.max(first_sent_at);
+            }
+            self.delivered_bytes = self.delivered_bytes.saturating_add(delivered_bytes);
+            let elapsed = now.saturating_sub(self.delivery_at);
+            if (20_000..=500_000).contains(&elapsed) && self.delivered_bytes >= 16_000 {
+                let measured = self.delivered_bytes.saturating_mul(8_000_000) / elapsed;
+                self.delivery_bps = Some(
+                    self.delivery_bps
+                        .map_or(measured, |old| (old * 3 + measured) / 4),
+                );
+                self.delivery_at = now;
+                self.delivered_bytes = 0;
+            } else if elapsed > 500_000 {
+                self.delivery_at = now;
+                self.delivered_bytes = 0;
+                self.delivery_bps = None;
+            }
         }
-
         // Old holes in the ACK bitmap do not imply an ongoing outage.
         self.feedback_deadline = self
             .pending
@@ -803,6 +814,51 @@ mod tests {
         assert!(c.bitrate() > 3_000_000); // Sparse content cannot collapse it to measured payload volume.
     }
     #[test]
+    fn sparse_history_cannot_collapse_a_later_saturated_frame() {
+        let mut c = Controller::new(40_000_000, 0).unwrap();
+        c.sent(0, 1000, 0).unwrap();
+        c.feedback(report(0), 10_000).unwrap();
+        for seq in 1..=32 {
+            c.sent(seq, 1000, 200_000).unwrap();
+        }
+        c.feedback(report(32), 210_000).unwrap();
+        assert_eq!(c.delivery_bps, None);
+        assert_eq!(c.delivered_bytes, 0);
+        // A subsequent frame spans an RTT and experiences real socket pressure.
+        // It must use only its own exercised interval, not earlier sparse traffic.
+        c.queued(100_000, 400_000);
+        for seq in 33..=64 {
+            c.sent(seq, 1000, 400_000 + u64::from(seq - 33) * 1000)
+                .unwrap();
+        }
+        c.feedback(report(64), 441_000).unwrap();
+        assert_eq!(c.delivery_bps, Some(32_000 * 8_000_000 / 41_000));
+        assert_eq!(c.rate, 4_675_000);
+        assert!(c.bitrate() > 4_000_000);
+        // Losing the exercised workload also invalidates a previously valid estimate.
+        c.sent(65, 1000, 450_000).unwrap();
+        c.feedback(report(65), 460_000).unwrap();
+        assert_eq!(c.delivery_bps, None);
+    }
+    #[test]
+    fn sustained_delivery_still_limits_real_queue_pressure() {
+        let mut c = Controller::new(40_000_000, 0).unwrap();
+        c.rate = 40_000_000;
+        c.rtt = 10_000;
+        c.min_rtt = Some(10_000);
+        c.delivery_bps = Some(20_000_000);
+        c.queued(100_000, 200_000);
+        for seq in 0..64 {
+            c.sent(seq, 1000, 200_000 + u64::from(seq) * 1000).unwrap();
+        }
+        c.feedback(report(63), 273_000).unwrap();
+        let measured = 64_000 * 8_000_000 / 73_000;
+        let capacity = (20_000_000 * 3 + measured) / 4;
+        assert_eq!(c.delivery_bps, Some(capacity));
+        assert_eq!(u64::from(c.rate), capacity * 5 / 6);
+        assert!(c.rate < 20_000_000);
+    }
+    #[test]
     fn retransmission_rtt_is_unknown_and_delivery_measurement_ignores_idle_batches() {
         let mut c = Controller::new(20_000_000, 0).unwrap();
         c.sent(0, 1000, 0).unwrap();
@@ -818,7 +874,10 @@ mod tests {
             c.sent(i, 1000, 200_000).unwrap();
         }
         c.feedback(report(33), 230_000).unwrap();
-        assert!(c.delivery_bps.is_some());
+        assert_eq!(
+            c.delivery_bps, None,
+            "one instantaneous burst is application-limited"
+        );
         assert_eq!(c.inflight, 0);
         for i in 34..66 {
             c.sent(i, 1000, 5_000_000).unwrap();
