@@ -16,6 +16,44 @@ use windows::{
 
 mod tile;
 
+#[derive(Debug)]
+pub(crate) struct OutputStall;
+impl std::fmt::Display for OutputStall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AMF output deadline elapsed")
+    }
+}
+impl std::error::Error for OutputStall {}
+fn pending_output(
+    status: AMF_RESULT,
+    expired: bool,
+    index: u8,
+    codec: VideoCodec,
+    split: bool,
+) -> Result<()> {
+    if status != AMF_REPEAT && status != AMF_OK {
+        return check(status, "query_output");
+    }
+    if expired {
+        log::warn!(target:crate::diagnostics::TARGET,"amf_stage=query_output deadline_elapsed=true timeout_ms=2000 codec={codec:?} split={split} chunk={index} status={status}");
+        return Err(OutputStall.into());
+    }
+    Ok(())
+}
+#[test]
+fn output_deadline_distinguishes_empty_buffers_and_driver_errors() {
+    for status in [AMF_OK, AMF_REPEAT] {
+        assert!(pending_output(status, false, 0, VideoCodec::Av1, true).is_ok());
+        assert!(pending_output(status, true, 1, VideoCodec::Av1, true)
+            .unwrap_err()
+            .is::<OutputStall>());
+    }
+    assert!(
+        !pending_output(AMF_CODEC_NOT_SUPPORTED, true, 0, VideoCodec::Av1, true)
+            .unwrap_err()
+            .is::<OutputStall>()
+    );
+}
 fn check(code: AMF_RESULT, step: &str) -> Result<()> {
     if code != AMF_OK {
         log::warn!(target:crate::diagnostics::TARGET,"amf_stage={step} status={code}");
@@ -606,11 +644,13 @@ impl Encoder {
                 check(result, "output")?;
                 break owned;
             }
-            ensure!(
-                result == AMF_REPEAT || result == AMF_OK,
-                "AMF output failed (status={result})"
-            );
-            ensure!(Instant::now() < deadline, "AMF output deadline elapsed");
+            pending_output(
+                result,
+                Instant::now() >= deadline,
+                index,
+                self.video.codec,
+                self.split,
+            )?;
             std::thread::sleep(Duration::from_millis(1));
         };
         ensure!(

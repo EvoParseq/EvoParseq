@@ -441,7 +441,39 @@ fn display_color(video: Video) -> (u32, u32) {
 fn dimensions(v: Video, _mode: u8) -> (u32, u32, u32) {
     (v.width, v.height, v.fps)
 }
+// Lifetime budget for this desktop session. A first tile or successful
+// key cannot reset the budget if the driver repeatedly stalls on TILE_LAST.
+#[cfg(feature = "native-encoders")]
+#[derive(Default)]
+struct StallBudget(u8);
+#[cfg(feature = "native-encoders")]
+impl StallBudget {
+    fn take(&mut self, codec: crate::config::VideoCodec, error: &anyhow::Error) -> Option<u8> {
+        if self.0 >= 2
+            || codec != crate::config::VideoCodec::Av1
+            || !error.is::<crate::amf::OutputStall>()
+        {
+            return None;
+        }
+        self.0 += 1;
+        Some(self.0)
+    }
+}
+#[cfg(all(test, feature = "native-encoders"))]
+#[test]
+fn stall_budget_is_per_session_and_accepts_only_amf_av1_deadlines() {
+    use crate::config::VideoCodec::*;
+    let mut budget = StallBudget::default();
+    let timeout = anyhow::Error::new(crate::amf::OutputStall).context("capture");
+    assert_eq!(budget.take(Hevc, &timeout), None);
+    assert_eq!(budget.take(Av1, &anyhow::anyhow!("other")), None);
+    assert_eq!(budget.take(Av1, &timeout), Some(1));
+    assert_eq!(budget.take(Av1, &timeout), Some(2));
+    assert_eq!(budget.take(Av1, &timeout), None);
+}
 pub struct Desktop {
+    #[cfg(feature = "native-encoders")]
+    stalls: StallBudget,
     capture: Option<Capture>,
     monitor: Option<Monitor>,
     video: Video,
@@ -457,6 +489,8 @@ impl Desktop {
         let power = crate::display_power::DisplayPower::acquire()?;
         let mode = meters.desired.load(Ordering::Relaxed);
         let mut desktop = Self {
+            #[cfg(feature = "native-encoders")]
+            stalls: Default::default(),
             capture: None,
             monitor: None,
             video,
@@ -668,9 +702,29 @@ fn physical_output(
     }
     anyhow::bail!("display topology changed repeatedly")
 }
+impl Desktop {
+    fn output_result(&mut self, result: Result<Option<Vec<u8>>>) -> Result<Option<Vec<u8>>> {
+        #[cfg(feature = "native-encoders")]
+        if let Err(error) = &result {
+            if let Some(attempt) = self.stalls.take(self.video.codec, error) {
+                if attempt == 2 {
+                    self.meters.av1_full.store(true, Ordering::Release);
+                }
+                log::warn!(target:crate::diagnostics::TARGET,"amf_recovery=started reason=output_deadline attempt={attempt}");
+                // Reopen on the owning worker. Keep the display, transport and
+                // input session alive. The epoch boundary forces a new key.
+                self.reopen()?;
+                log::info!(target:crate::diagnostics::TARGET,"amf_recovery=completed attempt={attempt}");
+                return Ok(None);
+            }
+        }
+        result
+    }
+}
 impl Source for Desktop {
     fn drain_picture(&mut self) -> Result<Option<Vec<u8>>> {
-        self.capture.as_mut().unwrap().drain_picture()
+        let result = self.capture.as_mut().unwrap().drain_picture();
+        self.output_result(result)
     }
     fn epoch(&self) -> u32 {
         self.epoch
@@ -761,7 +815,7 @@ impl Source for Desktop {
                 if matches!(&result, Ok(Some(_))) {
                     self.recoveries = 0;
                 }
-                result
+                self.output_result(result)
             }
         }
     }

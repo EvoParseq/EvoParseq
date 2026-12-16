@@ -1,3 +1,7 @@
+EvoParseq Next — 1.0.0-next.17
+
+• Report AMD output timeouts with codec and chunk index. Recover a stalled AV1 encoder within the active session, with at most two restarts.
+
 EvoParseq Next — 1.0.0-next.16
 
 • Skip AV1 output marked as damaged by Intel oneVPL and request a clean reference immediately.
