@@ -1,3 +1,10 @@
+EvoParseq Next — 1.0.0-next.11
+
+• Retry missed Nostr offers and refresh signed inboxes after delivery failures.
+• Pause writes to rate-limited relays while keeping their subscriptions active.
+• Handle AMD AV1 tile padding and request full-frame recovery in the same session.
+• Update both the client and host for AV1 recovery feedback.
+
 EvoParseq Next — 1.0.0-next.10
 
 • Normalize AMD AV1 tile-group sizes at the encoder buffer boundary before sending.

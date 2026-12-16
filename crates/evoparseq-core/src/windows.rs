@@ -1164,6 +1164,17 @@ impl Capture {
         Ok(Some(bytes))
     }
     pub fn poll_access_unit(&mut self) -> Result<Option<Vec<u8>>> {
+        #[cfg(feature = "native-encoders")]
+        if (self.refresh.get() || self.frames == 0)
+            && self
+                .meters
+                .av1_full
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            if let Backend::Amd(encoder) = &mut self.encoder {
+                encoder.ensure_full(&self._device)?;
+            }
+        }
         if self
             ._desktop
             .capture_changed(false)

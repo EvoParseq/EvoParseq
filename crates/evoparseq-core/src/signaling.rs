@@ -275,7 +275,7 @@ fn protected_unseal(
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 enum Received {
     Signal(Box<Signal>),
-    Acknowledged(bool),
+    Acknowledged(bool, bool),
     RelayControl(usize, Vec<serde_json::Value>),
 }
 const PEER_LIST_SUBSCRIPTION: &str = "evoparseq-peer";
@@ -610,7 +610,10 @@ impl Mailbox {
                         && parts[0] == "OK"
                         && parts[1] == id.to_hex()
                     {
-                        return Ok(Received::Acknowledged(parts[2] == true));
+                        return Ok(Received::Acknowledged(
+                            parts[2] == true,
+                            automatic::rate_limited(parts),
+                        ));
                     }
                 }
                 if self.public_only

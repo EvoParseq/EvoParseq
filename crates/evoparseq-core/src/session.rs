@@ -169,6 +169,7 @@ pub async fn receive_into_with_turn(
         log::info!(target:crate::diagnostics::TARGET,"connect_request=started");
         let (offer, turn) = tokio::select! {result=&mut stop=>return result,
         result=request_offer(&mut mailbox,&id,attempt,settings.stream(),provider)=>result?};
+        let id = offer.session.clone();
         if matches!(offer.body, Body::Unavailable) {
             log::warn!(target:crate::diagnostics::TARGET,"host_reported_route_unavailable=true");
             plan.failed(Failure::Unreachable);
@@ -453,19 +454,10 @@ impl HostSession {
             .ok()
             .map(|gpus| gpus.into_iter().map(|g| g.preference).collect());
         let local_candidates = description.candidates.clone();
-        step(
-            "nostr_offer_publish",
-            mailbox.send(&Signal::new(
-                request.session.clone(),
-                Body::Offer { description },
-            )?),
-        )
-        .await?;
-        let (description, pending) = step(
-            "nostr_answer_wait",
-            candidates::answer(mailbox, &request.session),
-        )
-        .await?;
+        let offer = Signal::new(request.session.clone(), Body::Offer { description })?;
+        step("nostr_offer_publish", mailbox.send(&offer)).await?;
+        let (description, pending) =
+            step("nostr_answer_wait", candidates::answer(mailbox, &offer)).await?;
         endpoint.prepare_remote(&description)?;
         let mut remote = crate::candidate_exchange::Remote::new(description.candidates.clone())?;
         if let Some(snapshot) = pending {
@@ -702,7 +694,13 @@ async fn send_worker(
                 if header.channel==Channel::Clipboard{let _=clip_tx.try_send((header.sequence,payload.to_vec()));continue;}
                 if header.channel==Channel::Control{services.apply(&worker,header.sequence,payload,&audio_tx)?;if let Some((seq,report))=services.report(start.elapsed().as_micros() as u64,&worker,&controller,&repair){crate::services::send_status(connection,seq,&report).await?;}continue;}
                 ensure!(header.channel==Channel::Feedback,"unexpected session feedback channel");
-                if payload==[1]{worker.force.store(true,Ordering::Relaxed);continue;}
+                if payload==[1] || (payload==[AV1_FULL_IDR] && video.codec==crate::config::VideoCodec::Av1){
+                    if payload==[AV1_FULL_IDR] && !worker.meters.av1_full.swap(true,Ordering::Release){
+                        log::warn!(target:crate::diagnostics::TARGET,"av1_recovery=full_frame_requested");
+                    }
+                    worker.force.store(true,Ordering::Release);
+                    continue;
+                }
                 let report=Feedback::decode(payload)?;let old=controller.bitrate();let now=start.elapsed().as_micros() as u64;
                 controller.feedback(report,now)?;repair.level(controller.parity_rows(),now);
                 if !report.request_idr {for _ in 0..4{if outbox.is_full() || !repair.retry_requested(pending.as_mut(),Request{ack:report.ack,missing:report.nacks(),now,rtt:controller.rtt_us().unwrap_or(50_000)},payload_limit,&mut extra)?{break;}outbox.push(&extra,repair.deadline(),Kind::Retry)?;wake=Instant::now();}}
@@ -723,6 +721,51 @@ async fn receive_video<W: AsyncWrite + Unpin>(
     datagram: u16,
 ) -> Result<()> {
     receive_frames(connection, &mut Recording(file), datagram).await
+}
+// Authenticated feedback, retried at the existing IDR cadence until
+// the sink accepts a complete, unsplit random access picture.
+const AV1_FULL_IDR: u8 = 2;
+#[test]
+fn av1_recovery_only_handles_split_framing_errors() {
+    use anyhow::Context;
+    let invalid = || {
+        crate::h264::av1_picture(&[0])
+            .context(crate::h264::InvalidAv1)
+            .map(|_| true)
+    };
+    let mut state = Av1Recovery::default();
+    assert!(state.accept(invalid(), false, true).is_err());
+    assert!(state
+        .accept(Err(anyhow!("device failure")), true, false)
+        .is_err());
+    assert!(!state.waiting);
+    assert!(!state.accept(invalid(), true, false).unwrap());
+    assert!(state.waiting);
+    assert!(!state.accept(Ok(false), false, true).unwrap());
+    assert!(state.waiting);
+    assert!(state.accept(Ok(true), false, true).unwrap());
+    assert!(!state.waiting);
+}
+#[derive(Default)]
+struct Av1Recovery {
+    waiting: bool,
+}
+impl Av1Recovery {
+    fn accept(&mut self, result: Result<bool>, split: bool, key: bool) -> Result<bool> {
+        match result {
+            Err(e) if split && e.is::<crate::h264::InvalidAv1>() => {
+                log::warn!(target:crate::diagnostics::TARGET,"av1_recovery=invalid_split_obu request=full_frame");
+                self.waiting = true;
+                Ok(false)
+            }
+            Ok(true) if self.waiting && !split && key => {
+                self.waiting = false;
+                log::info!(target:crate::diagnostics::TARGET,"av1_recovery=full_keyframe_accepted");
+                Ok(true)
+            }
+            other => other,
+        }
+    }
 }
 async fn receive_frames(
     connection: &DTLSConn,
@@ -745,6 +788,7 @@ async fn receive_frames(
     let mut ack = Ack::default();
     let mut newest_at = 0u64;
     let mut cadence = AckCadence::default();
+    let mut recovery = Av1Recovery::default();
     let mut want_idr = false;
     let mut last_request = 0u64;
     let mut last_feedback = 0u64;
@@ -771,7 +815,7 @@ async fn receive_frames(
             let request=want_idr && assembly.needs_keyframe() && (last_request==0 || now.saturating_sub(last_request)>=100_000);
             let (missing,missing_count)=assembly.missing(now);
             if cadence.due().is_none() && !request && missing_count==0 {continue;}
-            let body=if ack.newest.is_none(){vec![1]}else{Feedback{ack,delay_us:now.saturating_sub(newest_at).min(100_000) as u32,request_idr:request,missing,missing_count}.encode()?};
+            let body=if request && recovery.waiting{vec![AV1_FULL_IDR]}else if ack.newest.is_none(){vec![1]}else{Feedback{ack,delay_us:now.saturating_sub(newest_at).min(100_000) as u32,request_idr:request,missing,missing_count}.encode()?};
             Header {
                 channel: Channel::Feedback,
                 keyframe: false,
@@ -822,7 +866,9 @@ async fn receive_frames(
             let header=complete.header;
             if generation.is_some_and(|previous|previous!=header.generation){sink.configuration_changed();}
             generation=Some(header.generation);
-            let accepted=sink.frame_timed(&complete.bytes,header.timestamp_us).await?;
+            let accepted=if recovery.waiting && (split || !header.keyframe){false}else{
+                recovery.accept(sink.frame_timed(&complete.bytes,header.timestamp_us).await,split,header.keyframe)?
+            };
             if first_frame{log::info!(target:crate::diagnostics::TARGET,"first_assembled_frame bytes={} keyframe={} sink_accepted={accepted}",complete.bytes.len(),header.keyframe);first_frame=false;}
             if accepted && header.keyframe{want_idr=false;}
             if !accepted || sink.request_idr(){assembly.require_keyframe();want_idr=true;cadence.force(now);break;}

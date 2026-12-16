@@ -8,6 +8,7 @@ use tokio::{net::TcpListener, sync::broadcast, task::JoinHandle};
 struct Store {
     events: Vec<Event>,
     reject: bool,
+    limited: bool,
     closed: bool,
     offline: bool,
     stall_catalogue: bool,
@@ -110,6 +111,73 @@ async fn fast_recipient_socket_wins_reuse_even_when_the_first_listed_relay_is_sl
     assert_eq!(am.outbound.as_ref().unwrap().0, f.urls[3]);
 }
 
+#[tokio::test]
+async fn missed_offer_restarts_with_an_authenticated_fresh_session() {
+    let f = Fixture::new(3).await;
+    let host = Keys::generate();
+    let client = Keys::generate();
+    let mut hm = Inbox::Automatic(Box::new(
+        f.inbox(host.clone(), client.public_key(), "retry-h").await,
+    ));
+    let mut cm = Inbox::Automatic(Box::new(
+        f.inbox(client, host.public_key(), "retry-c").await,
+    ));
+    let id = session_id().unwrap();
+    let (result, response) = tokio::join!(
+        async {
+            let request = crate::session::await_request(&mut hm).await?;
+            assert_ne!(request.session, id);
+            hm.send(&Signal::new(request.session, Body::Unavailable)?)
+                .await
+        },
+        cm.retry_offer(
+            &id,
+            0,
+            crate::config::Video::default().into(),
+            Duration::from_millis(10)
+        )
+    );
+    result.unwrap();
+    let response = response.unwrap();
+    assert_ne!(response.session, id);
+    assert!(matches!(response.body, Body::Unavailable));
+}
+#[tokio::test]
+async fn limited_relay_is_skipped_and_new_signed_inbox_receives_retry() {
+    let f = Fixture::new(4).await;
+    let b = Keys::generate();
+    let mut am = f.inbox(Keys::generate(), b.public_key(), "limited").await;
+    let now = unix_seconds().unwrap();
+    let old = vec![f.urls[3].clone()];
+    am.cache.peer = Some(policy::announce(&b, &old, now).unwrap());
+    let fresh = policy::announce(&b, &[f.urls[2].clone()], now + 1).unwrap();
+    publish(&f.network, &f.urls[0], &fresh).await.unwrap();
+    f.stores[3].lock().unwrap().limited = true;
+    let signal = Signal::new(
+        session_id().unwrap(),
+        Body::Connect {
+            host_instance: session_id().unwrap(),
+            route: 0,
+            stream: crate::config::Video::default().into(),
+        },
+    )
+    .unwrap();
+    am.send_to(old.clone(), &signal).await.unwrap();
+    assert_eq!(am.cache.peer.as_ref().unwrap().id, fresh.id);
+    let mut urls = f.urls.clone();
+    am.filter_writes(&mut urls);
+    assert_eq!(urls, f.urls[..3]);
+    am.write_pause.insert(old[0].clone(), Instant::now());
+    let mut urls = old.clone();
+    am.filter_writes(&mut urls);
+    assert_eq!(urls, old);
+    assert!(!rate_limited(&[
+        json!("OK"),
+        json!("id"),
+        json!(true),
+        json!("rate-limited: ignored")
+    ]));
+}
 #[tokio::test]
 async fn recipient_only_socket_is_reused_and_closed_socket_reconnects_without_retrying_rejection() {
     let f = Fixture::new(4).await;
@@ -763,7 +831,7 @@ async fn authenticated_trickle_drivers_exchange_end_of_candidates_and_preserve_d
     let mut bg = b.start_gathering().unwrap();
     let ad = ag.initial(&a).await.unwrap();
     let bd = bg.initial(&b).await.unwrap();
-    bm.send(&Signal::new(id.clone(),Body::Offer{description:bd.clone()}).unwrap()).await.unwrap();
+    let offer=Signal::new(id.clone(),Body::Offer{description:bd.clone()}).unwrap();bm.send(&offer).await.unwrap();
     assert!(matches!(am.offer(&id,0,crate::config::Video::default()).await.unwrap().body,Body::Offer{..}));
     // Exercise candidate snapshots arriving before the Answer on real encrypted
     // NIP-59 messages, then the production driver and real ICE/DTLS below.
@@ -795,7 +863,7 @@ async fn authenticated_trickle_drivers_exchange_end_of_candidates_and_preserve_d
     )
     .await
     .unwrap();
-    let (answer, pending) = answer(&mut bm, &id).await.unwrap();
+    let (answer, pending) = answer(&mut bm, &offer).await.unwrap();
     assert_eq!(pending, Some(early));
     a.prepare_remote(&bd).unwrap();
     b.prepare_remote(&answer).unwrap();
@@ -1027,13 +1095,13 @@ impl Fixture {
                                 let value:Value=serde_json::from_str(&text).unwrap();
                                 if value[0]=="EVENT" {
                                     let event:Event=serde_json::from_value(value[1].clone()).unwrap();assert!(event.verify().is_ok());
-                                    let accepted=!store.lock().unwrap().reject;
+                                    let (accepted,reason)={let state=store.lock().unwrap();(!state.reject && !state.limited,if state.limited {"rate-limited: fixture"}else{""})};
                                     if accepted {store.lock().unwrap().events.push(event.clone());}
                                     let replies=std::mem::take(&mut store.lock().unwrap().early_replies);
                                     for reply in replies {if socket.send(Message::Text(json!(["EVENT","evoparseq",reply]).to_string().into())).await.is_err(){return}}
                                     let delay={let state=store.lock().unwrap();state.ack_delay+if subscriptions.contains_key("evoparseq-probe"){state.probe_delay}else{Duration::ZERO}};
                                     tokio::time::sleep(delay).await;
-                                    if socket.send(Message::Text(json!(["OK",event.id.to_hex(),accepted,""]).to_string().into())).await.is_err(){return}
+                                    if socket.send(Message::Text(json!(["OK",event.id.to_hex(),accepted,reason]).to_string().into())).await.is_err(){return}
                                     if accepted {let _=bus.send(event);}
                                     if store.lock().unwrap().close_after_ack {let _=socket.close(None).await;return}
                                 } else if value[0]=="REQ" {

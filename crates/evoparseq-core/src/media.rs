@@ -84,6 +84,7 @@ impl Configuration {
 }
 #[derive(Default)]
 pub struct Meters {
+    pub av1_full: AtomicBool,
     pub cursor_composition: std::sync::atomic::AtomicU8,
     pub cursor_changed: tokio::sync::Notify,
     pub slice_rows: AtomicU32,
@@ -230,7 +231,7 @@ impl Worker {
                     if rate > 0 {
                         source.set_bitrate(rate)?;
                     }
-                    if worker_force.swap(false, Ordering::Relaxed) {
+                    if worker_force.swap(false, Ordering::Acquire) {
                         source.request_keyframe()?;
                     }
                     if epoch != source.epoch() {

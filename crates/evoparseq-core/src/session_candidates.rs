@@ -61,8 +61,9 @@ impl Driver<'_> {
 #[cfg(any(feature = "host-capture", test))]
 pub(crate) async fn answer(
     mailbox: &mut Inbox,
-    id: &str,
+    offer: &Signal,
 ) -> Result<(Description, Option<Snapshot>)> {
+    let id = &offer.session;
     tokio::time::timeout(std::time::Duration::from_secs(30), async {
         let mut pending: Option<Snapshot> = None;
         loop {
@@ -79,7 +80,7 @@ pub(crate) async fn answer(
                 }
                 // The client may have sent its one liveness query while a
                 // valid offer was still in flight. It must not abort ICE setup.
-                Body::Discover => {}
+                Body::Discover => mailbox.reoffer(offer),
                 _ => bail!("expected authenticated answer"),
             }
         }

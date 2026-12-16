@@ -36,7 +36,8 @@ where
         use crate::video_stream::{Codec, PacketInfo};
         use evoparseq_core::config::VideoCodec;
         let info = if self.codec == VideoCodec::Av1 {
-            let (idr, parameters) = evoparseq_core::h264::av1_picture(bytes)?;
+            let (idr, parameters) = evoparseq_core::h264::av1_picture(bytes)
+                .context(evoparseq_core::h264::InvalidAv1)?;
             PacketInfo {
                 codec: Codec::Av1,
                 idr,

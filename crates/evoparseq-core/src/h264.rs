@@ -101,6 +101,14 @@ pub(crate) fn sized_obu(mut data: &[u8]) -> Result<(&[u8], &[u8])> {
 
     Ok(data.split_at(size as usize))
 }
+/// Typed validation context. Device failures must not trigger framing recovery.
+#[derive(Debug)]
+pub struct InvalidAv1;
+impl std::fmt::Display for InvalidAv1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Invalid AV1 access unit")
+    }
+}
 /// Low-overhead AV1, one displayed picture per sample. Hardware sessions
 /// use normal sequence headers, no hidden pictures or display reordering.
 pub fn av1_picture(mut data: &[u8]) -> Result<(bool, bool)> {

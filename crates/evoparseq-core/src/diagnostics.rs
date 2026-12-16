@@ -76,7 +76,7 @@ pub fn enable_console() -> Result<()> {
     Ok(())
 }
 
-fn reason(text: &str) -> &'static str {
+pub(crate) fn reason(text: &str) -> &'static str {
     match text.split(':').next().unwrap_or("") {
         "auth-required" => "auth-required",
         "rate-limited" => "rate-limited",

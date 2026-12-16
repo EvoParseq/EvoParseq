@@ -15,7 +15,8 @@ enum Layout {
     Unrecognized { offset: usize },
 }
 
-fn layout(bytes: &[u8]) -> Layout {
+fn layout(bytes: &[u8], last: bool) -> Layout {
+    let mut complete_tile = false;
     let mut remaining = bytes;
     for _ in 0..256 {
         let offset = bytes.len() - remaining.len();
@@ -43,9 +44,13 @@ fn layout(bytes: &[u8]) -> Layout {
         let Ok((payload, tail)) = sized_obu(body) else {
             return unknown;
         };
-        // Only discard zeros *outside* a fully delimited tile. In particular
-        // never search the compressed payload for a possible next header.
-        if group && !payload.is_empty() && tail.first() == Some(&0) && tail.iter().all(|&b| b == 0)
+        // Never look for headers inside entropy data. Some TILE_LAST buffers
+        // have a 128-byte suffix after the declared OBUs. Only recognize it
+        // at a zero (not a sized OBU) boundary after a complete tile.
+        complete_tile |= group && !payload.is_empty();
+        if complete_tile
+            && tail.first() == Some(&0)
+            && ((last && tail.len() == 128) || tail.iter().all(|&b| b == 0))
         {
             return Layout::Padded {
                 end: bytes.len() - tail.len(),
@@ -62,6 +67,7 @@ fn layout(bytes: &[u8]) -> Layout {
 pub(super) struct Picture {
     fragmented: bool,
     reported: bool,
+    reported_last: bool,
 }
 
 impl Picture {
@@ -81,13 +87,14 @@ impl Picture {
         if self.fragmented {
             return subframe::pack(bytes, index, last, key);
         }
-        let framing = layout(bytes);
+        let framing = layout(bytes, last);
         self.fragmented = matches!(framing, Layout::Unrecognized { .. });
         if !self.reported && !probe && index == 0 && !last {
             log::info!(target:crate::diagnostics::TARGET,"amf_av1_output=early_tile");
             self.reported = true;
         }
-        if probe {
+        if probe || !self.reported_last {
+            self.reported_last |= last && !probe;
             log::info!(target:crate::diagnostics::TARGET,"amf_av1_tile index={index} last={last} bytes={} framing={framing:?}",bytes.len());
         }
         match framing {
@@ -118,6 +125,28 @@ mod tests {
     use super::*;
     fn pack(bytes: &[u8], index: u8, last: bool, key: bool, probe: bool) -> Result<Vec<u8>> {
         Picture::default().pack(bytes, index, last, key, probe)
+    }
+    #[test]
+    fn last_tile_reserve_is_outside_declared_obus_only() {
+        let mut bytes = vec![34, 3, 9, 0, 0, 122, 1, 7];
+        let end = bytes.len();
+        bytes.resize(end + 128, 0);
+        bytes[end + 7] = 0x81;
+        assert_eq!(layout(&bytes, true), Layout::Padded { end });
+        assert_eq!(
+            &pack(&bytes, 1, true, false, false).unwrap()[2..],
+            &bytes[..end]
+        );
+        assert_eq!(layout(&bytes, false), Layout::Unrecognized { offset: end });
+        bytes.pop();
+        assert_eq!(layout(&bytes, true), Layout::Unrecognized { offset: end });
+        bytes[end + 7] = 0;
+        assert_eq!(layout(&bytes, true), Layout::Padded { end });
+        bytes.truncate(end);
+        assert_eq!(layout(&bytes, true), Layout::Sized);
+        let mut payload = vec![34, 128, 1];
+        payload.resize(131, 0);
+        assert_eq!(layout(&payload, true), Layout::Sized);
     }
     #[test]
     fn continuation_is_not_an_external_header() {
@@ -159,7 +188,7 @@ mod tests {
             let (body, tail) = sized_obu(&out[PREFIX.len() + 3..]).unwrap();
             assert_eq!(body, &input[PREFIX.len() + 1..]);
             assert!(tail.is_empty());
-            assert_eq!(layout(&out[2..]), Layout::Sized);
+            assert_eq!(layout(&out[2..], false), Layout::Sized);
             assert_eq!(pack(&out[2..], 0, false, true, false).unwrap(), out);
         }
     }
@@ -178,11 +207,11 @@ mod tests {
             &[34, 1, 1, 0, 3],
             &[34, 0, 0],
         ] {
-            assert!(matches!(layout(input), Layout::Unrecognized { .. }));
+            assert!(matches!(layout(input, true), Layout::Unrecognized { .. }));
             assert_eq!(&pack(input, 1, true, false, false).unwrap()[2..], input);
         }
         assert!(matches!(
-            layout(&[18, 0].repeat(257)),
+            layout(&[18, 0].repeat(257), true),
             Layout::Unrecognized { .. }
         ));
         let mut large = vec![0; MAX_FRAME - 2];

@@ -35,6 +35,26 @@ const HEALTH_INTERVAL: Duration = Duration::from_secs(15);
 const CACHE_LIMIT: usize = 128 * 1024;
 const MAX_PUBLICATIONS: usize = 2 * (TARGET + BOOTSTRAPS.len());
 type ReusableSocket = (String, Box<Socket>, Instant);
+// An explicit NIP-20 rate limit applies to writes, not to the existing subscription.
+struct Limited(String);
+impl std::fmt::Debug for Limited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+impl std::fmt::Display for Limited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("relay publication rate limited")
+    }
+}
+impl std::error::Error for Limited {}
+pub(super) fn rate_limited(parts: &[Value]) -> bool {
+    parts.get(2) == Some(&Value::Bool(false))
+        && parts
+            .get(3)
+            .and_then(Value::as_str)
+            .is_some_and(|s| crate::diagnostics::reason(s) == "rate-limited")
+}
 type Publication = (EventId, bool, Result<Option<ReusableSocket>>);
 enum StartupResult {
     Probe(String, Result<(u64, Box<Socket>)>),
@@ -197,40 +217,84 @@ impl Inbox {
         stream: impl Into<crate::config::Stream>,
     ) -> Result<Signal> {
         let stream = stream.into();
-        tokio::time::timeout(Duration::from_secs(30), async {
-            let first = if matches!(self, Self::Automatic(_)) {
-                match tokio::time::timeout(Duration::from_millis(750), self.receive(Some(id))).await
-                {
-                    Ok(result) => result?,
-                    Err(_) => {
-                        // A reachable bootstrap can still hold an older signed
-                        // instance. One authenticated liveness exchange repairs
-                        // that case without slowing the normal offer path.
-                        if let Self::Automatic(mailbox) = self {
-                            mailbox.queue_discovery(id)?;
-                        }
-                        self.receive(Some(id)).await?
-                    }
-                }
-            } else {
-                self.receive(Some(id)).await?
-            };
-            if let Body::Challenge { host_instance } = first.body {
-                self.send(&Signal::new(
-                    id.into(),
-                    Body::Connect {
-                        host_instance,
-                        route,
-                        stream,
-                    },
-                )?)
-                .await?;
-                self.receive(Some(id)).await
-            } else {
-                Ok(first)
+        if matches!(self, Self::Manual(_)) {
+            return tokio::time::timeout(
+                Duration::from_secs(30),
+                self.wait_offer(id, route, stream),
+            )
+            .await?;
+        }
+        self.retry_offer(id, route, stream, Duration::from_secs(4))
+            .await
+    }
+    async fn retry_offer(
+        &mut self,
+        id: &str,
+        route: u8,
+        stream: crate::config::Stream,
+        first_wait: Duration,
+    ) -> Result<Signal> {
+        if let Ok(result) =
+            tokio::time::timeout(first_wait, self.wait_offer(id, route, stream.clone())).await
+        {
+            return result;
+        }
+        // A duplicate Connect with the same instance and session is replay-filtered.
+        log::warn!(target:crate::diagnostics::TARGET,"offer_wait=retry attempt=2 reason=no_response");
+        tokio::time::timeout(Duration::from_secs(8), async {
+            if let Self::Automatic(m) = self {
+                m.peer_observed = false;
+                m.recipient().await?;
             }
+            let next = session_id()?;
+            self.request(&next, route, stream.clone()).await?;
+            self.wait_offer(&next, route, stream).await
         })
         .await?
+    }
+    async fn wait_offer(
+        &mut self,
+        id: &str,
+        route: u8,
+        stream: crate::config::Stream,
+    ) -> Result<Signal> {
+        let first = if matches!(self, Self::Automatic(_)) {
+            match tokio::time::timeout(Duration::from_millis(750), self.receive(Some(id))).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    // A reachable bootstrap can still hold an older signed
+                    // instance. One authenticated liveness exchange repairs
+                    // that case without slowing the normal offer path.
+                    if let Self::Automatic(mailbox) = self {
+                        mailbox.queue_discovery(id)?;
+                    }
+                    self.receive(Some(id)).await?
+                }
+            }
+        } else {
+            self.receive(Some(id)).await?
+        };
+        if let Body::Challenge { host_instance } = first.body {
+            self.send(&Signal::new(
+                id.into(),
+                Body::Connect {
+                    host_instance,
+                    route,
+                    stream,
+                },
+            )?)
+            .await?;
+            self.receive(Some(id)).await
+        } else {
+            Ok(first)
+        }
+    }
+    #[cfg(any(feature = "host-capture", test))]
+    pub(crate) fn reoffer(&mut self, offer: &Signal) {
+        if let Self::Automatic(m) = self {
+            let queued = m.queue_peer(offer).is_ok();
+            log::info!(target:crate::diagnostics::TARGET,"offer_probe_reply queued={queued}");
+        }
     }
     pub(crate) async fn send(&mut self, signal: &Signal) -> Result<()> {
         match self {
@@ -494,22 +558,23 @@ async fn publish_connected(
 ) -> Result<Socket> {
     tokio::time::timeout(IO_TIMEOUT, async {
         if let Some(mut socket) = reused {
-            match acknowledge(&mut socket, event).await {
+            match acknowledge(&mut socket, event, url).await {
                 Ok(true) => return Ok(socket),
                 Ok(false) => bail!("relay rejected event publication"),
+                Err(e) if e.is::<Limited>() => return Err(e),
                 Err(_) => {}
             }
         }
         let mut socket = network.open(url).await?;
         ensure!(
-            acknowledge(&mut socket, event).await?,
+            acknowledge(&mut socket, event, url).await?,
             "relay rejected event publication"
         );
         Ok(socket)
     })
     .await?
 }
-async fn acknowledge(socket: &mut Socket, event: &Event) -> Result<bool> {
+async fn acknowledge(socket: &mut Socket, event: &Event, url: &str) -> Result<bool> {
     socket
         .send(Message::Text(json!(["EVENT", event]).to_string().into()))
         .await?;
@@ -519,6 +584,9 @@ async fn acknowledge(socket: &mut Socket, event: &Event) -> Result<bool> {
             continue;
         };
         if message.len() >= 4 && message[0] == "OK" && message[1] == id {
+            if rate_limited(&message) {
+                return Err(Limited(url.to_owned()).into());
+            }
             return Ok(message[2] == true);
         }
         // An optional AUTH challenge is not proof authentication is needed.
@@ -717,6 +785,7 @@ pub(crate) struct AutoMailbox {
     next_tick: Instant,
     next_catalogue: Instant,
     advertised: Vec<String>,
+    write_pause: BTreeMap<String, Instant>,
     publications: JoinSet<Publication>,
     outbound: Option<(String, Socket, Instant)>,
     pending: VecDeque<Box<Signal>>,
@@ -783,6 +852,7 @@ impl AutoMailbox {
             cache_path: path.into(),
             healthy: BTreeMap::new(),
             cooldown: BTreeMap::new(),
+            write_pause: BTreeMap::new(),
             next_tick: now,
             next_catalogue: now,
             advertised: Vec::new(),
@@ -1356,6 +1426,9 @@ impl AutoMailbox {
         result
     }
     fn queue_discovery(&mut self, id: &str) -> Result<()> {
+        self.queue_peer(&Signal::new(id.into(), Body::Discover)?)
+    }
+    fn queue_peer(&mut self, signal: &Signal) -> Result<()> {
         let event = self
             .cache
             .peer
@@ -1366,15 +1439,16 @@ impl AutoMailbox {
             !urls.is_empty(),
             "paired public key revoked its public inbox list"
         );
+        self.queue_signal(urls, signal)
+    }
+    fn queue_signal(&mut self, mut urls: Vec<String>, signal: &Signal) -> Result<()> {
         self.collect_publications();
-        if self.publications.len() + urls.len() > MAX_PUBLICATIONS {
+        self.filter_writes(&mut urls);
+        if urls.is_empty() || self.publications.len() + urls.len() > MAX_PUBLICATIONS {
             log::warn!(target:crate::diagnostics::TARGET,"discovery_probe=deferred reason=publication_budget");
             return Ok(());
         }
-        let event = Arc::new(
-            self.mailbox
-                .seal_signal(&Signal::new(id.into(), Body::Discover)?)?,
-        );
+        let event = Arc::new(self.mailbox.seal_signal(signal)?);
         for url in urls {
             let network = self.network.clone();
             let event = Arc::clone(&event);
@@ -1389,14 +1463,52 @@ impl AutoMailbox {
         let destinations = self.destinations().await?;
         self.send_to(destinations, signal).await
     }
-    async fn send_to(&mut self, destinations: Vec<String>, signal: &Signal) -> Result<()> {
-        let event = self.mailbox.seal_signal(signal)?;
-        self.publish_event(
-            destinations.into_iter().map(|url| (url, true)).collect(),
-            event,
-        )
-        .await
-        .context("no recipient inbox acknowledged the encrypted signal")
+    fn pause_writes(&mut self, url: String) {
+        let now = Instant::now();
+        self.write_pause.retain(|_, until| *until > now);
+        if self.write_pause.len() < MAX_PUBLICATIONS {
+            self.write_pause.insert(url, now + HEALTH_INTERVAL);
+        }
+        log::warn!(target:crate::diagnostics::TARGET,"publication_result=rate_limited pause_ms={}",HEALTH_INTERVAL.as_millis());
+    }
+    fn filter_writes(&mut self, urls: &mut Vec<String>) {
+        let now = Instant::now();
+        self.write_pause.retain(|_, until| *until > now);
+        urls.retain(|url| !self.write_pause.contains_key(url));
+    }
+    async fn send_to(&mut self, mut destinations: Vec<String>, signal: &Signal) -> Result<()> {
+        let kind = match signal.body {
+            Body::Connect { .. } => "connect",
+            Body::Offer { .. } => "offer",
+            Body::Answer { .. } => "answer",
+            _ => "other",
+        };
+        for attempt in 1..=2 {
+            self.collect_publications();
+            let total = destinations.len();
+            self.filter_writes(&mut destinations);
+            let available = destinations.len();
+            let start = Instant::now();
+            let result = if available == 0 {
+                Err(anyhow!("all recipient relays cooling down"))
+            } else {
+                let event = self.mailbox.seal_signal(signal)?;
+                self.publish_event(
+                    destinations.into_iter().map(|url| (url, true)).collect(),
+                    event,
+                )
+                .await
+            };
+            log::info!(target:crate::diagnostics::TARGET,"signal_publish kind={kind} attempt={attempt} destinations={available} paused={} acknowledged={} elapsed_ms={}",total-available,result.is_ok(),start.elapsed().as_millis());
+            if result.is_ok() || attempt == 2 || kind == "other" {
+                return result.context("no recipient inbox acknowledged the encrypted signal");
+            }
+            self.peer_observed = false;
+            self.outbound = None;
+            destinations = self.recipient().await?;
+            log::info!(target:crate::diagnostics::TARGET,"peer_list_source=retry_query destinations={}",destinations.len());
+        }
+        unreachable!()
     }
     async fn publish_event(
         &mut self,
@@ -1514,8 +1626,12 @@ impl AutoMailbox {
             let result = tokio::select! {
                 item=self.mailbox.receive_item(None,primary_slot.map(|slot|(slot,event_id)),None),if primary_slot.is_some()=>{
                     match item {
-                        Ok(Received::Acknowledged(true))=>return Ok(()),
-                        Ok(Received::Acknowledged(false))|Err(_)=>{primary_slot=None;remaining-=1;if remaining==0 {break;}},
+                        Ok(Received::Acknowledged(true,_))=>return Ok(()),
+                        Ok(Received::Acknowledged(false,limited))=>{
+                            if let (true,Some(slot))=(limited,primary_slot){self.pause_writes(self.urls[self.mailbox.relay_indices[slot]].clone());}
+                            primary_slot=None;remaining-=1;if remaining==0 {break;}
+                        },
+                        Err(_)=>{primary_slot=None;remaining-=1;if remaining==0 {break;}},
                         Ok(Received::Signal(signal))=>self.buffer_signal(signal),
                         Ok(Received::RelayControl(_,parts))=>self.observe_control(&parts),
                     }
@@ -1545,6 +1661,13 @@ impl AutoMailbox {
     ) -> Option<(EventId, bool, bool)> {
         let (id, eligible, result) = completed.ok()?;
         let accepted = result.is_ok();
+        if let Err(error) = &result {
+            if let Some(limited) = error.downcast_ref::<Limited>() {
+                self.pause_writes(limited.0.clone());
+            } else {
+                log::warn!(target:crate::diagnostics::TARGET,"publication_result=unacknowledged timeout={}",error.is::<tokio::time::error::Elapsed>());
+            }
+        }
         if let Ok(Some((url, socket, acknowledged_at))) = result {
             // The first successful eligible ACK supplies the cached socket.
             // Slower fanout completions must not replace that working socket.
@@ -1588,7 +1711,7 @@ impl AutoMailbox {
                 result=self.mailbox.receive_item(session,None,None),if has_streams=>match result {
                     Ok(Received::Signal(signal))=>return Ok(*signal),
                     Ok(Received::RelayControl(_,parts))=>self.observe_control(&parts),
-                    Ok(Received::Acknowledged(_))=>{},
+                    Ok(Received::Acknowledged(..))=>{},
                     Err(_)=>{self.mailbox.live.fill(false);self.next_tick=Instant::now();}
                 },
                 result=self.refreshes.join_next(),if !self.refreshes.is_empty()=>{
@@ -1631,6 +1754,7 @@ impl AutoMailbox {
             cache_path: self.cache_path.clone(),
             healthy: self.healthy.clone(),
             cooldown: self.cooldown.clone(),
+            write_pause: self.write_pause.clone(),
             next_tick: self.next_tick,
             next_catalogue: self.next_catalogue,
             advertised: self.advertised.clone(),

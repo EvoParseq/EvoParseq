@@ -438,6 +438,9 @@ impl Encoder {
             if self.video.codec == VideoCodec::Av1 {
                 self.set(w!("Av1NumTilesPerFrame"), integer(2))?;
                 self.set(w!("Av1TileGroupObu"), boolean(true))?;
+                if self.tuned {
+                    self.set(w!("Av1FillerData"), boolean(false))?;
+                }
                 self.set(w!("AV1OutputMode"), integer(1))?;
             } else {
                 self.set(w!("HevcSlicesPerFrame"), integer(2))?;
@@ -504,6 +507,23 @@ impl Encoder {
         }
         Ok(())
     }
+    pub fn ensure_full(&mut self, device: &ID3D11Device) -> Result<()> {
+        if self.split && self.video.codec == VideoCodec::Av1 {
+            let full = Self::open_mode(device, self.video, self.rows, false, self.tuned)
+                .or_else(|e| {
+                    if self.tuned {
+                        Self::open_mode(device, self.video, self.rows, false, false)
+                    } else {
+                        Err(e)
+                    }
+                })
+                .context(crate::config::EncoderIssue::Initialization(VideoCodec::Av1))?;
+            *self = full;
+            self.request_keyframe();
+            log::warn!(target:crate::diagnostics::TARGET,"amf_av1_output=full_frame recovery=true");
+        }
+        Ok(())
+    }
     pub fn encode(
         &mut self,
         sample: &IMFSample,
@@ -531,16 +551,7 @@ impl Encoder {
                 log::warn!(target:crate::diagnostics::TARGET,"amf_av1_probe=invalid_tile_stream retry=full_frame");
                 // SAFETY: the capture worker owns this live D3D11 texture.
                 let device = unsafe { texture.GetDevice()? };
-                let full = Self::open_mode(&device, self.video, self.rows, false, self.tuned)
-                    .or_else(|e| {
-                        if self.tuned {
-                            Self::open_mode(&device, self.video, self.rows, false, false)
-                        } else {
-                            Err(e)
-                        }
-                    })
-                    .context(crate::config::EncoderIssue::Initialization(VideoCodec::Av1))?;
-                *self = full;
+                self.ensure_full(&device)?;
                 let (bytes, pts) = self.encode_picture(sample, texture, timestamp)?;
                 ensure!(
                     crate::h264::av1_picture(&bytes).is_ok_and(|info| info == (true, true)),
