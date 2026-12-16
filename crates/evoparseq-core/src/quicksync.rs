@@ -89,6 +89,7 @@ impl Parameters {
                 CodecProfile: match video.codec {
                     VideoCodec::H264 => MFX_PROFILE_AVC_HIGH,
                     VideoCodec::Hevc if video.hdr => MFX_PROFILE_HEVC_MAIN10,
+                    VideoCodec::Hevc if video.full_chroma => MFX_PROFILE_HEVC_REXT,
                     VideoCodec::Hevc => MFX_PROFILE_HEVC_MAIN,
                     VideoCodec::Av1 => MFX_PROFILE_AV1_MAIN,
                 } as u16,
@@ -100,10 +101,16 @@ impl Parameters {
                 info.BitDepthChroma = 10;
                 info.Shift = 1;
                 MFX_FOURCC_P010 as u32
+            } else if video.full_chroma {
+                MFX_FOURCC_AYUV as u32
             } else {
                 MFX_FOURCC_NV12 as u32
             };
-            info.ChromaFormat = MFX_CHROMAFORMAT_YUV420 as u16;
+            info.ChromaFormat = if video.full_chroma {
+                MFX_CHROMAFORMAT_YUV444 as u16
+            } else {
+                MFX_CHROMAFORMAT_YUV420 as u16
+            };
             info.PicStruct = MFX_PICSTRUCT_PROGRESSIVE as u16;
             info.FrameRateExtN = video.fps;
             info.FrameRateExtD = 1;
@@ -196,6 +203,8 @@ impl Parameters {
                     && mfx.FrameInfo.FourCC
                         == if video.hdr {
                             MFX_FOURCC_P010 as u32
+                        } else if video.full_chroma {
+                            MFX_FOURCC_AYUV as u32
                         } else {
                             MFX_FOURCC_NV12 as u32
                         }
@@ -238,7 +247,8 @@ unsafe extern "C" fn allocate(
         let allocator = &*this.cast::<Allocator>();
         let request = &*request;
         if (request.Info.FourCC != MFX_FOURCC_NV12 as u32
-            && request.Info.FourCC != MFX_FOURCC_P010 as u32)
+            && request.Info.FourCC != MFX_FOURCC_P010 as u32
+            && request.Info.FourCC != MFX_FOURCC_AYUV as u32)
             || request.Type as i32 & MFX_MEMTYPE_SYSTEM_MEMORY != 0
             || request.NumFrameSuggested == 0
             || request.NumFrameSuggested > 32
@@ -262,7 +272,9 @@ unsafe extern "C" fn allocate(
                 Height: dimensions.Height as u32,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: if request.Info.FourCC == MFX_FOURCC_P010 as u32 {
+                Format: if request.Info.FourCC == MFX_FOURCC_AYUV as u32 {
+                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_AYUV
+                } else if request.Info.FourCC == MFX_FOURCC_P010 as u32 {
                     windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_P010
                 } else {
                     DXGI_FORMAT_NV12
@@ -716,6 +728,19 @@ mod tests {
             };
             let params = Parameters::new(video, 0);
             params.verify(video).unwrap();
+            for (hdr, full_chroma) in [(true, false), (false, true)] {
+                let next = Video {
+                    hdr,
+                    full_chroma,
+                    ..video
+                };
+                if next.validate().is_ok() {
+                    let params = Parameters::new(next, 0);
+                    params.verify(next).unwrap();
+                    assert!(params.verify(video).is_err());
+                    assert_eq!(params.signal.ColourPrimaries, if hdr { 9 } else { 1 });
+                }
+            }
         }
     }
 

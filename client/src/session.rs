@@ -106,7 +106,6 @@ pub fn run(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    *window.requested_video.lock().unwrap() = settings.video;
     let pipeline = Pipeline::start(
         window.clone(),
         crate::video_output::DisplayCatchUpPolicy::Fixed,
@@ -121,7 +120,7 @@ pub fn run(
                 if window.closing.load(Ordering::Acquire){return Ok(())}
                 let shape=window.panel.stats.lock().unwrap().as_ref().map(|s|crate::session_controls::cursor_signature(s,window.panel.cursor_ack.load(Ordering::Acquire)));
                 if shape!=cursor {cursor=shape;window.refresh_cursor();}
-                if let Some(stage)=pipeline.failure(){decoder_diagnostics(&pipeline.snapshot());anyhow::bail!("EvoParseq video failed: {stage}");}
+                if let Some(stage)=pipeline.failure(){decoder_diagnostics(&pipeline.snapshot());anyhow::bail!("{}",crate::presentation::video_error(stage));}
                 if last.elapsed()>=Duration::from_secs(1){
                     let snapshot=pipeline.snapshot();
                     let size=snapshot.width.zip(snapshot.height);

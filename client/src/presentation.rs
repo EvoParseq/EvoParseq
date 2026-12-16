@@ -1,6 +1,25 @@
 //! Canonical product copy/layout. Adapters never invent capability or metrics.
 pub const SESSION_METRICS: &str = "Decode N/A | Encode N/A | RTT N/A";
 pub const STATS: &str = "Network N/A\nVideo N/A\nAudio N/A";
+pub fn video_error(stage: &str) -> String {
+    match stage {
+        "video-amf-init" => {
+            "AMD AMF could not initialize this format. Check the Radeon driver and selected codec."
+                .into()
+        }
+        "video-vpl-init" => {
+            "Intel Quick Sync could not initialize. Check the oneVPL dispatcher and selected codec."
+                .into()
+        }
+        "video-native-decoder-unsupported" => {
+            "Select an NVIDIA, AMD or Intel adapter for video decoding.".into()
+        }
+        "video-hdr-conversion" | "video-output-colorspace" => {
+            "This display path cannot present HDR. Check Windows HDR settings.".into()
+        }
+        _ => format!("EvoParseq video failed: {stage}"),
+    }
+}
 pub fn input_mode(index: usize) -> Option<u8> {
     [
         0,
@@ -239,6 +258,21 @@ fn stats_groups_at(
                         .map(|_| "Off · full frame".into()),
                     "",
                 ),
+                metric(
+                    "Decoder",
+                    client.and_then(|c| c.decoder.map(str::to_owned)),
+                    "",
+                ),
+                metric(
+                    "Chroma",
+                    client.and_then(|c| c.decoded_chroma.map(str::to_owned)),
+                    "",
+                ),
+                metric(
+                    "Bit depth",
+                    client.and_then(|c| c.decoded_bit_depth.map(|d| d.to_string())),
+                    "bit",
+                ),
                 metric("GPU", client.and_then(|c| c.adapter.clone()), ""),
                 metric(
                     "Decoded FPS",
@@ -429,6 +463,15 @@ mod tests {
     }
     #[test]
     fn card_metrics_keep_unknowns_units_and_requested_vs_effective_status() {
+        for (stage, label) in [
+            ("video-amf-init", "AMF"),
+            ("video-vpl-init", "oneVPL"),
+            ("video-native-decoder-unsupported", "adapter"),
+            ("video-hdr-conversion", "HDR"),
+            ("other", "other"),
+        ] {
+            assert!(video_error(stage).contains(label));
+        }
         let panel = evoparseq_core::control::Panel::default();
         let groups = stats_groups(&panel, None, None);
         assert_eq!(groups.len(), 5);
@@ -455,6 +498,41 @@ mod tests {
             rejected: false,
             pending: false,
         });
+        let metric = |groups: Vec<MetricGroup>, label| {
+            groups
+                .into_iter()
+                .flat_map(|g| g.values)
+                .find(|m| m.label == label)
+                .unwrap()
+        };
+        assert_eq!(
+            metric(stats_groups(&panel, Some(&host), None), "Encode subframe").value,
+            "Off · full frame"
+        );
+        panel
+            .split_picture
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        for (codec, label) in [
+            (evoparseq_core::config::VideoCodec::Av1, "On · tiles"),
+            (evoparseq_core::config::VideoCodec::Hevc, "On · slices"),
+        ] {
+            host.video
+                .as_mut()
+                .unwrap()
+                .applied
+                .as_mut()
+                .unwrap()
+                .video
+                .codec = codec;
+            assert_eq!(
+                metric(stats_groups(&panel, Some(&host), None), "Encode subframe").value,
+                label
+            );
+        }
+        host.video.as_mut().unwrap().applied = Some(live);
+        panel
+            .split_picture
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         let mut client = crate::video_output::Snapshot::default();
         client
             .local_timing
@@ -465,13 +543,6 @@ mod tests {
             presentation_fps: 58.,
             decoder_input_mbps: Some(12.345),
         });
-        let metric = |groups: Vec<MetricGroup>, label| {
-            groups
-                .into_iter()
-                .flat_map(|g| g.values)
-                .find(|m| m.label == label)
-                .unwrap()
-        };
         assert_eq!(
             metric(stats_groups(&panel, Some(&host), Some(&client)), "Decode").value,
             "0.45"

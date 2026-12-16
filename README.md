@@ -25,13 +25,8 @@ unaffected. Use matching client and host builds from this branch.
 - **Automatic Nostr signaling discovery**, using public relays, signed NIP-65
   relay lists and encrypted NIP-59 messages. Relays carry signaling, not media.
   They do not automatically synchronize their stored events with each other.
-- **Hardware H.264 encoding** through native NVIDIA NVENC, AMD AMF and Intel
-  Quick Sync/oneVPL backends. D3D11 capture and BGRA-to-NV12 conversion keep
-  pixels on the GPU. Software encoding fallback is disabled.
-- **GPU video decoding and presentation** through the Windows Media
-  Foundation/D3D11 backend, with codec parsing, recovery and HEVC capability
-  code retained for later protocol support. The current GPU processing path
-  is not the application's Zero copy mode.
+- **H.264, HEVC and AV1** use native NVENC, AMF and Quick Sync encoders on supported GPUs. D3D11 converts capture surfaces to the encoder format on the GPU.
+- **Decoding** uses AMF on AMD, oneVPL on Intel and D3D11-aware Media Foundation on NVIDIA. The renderer reads GPU decoder surfaces and performs a conversion pass. This is GPU-resident processing.
 - **Client-controlled sessions**: saved defaults for resolution, FPS, bitrate,
   H.264 slices, audio, input and display. Live session controls apply supported
   changes immediately; changing the encoding GPU requires reconnecting.
@@ -143,9 +138,11 @@ Bounds, expiry and replay protection are enforced at the endpoints. This is
 not a post-quantum profile or a claim of independent security certification.
 See [security and latency](docs/evoparseq-security-and-latency.md).
 
-H.264 is the current host codec. HEVC/subframe HEVC and HDR
-require further integration and validation. Retaining a decoder capability
-does not mean that the protocol currently advertises that streaming mode.
+Select a codec before connecting and update both endpoints together. The default is H.264. NVIDIA clients need the corresponding Windows codec transform. Intel clients need the oneVPL dispatcher. A codec choice requires support on both machines.
+
+AMF requests two HEVC slices or AV1 tiles and retries full-frame initialization if the request fails. Stats report split delivery only after receiving multiple parts of the same picture. Each part uses the WAN recovery path. Decoders receive complete pictures. Other encoders currently use full-frame delivery.
+
+HDR requests a 10-bit virtual display or requires an active physical HDR display. GPU support for FP16 capture, PQ conversion, P010 and RGB10 presentation is required. HEVC 4:4:4 uses 8-bit AYUV on compatible NVIDIA or Intel hardware. AV1 Main uses 4:2:0. HDR and full chroma are mutually exclusive in this release.
 
 ## Source and verification
 

@@ -887,7 +887,7 @@ impl Capture {
                 .SetMultithreadProtected(true);
             ensure!(
                 !video.full_chroma
-                    || (identity.vendor_id == 0x10de
+                    || (matches!(identity.vendor_id, 0x10de | 0x8086)
                         && video.codec == crate::config::VideoCodec::Hevc),
                 "selected encoder does not support full chroma"
             );

@@ -1,7 +1,7 @@
 //! oneVPL hardware decode with internally allocated D3D11 surfaces.
 use crate::video_stream::Codec;
 use anyhow::{ensure, Context, Result};
-use evoparseq_native_encode_sys::vpl::*;
+use evoparseq_native_decode_sys::vpl::*;
 use std::{ffi::c_void, ptr::null_mut};
 use windows::{
     core::Interface,

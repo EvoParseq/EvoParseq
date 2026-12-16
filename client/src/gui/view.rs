@@ -118,15 +118,19 @@ fn video_settings<'a>(
             )
         ]
         .spacing(12),
-        choice(
-            "H.264 slice rows · 0 = encoder default",
-            choices,
-            rows.to_string(),
-            events[3],
-            enabled,
-            p
-        )
     ]
+    .extend(
+        (draft.codec == evoparseq_core::config::VideoCodec::H264).then(|| {
+            choice(
+                "H.264 slice rows · 0 = encoder default",
+                choices,
+                rows.to_string(),
+                events[3],
+                enabled,
+                p,
+            )
+        }),
+    )
     .spacing(14)
     .into()
 }

@@ -605,6 +605,36 @@ mod tests {
             );
             assert_eq!(config.frameIntervalP, 1);
             assert_eq!(config.rcParams.lookaheadDepth, 0);
+            assert_eq!(surface(video).0, DXGI_FORMAT_NV12);
+            if codec != VideoCodec::H264 {
+                let hdr = Video { hdr: true, ..video };
+                let config = configuration(pod(), hdr, 0);
+                assert_eq!(surface(hdr).0, DXGI_FORMAT_P010);
+                unsafe {
+                    if codec == VideoCodec::Hevc {
+                        assert_eq!(
+                            config.encodeCodecConfig.hevcConfig.inputBitDepth,
+                            NV_ENC_BIT_DEPTH::DEPTH_10
+                        );
+                    } else {
+                        assert_eq!(
+                            config.encodeCodecConfig.av1Config.outputBitDepth,
+                            NV_ENC_BIT_DEPTH::DEPTH_10
+                        );
+                    }
+                }
+            }
+            if codec == VideoCodec::Hevc {
+                let full = Video {
+                    full_chroma: true,
+                    ..video
+                };
+                assert_eq!(surface(full).0, DXGI_FORMAT_AYUV);
+                assert_eq!(
+                    configuration(pod(), full, 0).profileGUID,
+                    NV_ENC_HEVC_PROFILE_FREXT_GUID
+                );
+            }
         }
     }
 

@@ -1,7 +1,7 @@
 //! AMF decoder. Every output lease spans the renderer submission.
 use crate::video_stream::Codec;
 use anyhow::{ensure, Context, Result};
-use evoparseq_native_encode_sys::amf::*;
+use evoparseq_native_decode_sys::amf::*;
 use std::{
     ffi::c_void,
     ptr::null_mut,

@@ -1159,7 +1159,7 @@ version = "1.0.0-next.7"
 dependencies = [
  "anyhow",
  "evoparseq-core",
- "evoparseq-native-encode-sys",
+ "evoparseq-native-decode-sys",
  "iced",
  "libloading 0.9.1",
  "log",
@@ -1205,7 +1205,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "evoparseq-native-encode-sys"
+name = "evoparseq-native-decode-sys"
 version = "0.1.0"
 dependencies = [
  "bindgen",

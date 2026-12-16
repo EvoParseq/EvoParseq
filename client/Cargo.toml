@@ -21,7 +21,7 @@ evoparseq-core = { path = "../crates/evoparseq-core", default-features = false }
 tokio = { version = "1", features = ["rt", "macros", "sync", "time", "net", "fs", "io-util"] }
 
 [target.'cfg(windows)'.dependencies]
-evoparseq-native-encode-sys = { path = "../crates/native-encode-sys" }
+evoparseq-native-decode-sys = { path = "../crates/native-decode-sys" }
 libloading = "=0.9.1"
 iced = { version = "=0.14.0", default-features = false, features = ["wgpu", "tiny-skia", "tokio", "advanced", "canvas"] }
 raw-window-handle = "0.6"

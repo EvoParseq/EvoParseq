@@ -29,7 +29,6 @@ const OVERLAY_CHANGED: u32 = WM_APP + 14;
 const CAPTURE_CHANGED: u32 = WM_APP + 16;
 const DESTROY: u32 = WM_APP + 11;
 pub struct Window {
-    pub(crate) requested_video: Mutex<evoparseq_core::config::Video>,
     pub panel: Arc<evoparseq_core::control::Panel>,
     pub local: Mutex<String>,
     pub overlay_collapsed: AtomicBool,
@@ -61,7 +60,6 @@ impl Window {
         let panel = Arc::new(evoparseq_core::control::Panel::default());
         panel.change(|s| s.input = evoparseq_core::control::ABSOLUTE);
         let window = Arc::new(Self {
-            requested_video: Default::default(),
             panel,
             local: Default::default(),
             overlay_collapsed: AtomicBool::new(false),

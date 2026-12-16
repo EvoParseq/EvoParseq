@@ -1736,7 +1736,13 @@ impl Session {
         renderer.verify_synthetic_pixels = verify_synthetic_pixels;
         #[cfg(evoparseq_product)]
         {
-            let request = *_window.requested_video.lock().unwrap();
+            let request = _window
+                .panel
+                .video
+                .lock()
+                .unwrap()
+                .map(|live| live.video)
+                .ok_or_else(|| unavailable("video-request-missing"))?;
             renderer.hdr = request.hdr;
             let device = &renderer.device;
             let dxgi: IDXGIDevice = api("video-device", device.cast())?;
@@ -2132,11 +2138,7 @@ impl Session {
                     s.height = Some(layout.height);
                     s.nominal_range = Some(if layout.full_range { 1 } else { 2 });
                     s.decoded_bit_depth = Some(if self.ten_bit { 10 } else { 8 });
-                    s.decoded_chroma = Some(if texture_desc.Format == DXGI_FORMAT_AYUV {
-                        "4:4:4"
-                    } else {
-                        "4:2:0"
-                    });
+                    s.decoded_chroma = Some("4:2:0");
                     s.gpu_surface_output = true;
                     s.d3d11_decoder_surface = Some(true);
                 }
@@ -2374,7 +2376,11 @@ impl Session {
                 s.frames_decoded = s.frames_decoded.saturating_add(1);
                 s.gpu_surface_output = true;
                 s.d3d11_decoder_surface = Some(decoder_surface);
-                s.decoded_chroma = Some("4:2:0");
+                s.decoded_chroma = Some(if texture_desc.Format == DXGI_FORMAT_AYUV {
+                    "4:4:4"
+                } else {
+                    "4:2:0"
+                });
                 s.decoded_bit_depth = Some(if texture_desc.Format == DXGI_FORMAT_P010 {
                     10
                 } else {
