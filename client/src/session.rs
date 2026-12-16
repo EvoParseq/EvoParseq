@@ -106,6 +106,7 @@ pub fn run(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    *window.requested_video.lock().unwrap() = settings.video;
     let pipeline = Pipeline::start(
         window.clone(),
         crate::video_output::DisplayCatchUpPolicy::Fixed,

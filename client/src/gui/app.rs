@@ -99,6 +99,8 @@ pub enum Message {
     DefaultOverlayHidden(bool),
     DefaultDisplay(String),
     DefaultAudio(bool),
+    Hdr(bool),
+    FullChroma(bool),
     VideoCodec(String),
     DefaultCodec(String),
     AudioCodec(String),
@@ -456,6 +458,8 @@ impl App {
                 | Message::DefaultInput(_)
                 | Message::DefaultDisplay(_)
                 | Message::DefaultAudio(_)
+                | Message::Hdr(_)
+                | Message::FullChroma(_)
                 | Message::VideoCodec(_)
                 | Message::DefaultCodec(_)
         ) {
@@ -471,12 +475,31 @@ impl App {
                     active.window.set_controls(controls);
                 }
             }
+            Message::Hdr(on) => {
+                self.edit.video.hdr = on;
+                if on {
+                    self.edit.video.full_chroma = false;
+                }
+            }
+            Message::FullChroma(on) => {
+                self.edit.video.full_chroma = on;
+                if on {
+                    self.edit.video.hdr = false;
+                }
+            }
             Message::VideoCodec(value) => {
                 if let Some(c) = evoparseq_core::config::VideoCodec::ALL
                     .into_iter()
                     .find(|c| c.label() == value)
                 {
                     self.edit.video.codec = c;
+                    if c != evoparseq_core::config::VideoCodec::Hevc {
+                        self.edit.video.full_chroma = false;
+                    }
+                    if c == evoparseq_core::config::VideoCodec::H264 {
+                        self.edit.video.hdr = false;
+                        self.edit.video.full_chroma = false;
+                    }
                 }
             }
             Message::DefaultCodec(value) => {

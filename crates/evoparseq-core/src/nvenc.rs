@@ -108,6 +108,21 @@ impl Api {
     }
 }
 
+fn surface(
+    video: Video,
+) -> (
+    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT,
+    NV_ENC_BUFFER_FORMAT,
+) {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    if video.hdr {
+        (DXGI_FORMAT_P010, NV_ENC_BUFFER_FORMAT::YUV420_10BIT)
+    } else if video.full_chroma {
+        (DXGI_FORMAT_AYUV, NV_ENC_BUFFER_FORMAT::AYUV)
+    } else {
+        (DXGI_FORMAT_NV12, NV_ENC_BUFFER_FORMAT::NV12)
+    }
+}
 fn codec_guid(codec: VideoCodec) -> GUID {
     match codec {
         VideoCodec::H264 => NV_ENC_CODEC_H264_GUID,
@@ -119,6 +134,8 @@ fn configuration(mut config: NV_ENC_CONFIG, video: Video, rows: u32) -> NV_ENC_C
     config.version = VERSION.config_ver();
     config.profileGUID = match video.codec {
         VideoCodec::H264 => NV_ENC_H264_PROFILE_HIGH_GUID,
+        VideoCodec::Hevc if video.hdr => NV_ENC_HEVC_PROFILE_MAIN10_GUID,
+        VideoCodec::Hevc if video.full_chroma => NV_ENC_HEVC_PROFILE_FREXT_GUID,
         VideoCodec::Hevc => NV_ENC_HEVC_PROFILE_MAIN_GUID,
         VideoCodec::Av1 => NV_ENC_AV1_PROFILE_MAIN_GUID,
     };
@@ -138,17 +155,28 @@ fn configuration(mut config: NV_ENC_CONFIG, video: Video, rows: u32) -> NV_ENC_C
     // The preset query and initialization both use codec_guid(video.codec).
     if video.codec == VideoCodec::Av1 {
         let av1 = unsafe { &mut config.encodeCodecConfig.av1Config };
+        if video.hdr {
+            av1.inputBitDepth = NV_ENC_BIT_DEPTH::DEPTH_10;
+            av1.outputBitDepth = NV_ENC_BIT_DEPTH::DEPTH_10;
+        }
+        av1.set_chromaFormatIDC(if video.full_chroma { 3 } else { 1 });
         av1.idrPeriod = NVENC_INFINITE_GOPLENGTH;
         av1.set_repeatSeqHdr(1);
         av1.tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL::LEVEL_0;
-        av1.colorPrimaries = NV_ENC_VUI_COLOR_PRIMARIES(1);
-        av1.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC(1);
-        av1.matrixCoefficients = NV_ENC_VUI_MATRIX_COEFFS(1);
+        av1.colorPrimaries = NV_ENC_VUI_COLOR_PRIMARIES(if video.hdr { 9 } else { 1 });
+        av1.transferCharacteristics =
+            NV_ENC_VUI_TRANSFER_CHARACTERISTIC(if video.hdr { 16 } else { 1 });
+        av1.matrixCoefficients = NV_ENC_VUI_MATRIX_COEFFS(if video.hdr { 9 } else { 1 });
         av1.colorRange = 0;
         return config;
     }
     if video.codec == VideoCodec::Hevc {
         let hevc = unsafe { &mut config.encodeCodecConfig.hevcConfig };
+        if video.hdr {
+            hevc.inputBitDepth = NV_ENC_BIT_DEPTH::DEPTH_10;
+            hevc.outputBitDepth = NV_ENC_BIT_DEPTH::DEPTH_10;
+        }
+        hevc.set_chromaFormatIDC(if video.full_chroma { 3 } else { 1 });
         hevc.idrPeriod = NVENC_INFINITE_GOPLENGTH;
         hevc.set_repeatSPSPPS(1);
         hevc.tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL::LEVEL_0;
@@ -157,9 +185,10 @@ fn configuration(mut config: NV_ENC_CONFIG, video: Video, rows: u32) -> NV_ENC_C
         vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT(5);
         vui.videoFullRangeFlag = 0;
         vui.colourDescriptionPresentFlag = 1;
-        vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES(1);
-        vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC(1);
-        vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS(1);
+        vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES(if video.hdr { 9 } else { 1 });
+        vui.transferCharacteristics =
+            NV_ENC_VUI_TRANSFER_CHARACTERISTIC(if video.hdr { 16 } else { 1 });
+        vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS(if video.hdr { 9 } else { 1 });
         return config;
     }
     // SAFETY: the H.264 codec GUID selects this union member throughout.
@@ -344,11 +373,11 @@ impl Encoder {
                 ensure!(
                     desc.Width == self.video.width
                         && desc.Height == self.video.height
-                        && desc.Format == windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_NV12
+                        && desc.Format == surface(self.video).0
                         && desc.MipLevels == 1
                         && desc.ArraySize == 1
                         && desc.SampleDesc.Count == 1,
-                    "NVENC requires a single matching NV12 texture"
+                    "NVENC requires a single matching encoder texture"
                 );
                 let mut register = NV_ENC_REGISTER_RESOURCE {
                     version: VERSION.register_resource_ver(),
@@ -356,7 +385,7 @@ impl Encoder {
                     resourceToRegister: texture.as_raw(),
                     width: self.video.width,
                     height: self.video.height,
-                    bufferFormat: NV_ENC_BUFFER_FORMAT::NV12,
+                    bufferFormat: surface(self.video).1,
                     bufferUsage: NV_ENC_BUFFER_USAGE::INPUT_IMAGE,
                     ..pod()
                 };
@@ -391,7 +420,7 @@ impl Encoder {
                 pending: Cell::new(false),
             };
             ensure!(
-                !mapped.handle.is_null() && map.mappedBufferFmt == NV_ENC_BUFFER_FORMAT::NV12,
+                !mapped.handle.is_null() && map.mappedBufferFmt == surface(self.video).1,
                 "NVENC returned an invalid mapped texture"
             );
             let mut picture = NV_ENC_PIC_PARAMS {
@@ -402,7 +431,7 @@ impl Encoder {
                 inputDuration: self.video.duration_100ns() as u64,
                 inputBuffer: mapped.handle,
                 outputBitstream: self.bitstream,
-                bufferFmt: NV_ENC_BUFFER_FORMAT::NV12,
+                bufferFmt: surface(self.video).1,
                 pictureStruct: NV_ENC_PIC_STRUCT::FRAME,
                 encodePicFlags: if self.force.replace(false) {
                     NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS

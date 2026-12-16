@@ -1,11 +1,15 @@
 //! EvoParseq's native client. UI and platform operations remain adapters;
 //! this crate does not link the legacy streaming/authentication runtimes.
 #[cfg(windows)]
+mod amf_decode;
+#[cfg(windows)]
 pub mod branding;
 #[path = "../../shared/src/cloudflare_api.rs"]
 mod cloudflare_api;
 #[path = "../../shared/src/codec_initialization.rs"]
 pub mod codec_initialization;
+#[cfg(windows)]
+mod vpl_decode;
 pub use evoparseq_core::connection_settings;
 pub mod desktop;
 #[path = "../../shared/src/event_log.rs"]

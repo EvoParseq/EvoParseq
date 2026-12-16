@@ -1,0 +1,231 @@
+//! oneVPL hardware decode with internally allocated D3D11 surfaces.
+use crate::video_stream::Codec;
+use anyhow::{ensure, Context, Result};
+use evoparseq_native_encode_sys::vpl::*;
+use std::{ffi::c_void, ptr::null_mut};
+use windows::{
+    core::Interface,
+    Win32::Graphics::{Direct3D11::*, Dxgi::*},
+};
+macro_rules! api {
+    ($( $field:ident : $signature:ty => $name:literal ),+ $(,)?) => {
+        struct Api { $( $field: $signature, )+ _library: Option<libloading::os::windows::Library> }
+        impl Api {
+            unsafe fn load() -> Result<Self> {
+                let library = libloading::os::windows::Library::load_with_flags("libvpl.dll", 0x800)
+                    .context("Intel oneVPL dispatcher libvpl.dll unavailable in System32; install the official Intel oneVPL dispatcher/runtime")?;
+                Ok(Self { $( $field: *library.get::<$signature>(concat!($name, "\0").as_bytes())?, )+ _library: Some(library) })
+            }
+        }
+    }
+}
+// Signatures match the pinned public mfxdispatcher.h, mfxsession.h/mfxvideo.h.
+// MFX_CDECL is extern C, including Windows x64. No private runtime entry points.
+api! {
+    load: unsafe extern "C" fn() -> mfxLoader => "MFXLoad",
+    unload: unsafe extern "C" fn(mfxLoader) -> () => "MFXUnload",
+    config: unsafe extern "C" fn(mfxLoader) -> mfxConfig => "MFXCreateConfig",
+    filter: unsafe extern "C" fn(mfxConfig, *const u8, mfxVariant) -> mfxStatus => "MFXSetConfigFilterProperty",
+    create: unsafe extern "C" fn(mfxLoader, u32, *mut mfxSession) -> mfxStatus => "MFXCreateSession",
+    close: unsafe extern "C" fn(mfxSession) -> mfxStatus => "MFXClose",
+
+header:unsafe extern "C" fn(mfxSession,*mut mfxBitstream,*mut mfxVideoParam)->mfxStatus=>"MFXVideoDECODE_DecodeHeader",
+init:unsafe extern "C" fn(mfxSession,*mut mfxVideoParam)->mfxStatus=>"MFXVideoDECODE_Init",
+decode:unsafe extern "C" fn(mfxSession,*mut mfxBitstream,*mut mfxFrameSurface1,*mut *mut mfxFrameSurface1,*mut mfxSyncPoint)->mfxStatus=>"MFXVideoDECODE_DecodeFrameAsync",
+}
+fn variant_u32(value: u32) -> mfxVariant {
+    let mut result = mfxVariant {
+        Version: mfxStructVersion { Version: 0x100 },
+        Type: MFX_VARIANT_TYPE_U32,
+        ..Default::default()
+    };
+    result.Data.U32 = value;
+    result
+}
+fn variant_pointer(value: *mut c_void) -> mfxVariant {
+    let mut result = mfxVariant {
+        Version: mfxStructVersion { Version: 0x100 },
+        Type: MFX_VARIANT_TYPE_PTR,
+        ..Default::default()
+    };
+    result.Data.Ptr = value;
+    result
+}
+
+#[repr(align(32))]
+#[derive(Clone, Copy)]
+struct Block {
+    _bytes: [u8; 32],
+}
+pub(super) struct Decoder {
+    api: Api,
+    loader: mfxLoader,
+    session: mfxSession,
+    codec: Codec,
+    initialized: bool,
+    buffer: Vec<Block>,
+}
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.session.is_null() {
+                (self.api.close)(self.session);
+            }
+            (self.api.unload)(self.loader);
+        }
+    }
+}
+struct Lease(
+    *mut mfxFrameSurface1,
+    unsafe extern "C" fn(*mut mfxFrameSurface1) -> mfxStatus,
+);
+impl Drop for Lease {
+    fn drop(&mut self) {
+        unsafe {
+            (self.1)(self.0);
+        }
+    }
+}
+impl Decoder {
+    pub(super) unsafe fn open(device: &ID3D11Device, codec: Codec) -> Result<Self> {
+        let selected: IDXGIDevice = device.cast()?;
+        let expected = selected.GetAdapter()?.GetDesc()?.AdapterLuid;
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+        let mut selected_index = None;
+        for index in 0..64 {
+            let adapter = match factory.EnumAdapters1(index) {
+                Ok(adapter) => adapter,
+                Err(error) if error.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(error) => return Err(error.into()),
+            };
+            let luid = adapter.GetDesc1()?.AdapterLuid;
+            if luid.HighPart == expected.HighPart && luid.LowPart == expected.LowPart {
+                selected_index = Some(index);
+                break;
+            }
+        }
+        let adapter_index =
+            selected_index.context("Quick Sync selected GPU is absent from DXGI")?;
+
+        let api = Api::load()?;
+        let loader = (api.load)();
+        ensure!(!loader.is_null(), "no VPL dispatcher");
+        let mut decoder = Self {
+            api,
+            loader,
+            session: null_mut(),
+            codec,
+            initialized: false,
+            buffer: Vec::new(),
+        };
+
+        for (name, value) in [
+            (
+                c"mfxImplDescription.Impl",
+                variant_u32(MFX_IMPL_TYPE_HARDWARE as u32),
+            ),
+            (
+                c"mfxImplDescription.AccelerationMode",
+                variant_u32(MFX_ACCEL_MODE_VIA_D3D11 as u32),
+            ),
+            (c"DXGIAdapterIndex", variant_u32(adapter_index)),
+            (
+                c"mfxHandleType",
+                variant_u32(MFX_HANDLE_D3D11_DEVICE as u32),
+            ),
+            (c"mfxHDL", variant_pointer(device.as_raw())),
+        ] {
+            decoder.filter(name.to_bytes_with_nul(), value)?;
+        }
+        check(
+            (decoder.api.create)(loader, 0, &mut decoder.session),
+            "create_selected_gpu_session",
+        )?;
+        ensure!(!decoder.session.is_null(), "Quick Sync null session");
+
+        Ok(decoder)
+    }
+    unsafe fn filter(&self, name: &[u8], value: mfxVariant) -> Result<()> {
+        let config = (self.api.config)(self.loader);
+        ensure!(!config.is_null(), "Quick Sync null filter config");
+        check(
+            (self.api.filter)(config, name.as_ptr(), value),
+            "filter_selected_gpu",
+        )
+    }
+
+    pub(super) unsafe fn decode(
+        &mut self,
+        bytes: &[u8],
+        consume: impl FnOnce(&ID3D11Texture2D, u32, u32) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(!bytes.is_empty(), "empty sample");
+        if self.buffer.len() < bytes.len().div_ceil(32) {
+            self.buffer
+                .resize(bytes.len().div_ceil(32), Block { _bytes: [0; 32] });
+        }
+        let ptr = self.buffer.as_mut_ptr().cast::<u8>();
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        let mut bs = mfxBitstream {
+            Data: ptr,
+            DataLength: bytes.len() as u32,
+            MaxLength: bytes.len() as u32,
+            DataFlag: MFX_BITSTREAM_COMPLETE_FRAME as u16,
+            ..Default::default()
+        };
+        if !self.initialized {
+            let mut p = mfxVideoParam::default();
+            p.__bindgen_anon_1.mfx.CodecId = match self.codec {
+                Codec::Av1 => MFX_CODEC_AV1 as u32,
+                Codec::Hevc => MFX_CODEC_HEVC as u32,
+                Codec::H264 => MFX_CODEC_AVC as u32,
+            };
+            check(
+                (self.api.header)(self.session, &mut bs, &mut p),
+                "decode header",
+            )?;
+            p.IOPattern = MFX_IOPATTERN_OUT_VIDEO_MEMORY as u16;
+            p.AsyncDepth = 1;
+            check((self.api.init)(self.session, &mut p), "initialize")?;
+            self.initialized = true;
+            bs.DataOffset = 0;
+            bs.DataLength = bytes.len() as u32;
+        }
+        let mut frame = null_mut();
+        let mut sync = null_mut();
+        let code = (self.api.decode)(self.session, &mut bs, null_mut(), &mut frame, &mut sync);
+        if code == MFX_ERR_MORE_DATA {
+            return Ok(());
+        }
+        ensure!(!frame.is_null(), "missing decoded frame");
+        let interface = (*frame)
+            .__bindgen_anon_1
+            .FrameInterface
+            .as_ref()
+            .context("missing VPL interface")?;
+        let _lease = Lease(frame, interface.Release.context("missing release")?);
+        check(code, "decode")?;
+        check(
+            interface.Synchronize.context("missing sync")?(frame, 2000),
+            "sync",
+        )?;
+        let mut raw = null_mut();
+        let mut kind = 0;
+        check(
+            interface.GetNativeHandle.context("missing handle")?(frame, &mut raw, &mut kind),
+            "texture",
+        )?;
+        ensure!(kind == MFX_RESOURCE_DX11_TEXTURE, "not DX11");
+        let texture = ID3D11Texture2D::from_raw_borrowed(&raw).context("empty texture")?;
+        let crop = (*frame).Info.__bindgen_anon_1.__bindgen_anon_1;
+        ensure!(
+            crop.CropX == 0 && crop.CropY == 0,
+            "unsupported crop origin"
+        );
+        consume(texture, crop.CropW.into(), crop.CropH.into())
+    }
+}
+fn check(status: mfxStatus, step: &str) -> Result<()> {
+    ensure!(status == MFX_ERR_NONE, "oneVPL {step}: {status}");
+    Ok(())
+}

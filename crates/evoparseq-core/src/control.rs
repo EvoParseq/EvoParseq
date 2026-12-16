@@ -85,20 +85,25 @@ impl TryFrom<[u32; 5]> for LiveVideo {
         Self {
             video: crate::config::Video {
                 codec: crate::config::VideoCodec::from_id(1 + (v[4] >> 16))?,
+                hdr: v[4] & 0x8000 != 0,
+                full_chroma: v[4] & 0x4000 != 0,
                 width: v[0],
                 height: v[1],
                 fps: v[2],
                 bitrate: v[3],
             },
-            slice_rows: v[4] & 0xffff,
+            slice_rows: v[4] & 0x3fff,
         }
         .validate()
     }
 }
 impl LiveVideo {
-    // The low 16 bits hold rows. Zero high bits preserve H.264 ECF1 packets.
+    // The low 14 bits hold rows. Zero high bits preserve H.264 ECF1 packets.
     fn format_word(self) -> u32 {
-        ((self.video.codec as u32 - 1) << 16) | self.slice_rows
+        ((self.video.codec as u32 - 1) << 16)
+            | (u32::from(self.video.hdr) << 15)
+            | (u32::from(self.video.full_chroma) << 14)
+            | self.slice_rows
     }
     pub fn validate(self) -> Result<Self> {
         self.video.validate()?;
@@ -536,6 +541,25 @@ mod tests {
                 live
             );
             assert!(!codec.label().is_empty());
+            for (hdr, full_chroma) in [(true, false), (false, true), (true, true)] {
+                let value = LiveVideo {
+                    video: crate::config::Video {
+                        hdr,
+                        full_chroma,
+                        ..video
+                    },
+                    slice_rows: 0,
+                };
+                let valid = match codec {
+                    crate::config::VideoCodec::H264 => false,
+                    crate::config::VideoCodec::Av1 => hdr && !full_chroma,
+                    crate::config::VideoCodec::Hevc => hdr != full_chroma,
+                };
+                assert_eq!(value.encode().is_ok(), valid);
+                if valid {
+                    assert_eq!(LiveVideo::decode(&value.encode().unwrap()).unwrap(), value)
+                }
+            }
         }
     }
 

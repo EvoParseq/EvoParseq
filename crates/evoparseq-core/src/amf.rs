@@ -89,7 +89,25 @@ fn settings(video: Video, rows: u32) -> Vec<(PCWSTR, AMFVariantStruct)> {
     if video.codec == VideoCodec::Av1 {
         return vec![
             (w!("Av1Usage"), integer(2)),
+            (
+                w!("Av1ColorBitDepth"),
+                integer(if video.hdr { 10 } else { 8 }),
+            ),
             (w!("Av1FrameSize"), size),
+            (w!("Av1GOPSize"), integer(0)),
+            (w!("Av1HeaderInsertionMode"), integer(2)),
+            (
+                w!("Av1OutputColorPrimaries"),
+                integer(if video.hdr { 9 } else { 1 }),
+            ),
+            (
+                w!("Av1OutputColorTransferChar"),
+                integer(if video.hdr { 16 } else { 1 }),
+            ),
+            (
+                w!("Av1OutMatrixCoeff"),
+                integer(if video.hdr { 9 } else { 1 }),
+            ),
             (w!("Av1FrameRate"), rate),
             (w!("Av1EncodingLatencyMode"), integer(3)),
             (w!("Av1QualityPreset"), integer(100)),
@@ -103,7 +121,25 @@ fn settings(video: Video, rows: u32) -> Vec<(PCWSTR, AMFVariantStruct)> {
     if video.codec == VideoCodec::Hevc {
         return vec![
             (w!("HevcUsage"), integer(1)),
+            (
+                w!("HevcColorBitDepth"),
+                integer(if video.hdr { 10 } else { 8 }),
+            ),
             (w!("HevcFrameSize"), size),
+            (w!("HevcGOPSPerIDR"), integer(0)),
+            (w!("HevcHeaderInsertionMode"), integer(2)),
+            (
+                w!("HevcOutColorPrimaries"),
+                integer(if video.hdr { 9 } else { 1 }),
+            ),
+            (
+                w!("HevcOutColorTransferChar"),
+                integer(if video.hdr { 16 } else { 1 }),
+            ),
+            (
+                w!("HevcOutMatrixCoeff"),
+                integer(if video.hdr { 9 } else { 1 }),
+            ),
             (w!("HevcFrameRate"), rate),
             (w!("HevcQualityPreset"), integer(10)),
             (w!("HevcRateControlMethod"), integer(3)),
@@ -268,7 +304,11 @@ impl Encoder {
             call!(
                 self.component.0,
                 Init,
-                AMF_SURFACE_NV12,
+                if self.video.hdr {
+                    AMF_SURFACE_P010
+                } else {
+                    AMF_SURFACE_NV12
+                },
                 self.video.width as i32,
                 self.video.height as i32
             ),

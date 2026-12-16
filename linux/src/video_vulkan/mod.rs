@@ -7,8 +7,8 @@ mod session;
 mod surface_usage;
 mod sync;
 
-use anyhow::{Context as _, Result, ensure};
-pub use device::{Context, adapters, create};
+use anyhow::{ensure, Context as _, Result};
+pub use device::{adapters, create, Context};
 use eframe::{egui, egui_wgpu};
 use lowlat_decode::h264::{Read, Stream};
 use std::sync::Arc;
@@ -209,6 +209,7 @@ impl Decoder {
                     self.selection.latest(&mut stream.dpb),
                 )
             }
+            Codec::Av1 => anyhow::bail!("AV1 is not negotiated on Linux"),
             Codec::Hevc => {
                 let state = self.hevc.get_or_insert_with(|| {
                     Box::new((
@@ -354,6 +355,7 @@ impl Decoder {
         report.frames_presented = self.presented.get();
         report.decoder = Some(match self.codec {
             crate::video_stream::Codec::H264 => "Vulkan Video H.264",
+            crate::video_stream::Codec::Av1 => return None,
             crate::video_stream::Codec::Hevc => "Vulkan Video HEVC",
         });
         let format = self

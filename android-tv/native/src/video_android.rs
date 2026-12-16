@@ -397,6 +397,7 @@ impl Decoder {
                 c"mime".as_ptr(),
                 match codec {
                     Codec::H264 => c"video/avc",
+                    Codec::Av1 => c"video/av01",
                     Codec::Hevc => c"video/hevc",
                 }
                 .as_ptr(),
@@ -621,6 +622,7 @@ fn run(state: &State, window: &NativeWindow, choices: Choices) -> Result<()> {
                     drop(decoder.take());
                     let choice = match frame.codec {
                         Codec::H264 => &choices.avc,
+                        Codec::Av1 => anyhow::bail!("AV1 is not negotiated on Android"),
                         Codec::Hevc => choices
                             .hevc
                             .as_ref()

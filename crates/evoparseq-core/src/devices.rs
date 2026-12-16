@@ -407,7 +407,18 @@ impl Monitor {
             log::warn!(target:crate::diagnostics::TARGET,"vdd_watchdog=disabled crash_cleanup=unavailable");
         }
         let (w, h, hz) = dimensions(video, mode);
-        let added = driver.add_display(w, h, hz, "EvoParseq", 8, 0)?;
+        let added = driver.add_display(
+            w,
+            h,
+            hz,
+            "EvoParseq",
+            if video.hdr { 10 } else { 8 },
+            if video.hdr {
+                alluno_vdd::ALLUNO_VDD_HDR_HDR10
+            } else {
+                alluno_vdd::ALLUNO_VDD_HDR_OFF
+            },
+        )?;
         Ok(Self {
             driver,
             added,

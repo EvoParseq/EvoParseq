@@ -53,7 +53,8 @@ impl Configuration {
         anyhow::ensure!(
             state
                 .applied
-                .is_none_or(|v| v.video.codec == value.video.codec),
+                .is_none_or(|v| (v.video.codec, v.video.hdr, v.video.full_chroma)
+                    == (value.video.codec, value.video.hdr, value.video.full_chroma)),
             "codec change requires reconnect"
         );
         if state.requested != Some(value) {

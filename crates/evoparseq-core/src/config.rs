@@ -226,6 +226,10 @@ impl VideoCodec {
 pub struct Video {
     #[serde(default)]
     pub codec: VideoCodec,
+    #[serde(default)]
+    pub hdr: bool,
+    #[serde(default)]
+    pub full_chroma: bool,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -234,12 +238,26 @@ pub struct Video {
 impl Video {
     pub const MAXIMUM: Self = Self {
         codec: VideoCodec::H264,
+        hdr: false,
+        full_chroma: false,
         width: 7680,
         height: 4320,
         fps: 240,
         bitrate: 200_000_000,
     };
     pub fn validate(self) -> Result<Self> {
+        ensure!(
+            self.codec != VideoCodec::H264 || !(self.hdr || self.full_chroma),
+            "advanced color requires HEVC or AV1"
+        );
+        ensure!(
+            !self.full_chroma || self.codec == VideoCodec::Hevc,
+            "AV1 Main does not support 4:4:4"
+        );
+        ensure!(
+            !(self.full_chroma && self.hdr),
+            "HDR and 4:4:4 require different surface formats"
+        );
         if self.width < 64
             || self.height < 64
             || self.width > Self::MAXIMUM.width
@@ -265,6 +283,8 @@ impl Default for Video {
     fn default() -> Self {
         Self {
             codec: VideoCodec::H264,
+            hdr: false,
+            full_chroma: false,
             width: 1920,
             height: 1080,
             fps: 60,

@@ -217,9 +217,33 @@ unsafe fn media_type(video: Video, subtype: &GUID) -> Result<IMFMediaType> {
     t.SetUINT64(&MF_MT_FRAME_RATE, (u64::from(video.fps) << 32) | 1)?;
     t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, (1u64 << 32) | 1)?;
     t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-    t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
-    t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
-    t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
+    t.SetUINT32(
+        &MF_MT_VIDEO_PRIMARIES,
+        (if video.hdr {
+            MFVideoPrimaries_BT2020
+        } else {
+            MFVideoPrimaries_BT709
+        })
+        .0 as u32,
+    )?;
+    t.SetUINT32(
+        &MF_MT_TRANSFER_FUNCTION,
+        (if video.hdr {
+            MFVideoTransFunc_2084
+        } else {
+            MFVideoTransFunc_709
+        })
+        .0 as u32,
+    )?;
+    t.SetUINT32(
+        &MF_MT_YUV_MATRIX,
+        (if video.hdr {
+            MFVideoTransferMatrix_BT2020_10
+        } else {
+            MFVideoTransferMatrix_BT709
+        })
+        .0 as u32,
+    )?;
     t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
     Ok(t)
 }
@@ -854,9 +878,24 @@ impl Capture {
             let _ = context
                 .cast::<ID3D10Multithread>()?
                 .SetMultithreadProtected(true);
-            let duplication = output
-                .DuplicateOutput(&device)
-                .context(DesktopUnavailable)?;
+            ensure!(
+                !video.full_chroma
+                    || (identity.vendor_id == 0x10de
+                        && video.codec == crate::config::VideoCodec::Hevc),
+                "selected encoder does not support full chroma"
+            );
+            let duplication = if video.hdr {
+                let hdr_output: IDXGIOutput6 = output.cast()?;
+                ensure!(
+                    hdr_output.GetDesc1()?.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+                    "enable HDR on the selected host display"
+                );
+                hdr_output.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_R16G16B16A16_FLOAT])?
+            } else {
+                output
+                    .DuplicateOutput(&device)
+                    .context(DesktopUnavailable)?
+            };
             let mut token = 0;
             let mut manager = None;
             MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
@@ -881,17 +920,39 @@ impl Capture {
             };
             let enumerator = video_device.CreateVideoProcessorEnumerator(&desc)?;
             ensure!(
-                enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM)?
-                    & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32
+                enumerator.CheckVideoProcessorFormat(if video.hdr {
+                    DXGI_FORMAT_R16G16B16A16_FLOAT
+                } else {
+                    DXGI_FORMAT_B8G8R8A8_UNORM
+                })? & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32
                     != 0,
                 "BGRA video input unsupported"
             );
             ensure!(
-                enumerator.CheckVideoProcessorFormat(DXGI_FORMAT_NV12)?
-                    & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32
+                enumerator.CheckVideoProcessorFormat(if video.hdr {
+                    DXGI_FORMAT_P010
+                } else if video.full_chroma {
+                    DXGI_FORMAT_AYUV
+                } else {
+                    DXGI_FORMAT_NV12
+                })? & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32
                     != 0,
                 "NV12 video output unsupported"
             );
+            if video.hdr {
+                ensure!(
+                    enumerator
+                        .cast::<ID3D11VideoProcessorEnumerator1>()?
+                        .CheckVideoProcessorFormatConversion(
+                            DXGI_FORMAT_R16G16B16A16_FLOAT,
+                            DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+                            DXGI_FORMAT_P010,
+                            DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020
+                        )?
+                        .as_bool(),
+                    "GPU cannot convert scRGB to HDR10"
+                );
+            }
             let processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
             let video_context: ID3D11VideoContext1 = context.cast()?;
             video_context.VideoProcessorSetStreamFrameFormat(
@@ -903,11 +964,19 @@ impl Capture {
             video_context.VideoProcessorSetStreamColorSpace1(
                 &processor,
                 0,
-                DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                if video.hdr {
+                    DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+                } else {
+                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                },
             );
             video_context.VideoProcessorSetOutputColorSpace1(
                 &processor,
-                DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                if video.hdr {
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020
+                } else {
+                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+                },
             );
             let target = RECT {
                 left: 0,
@@ -946,7 +1015,16 @@ impl Capture {
                 2,
                 2,
                 &attributes,
-                &media_type(allocation_video, &MFVideoFormat_NV12)?,
+                &media_type(
+                    allocation_video,
+                    if video.hdr {
+                        &MFVideoFormat_P010
+                    } else if video.full_chroma {
+                        &MFVideoFormat_AYUV
+                    } else {
+                        &MFVideoFormat_NV12
+                    },
+                )?,
             )?;
             let rows = if video.codec == crate::config::VideoCodec::H264 {
                 meters.slice_rows.load(std::sync::atomic::Ordering::Relaxed)
@@ -1164,7 +1242,7 @@ impl Capture {
                                 self.capture_bounds,
                             );
                             self.meters.set_cursor_composition(composition);
-                            if composition == 1 && !self.cursorless_attempted {
+                            if !self.video.hdr && composition == 1 && !self.cursorless_attempted {
                                 self.cursorless_attempted = true;
                                 let monitor = self.output.GetDesc()?.Monitor;
                                 if let Ok(source) =
@@ -1192,6 +1270,14 @@ impl Capture {
                                 .cast::<ID3D11Texture2D>()?
                         };
                         let _acquired = acquired;
+                        if self.video.hdr {
+                            let mut d = D3D11_TEXTURE2D_DESC::default();
+                            desktop.GetDesc(&mut d);
+                            ensure!(
+                                d.Format == DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                "HDR capture requires FP16"
+                            );
+                        }
                         if self.frames == 0 {
                             self.meters.capture_progress.captured();
                         }

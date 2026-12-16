@@ -780,6 +780,20 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                     enabled,
                     p
                 ),
+                toggler(app.edit.video.full_chroma)
+                    .label("4:4:4 · full chroma")
+                    .on_toggle_maybe(
+                        (enabled
+                            && app.edit.video.codec == evoparseq_core::config::VideoCodec::Hevc)
+                            .then_some(Message::FullChroma)
+                    ),
+                toggler(app.edit.video.hdr)
+                    .label("HDR · requires an active HDR display")
+                    .on_toggle_maybe(
+                        (enabled
+                            && app.edit.video.codec != evoparseq_core::config::VideoCodec::H264)
+                            .then_some(Message::Hdr)
+                    ),
                 stream,
                 choice(
                     "Keyboard and mouse",

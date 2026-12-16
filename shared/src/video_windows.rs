@@ -1,4 +1,4 @@
-//! Documented Media Foundation H.264/HEVC -> D3D11 NV12/P010 -> DXGI presentation.
+//! GPU session lifecycle and DXGI presentation. Each product supplies its own decoder.
 //! COM and all GPU objects are created, used and released on one worker thread.
 use crate::connection_settings::PresentationMode;
 use crate::video_output::{Frame, NativeOperation, Queue, Snapshot};
@@ -1028,7 +1028,7 @@ fn run(
             let created = unsafe {
                 Session::create(
                     HWND(hwnd as *mut _),
-                    verify_synthetic_pixels,
+                    (verify_synthetic_pixels, window.as_ref()),
                     preferred_gpu,
                     frame.codec,
                     hevc,
@@ -1042,7 +1042,11 @@ fn run(
             };
             let mut native = match created {
                 Ok(native) => native,
-                Err(error) if hevc.is_some_and(|h| h.chroma == 3) && !vendor_failed => {
+                Err(error)
+                    if !cfg!(evoparseq_product)
+                        && hevc.is_some_and(|h| h.chroma == 3)
+                        && !vendor_failed =>
+                {
                     vendor_failed = true;
                     vendor_fallback = Some(format!(
                         "4:4:4 decoder compatibility failure: {}",
@@ -1428,7 +1432,7 @@ impl OutputFormat {
             .GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE)
             .ok()
             .filter(|v| *v != 0);
-        if matrix.is_some_and(|v| v > 2) || nominal.is_some_and(|v| v > 2) {
+        if matrix.is_some_and(|v| v > 2 && v != 4) || nominal.is_some_and(|v| v > 2) {
             return Err(unavailable("video-unsupported-color-space"));
         }
         let color = crate::video_color::processor_color(matrix, nominal);
@@ -1441,7 +1445,14 @@ impl OutputFormat {
     }
 }
 
+#[cfg(evoparseq_product)]
+enum Hardware {
+    Amd(crate::amf_decode::Decoder),
+    Intel(crate::vpl_decode::Decoder),
+}
 struct Session {
+    #[cfg(evoparseq_product)]
+    hardware: Option<Hardware>,
     hevc: Option<crate::video_stream::HevcConfiguration>,
     rotation: u8,
     in_flight: crate::video_output::InFlight,
@@ -1584,7 +1595,7 @@ impl Session {
     }
     unsafe fn create(
         hwnd: HWND,
-        verify_synthetic_pixels: bool,
+        (verify_synthetic_pixels, _window): (bool, &crate::window::Window),
         preferred_gpu: Option<&crate::connection_settings::GpuPreference>,
         codec: crate::video_stream::Codec,
         hevc: Option<crate::video_stream::HevcConfiguration>,
@@ -1723,6 +1734,49 @@ impl Session {
         let runtime = Runtime::start()?;
         let mut renderer = Renderer::create(hwnd, preferred_gpu, presentation_mode)?;
         renderer.verify_synthetic_pixels = verify_synthetic_pixels;
+        #[cfg(evoparseq_product)]
+        {
+            let request = *_window.requested_video.lock().unwrap();
+            renderer.hdr = request.hdr;
+            let device = &renderer.device;
+            let dxgi: IDXGIDevice = api("video-device", device.cast())?;
+            let adapter = api("video-adapter", dxgi.GetAdapter())?;
+            let vendor = api("video-vendor", adapter.GetDesc())?.VendorId;
+            let (width, height) = hevc.map_or((request.width, request.height), |h| {
+                (h.visible_width, h.visible_height)
+            });
+            let hardware = match vendor {
+                0x1002 => Some(Hardware::Amd(
+                    crate::amf_decode::Decoder::open(device, codec, width, height, request.hdr)
+                        .map_err(|_| unavailable("video-amf-init"))?,
+                )),
+                0x8086 => Some(Hardware::Intel(
+                    crate::vpl_decode::Decoder::open(device, codec)
+                        .map_err(|_| unavailable("video-vpl-init"))?,
+                )),
+                0x10de => None,
+                _ => return Err(unavailable("video-native-decoder-unsupported")),
+            };
+            if hardware.is_some() {
+                return Ok(Self {
+                    hardware,
+                    hevc,
+                    rotation: 0,
+                    in_flight: Default::default(),
+                    ten_bit: request.hdr,
+                    surface_generation,
+                    low_latency_request_accepted: true,
+                    decoder: None,
+                    zero_copy_status,
+                    fallback: None,
+                    _manager: None,
+                    renderer: Some(renderer),
+                    output_format: None,
+                    _runtime: Some(runtime),
+                    _release: NativeRelease::default(),
+                });
+            }
+        }
         let mut token = 0;
         let mut manager = None;
         api(
@@ -1734,7 +1788,7 @@ impl Session {
             "video-dxgi-reset",
             manager.ResetDevice(&renderer.device, token),
         )?;
-        let ten_bit = hevc.is_some_and(|h| h.bit_depth == 10);
+        let ten_bit = renderer.hdr || hevc.is_some_and(|h| h.bit_depth == 10);
         let decoder = create_decoder(codec, ten_bit)?;
         let attrs = api("video-decoder-attributes", decoder.GetAttributes())?;
         if api(
@@ -1798,9 +1852,10 @@ impl Session {
         )?;
         if codec == crate::video_stream::Codec::Hevc {
             let config = hevc.ok_or_else(|| unavailable("video-hevc-sps-missing"))?;
-            if config.chroma != 1
-                || !matches!((config.profile, config.bit_depth), (1 | 2, 8) | (2, 10))
-            {
+            if !matches!(
+                (config.chroma, config.profile, config.bit_depth),
+                (1, 1 | 2, 8) | (1, 2, 10) | (3, 4, 8)
+            ) {
                 crate::event_log::record(
                     "ERROR",
                     "video_mf_fallback_unavailable",
@@ -1831,6 +1886,8 @@ impl Session {
             ten_bit,
             surface_generation,
             low_latency_request_accepted,
+            #[cfg(evoparseq_product)]
+            hardware: None,
             decoder: Some(decoder),
             #[cfg(feature = "vendor-video")]
             vendor: None,
@@ -1865,6 +1922,13 @@ impl Session {
             .ok_or_else(|| unavailable("video-mf-unavailable"))
     }
     fn name(&self, codec: crate::video_stream::Codec) -> &'static str {
+        #[cfg(evoparseq_product)]
+        if let Some(h) = &self.hardware {
+            return match h {
+                Hardware::Amd(_) => "AMD AMF",
+                Hardware::Intel(_) => "Intel oneVPL",
+            };
+        }
         #[cfg(feature = "vendor-video")]
         if self.display.is_some() {
             return "Direct D3D11 HEVC";
@@ -1887,7 +1951,9 @@ impl Session {
                 self.mf()?.GetOutputAvailableType(0, index),
             )?;
             if api("video-output-subtype", media.GetGUID(&MF_MT_SUBTYPE))?
-                == if self.ten_bit {
+                == if self.hevc.is_some_and(|h| h.chroma == 3) {
+                    MFVideoFormat_AYUV
+                } else if self.ten_bit {
                     MFVideoFormat_P010
                 } else {
                     MFVideoFormat_NV12
@@ -1931,6 +1997,75 @@ impl Session {
         shared: &Shared,
         window: &crate::window::Window,
     ) -> Result<()> {
+        #[cfg(evoparseq_product)]
+        if let Some(vendor) = &mut self.hardware {
+            if !frame.picture {
+                return Ok(());
+            }
+            let renderer = self.renderer.as_mut().unwrap();
+            let start = Instant::now();
+            let generation = self.surface_generation;
+            let consume =
+                |texture: &ID3D11Texture2D, width: u32, height: u32| -> anyhow::Result<()> {
+                    let ready = Instant::now();
+                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                    texture.GetDesc(&mut desc);
+                    anyhow::ensure!(
+                        texture.GetDevice()?.as_raw() == renderer.device.as_raw()
+                            && desc.CPUAccessFlags == 0
+                            && desc.ArraySize == 1
+                            && width > 0
+                            && height > 0
+                            && width <= desc.Width
+                            && height <= desc.Height,
+                        "invalid decoder surface"
+                    );
+                    let source = RECT {
+                        left: 0,
+                        top: 0,
+                        right: width as i32,
+                        bottom: height as i32,
+                    };
+                    let color = crate::video_color::processor_color(Some(1), Some(2));
+                    let presented = renderer
+                        .present_ready(texture, 0, source, color, shared, window, ready)
+                        .map_err(|e| anyhow::anyhow!("{}", e.stage))?;
+                    update(shared, |s| {
+                        s.local_timing
+                            .decoder_residence
+                            .record(ready.duration_since(start));
+                        s.frames_decoded += 1;
+                        s.gpu_surface_output = true;
+                        s.d3d11_decoder_surface =
+                            Some(desc.BindFlags & D3D11_BIND_DECODER.0 as u32 != 0);
+                        s.width = Some(width);
+                        s.height = Some(height);
+                        s.nominal_range = Some(2);
+                        s.decoded_bit_depth = Some(if renderer.hdr { 10 } else { 8 });
+                        s.decoded_chroma = Some(if matches!(desc.Format, DXGI_FORMAT_AYUV) {
+                            "4:4:4"
+                        } else {
+                            "4:2:0"
+                        });
+                        match presented {
+                            Presentation::Presented => s.frames_presented += 1,
+                            Presentation::Busy => s.presentations_busy += 1,
+                            Presentation::NotVisible => s.presentations_not_visible += 1,
+                        }
+                    });
+                    if presented == Presentation::Presented {
+                        window.set_video_ready_for(generation, true);
+                    }
+                    Ok(())
+                };
+            match vendor {
+                Hardware::Amd(d) => d.decode(&frame.bytes, consume),
+                Hardware::Intel(d) => d.decode(&frame.bytes, consume),
+            }
+            .map_err(|_| unavailable("video-process-input"))?;
+            update(shared, |s| s.record_decoder_input(frame.bytes.len()));
+            return Ok(());
+        }
         self.in_flight.begin(frame.timestamp_100ns);
         #[cfg(feature = "vendor-video")]
         if let Some(display) = &mut self.display {
@@ -1997,7 +2132,11 @@ impl Session {
                     s.height = Some(layout.height);
                     s.nominal_range = Some(if layout.full_range { 1 } else { 2 });
                     s.decoded_bit_depth = Some(if self.ten_bit { 10 } else { 8 });
-                    s.decoded_chroma = Some("4:2:0");
+                    s.decoded_chroma = Some(if texture_desc.Format == DXGI_FORMAT_AYUV {
+                        "4:4:4"
+                    } else {
+                        "4:2:0"
+                    });
                     s.gpu_surface_output = true;
                     s.d3d11_decoder_surface = Some(true);
                 }
@@ -2539,6 +2678,7 @@ struct Renderer {
     rgb10_ramp_levels: Option<usize>,
     size: (u32, u32),
     output_format: DXGI_FORMAT,
+    hdr: bool,
     ten_bit_attempted: bool,
     ten_bit_fallback: Option<String>,
     processor: Option<ProcessorCache>,
@@ -2819,6 +2959,7 @@ impl Renderer {
             rgb10_ramp_levels: None,
             size,
             output_format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            hdr: false,
             ten_bit_attempted: false,
             ten_bit_fallback: None,
             processor: None,
@@ -3038,7 +3179,8 @@ impl Renderer {
         // decoder error. The decoded P010 surface is retained; no re-decode/copy.
         match result {
             Err(error)
-                if self.ten_bit_attempted
+                if !self.hdr
+                    && self.ten_bit_attempted
                     && self.ten_bit_fallback.is_none()
                     && rgb10_output_rejected(&error)
                     && {
@@ -3114,7 +3256,27 @@ impl Renderer {
                 self.video_device.CreateVideoProcessorEnumerator(&desc),
             )?;
             let mut output_format = DXGI_FORMAT_B8G8R8A8_UNORM;
-            if td.Format == DXGI_FORMAT_Y410
+            if self.hdr {
+                if td.Format != DXGI_FORMAT_P010
+                    || !api(
+                        "video-hdr-conversion",
+                        api(
+                            "video-hdr-enumerator",
+                            enumeration.cast::<ID3D11VideoProcessorEnumerator1>(),
+                        )?
+                        .CheckVideoProcessorFormatConversion(
+                            td.Format,
+                            DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
+                            DXGI_FORMAT_R10G10B10A2_UNORM,
+                            DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+                        ),
+                    )?
+                    .as_bool()
+                {
+                    return Err(unavailable("video-hdr-conversion"));
+                }
+                output_format = DXGI_FORMAT_R10G10B10A2_UNORM;
+            } else if td.Format == DXGI_FORMAT_Y410
                 || (td.Format == DXGI_FORMAT_P010 && self.ten_bit_fallback.is_none())
             {
                 if supports_rgb10(&self.device, &enumeration, color, td.Format) {
@@ -3144,16 +3306,24 @@ impl Renderer {
                 let swap: IDXGISwapChain3 = api("video-output-colorspace", self.swap.cast())?;
                 if api(
                     "video-output-colorspace",
-                    swap.CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709),
+                    swap.CheckColorSpaceSupport(if self.hdr {
+                        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                    } else {
+                        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                    }),
                 )? & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT.0 as u32
                     == 0
                 {
                     return Err(unavailable("video-output-colorspace"));
                 }
-                // Ten-bit SDR. Never label SDR samples PQ/HDR or set HDR metadata.
+                // HDR is enabled only for the negotiated PQ path.
                 api(
                     "video-output-colorspace",
-                    swap.SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709),
+                    swap.SetColorSpace1(if self.hdr {
+                        DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020
+                    } else {
+                        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                    }),
                 )?;
             }
             let processor = api(
@@ -3374,15 +3544,28 @@ impl Renderer {
             D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
         );
         // Standard video default: BT.709 limited input, full-range RGB output.
-        self.video_context.VideoProcessorSetStreamColorSpace(
-            processor,
-            0,
-            &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: color },
-        );
-        self.video_context.VideoProcessorSetOutputColorSpace(
-            processor,
-            &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 },
-        );
+        if self.hdr {
+            let ctx: ID3D11VideoContext1 = api("video-hdr-context", self.video_context.cast())?;
+            ctx.VideoProcessorSetStreamColorSpace1(
+                processor,
+                0,
+                DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
+            );
+            ctx.VideoProcessorSetOutputColorSpace1(
+                processor,
+                DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+            );
+        } else {
+            self.video_context.VideoProcessorSetStreamColorSpace(
+                processor,
+                0,
+                &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: color },
+            );
+            self.video_context.VideoProcessorSetOutputColorSpace(
+                processor,
+                &D3D11_VIDEO_PROCESSOR_COLOR_SPACE { _bitfield: 0 },
+            );
+        }
         let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: true.into(),
             pInputSurface: ManuallyDrop::new(Some(input)),

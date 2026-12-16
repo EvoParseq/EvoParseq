@@ -88,13 +88,21 @@ impl Parameters {
                 CodecId: codec_id(video.codec),
                 CodecProfile: match video.codec {
                     VideoCodec::H264 => MFX_PROFILE_AVC_HIGH,
+                    VideoCodec::Hevc if video.hdr => MFX_PROFILE_HEVC_MAIN10,
                     VideoCodec::Hevc => MFX_PROFILE_HEVC_MAIN,
                     VideoCodec::Av1 => MFX_PROFILE_AV1_MAIN,
                 } as u16,
                 ..Default::default()
             };
             let info = &mut mfx.FrameInfo;
-            info.FourCC = MFX_FOURCC_NV12 as u32;
+            info.FourCC = if video.hdr {
+                info.BitDepthLuma = 10;
+                info.BitDepthChroma = 10;
+                info.Shift = 1;
+                MFX_FOURCC_P010 as u32
+            } else {
+                MFX_FOURCC_NV12 as u32
+            };
             info.ChromaFormat = MFX_CHROMAFORMAT_YUV420 as u16;
             info.PicStruct = MFX_PICSTRUCT_PROGRESSIVE as u16;
             info.FrameRateExtN = video.fps;
@@ -139,9 +147,9 @@ impl Parameters {
             signal.VideoFormat = 5;
             signal.VideoFullRange = 0;
             signal.ColourDescriptionPresent = 1;
-            signal.ColourPrimaries = 1;
-            signal.TransferCharacteristics = 1;
-            signal.MatrixCoefficients = 1;
+            signal.ColourPrimaries = if video.hdr { 9 } else { 1 };
+            signal.TransferCharacteristics = if video.hdr { 16 } else { 1 };
+            signal.MatrixCoefficients = if video.hdr { 9 } else { 1 };
             let mut extensions =
                 Box::new([&mut coding.Header as *mut _, &mut signal.Header as *mut _]);
             raw.ExtParam = extensions.as_mut_ptr();
@@ -185,7 +193,12 @@ impl Parameters {
                 self.raw.AsyncDepth == 1
                     && self.raw.IOPattern == MFX_IOPATTERN_IN_VIDEO_MEMORY as u16
                     && mfx.CodecId == codec_id(video.codec)
-                    && mfx.FrameInfo.FourCC == MFX_FOURCC_NV12 as u32
+                    && mfx.FrameInfo.FourCC
+                        == if video.hdr {
+                            MFX_FOURCC_P010 as u32
+                        } else {
+                            MFX_FOURCC_NV12 as u32
+                        }
                     && crop.CropW as u32 == video.width
                     && crop.CropH as u32 == video.height
                     && mfx.FrameInfo.FrameRateExtN == video.fps
@@ -224,7 +237,8 @@ unsafe extern "C" fn allocate(
     unsafe {
         let allocator = &*this.cast::<Allocator>();
         let request = &*request;
-        if request.Info.FourCC != MFX_FOURCC_NV12 as u32
+        if (request.Info.FourCC != MFX_FOURCC_NV12 as u32
+            && request.Info.FourCC != MFX_FOURCC_P010 as u32)
             || request.Type as i32 & MFX_MEMTYPE_SYSTEM_MEMORY != 0
             || request.NumFrameSuggested == 0
             || request.NumFrameSuggested > 32
@@ -248,7 +262,11 @@ unsafe extern "C" fn allocate(
                 Height: dimensions.Height as u32,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
+                Format: if request.Info.FourCC == MFX_FOURCC_P010 as u32 {
+                    windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_P010
+                } else {
+                    DXGI_FORMAT_NV12
+                },
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,

@@ -1,3 +1,10 @@
+EvoParseq Next — 1.0.0-next.7
+
+• Select H.264, HEVC or AV1 before connecting. Update both endpoints together.
+• AMD and Intel clients use AMF and oneVPL. NVIDIA clients use Media Foundation with D3D11 output.
+• HDR requires compatible displays and hardware. HEVC 4:4:4 requires compatible encoder and decoder profiles. Stats show full-frame operation.
+• Host Settings links to the Alluno VDD releases.
+
 EvoParseq Next — 1.0.0-next.6
 
 • Connection stats show the authenticated ICE pair, address family and method, including peer-reported port prediction.
