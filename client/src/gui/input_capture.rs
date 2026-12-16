@@ -154,8 +154,26 @@ impl Capture {
                         / 96.)
                         .ceil() as i32
                 };
-                crate::session_controls::capture_rect((client.right, client.bottom), inset)
-                    .map(|[l, t, r, b]| [l + origin.x, t + origin.y, r + origin.x, b + origin.y])
+                crate::session_controls::capture_rect((client.right, client.bottom), inset).map(
+                    |[mut l, t, mut r, b]| {
+                        // Side bars have no remote coordinates. Keep the top overlay reachable.
+                        if relative && !self.camera {
+                            if let Some([left, _, right, _]) =
+                                window.video_report.lock().unwrap().as_ref().and_then(|s| {
+                                    (crate::viewport::Viewport {
+                                        source: (s.width?, s.height?),
+                                        client: (client.right as u32, client.bottom as u32),
+                                    })
+                                    .rect()
+                                })
+                            {
+                                l = left;
+                                r = right;
+                            }
+                        }
+                        [l + origin.x, t + origin.y, r + origin.x, b + origin.y]
+                    },
+                )
             } else {
                 None
             };

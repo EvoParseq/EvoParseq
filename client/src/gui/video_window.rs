@@ -945,6 +945,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             READY => {
                 if wp != 0 {
                     SetWindowTextW(hwnd, wide("EvoParseq").as_ptr());
+                    window.refresh_capture();
                     window.refresh_cursor();
                 }
                 return 0;
@@ -1417,10 +1418,20 @@ mod tests {
             GetClipCursor(&mut visible_clip);
             let mut origin = POINT::default();
             ClientToScreen(hwnd, &mut origin);
-            assert_eq!(visible_clip.left, origin.x);
+            let [left, _, right, _] = viewport.rect().unwrap();
+            assert_eq!(visible_clip.left, origin.x + left);
             window.select_cursor();
             GetClipCursor(&mut visible_clip);
-            assert_eq!(visible_clip.right, origin.x + bounds.right);
+            assert_eq!(visible_clip.right, origin.x + right);
+            for (x, expected) in [(left, 1), (right - 1, u16::MAX)] {
+                let lp = (((bounds.bottom / 2) as usize) << 16) | x as usize;
+                assert_eq!(
+                    map_pointer(&window, hwnd, WM_MOUSEMOVE, lp as isize, false)
+                        .unwrap()
+                        .0,
+                    expected
+                );
+            }
             window.capture.lock().unwrap().release();
             // Local chrome/overlay hover is outside the remote pointer surface.
             let mut outer = RECT::default();

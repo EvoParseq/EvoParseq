@@ -101,7 +101,7 @@ pub fn run(
         let mut video=Video{submit:|bytes:&[u8],info,at|pipeline.submit_at(bytes,info,at),request:||pipeline.take_keyframe_request().is_some(),rebuild:||pipeline.encoder_rebuilt(),inspector:Inspector::default(),panel:Some(window.panel.clone())};
         let stop=async {
             if window.closing.load(Ordering::Acquire){return Ok(())}
-            let mut tick=tokio::time::interval(Duration::from_millis(50));let mut reported=false;let mut last=Instant::now();let mut cursor=None;
+            let mut tick=tokio::time::interval(Duration::from_millis(50));let mut reported=false;let mut last=Instant::now();let mut cursor=None;let mut dimensions=None;
             loop{tick.tick().await;
                 if window.closing.load(Ordering::Acquire){return Ok(())}
                 let shape=window.panel.stats.lock().unwrap().as_ref().map(|s|crate::session_controls::cursor_signature(s,window.panel.cursor_ack.load(Ordering::Acquire)));
@@ -109,6 +109,8 @@ pub fn run(
                 if let Some(stage)=pipeline.failure(){decoder_diagnostics(&pipeline.snapshot());anyhow::bail!("EvoParseq video failed: {stage}");}
                 if last.elapsed()>=Duration::from_secs(1){
                     let snapshot=pipeline.snapshot();
+                    let size=snapshot.width.zip(snapshot.height);
+                    if size!=dimensions {dimensions=size;window.refresh_capture();}
                     decoder_diagnostics(&snapshot);
                     let text=crate::presentation::local_metrics(&snapshot);
                     log::info!(target:evoparseq_core::diagnostics::TARGET,"client_timing {text}");

@@ -347,7 +347,8 @@ pub struct CaptureHealth {
 }
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct Stats {
-    #[serde(default, rename = "np", skip_serializing_if = "Option::is_none")]
+    /// Transport metadata carried in the host status header only.
+    #[serde(skip)]
     pub host_probe: Option<bool>,
     #[serde(default, rename = "ch")]
     pub capture_health: Option<CaptureHealth>,
@@ -705,6 +706,10 @@ mod tests {
             permissions: [true; 3],
         };
         let bytes = serde_json::to_vec(&report).unwrap();
+        assert!(serde_json::from_slice::<Stats>(&bytes)
+            .unwrap()
+            .host_probe
+            .is_none());
         assert!(bytes.len() <= 544, "{} telemetry bytes", bytes.len());
         let mut future = serde_json::to_value(&report).unwrap();
         future["optional_future_counter"] = serde_json::json!(42);

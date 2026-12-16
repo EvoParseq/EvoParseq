@@ -585,7 +585,7 @@ async fn send_worker(
         tokio::select! {
             _=&mut clipboard=>unreachable!(),
             _=worker.meters.cursor_changed.notified()=>{
-                if let Some((seq,report))=services.report(start.elapsed().as_micros() as u64,&worker,&controller,&repair){crate::services::send(connection,Channel::Control,seq,&serde_json::to_vec(&report)?).await?;}
+                if let Some((seq,report))=services.report(start.elapsed().as_micros() as u64,&worker,&controller,&repair){crate::services::send_status(connection,seq,&report).await?;}
             }
             Some(audio)=audio_rx.recv()=>{
                 let rate=crate::services::audio_wire_rate(&audio,datagram)?;
@@ -687,7 +687,7 @@ async fn send_worker(
                 let length=received?;let (header,payload)=Header::decode(&feedback[..length])?;
                 ensure!(length<=usize::from(datagram),"oversized feedback");
                 if header.channel==Channel::Clipboard{let _=clip_tx.try_send((header.sequence,payload.to_vec()));continue;}
-                if header.channel==Channel::Control{services.apply(&worker,header.sequence,payload,&audio_tx)?;if let Some((seq,report))=services.report(start.elapsed().as_micros() as u64,&worker,&controller,&repair){crate::services::send(connection,Channel::Control,seq,&serde_json::to_vec(&report)?).await?;}continue;}
+                if header.channel==Channel::Control{services.apply(&worker,header.sequence,payload,&audio_tx)?;if let Some((seq,report))=services.report(start.elapsed().as_micros() as u64,&worker,&controller,&repair){crate::services::send_status(connection,seq,&report).await?;}continue;}
                 ensure!(header.channel==Channel::Feedback,"unexpected session feedback channel");
                 if payload==[1]{worker.force.store(true,Ordering::Relaxed);continue;}
                 let report=Feedback::decode(payload)?;let old=controller.bitrate();let now=start.elapsed().as_micros() as u64;

@@ -16,12 +16,57 @@ use std::{
 };
 
 pub async fn send(conn: &DTLSConn, channel: Channel, sequence: u32, bytes: &[u8]) -> Result<()> {
+    send_tagged(conn, channel, sequence, 0, bytes).await
+}
+// Only host -> client Control status uses this reserved frame field.
+// Legacy and unknown tags never assert a selected probe.
+#[cfg(any(feature = "host-capture", test))]
+pub async fn send_status(conn: &DTLSConn, sequence: u32, report: &Stats) -> Result<()> {
+    send_tagged(
+        conn,
+        Channel::Control,
+        sequence,
+        status_tag(report.host_probe),
+        &serde_json::to_vec(report)?,
+    )
+    .await
+}
+#[cfg(any(feature = "host-capture", test))]
+fn status_tag(probe: Option<bool>) -> u32 {
+    match probe {
+        Some(false) => 0x45505110,
+        Some(true) => 0x45505111,
+        None => 0,
+    }
+}
+fn status_probe(tag: u32) -> Option<bool> {
+    match tag {
+        0x45505110 => Some(false),
+        0x45505111 => Some(true),
+        _ => None,
+    }
+}
+#[test]
+fn route_metadata_preserves_unknown_legacy_and_future_tags() {
+    for value in [None, Some(false), Some(true)] {
+        assert_eq!(status_probe(status_tag(value)), value);
+    }
+    assert_eq!(status_probe(0), None);
+    assert_eq!(status_probe(u32::MAX), None);
+}
+async fn send_tagged(
+    conn: &DTLSConn,
+    channel: Channel,
+    sequence: u32,
+    frame: u32,
+    bytes: &[u8],
+) -> Result<()> {
     let mut packet = Vec::with_capacity(crate::protocol::HEADER + bytes.len());
     Header {
         channel,
         keyframe: false,
         sequence,
-        frame: 0,
+        frame,
         part: 0,
         parts: 1,
         timestamp_us: 0,
@@ -344,6 +389,7 @@ pub struct Receiver {
     pub panel: Option<Arc<Panel>>,
     playback: Option<sound::Playback>,
     last: Option<u32>,
+    last_sample: Option<std::time::Instant>,
     audio_seq: Option<u32>,
     audio_assembly: crate::audio::Assembly,
     cursor_assembly: crate::cursor_image::Receiver,
@@ -368,12 +414,25 @@ impl Receiver {
             }
             Channel::Control => {
                 if self.last.is_none_or(|seq| newer(h.sequence, seq)) {
-                    let report: Stats = serde_json::from_slice(payload)?;
+                    let mut report: Stats = serde_json::from_slice(payload)?;
+                    report.host_probe = status_probe(h.frame);
+                    if self.last.is_none() {
+                        if let Some(path) = *panel.ice.lock().unwrap() {
+                            log::info!(target:crate::diagnostics::TARGET,"ice_confirmed_method={} client_predicted={} host_predicted={:?}",path.method(report.host_probe),path.predicted,report.host_probe);
+                        }
+                    }
                     self.last = Some(h.sequence);
                     if !report.audio || !panel.state().audio {
                         self.playback = None;
                     }
-                    log::info!(target:crate::diagnostics::TARGET,"host_stats bitrate={} capture_us={:?} encode_us={:?} rtt_us={:?} jitter_us={:?} retries={} parity={} input={} audio={} display={} requested_input={} input_allowed={} input_failures={:?} input_recoveries={:?} capture_health={:?} cursor={:?} cursor_shape={:?} cursor_embedded={:?} host_selected_predicted={:?}",report.bitrate,report.capture_us,report.encode_us,report.rtt_us,report.jitter_us,report.retries,report.parity,report.input,report.audio,report.display,panel.state().input,report.permissions[0],report.input_health.map(|h|h.failures),report.input_health.map(|h|h.recoveries),report.capture_health,report.cursor,report.cursor_shape,report.cursor_embedded,report.host_probe);
+                    if log::log_enabled!(target:crate::diagnostics::TARGET,log::Level::Info)
+                        && self
+                            .last_sample
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+                    {
+                        self.last_sample = Some(std::time::Instant::now());
+                        log::info!(target:crate::diagnostics::TARGET,"host_stats bitrate={} capture_us={:?} encode_us={:?} rtt_us={:?} jitter_us={:?} retries={} parity={} input={} audio={} display={} requested_input={} input_allowed={} input_failures={:?} input_recoveries={:?} capture_health={:?} cursor={:?} cursor_shape={:?} cursor_embedded={:?} host_selected_predicted={:?}",report.bitrate,report.capture_us,report.encode_us,report.rtt_us,report.jitter_us,report.retries,report.parity,report.input,report.audio,report.display,panel.state().input,report.permissions[0],report.input_health.map(|h|h.failures),report.input_health.map(|h|h.recoveries),report.capture_health,report.cursor,report.cursor_shape,report.cursor_embedded,report.host_probe);
+                    }
                     panel.playback.store(
                         self.playback
                             .as_ref()
