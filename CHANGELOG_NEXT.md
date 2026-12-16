@@ -1,3 +1,8 @@
+EvoParseq Next — 1.0.0-next.13
+
+• Recognize aligned AMD AV1 tile buffers at startup and handle nonzero trailing data.
+• Report the first unrecognized tile boundary without logging compressed media.
+
 EvoParseq Next — 1.0.0-next.12
 
 • Handle variable padding on the final AMD AV1 tile while preserving early tile delivery.

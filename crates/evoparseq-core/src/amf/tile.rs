@@ -15,12 +15,18 @@ enum Layout {
     Unrecognized { offset: usize },
 }
 
-fn layout(bytes: &[u8], expected_reserve: usize) -> Layout {
+fn inspect(bytes: &[u8], expected_reserve: usize, aligned_output: bool) -> Layout {
+    let mut reserve_at = None;
     let mut complete_tile = false;
     let mut remaining = bytes;
     for _ in 0..256 {
         let offset = bytes.len() - remaining.len();
-        let unknown = Layout::Unrecognized { offset };
+        // Until this encoder demonstrates the aligned layout, give a
+        // complete sequence of sized trailing OBUs priority over a size match.
+        let unknown = match reserve_at {
+            Some(end) => Layout::Padded { end },
+            None => Layout::Unrecognized { offset },
+        };
         let Some((&header, rest)) = remaining.split_first() else {
             return Layout::Sized;
         };
@@ -33,7 +39,11 @@ fn layout(bytes: &[u8], expected_reserve: usize) -> Layout {
         };
         let group = header >> 3 == TILE_GROUP;
         if header & HAS_SIZE == 0 {
-            if group && !body.is_empty() && (extension == 0 || rest[0] & 7 == 0) {
+            if reserve_at.is_none()
+                && group
+                && !body.is_empty()
+                && (extension == 0 || rest[0] & 7 == 0)
+            {
                 return Layout::External {
                     header: offset,
                     payload: bytes.len() - body.len(),
@@ -44,19 +54,21 @@ fn layout(bytes: &[u8], expected_reserve: usize) -> Layout {
         let Ok((payload, tail)) = sized_obu(body) else {
             return unknown;
         };
-        // On the 780M we observed TILE_LAST buffers with a zero-led
-        // suffix the size of the preceding AMF output rounded up to 8.
-        // This is a driver workaround, not an AV1 alignment rule. Only
-        // match at an explicit OBU end. Parse any following sized OBUs
-        // normally, and never search the compressed payload for a delimiter.
+        // The 780M may report TILE_LAST with the preceding output's
+        // aligned length still included. This is an observed AMF layout,
+        // not an AV1 rule. Only cut at an explicitly sized OBU boundary.
         complete_tile |= group && !payload.is_empty();
-        if complete_tile
-            && tail.first() == Some(&0)
-            && (tail.len() == expected_reserve || tail.iter().all(|&b| b == 0))
-        {
-            return Layout::Padded {
-                end: bytes.len() - tail.len(),
-            };
+        if complete_tile && !tail.is_empty() {
+            let end = bytes.len() - tail.len();
+            if tail.len() == expected_reserve {
+                if aligned_output {
+                    return Layout::Padded { end };
+                }
+                reserve_at = Some(end);
+            }
+            if reserve_at.is_none() && tail.iter().all(|&b| b == 0) {
+                return Layout::Padded { end };
+            }
         }
         remaining = tail;
     }
@@ -69,8 +81,10 @@ fn layout(bytes: &[u8], expected_reserve: usize) -> Layout {
 pub(super) struct Picture {
     fragmented: bool,
     preceding_bytes: usize,
+    aligned_output: bool,
     reported: bool,
     reported_last: bool,
+    reported_unknown: bool,
 }
 
 impl Picture {
@@ -99,15 +113,24 @@ impl Picture {
             self.preceding_bytes += bytes.len();
             0
         };
-        let framing = layout(bytes, expected_reserve);
+        let framing = inspect(bytes, expected_reserve, self.aligned_output);
+        // Only learn from the startup picture. It must pass probe_tiles
+        // before any further tiles can be delivered by this encoder.
+        if probe
+            && expected_reserve != 0
+            && matches!(framing, Layout::Padded {end} if bytes.len()-end == expected_reserve)
+        {
+            self.aligned_output = true;
+        }
         self.fragmented = matches!(framing, Layout::Unrecognized { .. });
         if !self.reported && !probe && index == 0 && !last {
             log::info!(target:crate::diagnostics::TARGET,"amf_av1_output=early_tile");
             self.reported = true;
         }
-        if probe || !self.reported_last {
+        if probe || !self.reported_last || (self.fragmented && !self.reported_unknown) {
+            self.reported_unknown |= self.fragmented;
             self.reported_last |= last && !probe;
-            log::info!(target:crate::diagnostics::TARGET,"amf_av1_tile index={index} last={last} bytes={} framing={framing:?} expected_reserve={expected_reserve} discarded={}",bytes.len(),match framing { Layout::Padded{end}=>bytes.len()-end,_=>0 });
+            log::info!(target:crate::diagnostics::TARGET,"amf_av1_tile index={index} last={last} bytes={} framing={framing:?} expected_reserve={expected_reserve} aligned_output={} discarded={}",bytes.len(),self.aligned_output,match framing { Layout::Padded{end}=>bytes.len()-end,_=>0 });
         }
         match framing {
             // Preserve possible cross-buffer OBUs for the complete-picture
@@ -135,6 +158,60 @@ impl Picture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn layout(bytes: &[u8], expected_reserve: usize) -> Layout {
+        inspect(bytes, expected_reserve, false)
+    }
+    #[test]
+    fn aligned_last_after_probe_ignores_every_possible_leading_byte() {
+        let mut picture = Picture::default();
+        let tile = [34, 1, 7];
+        let first = picture
+            .pack(&[PREFIX, &tile].concat(), 0, false, true, true)
+            .unwrap();
+        let mut last = [tile.as_slice(), &[0x80; 16]].concat();
+        let tail = picture.pack(&last, 1, true, false, true).unwrap();
+        super::super::probe_tiles(first, || Ok(Some(tail.clone()))).unwrap();
+        assert!(picture.aligned_output);
+        // Include a suffix which happens to parse as a complete sized OBU.
+        last[4] = 14;
+        for leading in 0..=u8::MAX {
+            last[3] = leading;
+            let head = picture
+                .pack(&[26, 1, 48, 34, 4, 0, 0, 0, 0], 0, false, false, false)
+                .unwrap();
+            let end = picture.pack(&last, 1, true, false, false).unwrap();
+            assert_eq!(&end[2..], tile);
+            assert_eq!(
+                av1_picture(&[&head[2..], &end[2..]].concat()).unwrap(),
+                (false, false)
+            );
+        }
+        // A declared payload with an internal size coincidence stays intact.
+        assert_eq!(inspect(&[34, 3, 7, 0, 0], 2, true), Layout::Sized);
+        assert_eq!(
+            inspect(&[34, 4, 7, 0, 0], 2, true),
+            Layout::Unrecognized { offset: 0 }
+        );
+        assert_eq!(
+            inspect(&[18, 0, 128, 128], 2, true),
+            Layout::Unrecognized { offset: 2 }
+        );
+        assert_eq!(
+            inspect(&[34, 1, 7, 128, 128], 8, true),
+            Layout::Unrecognized { offset: 3 }
+        );
+    }
+    #[test]
+    fn invalid_tail_after_apparent_obus_uses_original_boundary() {
+        let mut last = vec![34, 1, 7, 122, 1, 1];
+        last.extend_from_slice(&[42, 1, 3, 32, 1, 2, 3, 4]);
+        assert_eq!(layout(&last, 8), Layout::Padded { end: 6 });
+        assert_eq!(inspect(&last, 8, true), Layout::Padded { end: 6 });
+        assert_eq!(
+            layout(&[34, 1, 7, 42, 1, 3, 122, 3, 1, 2, 3], 8),
+            Layout::Sized
+        );
+    }
     fn pack(bytes: &[u8], index: u8, last: bool, key: bool, probe: bool) -> Result<Vec<u8>> {
         Picture::default().pack(bytes, index, last, key, probe)
     }
@@ -164,6 +241,22 @@ mod tests {
         let mut payload = vec![34, 128, 1];
         payload.resize(131, 0);
         assert_eq!(layout(&payload, 128), Layout::Sized);
+    }
+    #[test]
+    fn nonzero_488_byte_reserve_after_638_declared_bytes() {
+        // Synthetic split producing the recorded client offset and remainder.
+        let mut picture = Picture::default();
+        let mut first = vec![26, 1, 48, 34, 226, 3];
+        first.resize(488, 5);
+        let mut last = vec![34, 147, 1];
+        last.resize(150, 7);
+        last.resize(638, 0x80);
+        let head = picture.pack(&first, 0, false, false, false).unwrap();
+        let tail = picture.pack(&last, 1, true, false, false).unwrap();
+        let joined = [&head[2..], &tail[2..]].concat();
+        assert_eq!(joined.len(), 638);
+        assert_eq!(av1_picture(&joined).unwrap(), (false, false));
+        assert!(!picture.aligned_output);
     }
     #[test]
     fn live_780m_tile_sizes_reach_the_client_as_split_inter_pictures() {

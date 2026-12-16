@@ -858,7 +858,7 @@ dependencies = [
 
 [[package]]
 name = "evoparseq-host"
-version = "1.0.0-next.12"
+version = "1.0.0-next.13"
 dependencies = [
  "anyhow",
  "evoparseq-core",
