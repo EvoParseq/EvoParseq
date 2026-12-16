@@ -292,15 +292,24 @@ impl Window {
         let state = self.panel.state();
         let target = if self.relative_desktop_pointer(state.input) {
             let mut point = POINT::default();
-            Some(
-                if GetForegroundWindow() == self.handle() && GetCursorPos(&mut point) != 0 {
-                    map_pointer_screen(self, self.handle(), point)
-                        .map(|(x, y)| [x, y])
-                        .unwrap_or([0, 0])
-                } else {
-                    [0, 0]
-                },
-            )
+            // Captured drags keep their last mapped event position. Hovering
+            // local overlay controls must not move the remote desktop pointer.
+            if state.buttons != 0 {
+                Some(state.desktop_pointer.unwrap_or([0, 0]))
+            } else {
+                Some(
+                    if GetForegroundWindow() == self.handle()
+                        && GetCursorPos(&mut point) != 0
+                        && WindowFromPoint(point) == self.surface.load(Ordering::Acquire) as HWND
+                    {
+                        map_pointer_screen(self, self.handle(), point)
+                            .map(|(x, y)| [x, y])
+                            .unwrap_or([0, 0])
+                    } else {
+                        [0, 0]
+                    },
+                )
+            }
         } else {
             None
         };
