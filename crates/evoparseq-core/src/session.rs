@@ -575,6 +575,9 @@ async fn send_worker(
         let tick = controller.next_tick_us();
         tokio::select! {
             _=&mut clipboard=>unreachable!(),
+            _=worker.meters.cursor_changed.notified()=>{
+                if let Some((seq,report))=services.report(start.elapsed().as_micros() as u64,&worker,&controller,&repair){crate::services::send(connection,Channel::Control,seq,&serde_json::to_vec(&report)?).await?;}
+            }
             Some(audio)=audio_rx.recv()=>{
                 let rate=crate::services::audio_wire_rate(&audio,datagram)?;
                 controller.audio_rate(rate,start.elapsed().as_micros() as u64);

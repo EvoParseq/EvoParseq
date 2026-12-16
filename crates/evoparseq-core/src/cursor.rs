@@ -52,6 +52,31 @@ impl Poll {
         self.latest
     }
 }
+/// Cursor/composition transitions bypass only the generic telemetry throttle.
+/// A report has its own sequence even if no new input command arrived.
+#[derive(Default)]
+pub struct Feedback {
+    next: u64,
+    cursor: Sample,
+    composition: u8,
+    sequence: u32,
+}
+impl Feedback {
+    pub fn invalidate(&mut self) {
+        self.next = 0;
+    }
+    pub fn report(&mut self, now: u64, cursor: Sample, composition: u8) -> Option<u32> {
+        if now < self.next && cursor == self.cursor && composition == self.composition {
+            return None;
+        }
+        self.next = now.saturating_add(500_000);
+        self.cursor = cursor;
+        self.composition = composition;
+        let sequence = self.sequence;
+        self.sequence = self.sequence.wrapping_add(1);
+        Some(sequence)
+    }
+}
 #[cfg(windows)]
 pub fn sample() -> Sample {
     use windows::Win32::UI::WindowsAndMessaging::*;
@@ -90,6 +115,31 @@ pub fn sample() -> Sample {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn composition_transitions_bypass_telemetry_throttle_with_independent_sequences() {
+        let mut feedback = Feedback::default();
+        let cursor = Sample::new(true, Some(1));
+        assert_eq!(feedback.report(0, cursor, 1), Some(0));
+        assert_eq!(feedback.report(49_999, cursor, 1), None);
+        assert_eq!(feedback.report(50_000, cursor, 2), Some(1));
+        assert_eq!(feedback.report(50_001, cursor, 2), None);
+        assert_eq!(feedback.report(100_000, cursor, 0), Some(2));
+        assert_eq!(feedback.report(599_999, cursor, 0), None);
+        assert_eq!(feedback.report(600_000, cursor, 0), Some(3));
+        feedback.invalidate();
+        assert_eq!(feedback.report(600_001, cursor, 0), Some(4));
+        let changed = Sample {
+            position: Some((123, 456)),
+            ..cursor
+        };
+        assert_eq!(feedback.report(600_002, changed, 0), Some(5));
+        feedback.sequence = u32::MAX;
+        feedback.invalidate();
+        assert_eq!(feedback.report(600_003, changed, 0), Some(u32::MAX));
+        feedback.invalidate();
+        assert_eq!(feedback.report(600_004, changed, 0), Some(0));
+        assert!(crate::protocol::newer(0, u32::MAX));
+    }
     #[test]
     fn packet_bursts_sample_once_per_interval_and_preserve_unknown() {
         let mut poll = Poll::default();

@@ -1111,9 +1111,7 @@ impl Capture {
                             match source.next() {
                                 Ok(Some((frame, texture))) => {
                                     cursorless_frame = Some(frame);
-                                    self.meters
-                                        .cursor_composition
-                                        .store(2, std::sync::atomic::Ordering::Relaxed);
+                                    self.meters.set_cursor_composition(2);
                                     texture
                                 }
                                 Ok(None) => {
@@ -1123,9 +1121,7 @@ impl Capture {
                                 Err(_) => {
                                     self.cursorless = None;
                                     self.cursor_composition = Default::default();
-                                    self.meters
-                                        .cursor_composition
-                                        .store(0, std::sync::atomic::Ordering::Relaxed);
+                                    self.meters.set_cursor_composition(0);
                                     self.duplication = Some(
                                         self.output
                                             .DuplicateOutput(&self._device)
@@ -1159,9 +1155,7 @@ impl Capture {
                                 crate::cursor::sample,
                                 self.capture_bounds,
                             );
-                            self.meters
-                                .cursor_composition
-                                .store(composition, std::sync::atomic::Ordering::Relaxed);
+                            self.meters.set_cursor_composition(composition);
                             if composition == 1 && !self.cursorless_attempted {
                                 self.cursorless_attempted = true;
                                 let monitor = self.output.GetDesc()?.Monitor;
@@ -1171,9 +1165,7 @@ impl Capture {
                                     drop(acquired);
                                     self.duplication = None;
                                     self.cursorless = Some(source);
-                                    self.meters
-                                        .cursor_composition
-                                        .store(2, std::sync::atomic::Ordering::Relaxed);
+                                    self.meters.set_cursor_composition(2);
                                     log::info!(target:crate::diagnostics::TARGET,"capture_backend=windows_graphics_capture cursor_capture=false reason=embedded_pointer");
                                     return Ok(None);
                                 }

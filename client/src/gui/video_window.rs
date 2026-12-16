@@ -39,6 +39,7 @@ pub struct Window {
     custom_cursor: Mutex<(u32, Option<evoparseq_core::cursor_image::platform::Cursor>)>,
     capture: Mutex<super::input_capture::Capture>,
     pointer_position: Mutex<Option<(i16, i16)>>,
+    cursor_anchor: Mutex<crate::session_controls::CursorAnchor>,
     thread: u32,
     handle: AtomicUsize,
     surface: AtomicUsize,
@@ -67,6 +68,7 @@ impl Window {
             custom_cursor: Default::default(),
             capture: Default::default(),
             pointer_position: Default::default(),
+            cursor_anchor: Default::default(),
             thread: unsafe { GetCurrentThreadId() },
             handle: AtomicUsize::new(0),
             surface: AtomicUsize::new(0),
@@ -198,11 +200,6 @@ impl Window {
             });
             *self.pointer_position.lock().unwrap() = None;
             self.refresh_capture();
-            if mode == evoparseq_core::control::ABSOLUTE {
-                unsafe {
-                    self.synchronize_relative_cursor(true);
-                }
-            }
         }
     }
     pub fn controls(&self) -> crate::session_controls::Controls {
@@ -224,9 +221,25 @@ impl Window {
             PostMessageW(self.handle(), CURSOR_CHANGED, 0, 0);
         }
     }
-    unsafe fn synchronize_relative_cursor(&self, restore_absolute: bool) {
-        if (!crate::session_controls::relative(self.panel.state().input) && !restore_absolute)
-            || GetForegroundWindow() != self.handle()
+    unsafe fn synchronize_relative_cursor(&self) {
+        if GetForegroundWindow() != self.handle() {
+            self.cursor_anchor.lock().unwrap().reset();
+            return;
+        }
+        let state = self.panel.state();
+        let (cursor, position) = self
+            .panel
+            .stats
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| (s.cursor, s.cursor_position))
+            .unwrap_or_default();
+        if !self
+            .cursor_anchor
+            .lock()
+            .unwrap()
+            .observe(state.input, cursor, state.buttons)
         {
             return;
         }
@@ -236,14 +249,7 @@ impl Window {
         {
             return;
         }
-        let position = self
-            .panel
-            .stats
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|s| s.cursor != Some(0))
-            .and_then(|s| s.cursor_position);
+
         let Some([x, y]) = position else { return };
         let report = self.video_report.lock().unwrap();
         let Some(snapshot) = report.as_ref() else {
@@ -267,8 +273,8 @@ impl Window {
             return;
         };
         let mut p = POINT { x, y };
-        if ClientToScreen(self.handle(), &mut p) != 0 {
-            SetCursorPos(p.x, p.y);
+        if ClientToScreen(self.handle(), &mut p) != 0 && SetCursorPos(p.x, p.y) != 0 {
+            self.cursor_anchor.lock().unwrap().aligned();
         }
     }
     unsafe fn select_cursor(&self) {
@@ -612,7 +618,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             CURSOR_CHANGED => {
                 window.follow_host_input();
-                window.synchronize_relative_cursor(false);
+                window.synchronize_relative_cursor();
                 let mut p = POINT::default();
                 if GetForegroundWindow() == hwnd
                     && GetCursorPos(&mut p) != 0
@@ -628,9 +634,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return DefWindowProcW(hwnd, msg, wp, lp);
             }
             CAPTURE_CHANGED | WM_SETFOCUS => {
-                if msg == WM_SETFOCUS {
-                    window.refresh_cursor();
-                }
+                window.refresh_cursor();
                 window.capture.lock().unwrap().update(window);
                 return 0;
             }
@@ -714,6 +718,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 window.panel.change(|s| s.buttons = 0);
             }
             WM_KILLFOCUS | WM_CANCELMODE => {
+                window.cursor_anchor.lock().unwrap().reset();
                 window.capture.lock().unwrap().release();
                 window.panel.release();
                 *window.pointer_position.lock().unwrap() = None;
@@ -804,11 +809,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if window.panel.state().buttons == 0 && GetCapture() == hwnd {
                     ReleaseCapture();
                 }
+                if matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP) {
+                    window.refresh_cursor();
+                }
                 return 0;
             }
             READY => {
                 if wp != 0 {
                     SetWindowTextW(hwnd, wide("EvoParseq").as_ptr());
+                    window.refresh_cursor();
                 }
                 return 0;
             }
@@ -1089,6 +1098,7 @@ mod tests {
                 client: (bounds.right as u32, bounds.bottom as u32),
             };
             for (position, pixel) in [([0, 0], (0, 0)), ([65535, 65535], (1919, 1079))] {
+                window.cursor_anchor.lock().unwrap().reset();
                 let mut inside = POINT {
                     x: bounds.right / 2,
                     y: bounds.bottom / 2,
@@ -1109,6 +1119,21 @@ mod tests {
                 let mut actual = POINT::default();
                 GetCursorPos(&mut actual);
                 assert_eq!((actual.x, actual.y), (expected.x, expected.y));
+                // A later delayed report must not drag the local cursor backwards.
+                SetCursorPos(inside.x, inside.y);
+                window
+                    .panel
+                    .stats
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .unwrap()
+                    .cursor_position = Some([32767, 32767]);
+                let counters = (window.panel.state().x, window.panel.state().y);
+                SendMessageW(hwnd, CURSOR_CHANGED, 0, 0);
+                GetCursorPos(&mut actual);
+                assert_eq!((actual.x, actual.y), (inside.x, inside.y));
+                assert_eq!((window.panel.state().x, window.panel.state().y), counters);
                 assert_eq!(
                     window.panel.state().input,
                     evoparseq_core::control::RELATIVE

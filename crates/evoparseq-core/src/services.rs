@@ -156,8 +156,7 @@ pub async fn send_audio(
 #[cfg(any(feature = "host-capture", test))]
 pub struct Host {
     last: Option<u32>,
-    next_stats: u64,
-    last_cursor: crate::cursor::Sample,
+    cursor_feedback: crate::cursor::Feedback,
     cursor: crate::cursor::Poll,
     custom: Option<(u32, crate::cursor_image::Image, Vec<u8>)>,
     cursor_serial: u32,
@@ -254,8 +253,9 @@ impl Host {
         c: &Controller,
         r: &Repair,
     ) -> Option<(u32, Stats)> {
-        let seq = self.last?;
+        self.last?;
         let cursor = self.cursor.read(now, crate::cursor::sample);
+        let composition = worker.meters.cursor_composition.load(Ordering::Acquire);
         if now >= self.next_image {
             self.next_image = now.saturating_add(50_000);
             #[cfg(windows)]
@@ -275,12 +275,10 @@ impl Host {
                         .map(|bytes| (self.cursor_serial, image, bytes))
                 });
                 self.cursor_offset = 0;
-                self.next_stats = now;
+                self.cursor_feedback.invalidate();
             }
         }
-        if now < self.next_stats && cursor == self.last_cursor {
-            return None;
-        }
+        let seq = self.cursor_feedback.report(now, cursor, composition)?;
         if self
             .custom
             .as_ref()
@@ -288,8 +286,6 @@ impl Host {
         {
             self.cursor_offset = 0;
         }
-        self.last_cursor = cursor;
-        self.next_stats = now.saturating_add(500_000);
         let sample = |n: u32| (n > 0).then_some(u64::from(n));
         let p = worker.permissions;
         #[cfg(feature = "devices")]
@@ -312,7 +308,7 @@ impl Host {
                 video: Some(worker.configuration.status()),
                 encoder: *worker.meters.active_gpu.lock().unwrap(),
                 input_health,
-                cursor_embedded: match worker.meters.cursor_composition.load(Ordering::Relaxed) {
+                cursor_embedded: match composition {
                     1 => Some(true),
                     2 => Some(false),
                     _ => None,
@@ -415,6 +411,65 @@ impl Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn asynchronous_cursor_reports_are_fresh_without_another_input_command() {
+        let panel = Arc::new(Panel::default());
+        let mut receiver = Receiver {
+            panel: Some(panel.clone()),
+            ..Default::default()
+        };
+        let mut feedback = crate::cursor::Feedback::default();
+        let cursor = crate::cursor::Sample::new(true, Some(1));
+        let header = |sequence| Header {
+            channel: Channel::Control,
+            keyframe: false,
+            sequence,
+            frame: 0,
+            part: 0,
+            parts: 1,
+            timestamp_us: 0,
+            generation: 0,
+            budget_10ms: 0,
+        };
+        for (now, composition, embedded) in [(0, 1, true), (50_000, 2, false)] {
+            let seq = feedback.report(now, cursor, composition).unwrap();
+            let report = Stats {
+                cursor_embedded: Some(embedded),
+                cursor: Some(1),
+                ..Default::default()
+            };
+            receiver
+                .receive(header(seq), &serde_json::to_vec(&report).unwrap())
+                .unwrap();
+            assert_eq!(
+                panel
+                    .stats
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .unwrap()
+                    .cursor_embedded,
+                Some(embedded)
+            );
+        }
+        let stale = Stats {
+            cursor_embedded: Some(true),
+            ..Default::default()
+        };
+        receiver
+            .receive(header(0), &serde_json::to_vec(&stale).unwrap())
+            .unwrap();
+        assert_eq!(
+            panel
+                .stats
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .cursor_embedded,
+            Some(false)
+        );
+    }
     #[test]
     fn cursor_fragments_use_negotiated_mtu_pacing_state_and_acknowledgement() {
         let image = crate::cursor_image::Image {

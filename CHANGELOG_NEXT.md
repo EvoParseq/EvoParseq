@@ -1,3 +1,11 @@
+EvoParseq Next — 1.0.0-next.3
+
+Mouse input
+
+• Send cursor composition changes immediately instead of waiting for the periodic status report.
+• Anchor the relative pointer only at mode or visibility transitions, avoiding rewinds to delayed host coordinates.
+• Preserve held-button input and retry pending alignment after release, focus restoration or first-frame readiness.
+
 EvoParseq Next — 1.0.0-next.2
 
 Version & updates

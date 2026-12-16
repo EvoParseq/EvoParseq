@@ -75,6 +75,7 @@ impl Configuration {
 #[derive(Default)]
 pub struct Meters {
     pub cursor_composition: std::sync::atomic::AtomicU8,
+    pub cursor_changed: tokio::sync::Notify,
     pub slice_rows: AtomicU32,
     pub encoder: Option<crate::connection_settings::GpuPreference>,
     pub active_gpu: std::sync::Mutex<Option<u64>>,
@@ -84,6 +85,15 @@ pub struct Meters {
     pub capture_progress: CaptureProgress,
     pub capture: AtomicU32,
     pub encode: AtomicU32,
+}
+impl Meters {
+    pub fn set_cursor_composition(&self, value: u8) {
+        if self.cursor_composition.load(Ordering::Relaxed) != value
+            && self.cursor_composition.swap(value, Ordering::Release) != value
+        {
+            self.cursor_changed.notify_one();
+        }
+    }
 }
 /// Diagnostic state changes only during open/first capture and DXGI waits.
 #[derive(Default)]
@@ -264,6 +274,23 @@ impl Drop for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn cursor_composition_changes_coalesce_without_per_frame_wakes() {
+        use futures_util::FutureExt;
+        let meters = Meters::default();
+        assert!(meters.cursor_changed.notified().now_or_never().is_none());
+        meters.set_cursor_composition(1);
+        assert_eq!(meters.cursor_changed.notified().now_or_never(), Some(()));
+        for _ in 0..144 {
+            meters.set_cursor_composition(1);
+        }
+        assert!(meters.cursor_changed.notified().now_or_never().is_none());
+        meters.set_cursor_composition(2);
+        meters.set_cursor_composition(0);
+        assert_eq!(meters.cursor_composition.load(Ordering::Acquire), 0);
+        assert_eq!(meters.cursor_changed.notified().now_or_never(), Some(()));
+        assert!(meters.cursor_changed.notified().now_or_never().is_none());
+    }
     #[test]
     fn first_frame_progress_distinguishes_dxgi_waits_and_capture_recovery() {
         use crate::control::CaptureStage;

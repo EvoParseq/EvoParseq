@@ -143,6 +143,40 @@ pub fn host_input_mode(input: u8, cursor: Option<u8>, allowed: bool, follow: boo
 }
 #[cfg(test)]
 mod follow_tests {
+    use super::CursorAnchor;
+    #[test]
+    fn relative_cursor_anchors_once_without_rewinding_on_position_or_shape_reports() {
+        let mut anchor = CursorAnchor::default();
+        assert!(!anchor.observe(3, Some(1), 0));
+        assert!(anchor.observe(4, Some(1), 0));
+        anchor.aligned();
+        for shape in [1, 2, 8, 15, 1] {
+            assert!(!anchor.observe(4, Some(shape), 0));
+        }
+        assert!(!anchor.observe(4, Some(0), 0));
+        assert!(!anchor.observe(4, None, 0));
+        assert!(anchor.observe(4, Some(15), 0));
+        anchor.aligned();
+        assert!(!anchor.observe(4, Some(15), 0));
+        assert!(anchor.observe(3, Some(1), 0));
+        anchor.aligned();
+        assert!(!anchor.observe(3, Some(1), 0));
+    }
+    #[test]
+    fn anchors_wait_for_valid_reports_and_button_release_and_reset_on_focus_loss() {
+        let mut anchor = CursorAnchor::default();
+        assert!(!anchor.observe(4, None, 0));
+        assert!(!anchor.observe(4, Some(1), 1));
+        assert!(anchor.observe(4, Some(1), 0));
+        // Missing geometry/position does not acknowledge the pending alignment.
+        assert!(anchor.observe(4, Some(1), 0));
+        anchor.aligned();
+        anchor.reset();
+        assert!(anchor.observe(4, Some(1), 0));
+        assert!(!anchor.observe(0, Some(1), 0));
+        assert!(!anchor.observe(2, Some(1), 0));
+        assert!(!anchor.observe(3, Some(1), 0));
+    }
     #[test]
     fn hidden_host_cursor_drives_camera_without_enabling_off_or_overriding_manual() {
         use super::host_input_mode as mode;
@@ -154,6 +188,42 @@ mod follow_tests {
         assert_eq!(mode(3, None, true, true), None);
         assert_eq!(mode(3, Some(0), false, true), None);
         assert_eq!(mode(4, Some(1), true, false), None);
+    }
+}
+
+/// Host coordinates anchor a cursor once at a mode/visibility transition.
+/// Delayed position reports must never continuously warp a moving local cursor.
+#[derive(Default)]
+pub struct CursorAnchor {
+    input: u8,
+    hidden: Option<bool>,
+    pending: bool,
+}
+impl CursorAnchor {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+    pub fn observe(&mut self, input: u8, cursor: Option<u8>, buttons: u8) -> bool {
+        use evoparseq_core::control::{ABSOLUTE, RELATIVE};
+        if !matches!(input, ABSOLUTE | RELATIVE) {
+            self.reset();
+            return false;
+        }
+        if input != self.input {
+            self.pending = input == RELATIVE || self.input == RELATIVE;
+            self.input = input;
+        }
+        let Some(cursor) = cursor else {
+            return false;
+        };
+        if cursor != 0 && self.hidden == Some(true) && input == RELATIVE {
+            self.pending = true;
+        }
+        self.hidden = Some(cursor == 0);
+        self.pending && cursor != 0 && buttons == 0
+    }
+    pub fn aligned(&mut self) {
+        self.pending = false;
     }
 }
 
