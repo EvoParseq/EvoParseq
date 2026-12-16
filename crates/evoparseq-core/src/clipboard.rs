@@ -1,7 +1,7 @@
 //! Explicit paste barrier and bounded reliable text on the authenticated session.
 use crate::{
     clipboard_windows as os,
-    control::Panel,
+    control::{Panel, QueuedState},
     protocol::{newer, Channel},
 };
 use std::{
@@ -72,10 +72,10 @@ impl Panel {
         if !chord.pressed(157) {
             chord.key(CTRL, true);
         }
-        q.push_back(chord);
+        q.push_back(QueuedState::new(chord, true));
         chord.key(V, true);
-        q.push_back(chord);
-        q.push_back(*state);
+        q.push_back(QueuedState::new(chord, true));
+        q.push_back(QueuedState::new(*state, true));
         self.wake.notify_one();
     }
 }
@@ -414,10 +414,10 @@ mod tests {
             inner
                 .1
                 .iter()
-                .filter(|s| s.pressed(V) && s.pressed(CTRL))
+                .filter(|s| s.state.pressed(V) && s.state.pressed(CTRL))
                 .count(),
             1
         );
-        assert!(!inner.1.back().unwrap().pressed(V));
+        assert!(!inner.1.back().unwrap().state.pressed(V));
     }
 }

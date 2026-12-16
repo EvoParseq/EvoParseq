@@ -77,7 +77,7 @@ mod tests {
     fn camera_capture_excludes_caption_and_resize_edges_for_both_preferences() {
         let controls = Controls::default();
         for input in [3, 4] {
-            let effective = host_input_mode(input, Some(0), true, true).unwrap_or(input);
+            let effective = host_input_mode(input, Some(0), true, true, 0).unwrap_or(input);
             assert!(confine(controls, effective, true));
             assert!(!confine(controls, effective, false));
             let mut released = evoparseq_core::control::State {
@@ -175,12 +175,21 @@ pub fn relative_desktop_pointer(input: u8, cursor: Option<u8>) -> bool {
     input == evoparseq_core::control::RELATIVE && cursor.is_some_and(|cursor| cursor != 0)
 }
 /// Follow the same host-hidden cursor policy used by the dev desktop adapters.
-pub fn host_input_mode(input: u8, cursor: Option<u8>, allowed: bool, follow: bool) -> Option<u8> {
+pub fn host_input_mode(
+    input: u8,
+    cursor: Option<u8>,
+    allowed: bool,
+    follow: bool,
+    buttons: u8,
+) -> Option<u8> {
     use evoparseq_core::control::{ABSOLUTE, RELATIVE};
     if !allowed || !follow || !matches!(input, ABSOLUTE | RELATIVE) {
         return None;
     }
     let mode = if cursor? == 0 { RELATIVE } else { ABSOLUTE };
+    if input == RELATIVE && mode == ABSOLUTE && buttons != 0 {
+        return None;
+    }
     (mode != input).then_some(mode)
 }
 #[cfg(test)]
@@ -237,14 +246,17 @@ mod follow_tests {
     #[test]
     fn hidden_host_cursor_drives_camera_without_enabling_off_or_overriding_manual() {
         use super::host_input_mode as mode;
-        assert_eq!(mode(3, Some(0), true, true), Some(4));
-        assert_eq!(mode(4, Some(1), true, true), Some(3));
-        assert_eq!(mode(4, Some(15), true, true), Some(3));
-        assert_eq!(mode(3, Some(1), true, true), None);
-        assert_eq!(mode(0, Some(0), true, true), None);
-        assert_eq!(mode(3, None, true, true), None);
-        assert_eq!(mode(3, Some(0), false, true), None);
-        assert_eq!(mode(4, Some(1), true, false), None);
+        assert_eq!(mode(4, Some(1), true, true, 1), None);
+        assert_eq!(mode(4, Some(1), true, true, 0), Some(3));
+        assert_eq!(mode(3, Some(0), true, true, 1), Some(4));
+        assert_eq!(mode(3, Some(0), true, true, 0), Some(4));
+        assert_eq!(mode(4, Some(1), true, true, 0), Some(3));
+        assert_eq!(mode(4, Some(15), true, true, 0), Some(3));
+        assert_eq!(mode(3, Some(1), true, true, 0), None);
+        assert_eq!(mode(0, Some(0), true, true, 0), None);
+        assert_eq!(mode(3, None, true, true, 0), None);
+        assert_eq!(mode(3, Some(0), false, true, 0), None);
+        assert_eq!(mode(4, Some(1), true, false, 0), None);
     }
 }
 

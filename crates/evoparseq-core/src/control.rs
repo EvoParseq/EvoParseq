@@ -395,6 +395,17 @@ pub struct Stats {
     #[serde(rename = "q")]
     pub permissions: [bool; 3],
 }
+/// Metadata on the existing bounded queue, not another event queue.
+#[derive(Clone, Copy)]
+pub(crate) struct QueuedState {
+    pub(crate) state: State,
+    edge: bool,
+}
+impl QueuedState {
+    pub(crate) fn new(state: State, edge: bool) -> Self {
+        Self { state, edge }
+    }
+}
 #[derive(Default)]
 pub struct Panel {
     #[cfg(windows)]
@@ -404,7 +415,7 @@ pub struct Panel {
     pub video: Mutex<Option<LiveVideo>>,
     pub gpus: Mutex<Option<Vec<crate::connection_settings::GpuPreference>>>,
     pub absolute: std::sync::atomic::AtomicBool,
-    pub(crate) inner: Mutex<(State, VecDeque<State>)>,
+    pub(crate) inner: Mutex<(State, VecDeque<QueuedState>)>,
     wheel_remainder: Mutex<i32>,
     pub(crate) wake: tokio::sync::Notify,
     pub stats: Mutex<Option<Stats>>,
@@ -446,15 +457,16 @@ impl Panel {
                 && a.buttons == b.buttons
                 && a.wire_state().input == b.wire_state().input
         };
-        // Never overwrite the position attached to a press/release or mode edge.
-        // Only a subsequent continuous-motion snapshot may be coalesced.
-        let coalesce = q.len() >= 2
-            && same_controls(&q[q.len() - 2], &q[q.len() - 1])
-            && same_controls(q.back().unwrap(), state);
-        if coalesce {
-            *q.back_mut().unwrap() = *state;
+        // A control edge keeps its own position until dequeued. Ordinary motion
+        // still coalesces to the newest snapshot, including a one-item queue.
+        let edge = !same_controls(&old, state);
+        if let Some(last) = q
+            .back_mut()
+            .filter(|last| !last.edge && same_controls(&last.state, state))
+        {
+            last.state = *state;
         } else {
-            q.push_back(*state);
+            q.push_back(QueuedState::new(*state, edge));
         }
         self.wake.notify_one();
     }
@@ -478,12 +490,12 @@ impl Panel {
     }
     pub async fn next(&self) -> State {
         if let Some(state) = self.inner.lock().unwrap().1.pop_front() {
-            return state;
+            return state.state;
         }
         let _ =
             tokio::time::timeout(std::time::Duration::from_millis(150), self.wake.notified()).await;
         let mut g = self.inner.lock().unwrap();
-        g.1.pop_front().unwrap_or(g.0)
+        g.1.pop_front().map_or(g.0, |snapshot| snapshot.state)
     }
 }
 #[cfg(test)]

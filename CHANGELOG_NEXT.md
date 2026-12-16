@@ -6,7 +6,8 @@ Relative desktop pointer alignment
 • Hidden game cursors continue to use raw relative motion; delayed host positions do not continuously warp the local cursor.
 • Captured camera pointers stay inside the stream client area, outside caption and resize hit zones, with DPI-aware bounds. Local overlays remain reachable above letterboxing.
 • Native absolute/relative pointer routes retain the same host input seat, held controls and failure backoff; raw counters are rebased on camera entry.
-• Queued button and input-mode edges retain their own pointer position while continuous motion remains coalesced within the existing queue bound.
+• Queued button and input-mode edges retain their own pointer position while continuous motion remains coalesced to the newest position within the existing queue bound.
+• Automatic return from camera mode waits for held mouse buttons to release before sending absolute coordinates.
 
 EvoParseq Next — 1.0.0-next.3
 

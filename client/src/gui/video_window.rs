@@ -187,11 +187,13 @@ impl Window {
         let Some((cursor, allowed)) = report else {
             return;
         };
+        let state = self.panel.state();
         if let Some(mode) = crate::session_controls::host_input_mode(
-            self.panel.state().input,
+            state.input,
             cursor,
             allowed,
             self.automatic_input.load(Ordering::Acquire),
+            state.buttons,
         ) {
             self.panel.change(|s| {
                 s.x = 0;
@@ -1141,16 +1143,27 @@ mod tests {
                 window.panel.state().input,
                 evoparseq_core::control::RELATIVE
             );
+            window.panel.change(|s| s.buttons = 1);
             *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
                 cursor: Some(15),
                 permissions: [true, false, false],
                 ..Default::default()
             });
             SendMessageW(hwnd, CURSOR_CHANGED, 0, 0);
+            // Return from automatic camera mode only after the held button is up.
+            assert_eq!(
+                window.panel.state().input,
+                evoparseq_core::control::RELATIVE
+            );
+            assert_eq!(window.panel.state().buttons, 1);
+            assert!(evoparseq_core::control::State::decode(&window.panel.state().encode()).is_ok());
+            SendMessageW(hwnd, WM_LBUTTONUP, 0, 0);
+            SendMessageW(hwnd, CURSOR_CHANGED, 0, 0);
             assert_eq!(
                 window.panel.state().input,
                 evoparseq_core::control::ABSOLUTE
             );
+            assert!(evoparseq_core::control::State::decode(&window.panel.state().encode()).is_ok());
             window.manual_input(evoparseq_core::control::RELATIVE);
             window
                 .panel
