@@ -26,7 +26,7 @@ unaffected. Use matching client and host builds from this branch.
   relay lists and encrypted NIP-59 messages. Relays carry signaling, not media.
   They do not automatically synchronize their stored events with each other.
 - **H.264, HEVC and AV1** use native NVENC, AMF and Quick Sync encoders on supported GPUs. D3D11 converts capture surfaces to the encoder format on the GPU.
-- **Decoding** uses AMF on AMD, oneVPL on Intel and D3D11-aware Media Foundation on NVIDIA. The renderer reads GPU decoder surfaces and performs a conversion pass. This is GPU-resident processing.
+- **Decoding** uses AMF on AMD, oneVPL on Intel and D3D11-aware Media Foundation on NVIDIA and other adapters. AMD and Intel automatically try Media Foundation if native initialization or decoding fails. Stats shows the active decoder and fallback state. The renderer reads GPU decoder surfaces and performs a conversion pass. This is GPU-resident processing.
 - **Client-controlled sessions**: saved defaults for resolution, FPS, bitrate,
   H.264 slices, audio, input and display. Live session controls apply supported
   changes immediately; changing the encoding GPU requires reconnecting.
@@ -138,7 +138,7 @@ Bounds, expiry and replay protection are enforced at the endpoints. This is
 not a post-quantum profile or a claim of independent security certification.
 See [security and latency](docs/evoparseq-security-and-latency.md).
 
-Select a codec before connecting and update both endpoints together. The default is H.264. NVIDIA clients need the corresponding Windows codec transform. Intel clients need the oneVPL dispatcher. A codec choice requires support on both machines.
+Select a codec before connecting and update both endpoints together. The default is H.264. NVIDIA clients need the corresponding Windows codec transform. Native Intel decoding requires the oneVPL dispatcher. Media Foundation requires a compatible Windows transform for the requested codec and pixel format. A codec choice requires support on both machines.
 
 AMF requests two HEVC slices or AV1 tiles and retries full-frame initialization if the request fails. Stats report split delivery only after receiving multiple parts of the same picture. Each part uses the WAN recovery path. Decoders receive complete pictures. Other encoders currently use full-frame delivery.
 

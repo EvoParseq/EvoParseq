@@ -3,16 +3,12 @@ pub const SESSION_METRICS: &str = "Decode N/A | Encode N/A | RTT N/A";
 pub const STATS: &str = "Network N/A\nVideo N/A\nAudio N/A";
 pub fn video_error(stage: &str) -> String {
     match stage {
-        "video-amf-init" => {
-            "AMD AMF could not initialize this format. Check the Radeon driver and selected codec."
+        "video-hevc-unavailable" => {
+            "No compatible HEVC decoder. Check the Windows HEVC extension and selected format."
                 .into()
         }
-        "video-vpl-init" => {
-            "Intel Quick Sync could not initialize. Check the oneVPL dispatcher and selected codec."
-                .into()
-        }
-        "video-native-decoder-unsupported" => {
-            "Select an NVIDIA, AMD or Intel adapter for video decoding.".into()
+        "video-av1-unavailable" => {
+            "No compatible AV1 decoder. Check the Windows AV1 extension and selected format.".into()
         }
         "video-hdr-conversion" | "video-output-colorspace" => {
             "This display path cannot present HDR. Check Windows HDR settings.".into()
@@ -264,6 +260,19 @@ fn stats_groups_at(
                     "",
                 ),
                 metric(
+                    "Decoder fallback",
+                    client.and_then(|c| {
+                        c.decoder.map(|_| {
+                            if c.decoder_fallback.is_some() {
+                                "Yes".into()
+                            } else {
+                                "No".into()
+                            }
+                        })
+                    }),
+                    "",
+                ),
+                metric(
                     "Chroma",
                     client.and_then(|c| c.decoded_chroma.map(str::to_owned)),
                     "",
@@ -464,9 +473,8 @@ mod tests {
     #[test]
     fn card_metrics_keep_unknowns_units_and_requested_vs_effective_status() {
         for (stage, label) in [
-            ("video-amf-init", "AMF"),
-            ("video-vpl-init", "oneVPL"),
-            ("video-native-decoder-unsupported", "adapter"),
+            ("video-av1-unavailable", "AV1"),
+            ("video-hevc-unavailable", "HEVC"),
             ("video-hdr-conversion", "HDR"),
             ("other", "other"),
         ] {
@@ -533,7 +541,31 @@ mod tests {
         panel
             .split_picture
             .store(false, std::sync::atomic::Ordering::Relaxed);
-        let mut client = crate::video_output::Snapshot::default();
+        let mut client = crate::video_output::Snapshot {
+            decoder: Some("Media Foundation AV1"),
+            ..Default::default()
+        };
+        assert_eq!(
+            metric(stats_groups(&panel, None, Some(&client)), "Decoder").value,
+            "Media Foundation AV1"
+        );
+        assert_eq!(
+            metric(
+                stats_groups(&panel, None, Some(&client)),
+                "Decoder fallback"
+            )
+            .value,
+            "No"
+        );
+        client.decoder_fallback = Some("driver detail".into());
+        assert_eq!(
+            metric(
+                stats_groups(&panel, None, Some(&client)),
+                "Decoder fallback"
+            )
+            .value,
+            "Yes"
+        );
         client
             .local_timing
             .decoder_residence

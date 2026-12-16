@@ -48,7 +48,11 @@ fn unavailable(stage: &'static str) -> Failure {
 }
 
 // Public MFT discovery, not a hard-coded codec-extension DLL/CLSID.
-unsafe fn create_decoder(codec: crate::video_stream::Codec, ten_bit: bool) -> Result<IMFTransform> {
+unsafe fn create_decoder(
+    codec: crate::video_stream::Codec,
+    ten_bit: bool,
+    full_chroma: bool,
+) -> Result<IMFTransform> {
     if codec == crate::video_stream::Codec::H264 {
         return api(
             "video-decoder-create",
@@ -65,11 +69,18 @@ unsafe fn create_decoder(codec: crate::video_stream::Codec, ten_bit: bool) -> Re
     };
     let output = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
-        guidSubtype: if ten_bit {
+        guidSubtype: if full_chroma {
+            MFVideoFormat_AYUV
+        } else if ten_bit {
             MFVideoFormat_P010
         } else {
             MFVideoFormat_NV12
         },
+    };
+    let missing = if codec == crate::video_stream::Codec::Av1 {
+        "video-av1-unavailable"
+    } else {
+        "video-hevc-unavailable"
     };
     let mut list = std::ptr::null_mut();
     let mut count = 0;
@@ -85,7 +96,7 @@ unsafe fn create_decoder(codec: crate::video_stream::Codec, ten_bit: bool) -> Re
         ),
     )?;
     if list.is_null() {
-        return Err(unavailable("video-hevc-unavailable"));
+        return Err(unavailable(missing));
     }
     let mut found = None;
     for index in 0..count {
@@ -106,7 +117,7 @@ unsafe fn create_decoder(codec: crate::video_stream::Codec, ten_bit: bool) -> Re
         drop(activation);
     }
     CoTaskMemFree(Some(list.cast()));
-    found.ok_or_else(|| unavailable("video-hevc-unavailable"))
+    found.ok_or_else(|| unavailable(missing))
 }
 
 /// Check installed synchronous D3D11-aware decoder and selected GPU's Main/NV12
@@ -128,7 +139,7 @@ pub fn hevc_available(preferred_gpu: Option<&crate::connection_settings::GpuPref
             {
                 return Err(unavailable("video-hevc-profile-unavailable"));
             }
-            let _decoder = create_decoder(crate::video_stream::Codec::Hevc, false)?;
+            let _decoder = create_decoder(crate::video_stream::Codec::Hevc, false, false)?;
             Ok(())
         };
         probe().is_ok()
@@ -183,7 +194,7 @@ pub fn hevc_ten_bit_available(
             {
                 return Err(unavailable("video-main10-input-unavailable"));
             }
-            let _decoder = create_decoder(crate::video_stream::Codec::Hevc, true)?;
+            let _decoder = create_decoder(crate::video_stream::Codec::Hevc, true, false)?;
             Ok(())
         })()
         .is_ok()
@@ -1010,7 +1021,7 @@ fn run(
             let hwnd = window
                 .ensure_video_surface()
                 .map_err(|_| unavailable("video-surface-create"))?;
-            if vendor_failed && hevc.is_some_and(|h| h.chroma == 3) {
+            if !cfg!(evoparseq_product) && vendor_failed && hevc.is_some_and(|h| h.chroma == 3) {
                 let mut q = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                 q.finish_native_call(Instant::now());
                 if !q.mf_420_fallback {
@@ -1256,7 +1267,8 @@ fn run(
             }
             let mut q = shared.0.lock().unwrap_or_else(|e| e.into_inner());
             if q.reset_generation == generation {
-                let recovered = if vendor_failed
+                let recovered = if !cfg!(evoparseq_product)
+                    && vendor_failed
                     && session
                         .as_ref()
                         .and_then(|s| s.hevc)
@@ -1442,6 +1454,34 @@ impl OutputFormat {
             matrix,
             nominal,
         })
+    }
+}
+
+#[cfg(evoparseq_product)]
+fn open_native<T>(
+    vendor: u32,
+    allowed: bool,
+    amd: impl FnOnce() -> anyhow::Result<T>,
+    intel: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<Option<T>> {
+    match (allowed, vendor) {
+        (true, 0x1002) => amd().map(Some),
+        (true, 0x8086) => intel().map(Some),
+        _ => Ok(None),
+    }
+}
+
+#[cfg(all(test, evoparseq_product))]
+#[test]
+fn decoder_selection_only_probes_matching_vendor_once() {
+    let fail = || -> anyhow::Result<u8> { anyhow::bail!("unsupported") };
+    let skip = || -> anyhow::Result<u8> { panic!("unexpected probe") };
+    assert_eq!(open_native(0x1002, true, || Ok(1), skip).unwrap(), Some(1));
+    assert_eq!(open_native(0x8086, true, skip, || Ok(2)).unwrap(), Some(2));
+    assert!(open_native(0x1002, true, fail, skip).is_err());
+    assert!(open_native(0x8086, true, skip, fail).is_err());
+    for (vendor, allowed) in [(0x10de, true), (0, true), (0x1002, false), (0x8086, false)] {
+        assert!(open_native(vendor, allowed, skip, skip).unwrap().is_none());
     }
 }
 
@@ -1751,18 +1791,24 @@ impl Session {
             let (width, height) = hevc.map_or((request.width, request.height), |h| {
                 (h.visible_width, h.visible_height)
             });
-            let hardware = match vendor {
-                0x1002 => Some(Hardware::Amd(
+            let hardware = open_native(
+                vendor,
+                _allow_vendor,
+                || {
                     crate::amf_decode::Decoder::open(device, codec, width, height, request.hdr)
-                        .map_err(|_| unavailable("video-amf-init"))?,
-                )),
-                0x8086 => Some(Hardware::Intel(
-                    crate::vpl_decode::Decoder::open(device, codec)
-                        .map_err(|_| unavailable("video-vpl-init"))?,
-                )),
-                0x10de => None,
-                _ => return Err(unavailable("video-native-decoder-unsupported")),
-            };
+                        .map(Hardware::Amd)
+                },
+                || crate::vpl_decode::Decoder::open(device, codec).map(Hardware::Intel),
+            )
+            .unwrap_or_else(|_| {
+                fallback = Some("Native decoder initialization failed".into());
+                crate::event_log::record(
+                    "WARN",
+                    "video_mf_fallback_attempted",
+                    serde_json::json!({"stage":"native_init"}),
+                );
+                None
+            });
             if hardware.is_some() {
                 return Ok(Self {
                     hardware,
@@ -1795,7 +1841,7 @@ impl Session {
             manager.ResetDevice(&renderer.device, token),
         )?;
         let ten_bit = renderer.hdr || hevc.is_some_and(|h| h.bit_depth == 10);
-        let decoder = create_decoder(codec, ten_bit)?;
+        let decoder = create_decoder(codec, ten_bit, hevc.is_some_and(|h| h.chroma == 3))?;
         let attrs = api("video-decoder-attributes", decoder.GetAttributes())?;
         if api(
             "video-decoder-d3d11-aware",
@@ -2011,6 +2057,7 @@ impl Session {
             let renderer = self.renderer.as_mut().unwrap();
             let start = Instant::now();
             let generation = self.surface_generation;
+            let mut presentation_error = None;
             let consume =
                 |texture: &ID3D11Texture2D, width: u32, height: u32| -> anyhow::Result<()> {
                     let ready = Instant::now();
@@ -2020,6 +2067,14 @@ impl Session {
                         texture.GetDevice()?.as_raw() == renderer.device.as_raw()
                             && desc.CPUAccessFlags == 0
                             && desc.ArraySize == 1
+                            && desc.Format
+                                == if self.hevc.is_some_and(|h| h.chroma == 3) {
+                                    DXGI_FORMAT_AYUV
+                                } else if renderer.hdr {
+                                    DXGI_FORMAT_P010
+                                } else {
+                                    DXGI_FORMAT_NV12
+                                }
                             && width > 0
                             && height > 0
                             && width <= desc.Width
@@ -2035,7 +2090,10 @@ impl Session {
                     let color = crate::video_color::processor_color(Some(1), Some(2));
                     let presented = renderer
                         .present_ready(texture, 0, source, color, shared, window, ready)
-                        .map_err(|e| anyhow::anyhow!("{}", e.stage))?;
+                        .map_err(|e| {
+                            presentation_error = Some(e);
+                            anyhow::anyhow!("presentation failed")
+                        })?;
                     update(shared, |s| {
                         s.local_timing
                             .decoder_residence
@@ -2068,7 +2126,14 @@ impl Session {
                 Hardware::Amd(d) => d.decode(&frame.bytes, consume),
                 Hardware::Intel(d) => d.decode(&frame.bytes, consume),
             }
-            .map_err(|_| unavailable("video-process-input"))?;
+            .map_err(|_| {
+                presentation_error.unwrap_or_else(|| {
+                    update(shared, |s| {
+                        s.decoder_fallback = Some("Native decoder processing failed".into())
+                    });
+                    unavailable("video-vendor-process")
+                })
+            })?;
             update(shared, |s| s.record_decoder_input(frame.bytes.len()));
             return Ok(());
         }
