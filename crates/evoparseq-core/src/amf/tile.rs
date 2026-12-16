@@ -15,7 +15,7 @@ enum Layout {
     Unrecognized { offset: usize },
 }
 
-fn layout(bytes: &[u8], last: bool) -> Layout {
+fn layout(bytes: &[u8], expected_reserve: usize) -> Layout {
     let mut complete_tile = false;
     let mut remaining = bytes;
     for _ in 0..256 {
@@ -44,13 +44,15 @@ fn layout(bytes: &[u8], last: bool) -> Layout {
         let Ok((payload, tail)) = sized_obu(body) else {
             return unknown;
         };
-        // Never look for headers inside entropy data. Some TILE_LAST buffers
-        // have a 128-byte suffix after the declared OBUs. Only recognize it
-        // at a zero (not a sized OBU) boundary after a complete tile.
+        // On the 780M we observed TILE_LAST buffers with a zero-led
+        // suffix the size of the preceding AMF output rounded up to 8.
+        // This is a driver workaround, not an AV1 alignment rule. Only
+        // match at an explicit OBU end. Parse any following sized OBUs
+        // normally, and never search the compressed payload for a delimiter.
         complete_tile |= group && !payload.is_empty();
         if complete_tile
             && tail.first() == Some(&0)
-            && ((last && tail.len() == 128) || tail.iter().all(|&b| b == 0))
+            && (tail.len() == expected_reserve || tail.iter().all(|&b| b == 0))
         {
             return Layout::Padded {
                 end: bytes.len() - tail.len(),
@@ -66,6 +68,7 @@ fn layout(bytes: &[u8], last: bool) -> Layout {
 #[derive(Default)]
 pub(super) struct Picture {
     fragmented: bool,
+    preceding_bytes: usize,
     reported: bool,
     reported_last: bool,
 }
@@ -81,13 +84,22 @@ impl Picture {
     ) -> Result<Vec<u8>> {
         if index == 0 {
             self.fragmented = false;
+            self.preceding_bytes = 0;
         }
         // An OBU can span output buffers. Once the boundary is unknown, never
         // interpret the next buffer's entropy-coded bytes as a new OBU header.
         if self.fragmented {
             return subframe::pack(bytes, index, last, key);
         }
-        let framing = layout(bytes, last);
+        // Count original AMF bytes, excluding transport headers and any
+        // synthesized OBU lengths. At most 16 bounded chunks per picture.
+        let expected_reserve = if last {
+            self.preceding_bytes.next_multiple_of(8)
+        } else {
+            self.preceding_bytes += bytes.len();
+            0
+        };
+        let framing = layout(bytes, expected_reserve);
         self.fragmented = matches!(framing, Layout::Unrecognized { .. });
         if !self.reported && !probe && index == 0 && !last {
             log::info!(target:crate::diagnostics::TARGET,"amf_av1_output=early_tile");
@@ -95,7 +107,7 @@ impl Picture {
         }
         if probe || !self.reported_last {
             self.reported_last |= last && !probe;
-            log::info!(target:crate::diagnostics::TARGET,"amf_av1_tile index={index} last={last} bytes={} framing={framing:?}",bytes.len());
+            log::info!(target:crate::diagnostics::TARGET,"amf_av1_tile index={index} last={last} bytes={} framing={framing:?} expected_reserve={expected_reserve} discarded={}",bytes.len(),match framing { Layout::Padded{end}=>bytes.len()-end,_=>0 });
         }
         match framing {
             // Preserve possible cross-buffer OBUs for the complete-picture
@@ -132,22 +144,94 @@ mod tests {
         let end = bytes.len();
         bytes.resize(end + 128, 0);
         bytes[end + 7] = 0x81;
-        assert_eq!(layout(&bytes, true), Layout::Padded { end });
+        assert_eq!(layout(&bytes, 128), Layout::Padded { end });
         assert_eq!(
-            &pack(&bytes, 1, true, false, false).unwrap()[2..],
+            &Picture {
+                preceding_bytes: 121,
+                ..Default::default()
+            }
+            .pack(&bytes, 1, true, false, false)
+            .unwrap()[2..],
             &bytes[..end]
         );
-        assert_eq!(layout(&bytes, false), Layout::Unrecognized { offset: end });
+        assert_eq!(layout(&bytes, 0), Layout::Unrecognized { offset: end });
         bytes.pop();
-        assert_eq!(layout(&bytes, true), Layout::Unrecognized { offset: end });
+        assert_eq!(layout(&bytes, 128), Layout::Unrecognized { offset: end });
         bytes[end + 7] = 0;
-        assert_eq!(layout(&bytes, true), Layout::Padded { end });
+        assert_eq!(layout(&bytes, 128), Layout::Padded { end });
         bytes.truncate(end);
-        assert_eq!(layout(&bytes, true), Layout::Sized);
+        assert_eq!(layout(&bytes, 128), Layout::Sized);
         let mut payload = vec![34, 128, 1];
         payload.resize(131, 0);
-        assert_eq!(layout(&payload, true), Layout::Sized);
+        assert_eq!(layout(&payload, 128), Layout::Sized);
     }
+    #[test]
+    fn live_780m_tile_sizes_reach_the_client_as_split_inter_pictures() {
+        use crate::{
+            protocol::{Channel, Header},
+            reassembly::Complete,
+        };
+        let mut picture = Picture::default();
+        let mut join = subframe::Join::default();
+        // Sizes from three 1080p120 sessions. Synthetic payloads only.
+        for (first, end, reserve) in [(108, 98, 112), (85, 57, 88), (98, 57, 104), (121, 69, 128)] {
+            let mut input = vec![26, 1, 48, 34, (first - 5) as u8];
+            input.resize(first, 11);
+            let mut last = vec![34, (end - 2) as u8];
+            last.resize(end, 22);
+            let expected = [input.as_slice(), last.as_slice()].concat();
+            last.resize(end + reserve, 0);
+            last[end + 1] = 0x81;
+            let unit = |frame, bytes| Complete {
+                header: Header {
+                    channel: Channel::Video,
+                    keyframe: false,
+                    frame,
+                    sequence: 0,
+                    parts: 1,
+                    part: 0,
+                    generation: 0,
+                    timestamp_us: 99,
+                    budget_10ms: 2,
+                },
+                bytes,
+            };
+            let head = picture.pack(&input, 0, false, false, false).unwrap();
+            assert!(!subframe::completed_split(&head));
+            assert!(join.push(unit(1, head), 1).unwrap().is_none());
+            let tail = picture.pack(&last, 1, true, false, false).unwrap();
+            let (complete, split) = join.push(unit(2, tail), 2).unwrap().unwrap();
+            assert!(split);
+            assert_eq!(complete.bytes, expected);
+            assert_eq!(av1_picture(&complete.bytes).unwrap(), (false, false));
+        }
+    }
+
+    #[test]
+    fn reserve_is_scoped_to_the_current_picture_and_only_to_tile_last() {
+        let mut picture = Picture::default();
+        let tile = [34, 1, 9];
+        let mut suffix = tile.to_vec();
+        suffix.extend_from_slice(&[0, 1, 2, 3, 4, 5, 6, 7]);
+        picture.pack(&tile, 0, false, false, false).unwrap();
+        assert_eq!(
+            &picture.pack(&suffix, 1, false, false, false).unwrap()[2..],
+            suffix
+        );
+        assert_eq!(
+            &picture.pack(&suffix, 0, true, false, false).unwrap()[2..],
+            suffix
+        );
+        assert_eq!(
+            layout(&[34, 1, 1, 122, 6, 0, 1, 2, 3, 4, 5], 8),
+            Layout::Sized
+        );
+        assert_eq!(
+            layout(&[34, 1, 1, 0, 1, 2, 3, 4, 5, 6, 7], 16),
+            Layout::Unrecognized { offset: 3 }
+        );
+    }
+
     #[test]
     fn continuation_is_not_an_external_header() {
         let mut picture = Picture::default();
@@ -188,7 +272,7 @@ mod tests {
             let (body, tail) = sized_obu(&out[PREFIX.len() + 3..]).unwrap();
             assert_eq!(body, &input[PREFIX.len() + 1..]);
             assert!(tail.is_empty());
-            assert_eq!(layout(&out[2..], false), Layout::Sized);
+            assert_eq!(layout(&out[2..], 0), Layout::Sized);
             assert_eq!(pack(&out[2..], 0, false, true, false).unwrap(), out);
         }
     }
@@ -207,11 +291,11 @@ mod tests {
             &[34, 1, 1, 0, 3],
             &[34, 0, 0],
         ] {
-            assert!(matches!(layout(input, true), Layout::Unrecognized { .. }));
+            assert!(matches!(layout(input, 0), Layout::Unrecognized { .. }));
             assert_eq!(&pack(input, 1, true, false, false).unwrap()[2..], input);
         }
         assert!(matches!(
-            layout(&[18, 0].repeat(257), true),
+            layout(&[18, 0].repeat(257), 0),
             Layout::Unrecognized { .. }
         ));
         let mut large = vec![0; MAX_FRAME - 2];

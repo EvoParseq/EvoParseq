@@ -1,3 +1,8 @@
+EvoParseq Next — 1.0.0-next.12
+
+• Handle variable padding on the final AMD AV1 tile while preserving early tile delivery.
+• Report the expected and discarded byte counts in host diagnostics.
+
 EvoParseq Next — 1.0.0-next.11
 
 • Retry missed Nostr offers and refresh signed inboxes after delivery failures.
