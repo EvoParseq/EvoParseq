@@ -323,6 +323,10 @@ impl Encoder {
         luid: LUID,
         rows: u32,
     ) -> Result<Self> {
+        ensure!(
+            video.codec == crate::config::VideoCodec::H264,
+            "requested format requires a native hardware encoder"
+        );
         let input = MFT_REGISTER_TYPE_INFO {
             guidMajorType: MFMediaType_Video,
             guidSubtype: MFVideoFormat_NV12,
@@ -944,7 +948,11 @@ impl Capture {
                 &attributes,
                 &media_type(allocation_video, &MFVideoFormat_NV12)?,
             )?;
-            let rows = meters.slice_rows.load(std::sync::atomic::Ordering::Relaxed);
+            let rows = if video.codec == crate::config::VideoCodec::H264 {
+                meters.slice_rows.load(std::sync::atomic::Ordering::Relaxed)
+            } else {
+                0
+            };
             #[cfg(feature = "nvenc")]
             let nvidia = identity.vendor_id == 0x10de;
             #[cfg(not(feature = "nvenc"))]

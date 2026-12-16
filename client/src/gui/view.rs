@@ -769,6 +769,17 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                     .label(crate::session_controls::OVERLAY_HINT)
                     .on_toggle_maybe(enabled.then_some(Message::DefaultOverlayHidden)),
                 subtitle(crate::session_controls::RELEASE_HINT, p),
+                choice(
+                    "Video codec",
+                    evoparseq_core::config::VideoCodec::ALL
+                        .iter()
+                        .map(|c| c.label().into())
+                        .collect(),
+                    app.edit.video.codec.label().into(),
+                    Message::VideoCodec,
+                    enabled,
+                    p
+                ),
                 stream,
                 choice(
                     "Keyboard and mouse",

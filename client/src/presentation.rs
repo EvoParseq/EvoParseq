@@ -161,6 +161,16 @@ fn stats_groups_at(
             values: vec![
                 metric("Encoder GPU", gpu, ""),
                 metric(
+                    "Video codec",
+                    applied.map(|v| v.video.codec.label().into()),
+                    "",
+                ),
+                metric(
+                    "Encode subframe",
+                    applied.map(|_| "Off · full frame".into()),
+                    "",
+                ),
+                metric(
                     "Resolution",
                     applied.map(|v| format!("{} × {}", v.video.width, v.video.height)),
                     "px",
@@ -211,6 +221,13 @@ fn stats_groups_at(
         MetricGroup {
             title: "Client video",
             values: vec![
+                metric(
+                    "Decode subframe",
+                    client
+                        .filter(|c| c.decoder_initialized)
+                        .map(|_| "Off · full frame".into()),
+                    "",
+                ),
                 metric("GPU", client.and_then(|c| c.adapter.clone()), ""),
                 metric(
                     "Decoded FPS",

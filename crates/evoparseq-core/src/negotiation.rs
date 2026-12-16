@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 
 pub const H264: u16 = 1;
 pub const HEVC: u16 = 2;
+pub const AV1: u16 = 3;
 pub const FEATURE_SUBFRAME_HEVC: u16 = 1;
 pub const FEATURE_ADAPTIVE: u16 = 2;
 pub const FEATURE_TRICKLE: u16 = 3;
@@ -44,7 +45,7 @@ impl Hello {
         Self {
             major: crate::protocol::VERSION,
             minor: 0,
-            codecs: vec![H264],
+            codecs: vec![H264, HEVC, AV1],
             features: vec![
                 Feature {
                     id: FEATURE_ADAPTIVE,
@@ -306,7 +307,7 @@ mod tests {
         let wire = h.encode().unwrap();
         assert_eq!(Hello::decode(&wire).unwrap(), h);
         for length in 0..wire.len() {
-            if matches!(length, 14 | 21 | 28 | 35 | 42 | 49 | 56 | 63) {
+            if matches!(length, 18 | 25 | 32 | 39 | 46 | 53 | 60 | 67) {
                 let prefix = Hello::decode(&wire[..length]).unwrap();
                 assert!(h.negotiate(&prefix, H264).is_err());
             } else {
@@ -356,6 +357,7 @@ mod tests {
                 ..h.clone()
             },
             Hello {
+                codecs: vec![H264],
                 features: vec![Feature {
                     id: FEATURE_SUBFRAME_HEVC,
                     required: false,
@@ -371,10 +373,10 @@ mod tests {
             assert!(field.encode().is_err());
         }
         let mut duplicate = wire.clone();
-        duplicate.extend_from_slice(&wire[2..8]);
+        duplicate.extend_from_slice(&wire[2..12]);
         assert!(Hello::decode(&duplicate).is_err());
         let mut duplicate = wire.clone();
-        duplicate.extend_from_slice(&wire[8..]);
+        duplicate.extend_from_slice(&wire[12..]);
         assert!(Hello::decode(&duplicate).is_err());
         for tail in [
             &[3, 0, 0, 1, 0][..],

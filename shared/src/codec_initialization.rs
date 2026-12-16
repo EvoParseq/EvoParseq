@@ -143,6 +143,7 @@ pub fn initialize(units: &[Vec<u8>], codec: Codec) -> Option<Initialization> {
         out.extend_from_slice(unit);
     };
     let geometry = match codec {
+        Codec::Av1 => return None,
         Codec::H264 => {
             let (_, geometry) = units.iter().rev().find_map(|u| avc_sps(u))?;
             let mut ids = 0u32;

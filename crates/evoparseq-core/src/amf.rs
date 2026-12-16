@@ -1,5 +1,5 @@
 //! AMD's public C AMF API. Original D3D11 NV12 surfaces, no pixel readback.
-use crate::config::Video;
+use crate::config::{Video, VideoCodec};
 use anyhow::{ensure, Context, Result};
 use evoparseq_native_encode_sys::amf::*;
 use std::{
@@ -84,6 +84,36 @@ fn settings(video: Video, rows: u32) -> Vec<(PCWSTR, AMFVariantStruct)> {
         num: video.fps,
         den: 1,
     };
+    // AMF AV1 and HEVC use distinct property namespaces and enum values.
+    let vbv = integer(video.bitrate.div_ceil(video.fps).max(1000) as i64);
+    if video.codec == VideoCodec::Av1 {
+        return vec![
+            (w!("Av1Usage"), integer(2)),
+            (w!("Av1FrameSize"), size),
+            (w!("Av1FrameRate"), rate),
+            (w!("Av1EncodingLatencyMode"), integer(3)),
+            (w!("Av1QualityPreset"), integer(100)),
+            (w!("Av1RateControlMethod"), integer(3)),
+            (w!("Av1EnablePreAnalysis"), boolean(false)),
+            (w!("Av1TargetBitrate"), integer(video.bitrate.into())),
+            (w!("Av1VBVBufferSize"), vbv),
+            (w!("Av1QueryTimeout"), integer(50)),
+        ];
+    }
+    if video.codec == VideoCodec::Hevc {
+        return vec![
+            (w!("HevcUsage"), integer(1)),
+            (w!("HevcFrameSize"), size),
+            (w!("HevcFrameRate"), rate),
+            (w!("HevcQualityPreset"), integer(10)),
+            (w!("HevcRateControlMethod"), integer(3)),
+            (w!("LowLatencyInternal"), boolean(true)),
+            (w!("HevcEnablePreAnalysis"), boolean(false)),
+            (w!("HevcTargetBitrate"), integer(video.bitrate.into())),
+            (w!("HevcVBVBufferSize"), vbv),
+            (w!("HevcQueryTimeout"), integer(50)),
+        ];
+    }
     vec![
         (
             w!("Usage"),
@@ -201,7 +231,12 @@ impl Encoder {
                     factory,
                     CreateComponent,
                     context.0,
-                    w!("AMFVideoEncoderVCE_AVC").as_ptr(),
+                    match video.codec {
+                        VideoCodec::Av1 => w!("AMFVideoEncoderHW_AV1"),
+                        VideoCodec::Hevc => w!("AMFVideoEncoderHW_HEVC"),
+                        VideoCodec::H264 => w!("AMFVideoEncoderVCE_AVC"),
+                    }
+                    .as_ptr(),
                     &mut component
                 ),
                 "create_h264",
@@ -262,9 +297,14 @@ impl Encoder {
         if bitrate != self.video.bitrate {
             // SAFETY: component and scalar variants live through each call.
             unsafe {
-                self.set(w!("TargetBitrate"), integer(bitrate as i64))?;
+                let (target, buffer) = match self.video.codec {
+                    VideoCodec::H264 => (w!("TargetBitrate"), w!("VBVBufferSize")),
+                    VideoCodec::Av1 => (w!("Av1TargetBitrate"), w!("Av1VBVBufferSize")),
+                    VideoCodec::Hevc => (w!("HevcTargetBitrate"), w!("HevcVBVBufferSize")),
+                };
+                self.set(target, integer(bitrate as i64))?;
                 self.set(
-                    w!("VBVBufferSize"),
+                    buffer,
                     integer(bitrate.div_ceil(self.video.fps).max(1000) as i64),
                 )?;
             }
@@ -315,14 +355,25 @@ impl Encoder {
             call!(surface.0, SetDuration, (10_000_000 / self.video.fps) as i64);
             let idr = self.idr.get();
             if idr {
-                for (key, val) in [
-                    (
-                        w!("ForcePictureType"),
-                        integer(AMF_VIDEO_ENCODER_PICTURE_TYPE_IDR as i64),
-                    ),
-                    (w!("InsertSPS"), boolean(true)),
-                    (w!("InsertPPS"), boolean(true)),
-                ] {
+                let properties: &[_] = match self.video.codec {
+                    VideoCodec::H264 => &[
+                        (
+                            w!("ForcePictureType"),
+                            integer(AMF_VIDEO_ENCODER_PICTURE_TYPE_IDR as i64),
+                        ),
+                        (w!("InsertSPS"), boolean(true)),
+                        (w!("InsertPPS"), boolean(true)),
+                    ],
+                    VideoCodec::Av1 => &[
+                        (w!("Av1ForceFrameType"), integer(1)),
+                        (w!("Av1ForceInsertSequenceHeader"), boolean(true)),
+                    ],
+                    VideoCodec::Hevc => &[
+                        (w!("HevcForcePictureType"), integer(2)),
+                        (w!("HevcInsertHeader"), boolean(true)),
+                    ],
+                };
+                for &(key, val) in properties {
                     check(
                         call!(surface.0, SetProperty, key.as_ptr(), val),
                         "force_idr",
@@ -363,22 +414,24 @@ impl Encoder {
                     && call!(data.0, GetDataType) == AMF_DATA_BUFFER,
                 "AMF compressed output is not a host buffer"
             );
-            let mut kind = AMFVariantStruct::default();
-            check(
-                call!(
-                    data.0,
-                    GetProperty,
-                    w!("OutputDataType").as_ptr(),
-                    &mut kind
-                ),
-                "frame_type",
-            )?;
-            ensure!(
-                kind.type_ == AMF_VARIANT_INT64
-                    && kind.__bindgen_anon_1.int64Value
-                        != AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_B as i64,
-                "AMF returned a B-frame"
-            );
+            if self.video.codec == VideoCodec::H264 {
+                let mut kind = AMFVariantStruct::default();
+                check(
+                    call!(
+                        data.0,
+                        GetProperty,
+                        w!("OutputDataType").as_ptr(),
+                        &mut kind
+                    ),
+                    "frame_type",
+                )?;
+                ensure!(
+                    kind.type_ == AMF_VARIANT_INT64
+                        && kind.__bindgen_anon_1.int64Value
+                            != AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_B as i64,
+                    "AMF returned a B-frame"
+                );
+            }
             let iid = AMFGuid {
                 data1: 0xb04b7248,
                 data2: 0xb6f0,
@@ -425,6 +478,20 @@ impl Drop for Encoder {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn video_formats_preserve_configuration() {
+        for codec in crate::config::VideoCodec::ALL {
+            let video = crate::config::Video {
+                codec,
+                ..Default::default()
+            };
+            let properties = settings(video, 0);
+            assert!(properties
+                .iter()
+                .any(|(key, _)| unsafe { key.to_string().unwrap() }.ends_with("TargetBitrate")));
+        }
+    }
+
     use super::*;
     use std::{cell::RefCell, sync::LazyLock};
     use windows::Win32::Media::MediaFoundation::MFCreateSample;

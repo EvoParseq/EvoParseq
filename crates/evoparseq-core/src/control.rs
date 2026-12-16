@@ -75,7 +75,7 @@ impl From<LiveVideo> for [u32; 5] {
             v.video.height,
             v.video.fps,
             v.video.bitrate,
-            v.slice_rows,
+            v.format_word(),
         ]
     }
 }
@@ -84,17 +84,22 @@ impl TryFrom<[u32; 5]> for LiveVideo {
     fn try_from(v: [u32; 5]) -> Result<Self> {
         Self {
             video: crate::config::Video {
+                codec: crate::config::VideoCodec::from_id(1 + (v[4] >> 16))?,
                 width: v[0],
                 height: v[1],
                 fps: v[2],
                 bitrate: v[3],
             },
-            slice_rows: v[4],
+            slice_rows: v[4] & 0xffff,
         }
         .validate()
     }
 }
 impl LiveVideo {
+    // The low 16 bits hold rows. Zero high bits preserve H.264 ECF1 packets.
+    fn format_word(self) -> u32 {
+        ((self.video.codec as u32 - 1) << 16) | self.slice_rows
+    }
     pub fn validate(self) -> Result<Self> {
         self.video.validate()?;
         ensure!(
@@ -107,16 +112,7 @@ impl LiveVideo {
         self.validate()?;
         let mut bytes = [0; 24];
         bytes[..4].copy_from_slice(b"ECF1");
-        for (i, value) in [
-            self.video.width,
-            self.video.height,
-            self.video.fps,
-            self.video.bitrate,
-            self.slice_rows,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (i, value) in <[u32; 5]>::from(self).into_iter().enumerate() {
             bytes[4 + i * 4..8 + i * 4].copy_from_slice(&value.to_be_bytes());
         }
         Ok(bytes)
@@ -127,16 +123,7 @@ impl LiveVideo {
             "invalid video configuration message"
         );
         let n = |i| u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap());
-        Self {
-            video: crate::config::Video {
-                width: n(4),
-                height: n(8),
-                fps: n(12),
-                bitrate: n(16),
-            },
-            slice_rows: n(20),
-        }
-        .validate()
+        Self::try_from([n(4), n(8), n(12), n(16), n(20)])
     }
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -532,6 +519,26 @@ impl Panel {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn video_formats_preserve_configuration() {
+        for codec in crate::config::VideoCodec::ALL {
+            let video = crate::config::Video {
+                codec,
+                ..Default::default()
+            };
+            let live = LiveVideo {
+                video,
+                slice_rows: 0,
+            };
+            assert_eq!(LiveVideo::decode(&live.encode().unwrap()).unwrap(), live);
+            assert_eq!(
+                serde_json::from_slice::<LiveVideo>(&serde_json::to_vec(&live).unwrap()).unwrap(),
+                live
+            );
+            assert!(!codec.label().is_empty());
+        }
+    }
+
     use super::*;
     #[test]
     fn visible_relative_pointer_uses_exact_wire_coordinates_without_changing_raw_state() {

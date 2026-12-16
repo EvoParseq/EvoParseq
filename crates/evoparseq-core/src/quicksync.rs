@@ -1,6 +1,6 @@
 //! Intel's documented oneVPL dispatcher and D3D11 external-allocator API.
 //! One in-flight frame on the capture worker; no CPU pixel mapping/upload.
-use crate::config::Video;
+use crate::config::{Video, VideoCodec};
 use anyhow::{ensure, Context, Result};
 use evoparseq_native_encode_sys::vpl::*;
 use std::{
@@ -22,6 +22,13 @@ use windows::{
     },
 };
 
+fn codec_id(codec: VideoCodec) -> u32 {
+    match codec {
+        VideoCodec::H264 => MFX_CODEC_AVC as u32,
+        VideoCodec::Hevc => MFX_CODEC_HEVC as u32,
+        VideoCodec::Av1 => MFX_CODEC_AV1 as u32,
+    }
+}
 fn check(code: mfxStatus, step: &str) -> Result<()> {
     // Positive warnings are inspected by the caller through GetVideoParam;
     // IN_EXECUTION/DEVICE_BUSY are not successful completion.
@@ -78,8 +85,12 @@ impl Parameters {
                 ..Default::default()
             };
             let mut mfx = mfxInfoMFX {
-                CodecId: MFX_CODEC_AVC as u32,
-                CodecProfile: MFX_PROFILE_AVC_HIGH as u16,
+                CodecId: codec_id(video.codec),
+                CodecProfile: match video.codec {
+                    VideoCodec::H264 => MFX_PROFILE_AVC_HIGH,
+                    VideoCodec::Hevc => MFX_PROFILE_HEVC_MAIN,
+                    VideoCodec::Av1 => MFX_PROFILE_AV1_MAIN,
+                } as u16,
                 ..Default::default()
             };
             let info = &mut mfx.FrameInfo;
@@ -110,7 +121,9 @@ impl Parameters {
                 BufferId: MFX_EXTBUFF_CODING_OPTION2 as u32,
                 BufferSz: std::mem::size_of::<mfxExtCodingOption2>() as u32,
             };
-            coding.RepeatPPS = MFX_CODINGOPTION_ON as u16;
+            if video.codec != VideoCodec::Av1 {
+                coding.RepeatPPS = MFX_CODINGOPTION_ON as u16;
+            }
             coding.BRefType = MFX_B_REF_OFF as u16;
             // CBR, depth 1, no B frames and no look-ahead: no future-frame wait.
             coding.LookAheadDepth = 0;
@@ -171,7 +184,7 @@ impl Parameters {
             ensure!(
                 self.raw.AsyncDepth == 1
                     && self.raw.IOPattern == MFX_IOPATTERN_IN_VIDEO_MEMORY as u16
-                    && mfx.CodecId == MFX_CODEC_AVC as u32
+                    && mfx.CodecId == codec_id(video.codec)
                     && mfx.FrameInfo.FourCC == MFX_FOURCC_NV12 as u32
                     && crop.CropW as u32 == video.width
                     && crop.CropH as u32 == video.height
@@ -181,7 +194,7 @@ impl Parameters {
                     && options.RateControlMethod == MFX_RATECONTROL_CBR as u16
                     && self.coding.LookAheadDepth == 0
                     && self.signal.VideoFullRange == 0,
-                "Quick Sync did not preserve the low-latency GPU H.264 contract"
+                "Quick Sync did not preserve the low-latency GPU contract"
             );
         }
         Ok(())
@@ -676,6 +689,18 @@ impl Drop for Encoder {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn video_formats_preserve_configuration() {
+        for codec in crate::config::VideoCodec::ALL {
+            let video = crate::config::Video {
+                codec,
+                ..Default::default()
+            };
+            let params = Parameters::new(video, 0);
+            params.verify(video).unwrap();
+        }
+    }
+
     use super::*;
     use std::{cell::RefCell, ffi::CStr};
     use windows::Win32::Media::MediaFoundation::MFCreateSample;

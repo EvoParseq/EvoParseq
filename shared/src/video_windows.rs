@@ -57,7 +57,11 @@ unsafe fn create_decoder(codec: crate::video_stream::Codec, ten_bit: bool) -> Re
     }
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_HEVC,
+        guidSubtype: if codec == crate::video_stream::Codec::Av1 {
+            MFVideoFormat_AV1
+        } else {
+            MFVideoFormat_HEVC
+        },
     };
     let output = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
@@ -1770,7 +1774,7 @@ impl Session {
         // ICodecAPI. MF_LOW_LATENCY stores BOOL as UINT32. Preserve the
         // existing H.264 setup; acceptance is not a latency measurement.
         let low_latency_request_accepted = low_latency_request_accepted
-            || (codec == crate::video_stream::Codec::Hevc
+            || (codec != crate::video_stream::Codec::H264
                 && attrs.SetUINT32(&MF_LOW_LATENCY, 1).is_ok());
         api(
             "video-decoder-set-manager",
@@ -1788,6 +1792,7 @@ impl Session {
                 &match codec {
                     crate::video_stream::Codec::H264 => MFVideoFormat_H264,
                     crate::video_stream::Codec::Hevc => MFVideoFormat_HEVC_ES,
+                    crate::video_stream::Codec::Av1 => MFVideoFormat_AV1,
                 },
             ),
         )?;
@@ -1872,6 +1877,7 @@ impl Session {
         match codec {
             crate::video_stream::Codec::H264 => "Media Foundation H.264",
             crate::video_stream::Codec::Hevc => "Media Foundation HEVC",
+            crate::video_stream::Codec::Av1 => "Media Foundation AV1",
         }
     }
     unsafe fn output_type(&mut self) -> Result<()> {

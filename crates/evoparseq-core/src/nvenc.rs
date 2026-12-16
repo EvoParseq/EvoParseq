@@ -1,6 +1,6 @@
 //! NVIDIA's documented NVENC driver ABI, with D3D11 NV12 texture registration.
 //! No CUDA context, C/C++ helper, CPU pixel upload, or uncompressed-frame copy.
-use crate::config::Video;
+use crate::config::{Video, VideoCodec};
 use anyhow::{ensure, Context, Result};
 use mini_nvcodec::{guids::*, nvenc_sys::*, nvenc_ver::NvencApiVersion};
 use std::{cell::Cell, ffi::c_void, ptr::null_mut};
@@ -108,9 +108,20 @@ impl Api {
     }
 }
 
+fn codec_guid(codec: VideoCodec) -> GUID {
+    match codec {
+        VideoCodec::H264 => NV_ENC_CODEC_H264_GUID,
+        VideoCodec::Hevc => NV_ENC_CODEC_HEVC_GUID,
+        VideoCodec::Av1 => NV_ENC_CODEC_AV1_GUID,
+    }
+}
 fn configuration(mut config: NV_ENC_CONFIG, video: Video, rows: u32) -> NV_ENC_CONFIG {
     config.version = VERSION.config_ver();
-    config.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
+    config.profileGUID = match video.codec {
+        VideoCodec::H264 => NV_ENC_H264_PROFILE_HIGH_GUID,
+        VideoCodec::Hevc => NV_ENC_HEVC_PROFILE_MAIN_GUID,
+        VideoCodec::Av1 => NV_ENC_AV1_PROFILE_MAIN_GUID,
+    };
     config.gopLength = NVENC_INFINITE_GOPLENGTH;
     config.frameIntervalP = 1; // IPP: zero B-frames.
     config.rcParams.version = VERSION.rc_params_ver();
@@ -124,6 +135,33 @@ fn configuration(mut config: NV_ENC_CONFIG, video: Video, rows: u32) -> NV_ENC_C
     config.rcParams.set_enableTemporalAQ(0);
     config.rcParams.set_zeroReorderDelay(1);
     config.rcParams.multiPass = NV_ENC_MULTI_PASS::DISABLED;
+    // The preset query and initialization both use codec_guid(video.codec).
+    if video.codec == VideoCodec::Av1 {
+        let av1 = unsafe { &mut config.encodeCodecConfig.av1Config };
+        av1.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+        av1.set_repeatSeqHdr(1);
+        av1.tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL::LEVEL_0;
+        av1.colorPrimaries = NV_ENC_VUI_COLOR_PRIMARIES(1);
+        av1.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC(1);
+        av1.matrixCoefficients = NV_ENC_VUI_MATRIX_COEFFS(1);
+        av1.colorRange = 0;
+        return config;
+    }
+    if video.codec == VideoCodec::Hevc {
+        let hevc = unsafe { &mut config.encodeCodecConfig.hevcConfig };
+        hevc.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+        hevc.set_repeatSPSPPS(1);
+        hevc.tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL::LEVEL_0;
+        let vui = &mut hevc.hevcVUIParameters;
+        vui.videoSignalTypePresentFlag = 1;
+        vui.videoFormat = NV_ENC_VUI_VIDEO_FORMAT(5);
+        vui.videoFullRangeFlag = 0;
+        vui.colourDescriptionPresentFlag = 1;
+        vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES(1);
+        vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC(1);
+        vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS(1);
+        return config;
+    }
     // SAFETY: the H.264 codec GUID selects this union member throughout.
     let h264 = unsafe { &mut config.encodeCodecConfig.h264Config };
     h264.idrPeriod = NVENC_INFINITE_GOPLENGTH;
@@ -144,7 +182,7 @@ fn configuration(mut config: NV_ENC_CONFIG, video: Video, rows: u32) -> NV_ENC_C
 fn initialization(video: Video, config: &mut NV_ENC_CONFIG) -> NV_ENC_INITIALIZE_PARAMS {
     NV_ENC_INITIALIZE_PARAMS {
         version: VERSION.initialize_params_ver(),
-        encodeGUID: NV_ENC_CODEC_H264_GUID,
+        encodeGUID: codec_guid(video.codec),
         presetGUID: NV_ENC_PRESET_P4_GUID,
         encodeWidth: video.width,
         encodeHeight: video.height,
@@ -219,7 +257,7 @@ impl Encoder {
             status(
                 (this.api.table.nvEncGetEncodePresetConfigEx.unwrap())(
                     this.session,
-                    NV_ENC_CODEC_H264_GUID,
+                    codec_guid(video.codec),
                     NV_ENC_PRESET_P4_GUID,
                     NV_ENC_TUNING_INFO::ULTRA_LOW_LATENCY,
                     &mut preset,
@@ -524,6 +562,23 @@ impl Drop for Encoder {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn video_formats_preserve_configuration() {
+        for codec in crate::config::VideoCodec::ALL {
+            let video = crate::config::Video {
+                codec,
+                ..Default::default()
+            };
+            let mut config = configuration(pod(), video, 0);
+            assert_eq!(
+                initialization(video, &mut config).encodeGUID,
+                codec_guid(codec)
+            );
+            assert_eq!(config.frameIntervalP, 1);
+            assert_eq!(config.rcParams.lookaheadDepth, 0);
+        }
+    }
+
     use super::*;
     use std::{cell::RefCell, ptr::without_provenance_mut};
     use windows::Win32::{

@@ -196,10 +196,36 @@ impl Stream {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u16)]
+pub enum VideoCodec {
+    #[default]
+    H264 = 1,
+    Hevc = 2,
+    Av1 = 3,
+}
+impl VideoCodec {
+    pub const ALL: [Self; 3] = [Self::H264, Self::Hevc, Self::Av1];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::Hevc => "HEVC",
+            Self::Av1 => "AV1",
+        }
+    }
+    pub fn from_id(id: u32) -> Result<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|c| *c as u32 == id)
+            .ok_or_else(|| anyhow::anyhow!("unknown video codec"))
+    }
+}
 /// Encoding policy is shared; Windows only translates it to documented APIs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Video {
+    #[serde(default)]
+    pub codec: VideoCodec,
     pub width: u32,
     pub height: u32,
     pub fps: u32,
@@ -207,6 +233,7 @@ pub struct Video {
 }
 impl Video {
     pub const MAXIMUM: Self = Self {
+        codec: VideoCodec::H264,
         width: 7680,
         height: 4320,
         fps: 240,
@@ -221,7 +248,7 @@ impl Video {
             bail!("video size outside 64..7680 x 64..4320");
         }
         if !self.width.is_multiple_of(2) || !self.height.is_multiple_of(2) {
-            bail!("H.264 NV12 dimensions must be even");
+            bail!("NV12 dimensions must be even");
         }
         if !(1..=Self::MAXIMUM.fps).contains(&self.fps)
             || !(100_000..=Self::MAXIMUM.bitrate).contains(&self.bitrate)
@@ -237,6 +264,7 @@ impl Video {
 impl Default for Video {
     fn default() -> Self {
         Self {
+            codec: VideoCodec::H264,
             width: 1920,
             height: 1080,
             fps: 60,

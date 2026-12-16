@@ -6,11 +6,13 @@ pub enum Codec {
     #[default]
     H264,
     Hevc,
+    Av1,
 }
 impl Codec {
     pub fn name(self) -> &'static str {
         match self {
             Self::H264 => "H.264",
+            Self::Av1 => "AV1",
             Self::Hevc => "H.265 / HEVC",
         }
     }
@@ -117,6 +119,7 @@ impl ParameterCache {
             return;
         }
         let valid = match codec {
+            Codec::Av1 => return,
             Codec::H264 => annex_b(bytes),
             Codec::Hevc => hevc_annex_b(bytes, false),
         };
@@ -141,6 +144,7 @@ impl ParameterCache {
             }
             let nal = &bytes[begin..end];
             let parameter = match codec {
+                Codec::Av1 => false,
                 Codec::H264 => matches!(nal[0] & 31, 7 | 8),
                 Codec::Hevc => matches!((nal[0] >> 1) & 63, 32..=34),
             };

@@ -50,6 +50,12 @@ impl Configuration {
     pub fn request(&self, value: LiveVideo) -> Result<()> {
         value.validate()?;
         let mut state = self.desired.lock().unwrap();
+        anyhow::ensure!(
+            state
+                .applied
+                .is_none_or(|v| v.video.codec == value.video.codec),
+            "codec change requires reconnect"
+        );
         if state.requested != Some(value) {
             state.requested = Some(value);
             state.rejected = false;

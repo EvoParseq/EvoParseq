@@ -14,6 +14,7 @@ struct Video<S, R, B> {
     request: R,
     rebuild: B,
     inspector: Inspector,
+    codec: evoparseq_core::config::VideoCodec,
     panel: Option<Arc<evoparseq_core::control::Panel>>,
 }
 impl<S, R, B> VideoSink for Video<S, R, B>
@@ -32,10 +33,23 @@ where
         self.frame_timed(bytes, 0).await
     }
     async fn frame_timed(&mut self, bytes: &[u8], timestamp_us: u64) -> Result<bool> {
-        let info = self
-            .inspector
-            .receive(bytes)
-            .context("Invalid EvoParseq H.264 access unit")?;
+        use crate::video_stream::{Codec, PacketInfo};
+        use evoparseq_core::config::VideoCodec;
+        let info = if self.codec == VideoCodec::Av1 {
+            let (idr, parameters) = evoparseq_core::h264::av1_picture(bytes)?;
+            PacketInfo {
+                codec: Codec::Av1,
+                idr,
+                picture: true,
+                parameters,
+            }
+        } else {
+            self.inspector.enable_hevc(self.codec == VideoCodec::Hevc);
+            self.inspector
+                .receive(bytes)
+                .filter(|i| (i.codec == Codec::Hevc) == (self.codec == VideoCodec::Hevc))
+                .context("Invalid negotiated video access unit")?
+        };
         let at = self
             .panel
             .as_ref()
@@ -98,7 +112,7 @@ pub fn run(
     );
     let start = Instant::now();
     let result=runtime.block_on(async {
-        let mut video=Video{submit:|bytes:&[u8],info,at|pipeline.submit_at(bytes,info,at),request:||pipeline.take_keyframe_request().is_some(),rebuild:||pipeline.encoder_rebuilt(),inspector:Inspector::default(),panel:Some(window.panel.clone())};
+        let mut video=Video{submit:|bytes:&[u8],info,at|pipeline.submit_at(bytes,info,at),request:||pipeline.take_keyframe_request().is_some(),rebuild:||pipeline.encoder_rebuilt(),inspector:Inspector::default(),codec:settings.video.codec,panel:Some(window.panel.clone())};
         let stop=async {
             if window.closing.load(Ordering::Acquire){return Ok(())}
             let mut tick=tokio::time::interval(Duration::from_millis(50));let mut reported=false;let mut last=Instant::now();let mut cursor=None;let mut dimensions=None;
@@ -171,6 +185,7 @@ mod tests {
                 request: || true,
                 rebuild: || (),
                 inspector: Inspector::default(),
+                codec: Default::default(),
                 panel: None,
             };
             assert!(runtime

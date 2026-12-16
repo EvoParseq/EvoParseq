@@ -6,6 +6,13 @@ pub fn idr(bytes: &[u8]) -> Result<bool> {
 /// Start each additional coded slice in a fresh datagram. The common single
 /// slice path allocates no offset table. SPS/PPS stay ahead of the first VCL.
 pub fn layout(bytes: &[u8], limit: usize) -> Result<(bool, Vec<usize>)> {
+    video_layout(bytes, limit, crate::config::VideoCodec::H264)
+}
+pub fn video_layout(
+    bytes: &[u8],
+    limit: usize,
+    codec: crate::config::VideoCodec,
+) -> Result<(bool, Vec<usize>)> {
     ensure!(
         limit > 0 && limit <= crate::protocol::MAX_PAYLOAD,
         "invalid slice datagram size"
@@ -15,8 +22,12 @@ pub fn layout(bytes: &[u8], limit: usize) -> Result<(bool, Vec<usize>)> {
     let mut start = 0;
     ensure!(
         !bytes.is_empty() && bytes.len() <= crate::protocol::MAX_FRAME,
-        "invalid H.264 access unit length"
+        "invalid access unit length"
     );
+    if codec == crate::config::VideoCodec::Av1 {
+        return Ok((av1_picture(bytes)?.0, ends));
+    }
+    let hevc = codec == crate::config::VideoCodec::Hevc;
     let mut found = false;
     let mut keyframe = false;
     let mut zeros = 0;
@@ -26,8 +37,13 @@ pub fn layout(bytes: &[u8], limit: usize) -> Result<(bool, Vec<usize>)> {
                 .get(index + 1)
                 .ok_or_else(|| anyhow::anyhow!("truncated Annex B NAL"))?;
             ensure!(
-                header & 0x80 == 0 && header & 0x1f != 0,
-                "invalid H.264 NAL header"
+                header & 0x80 == 0
+                    && if hevc {
+                        bytes.get(index + 2).is_some_and(|b| b & 7 != 0)
+                    } else {
+                        header & 0x1f != 0
+                    },
+                "invalid NAL header"
             );
             if !found {
                 ensure!(
@@ -35,7 +51,12 @@ pub fn layout(bytes: &[u8], limit: usize) -> Result<(bool, Vec<usize>)> {
                     "not an Annex B access unit"
                 );
             }
-            if matches!(header & 31, 1 | 5) {
+            let kind = (header >> 1) & 63;
+            if if hevc {
+                kind <= 31
+            } else {
+                matches!(header & 31, 1 | 5)
+            } {
                 if vcl {
                     let end = index - zeros.min(3);
                     ends.extend((start..end).step_by(limit).map(|p| (p + limit).min(end)));
@@ -44,11 +65,15 @@ pub fn layout(bytes: &[u8], limit: usize) -> Result<(bool, Vec<usize>)> {
                 vcl = true;
             }
             found = true;
-            keyframe |= header & 0x1f == 5;
+            keyframe |= if hevc {
+                matches!(kind, 16..=21)
+            } else {
+                header & 0x1f == 5
+            };
         }
         zeros = if byte == 0 { zeros + 1 } else { 0 };
     }
-    ensure!(found, "encoder did not return Annex B H.264");
+    ensure!(found && (!hevc || vcl), "missing coded Annex B unit");
     if start != 0 {
         ends.extend(
             (start..bytes.len())
@@ -57,6 +82,98 @@ pub fn layout(bytes: &[u8], limit: usize) -> Result<(bool, Vec<usize>)> {
         );
     }
     Ok((keyframe, ends))
+}
+/// Low-overhead AV1, one displayed picture per sample. Hardware sessions
+/// use normal sequence headers, no hidden pictures or display reordering.
+pub fn av1_picture(mut data: &[u8]) -> Result<(bool, bool)> {
+    ensure!(
+        data.len() <= crate::protocol::MAX_FRAME,
+        "oversize AV1 sample"
+    );
+    let mut sequence = false;
+    let mut picture = None;
+    for _ in 0..256 {
+        let Some((&header, rest)) = data.split_first() else {
+            break;
+        };
+        ensure!(header & 0x83 == 2, "invalid AV1 OBU header");
+        data = rest
+            .get(usize::from(header & 4 != 0)..)
+            .ok_or_else(|| anyhow::anyhow!("missing OBU extension"))?;
+        let mut size = 0u64;
+        for shift in (0..56).step_by(7) {
+            let (&b, rest) = data
+                .split_first()
+                .ok_or_else(|| anyhow::anyhow!("missing OBU length"))?;
+            data = rest;
+            size |= u64::from(b & 127) << shift;
+            if b < 128 {
+                break;
+            }
+            ensure!(shift < 49, "overlong OBU length");
+        }
+        ensure!(size <= data.len() as u64, "truncated OBU");
+        let (payload, rest) = data.split_at(size as usize);
+        data = rest;
+        match (header >> 3) & 15 {
+            1 => {
+                ensure!(
+                    !payload.is_empty() && payload[0] & 8 == 0,
+                    "invalid streaming sequence"
+                );
+                sequence = true;
+            }
+            3 | 6 => {
+                ensure!(
+                    picture.is_none() && !payload.is_empty(),
+                    "invalid AV1 picture"
+                );
+                picture = Some(payload[0] & 0xf0 == 0x10);
+            }
+            _ => {}
+        }
+    }
+    ensure!(data.is_empty(), "too many OBUs");
+    Ok((
+        picture.ok_or_else(|| anyhow::anyhow!("missing AV1 picture"))?,
+        sequence,
+    ))
+}
+#[cfg(test)]
+mod modern_tests {
+    use super::*;
+    use crate::config::VideoCodec::*;
+    #[test]
+    fn obu_bounds_and_random_access() {
+        let key = [18, 0, 10, 1, 0, 50, 1, 16];
+        assert_eq!(av1_picture(&key).unwrap(), (true, true));
+        assert!(video_layout(&key, 50, Av1).unwrap().0);
+        assert_eq!(av1_picture(&[54, 0, 1, 48]).unwrap(), (false, false));
+        for n in 0..key.len() {
+            assert!(av1_picture(&key[..n]).is_err());
+        }
+        for bad in [
+            &[50, 0][..],
+            &[50, 1, 0, 50, 1, 0],
+            &[10, 1, 8],
+            &[0],
+            &[54],
+            &[50, 255, 255, 255, 255, 255, 255, 255, 255],
+        ] {
+            assert!(av1_picture(bad).is_err());
+        }
+    }
+    #[test]
+    fn hevc_irap_and_slices() {
+        for typ in [0u8, 1, 19, 20, 21] {
+            let bytes = [0, 0, 1, typ * 2, 1, 22, 0, 0, 1, 2, 1, 33];
+            assert_eq!(
+                video_layout(&bytes, 5, Hevc).unwrap(),
+                (typ >= 16, vec![5, 6, 11, 12])
+            );
+        }
+        assert!(video_layout(&[0, 0, 1, 38, 0], 20, Hevc).is_err());
+    }
 }
 #[cfg(test)]
 mod tests {

@@ -196,11 +196,11 @@ pub async fn receive_into_with_turn(
             let control=driver.run();tokio::pin!(control);
             active=Some(tokio::select!{result=endpoint.establish_prepared(&description,true)=>result?,_=&mut control=>bail!("candidate driver stopped")});
             endpoint.require_receiver_route(attempt)?;
-            let agreed=crate::negotiation::Hello::implemented().negotiate(&crate::negotiation::Hello::decode(&description.hello)?,crate::negotiation::H264)?;
+            let agreed=crate::negotiation::Hello::implemented().negotiate(&crate::negotiation::Hello::decode(&description.hello)?,settings.video.codec as u16)?;
             let datagram=agreed.max_datagram;
             if let Some(p)=sink.panel(){p.absolute.store(agreed.features.contains(&crate::negotiation::FEATURE_ABSOLUTE),std::sync::atomic::Ordering::Relaxed);}
             plan.selected(attempt)?;
-            println!("Authenticated EvoParseq H.264; route={}",endpoint.selected_route().unwrap_or("Unknown"));
+            println!("Authenticated EvoParseq {}; route={}",settings.video.codec.label(),endpoint.selected_route().unwrap_or("Unknown"));
             let path=endpoint.report_selection(attempt);
             if let Some(p)=sink.panel(){*p.ice.lock().unwrap()=path;*p.route.lock().unwrap()=format!("{} ({attempt:?})",endpoint.selected_route().unwrap_or("Unknown"));}
 
@@ -489,11 +489,12 @@ impl HostSession {
         let datagram = crate::negotiation::Hello::implemented()
             .negotiate(
                 &crate::negotiation::Hello::decode(&description.hello)?,
-                crate::negotiation::H264,
+                video.codec as u16,
             )?
             .max_datagram;
         println!(
-            "Authenticated EvoParseq H.264; route={}; requested_client_carrier={attempt:?}",
+            "Authenticated EvoParseq {}; route={}; requested_client_carrier={attempt:?}",
+            video.codec.label(),
             crate::route::host_route_evidence(endpoint.selected_route(), attempt)
         );
         let path = endpoint.report_selection(attempt);
@@ -566,7 +567,7 @@ async fn send_worker(
     let mut first_encoded = true;
     let mut encoder_window = (0u64, 0u64, 0u64, 0u64);
     let diagnostics = log::log_enabled!(target:crate::diagnostics::TARGET,log::Level::Info);
-    log::info!(target:crate::diagnostics::TARGET,"encoder_start codec=h264 width={} height={} fps={} cap_bps={} datagram={datagram}",video.width,video.height,video.fps,video.bitrate);
+    log::info!(target:crate::diagnostics::TARGET,"encoder_start codec={:?} width={} height={} fps={} cap_bps={} datagram={datagram}",video.codec,video.width,video.height,video.fps,video.bitrate);
     let mut first_sent = true;
     let mut first_expired = true;
     let mut feedback = [0u8; 1100];
@@ -602,7 +603,7 @@ async fn send_worker(
                 }
                 if generation!=Some(encoded.generation){repair.clear();outbox.clear();generation=Some(encoded.generation);}
                 let bytes=encoded.bytes;
-                let (keyframe,ends)=crate::h264::layout(&bytes,payload_limit)?;
+                let (keyframe,ends)=crate::h264::video_layout(&bytes,payload_limit,video.codec)?;
                 if first_encoded{log::info!(target:crate::diagnostics::TARGET,"first_encoded_frame bytes={} keyframe={keyframe} slice_aligned={}",bytes.len(),!ends.is_empty());first_encoded=false;}
                 if need_idr&&!keyframe{continue;}else if keyframe{need_idr=false;}
                 let parts=if ends.is_empty(){bytes.len().div_ceil(payload_limit)}else{ends.len()};

@@ -99,6 +99,7 @@ pub enum Message {
     DefaultOverlayHidden(bool),
     DefaultDisplay(String),
     DefaultAudio(bool),
+    VideoCodec(String),
     DefaultCodec(String),
     AudioCodec(String),
 }
@@ -455,6 +456,7 @@ impl App {
                 | Message::DefaultInput(_)
                 | Message::DefaultDisplay(_)
                 | Message::DefaultAudio(_)
+                | Message::VideoCodec(_)
                 | Message::DefaultCodec(_)
         ) {
             self.edit.settings_saved = false;
@@ -467,6 +469,14 @@ impl App {
                     let mut controls = active.window.controls();
                     controls.capture = value;
                     active.window.set_controls(controls);
+                }
+            }
+            Message::VideoCodec(value) => {
+                if let Some(c) = evoparseq_core::config::VideoCodec::ALL
+                    .into_iter()
+                    .find(|c| c.label() == value)
+                {
+                    self.edit.video.codec = c;
                 }
             }
             Message::DefaultCodec(value) => {
@@ -1127,6 +1137,7 @@ mod tests {
             Message::DefaultDisplay("Virtual stream size".into()),
             Message::DefaultInput("Windows absolute".into()),
             Message::DefaultAudio(true),
+            Message::VideoCodec("AV1".into()),
             Message::DefaultCodec("PCM16".into()),
             Message::SliceRows("2".into()),
             Message::Save,
@@ -1137,6 +1148,7 @@ mod tests {
         assert_eq!(saved.defaults.display, 2);
         assert!(saved.defaults.audio);
         assert_eq!(saved.defaults.codec, evoparseq_core::audio::Codec::Pcm);
+        assert_eq!(saved.video.codec, evoparseq_core::config::VideoCodec::Av1);
         assert_eq!(saved.slice_rows, 2);
         let window = super::super::video_window::Window::create_native().unwrap();
         app.peer = Some(peer);

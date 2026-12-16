@@ -37,6 +37,8 @@ const SAVE: usize = 108;
 const CHECK_UPDATE: usize = 109;
 const DOWNLOAD_UPDATE: usize = 110;
 const CHANGELOG: usize = 111;
+const VDD: usize = 112;
+const VDD_URL: &str = "https://github.com/alluno-io/alluno-vdd/releases/latest";
 #[derive(Clone, Copy)]
 struct Adapter {
     call: fn(&Request) -> Result<Reply>,
@@ -270,6 +272,7 @@ impl State {
     }
     fn action(&mut self, action: usize) -> Result<()> {
         match action {
+            VDD => open_release(self.hwnd, VDD_URL)?,
             CHECK_UPDATE => self.begin_update(),
             DOWNLOAD_UPDATE | CHANGELOG => {
                 let url = match (&self.updates.release, action) {
@@ -415,7 +418,10 @@ impl State {
     }
 }
 fn open_release(hwnd: HWND, url: &str) -> Result<()> {
-    ensure!(updates::allowed_url(url), "Untrusted release URL");
+    ensure!(
+        url == VDD_URL || updates::allowed_url(url),
+        "Untrusted release URL"
+    );
     let result = unsafe {
         ShellExecuteW(
             hwnd,
@@ -647,9 +653,19 @@ unsafe fn form(context: &Context, class: &[u16]) -> Result<HWND> {
         BS_3STATE as u32,
         20,
         475,
-        500,
+        320,
         30,
         STARTUP,
+    );
+    child(
+        "BUTTON",
+        "Get Alluno VDD…",
+        BS_PUSHBUTTON as u32,
+        350,
+        475,
+        185,
+        30,
+        VDD,
     );
     if !state.managed {
         child(
@@ -911,6 +927,7 @@ mod tests {
             .finish(Err(anyhow::anyhow!("isolated fixture")));
         state.render_update();
         state.action(DOWNLOAD_UPDATE).unwrap();
+        assert!(!unsafe { GetDlgItem(hwnd, VDD as i32) }.is_null());
         assert!(open_release(hwnd, "https://untrusted.invalid").is_err());
         for action in [CONNECT, DISCONNECT, RECONNECT, STARTUP, INSTALL] {
             state.action(action).unwrap();
