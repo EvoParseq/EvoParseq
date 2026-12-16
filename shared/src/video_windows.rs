@@ -1457,6 +1457,30 @@ impl OutputFormat {
     }
 }
 
+// Some AMF AV1 encoders signal the two padding rows in the bitstream.
+// Crop only a matching coded aperture, never an already cropped display area.
+#[cfg(evoparseq_product)]
+fn av1_visible_height(requested_1080: bool, width: u32, height: u32) -> u32 {
+    if requested_1080 && (width, height) == (1920, 1082) {
+        1080
+    } else {
+        height
+    }
+}
+#[cfg(all(test, evoparseq_product))]
+#[test]
+fn av1_crop_preserves_other_resolutions_and_native_apertures() {
+    assert_eq!(av1_visible_height(true, 1920, 1082), 1080);
+    for (enabled, w, h) in [
+        (true, 1920, 1080),
+        (false, 1920, 1082),
+        (true, 1280, 1082),
+        (false, 2560, 1440),
+        (true, 1920, 1088),
+    ] {
+        assert_eq!(av1_visible_height(enabled, w, h), h);
+    }
+}
 #[cfg(evoparseq_product)]
 fn open_native<T>(
     vendor: u32,
@@ -1784,6 +1808,8 @@ impl Session {
                 .map(|live| live.video)
                 .ok_or_else(|| unavailable("video-request-missing"))?;
             renderer.hdr = request.hdr;
+            renderer.av1_1080 = codec == crate::video_stream::Codec::Av1
+                && (request.width, request.height) == (1920, 1080);
             let device = &renderer.device;
             let dxgi: IDXGIDevice = api("video-device", device.cast())?;
             let adapter = api("video-adapter", dxgi.GetAdapter())?;
@@ -2086,6 +2112,7 @@ impl Session {
                             && height <= desc.Height,
                         "invalid decoder surface"
                     );
+                    let height = av1_visible_height(renderer.av1_1080, width, height);
                     let source = RECT {
                         left: 0,
                         top: 0,
@@ -2432,10 +2459,20 @@ impl Session {
                     "video-output-current-type",
                     self.mf()?.GetOutputCurrentType(0),
                 )?;
-                self.output_format = Some(OutputFormat::read(
-                    &media,
-                    self.renderer.as_ref().is_some_and(|r| r.hdr),
-                )?);
+                let format =
+                    OutputFormat::read(&media, self.renderer.as_ref().is_some_and(|r| r.hdr))?;
+                #[cfg(evoparseq_product)]
+                let format = {
+                    let mut source = format.source;
+                    let height = av1_visible_height(
+                        self.renderer.as_ref().is_some_and(|r| r.av1_1080),
+                        (source.right - source.left) as u32,
+                        (source.bottom - source.top) as u32,
+                    );
+                    source.bottom = source.top + height as i32;
+                    OutputFormat { source, ..format }
+                };
+                self.output_format = Some(format);
             }
             let OutputFormat {
                 source,
@@ -2758,6 +2795,8 @@ struct Renderer {
     size: (u32, u32),
     output_format: DXGI_FORMAT,
     hdr: bool,
+    #[cfg(evoparseq_product)]
+    av1_1080: bool,
     ten_bit_attempted: bool,
     ten_bit_fallback: Option<String>,
     processor: Option<ProcessorCache>,
@@ -3039,6 +3078,8 @@ impl Renderer {
             size,
             output_format: DXGI_FORMAT_B8G8R8A8_UNORM,
             hdr: false,
+            #[cfg(evoparseq_product)]
+            av1_1080: false,
             ten_bit_attempted: false,
             ten_bit_fallback: None,
             processor: None,

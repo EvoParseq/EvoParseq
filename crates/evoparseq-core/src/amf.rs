@@ -255,6 +255,19 @@ fn startup_settings(video: Video, rows: u32, tuned: bool) -> Vec<(PCWSTR, AMFVar
                 ))
         });
     }
+    // VCN 4 cannot encode 1080 rows with AMF's 64x16-only alignment.
+    // Apply after usage (which sets defaults) and before setting frame size.
+    // This is required even on the reduced-property full-frame retry.
+    if video.codec == VideoCodec::Av1 && (video.width, video.height) == (1920, 1080) {
+        const ALIGN_64X16_1080P_CODED_1082: i64 = 2;
+        properties.insert(
+            1,
+            (
+                w!("Av1AlignmentMode"),
+                integer(ALIGN_64X16_1080P_CODED_1082),
+            ),
+        );
+    }
     properties
 }
 
@@ -377,6 +390,11 @@ impl Encoder {
         // On retry keep the requested codec, rate and pixel format intact.
         for (name, value) in startup_settings(self.video, self.rows, self.tuned) {
             self.set(name, value)?;
+        }
+        if self.video.codec == VideoCodec::Av1
+            && (self.video.width, self.video.height) == (1920, 1080)
+        {
+            log::info!(target:crate::diagnostics::TARGET,"amf_av1_alignment=64x16_1080p_coded_1082 visible_height=1080");
         }
         if self.split {
             if self.video.codec == VideoCodec::Av1 {
@@ -1026,6 +1044,50 @@ mod tests {
         }
     }
     #[test]
+    fn av1_1080_alignment_follows_live_size_across_all_attempts() {
+        for codec in VideoCodec::ALL {
+            for (width, height) in [(1920, 1080), (1280, 720), (2560, 1440), (1920, 1080)] {
+                let video = Video {
+                    codec,
+                    width,
+                    height,
+                    fps: 120,
+                    bitrate: 40_000_000,
+                    ..Default::default()
+                };
+                let mut attempts = 0;
+                let result: Result<()> = negotiate(codec, |_split, tuned| {
+                    attempts += 1;
+                    let props = startup_settings(video, 0, tuned);
+                    let names: Vec<_> = props
+                        .iter()
+                        .map(|(name, _)| unsafe { name.to_string() }.unwrap())
+                        .collect();
+                    let alignment = names.iter().position(|k| k == "Av1AlignmentMode");
+                    if codec == VideoCodec::Av1 && (width, height) == (1920, 1080) {
+                        assert_eq!(names[0], "Av1Usage");
+                        assert_eq!(alignment, Some(1));
+                        let size = names.iter().position(|k| k == "Av1FrameSize").unwrap();
+                        assert!(size > 1);
+                        assert_eq!(props[1].1.type_, AMF_VARIANT_INT64);
+                        unsafe {
+                            assert_eq!(props[1].1.__bindgen_anon_1.int64Value, 2);
+                            let dims = props[size].1.__bindgen_anon_1.sizeValue;
+                            assert_eq!((dims.width, dims.height), (1920, 1080));
+                        }
+                    } else {
+                        assert!(alignment.is_none());
+                    }
+                    anyhow::bail!("exercise next initialization mode")
+                });
+                assert!(result.is_err());
+                if codec == VideoCodec::Av1 {
+                    assert_eq!(attempts, 4);
+                }
+            }
+        }
+    }
+    #[test]
     fn av1_retry_keeps_required_properties_and_hdr() {
         for hdr in [false, true] {
             let video = Video {
@@ -1041,9 +1103,10 @@ mod tests {
             };
             assert!(names(true).contains(&"Av1EncodingLatencyMode".to_owned()));
             let retry = names(false);
-            assert_eq!(retry.len(), if hdr { 9 } else { 5 });
+            assert_eq!(retry.len(), if hdr { 10 } else { 6 });
             for key in [
                 "Av1Usage",
+                "Av1AlignmentMode",
                 "Av1FrameSize",
                 "Av1FrameRate",
                 "Av1RateControlMethod",
