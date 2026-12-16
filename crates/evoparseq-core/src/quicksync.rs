@@ -67,6 +67,7 @@ api! {
     init: unsafe extern "C" fn(mfxSession, *mut mfxVideoParam) -> mfxStatus => "MFXVideoENCODE_Init",
     query: unsafe extern "C" fn(mfxSession, *mut mfxVideoParam, *mut mfxVideoParam) -> mfxStatus => "MFXVideoENCODE_Query",
     params: unsafe extern "C" fn(mfxSession, *mut mfxVideoParam) -> mfxStatus => "MFXVideoENCODE_GetVideoParam",
+    close_encoder: unsafe extern "C" fn(mfxSession) -> mfxStatus => "MFXVideoENCODE_Close",
     reset: unsafe extern "C" fn(mfxSession, *mut mfxVideoParam) -> mfxStatus => "MFXVideoENCODE_Reset",
     encode: unsafe extern "C" fn(mfxSession, *mut mfxEncodeCtrl, *mut mfxFrameSurface1, *mut mfxBitstream, *mut mfxSyncPoint) -> mfxStatus => "MFXVideoENCODE_EncodeFrameAsync",
     sync: unsafe extern "C" fn(mfxSession, mfxSyncPoint, u32) -> mfxStatus => "MFXVideoCORE_SyncOperation",
@@ -216,6 +217,23 @@ impl Parameters {
                 .max(1) as u16;
             options.BufferSizeInKB = kb;
             options.__bindgen_anon_1.InitialDelayInKB = kb;
+        }
+    }
+    // GetVideoParam supplies the negotiated allocation, delay and unit scale.
+    // Recomputing those on every CBR adjustment can invalidate a live reset.
+    fn retarget(&mut self, bitrate: u32) -> Option<bool> {
+        // SAFETY: this parameter block has been verified as CBR by read_parameters.
+        unsafe {
+            let mfx = &mut self.raw.__bindgen_anon_1.mfx;
+            let unit = u32::from(mfx.BRCParamMultiplier.max(1)) * 1000;
+            let target = u16::try_from(bitrate.div_ceil(unit)).ok()?;
+            let options = &mut mfx.__bindgen_anon_1.__bindgen_anon_1;
+            if options.__bindgen_anon_2.TargetKbps == target {
+                return Some(false);
+            }
+            options.__bindgen_anon_2.TargetKbps = target;
+            options.__bindgen_anon_3.MaxKbps = target;
+            Some(true)
         }
     }
     fn verify(&self, video: Video) -> Result<()> {
@@ -627,20 +645,57 @@ impl Encoder {
             ..self.video
         };
         video.validate()?;
-        if bitrate != self.video.bitrate {
-            self.parameters.bitrate(video);
-            // SAFETY: previous encode was synchronized. The same stable
-            // extension buffers remain alive through reset and parameter query.
-            unsafe {
+        if bitrate == self.video.bitrate {
+            return Ok(());
+        }
+        ensure!(self.pending.is_none(), "undrained Quick Sync output");
+        self.change_rate(video)
+            .context(crate::config::EncoderIssue::startup(video, true))?;
+        self.video = video;
+        Ok(())
+    }
+    fn change_rate(&mut self, video: Video) -> Result<()> {
+        let partial = self.parameters.raw.NumExtParam == 3;
+        let change = self.parameters.retarget(video.bitrate);
+        if change == Some(false) {
+            return Ok(());
+        }
+        // SAFETY: no pending output. The session, allocator, callbacks and
+        // source textures stay alive across component close and initialization.
+        unsafe {
+            let restart = if change.is_some() {
+                let status = (self.api.reset)(self.session, &mut self.parameters.raw);
+                if status == MFX_ERR_INCOMPATIBLE_VIDEO_PARAM {
+                    log::warn!(target:crate::diagnostics::TARGET,"qsv_stage=reset_bitrate status={status} action=reinitialize");
+                    true
+                } else {
+                    check(status, "reset_bitrate")?;
+                    false
+                }
+            } else {
+                true
+            };
+            if restart {
+                // oneVPL Reset cannot grow the original allocation. Only
+                // restart the encoder component, retaining the D3D11 session.
+                let status = (self.api.close_encoder)(self.session);
+                ensure!(
+                    status == MFX_ERR_NONE,
+                    "Quick Sync encoder close failed (status={status})"
+                );
+                self.parameters = Parameters::new(video, self.rows);
+                if partial {
+                    self.parameters.enable_partial();
+                }
                 check(
-                    (self.api.reset)(self.session, &mut self.parameters.raw),
-                    "reset_bitrate",
+                    (self.api.init)(self.session, &mut self.parameters.raw),
+                    "reinit_bitrate",
                 )?;
+                self.order = 0;
+                self.request_keyframe();
+                log::info!(target:crate::diagnostics::TARGET,"qsv_stage=reinit_bitrate codec={:?} target_bps={} partial={partial}",video.codec,video.bitrate);
             }
-            self.video = video;
-            unsafe {
-                self.read_parameters()?;
-            }
+            self.read_parameters()?;
         }
         Ok(())
     }
@@ -891,6 +946,7 @@ mod tests {
     struct Trace {
         fail: &'static str,
         device: *mut c_void,
+        restarts: usize,
         closed: bool,
         unloaded: bool,
         idr: bool,
@@ -998,7 +1054,18 @@ mod tests {
             MFX_ERR_NONE
         }
     }
+    unsafe extern "C" fn close_encoder(_: mfxSession) -> mfxStatus {
+        TRACE.with(|t| t.borrow_mut().restarts += 1);
+        if failing("close_encoder") {
+            MFX_ERR_DEVICE_FAILED
+        } else {
+            MFX_ERR_NONE
+        }
+    }
     unsafe extern "C" fn reset(_: mfxSession, _: *mut mfxVideoParam) -> mfxStatus {
+        if failing("incompatible") || failing("close_encoder") {
+            return MFX_ERR_INCOMPATIBLE_VIDEO_PARAM;
+        }
         if failing("reset") {
             MFX_ERR_UNSUPPORTED
         } else {
@@ -1088,10 +1155,73 @@ mod tests {
             query,
             init,
             params,
+            close_encoder,
             reset,
             encode,
             sync,
             _library: None,
+        }
+    }
+    #[test]
+    fn cbr_reset_preserves_driver_allocation_and_scale() {
+        for codec in [VideoCodec::H264, VideoCodec::Av1] {
+            let mut p = Parameters::new(
+                Video {
+                    codec,
+                    ..Default::default()
+                },
+                0,
+            );
+            unsafe {
+                let m = &mut p.raw.__bindgen_anon_1.mfx;
+                m.BRCParamMultiplier = 2;
+                let opt = &mut m.__bindgen_anon_1.__bindgen_anon_1;
+                opt.BufferSizeInKB = 123;
+                opt.__bindgen_anon_1.InitialDelayInKB = 88;
+                assert_eq!(p.retarget(7_000_001), Some(true));
+                assert_eq!(p.retarget(7_000_002), Some(false));
+                assert_eq!(p.retarget(200_000_000), None);
+                let m = p.raw.__bindgen_anon_1.mfx;
+                let opt = m.__bindgen_anon_1.__bindgen_anon_1;
+                assert_eq!(m.BRCParamMultiplier, 2);
+                assert_eq!(opt.BufferSizeInKB, 123);
+                assert_eq!(opt.__bindgen_anon_1.InitialDelayInKB, 88);
+                assert_eq!(opt.__bindgen_anon_2.TargetKbps, 3501);
+                assert_eq!(opt.__bindgen_anon_3.MaxKbps, 3501);
+            }
+        }
+    }
+    #[test]
+    fn incompatible_cbr_reset_reopens_only_the_component() {
+        let _runtime = unsafe { crate::windows::Runtime::start().unwrap() };
+        let (device, _texture) = crate::encoder_test::texture();
+        for codec in [VideoCodec::H264, VideoCodec::Av1] {
+            TRACE.with(|t| *t.borrow_mut() = Trace::default());
+            let video = Video {
+                codec,
+                ..Default::default()
+            };
+            let mut e = unsafe { Encoder::with_api(api(), &device, 7, video, 0, true) }.unwrap();
+            let extensions = e.parameters.raw.NumExtParam;
+            e.idr.set(false);
+            e.order = 55;
+            TRACE.with(|t| t.borrow_mut().fail = "incompatible");
+            e.set_bitrate(7_000_000).unwrap();
+            assert!(e.idr.get());
+            assert_eq!(e.order, 0);
+            assert_eq!(e.parameters.raw.NumExtParam, extensions);
+            assert_eq!(e.video.bitrate, 7_000_000);
+            e.set_bitrate(7_000_000).unwrap();
+            TRACE.with(|t| {
+                assert_eq!(t.borrow().restarts, 1);
+                assert!(!t.borrow().closed);
+            });
+            TRACE.with(|t| t.borrow_mut().fail = "");
+            e.set_bitrate(100_000_000).unwrap();
+            assert_eq!(TRACE.with(|t| t.borrow().restarts), 2);
+            TRACE.with(|t| t.borrow_mut().fail = "close_encoder");
+            assert!(e.set_bitrate(9_000_000).is_err());
+            assert_eq!(e.video.bitrate, 100_000_000);
         }
     }
     #[test]

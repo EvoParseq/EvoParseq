@@ -593,6 +593,66 @@ fn capture_error(
     }
     anyhow::Error::from(error).context(DesktopUnavailable)
 }
+// Only a normal SDR desktop can use the existing BGRA WGC source.
+// Windows independently authorizes access to that same monitor. Keep the
+// original DXGI error for the bounded desktop-transition retry if unavailable.
+fn capture_source<D, W>(
+    dxgi: windows::core::Result<D>,
+    allow_wgc: bool,
+    open: impl FnOnce() -> Result<W>,
+) -> Result<(Option<D>, Option<W>)> {
+    match dxgi {
+        Ok(source) => Ok((Some(source), None)),
+        Err(error) => {
+            log::warn!(target:crate::diagnostics::TARGET,"capture_api=duplicate_output hresult=0x{:08X}",error.code().0 as u32);
+            if allow_wgc && error.code() == windows::Win32::Foundation::E_ACCESSDENIED {
+                match open() {
+                    Ok(source) => {
+                        log::info!(target:crate::diagnostics::TARGET,"capture_backend=windows_graphics_capture cursor_capture=false reason=duplication_denied");
+                        return Ok((None, Some(source)));
+                    }
+                    Err(reason) => {
+                        let code = reason
+                            .downcast_ref::<windows::core::Error>()
+                            .map(|e| e.code().0 as u32);
+                        log::warn!(target:crate::diagnostics::TARGET,"capture_api=graphics_capture state=unavailable hresult={code:?}");
+                    }
+                }
+            }
+            Err(anyhow::Error::from(error).context(DesktopUnavailable))
+        }
+    }
+}
+#[test]
+fn desktop_capture_only_falls_back_on_permitted_sdr_access_denial() {
+    use windows::Win32::Foundation::E_ACCESSDENIED;
+    let denied = || Err::<u8, _>(windows::core::Error::from(E_ACCESSDENIED));
+    let never = || -> Result<u8> { panic!("unexpected graphics capture") };
+    assert_eq!(capture_source(Ok(1), true, never).unwrap(), (Some(1), None));
+    assert_eq!(
+        capture_source(denied(), true, || Ok(2)).unwrap(),
+        (None, Some(2))
+    );
+    for e in [
+        capture_source(denied(), false, never).unwrap_err(),
+        capture_source(denied(), true, || {
+            Err::<u8, _>(anyhow::anyhow!("unavailable"))
+        })
+        .unwrap_err(),
+    ] {
+        assert!(e.is::<DesktopUnavailable>());
+        assert_eq!(
+            e.downcast_ref::<windows::core::Error>().unwrap().code(),
+            E_ACCESSDENIED
+        );
+    }
+    assert!(capture_source(
+        Err::<u8, _>(windows::core::Error::from(DXGI_ERROR_ACCESS_LOST)),
+        true,
+        never
+    )
+    .is_err());
+}
 enum Backend {
     MediaFoundation(Encoder),
     #[cfg(feature = "nvenc")]
@@ -799,7 +859,10 @@ impl Capture {
     ) -> Result<Self> {
         let video = video.validate()?;
         meters.capture_progress.preparing();
-        let desktop = crate::desktop_access::Binding::attach().context(DesktopUnavailable)?;
+        let mut desktop = crate::desktop_access::Binding::attach().map_err(|error| {
+            log::warn!(target:crate::diagnostics::TARGET,"capture_api=desktop_attach state=failed");
+            error.context(DesktopUnavailable)
+        })?;
         unsafe {
             let runtime = Runtime::start()?;
             let adapters = crate::gpu_windows::enumerate()?;
@@ -906,12 +969,18 @@ impl Capture {
                     hdr_output.GetDesc1()?.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
                     crate::config::EncoderIssue::HdrDisplay
                 );
-                hdr_output.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_R16G16B16A16_FLOAT])?
+                hdr_output.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_R16G16B16A16_FLOAT])
             } else {
-                output
-                    .DuplicateOutput(&device)
-                    .context(DesktopUnavailable)?
+                output.DuplicateOutput(&device)
             };
+            let (duplication, cursorless) =
+                capture_source(duplication, !video.hdr && desktop.is_default(), || {
+                    ensure!(
+                        !desktop.capture_changed(true)?,
+                        "desktop changed before graphics capture"
+                    );
+                    crate::cursorless_capture::Capture::open(&device, output_desc.Monitor)
+                })?;
             let mut token = 0;
             let mut manager = None;
             MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
@@ -1076,14 +1145,13 @@ impl Capture {
                     error.context(crate::config::EncoderIssue::startup(video, true))
                 }
             })?;
-            let cursorless = None;
-            let duplication = Some(duplication);
+            let cursorless_attempted = cursorless.is_some();
             meters.capture_progress.waiting();
             *meters.active_gpu.lock().unwrap() = Some(identity.luid);
             *meters.output.lock().unwrap() = Some([rect.left, rect.top, rect.right, rect.bottom]);
             Ok(Self {
                 cursorless,
-                cursorless_attempted: false,
+                cursorless_attempted,
                 cursor_composition: Default::default(),
                 meters,
                 retained: None,

@@ -59,6 +59,9 @@ pub(crate) struct Binding {
     _thread: PhantomData<Rc<()>>,
 }
 impl Binding {
+    pub(crate) fn is_default(&self) -> bool {
+        self.name.iter().copied().eq("Default".encode_utf16())
+    }
     pub(crate) fn attach() -> Result<Self> {
         Self::with_access(CAPTURE_ACCESS)
     }

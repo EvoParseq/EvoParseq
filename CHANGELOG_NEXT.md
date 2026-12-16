@@ -1,3 +1,8 @@
+EvoParseq Next — 1.0.0-next.19
+
+• Retain Intel Quick Sync buffer settings during bitrate changes. Reinitialize the encoder when oneVPL requires a new allocation.
+• Try Windows Graphics Capture on the same standard SDR desktop monitor if desktop duplication reports access denied.
+
 EvoParseq Next — 1.0.0-next.18
 
 • Keep the Windows AV1 decoder alive across compressed queue overflow and resume with a fresh key picture.
