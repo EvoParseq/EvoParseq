@@ -1216,6 +1216,12 @@ fn run(
         }
         header_bytes = 0;
         if let Some(error) = failure {
+            #[cfg(evoparseq_product)]
+            if error.stage == "video-av1-damaged" {
+                awaiting_random_access = true;
+                window.panel.av1_damage.notify_one();
+                continue;
+            }
             let fallback = shared
                 .0
                 .lock()
@@ -2158,7 +2164,15 @@ impl Session {
                 Hardware::Amd(d) => d.decode(&frame.bytes, consume),
                 Hardware::Intel(d) => d.decode(&frame.bytes, consume),
             }
-            .map_err(|_| {
+            .map_err(|error| {
+                if let Some(damage) = error.downcast_ref::<crate::vpl_decode::DamagedAv1>() {
+                    crate::event_log::record(
+                        "WARN",
+                        "av1_decoder_corruption",
+                        serde_json::json!({"flags":damage.0,"key":frame.idr}),
+                    );
+                    return unavailable("video-av1-damaged");
+                }
                 presentation_error.unwrap_or_else(|| {
                     update(shared, |s| {
                         s.decoder_fallback = Some("Native decoder processing failed".into())

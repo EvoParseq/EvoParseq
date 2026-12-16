@@ -1,3 +1,8 @@
+EvoParseq Next — 1.0.0-next.16
+
+• Skip AV1 output marked as damaged by Intel oneVPL and request a clean reference immediately.
+• Refresh the initial AMD AV1 tile stream once on a regular input frame without recapturing the desktop.
+
 EvoParseq Next — 1.0.0-next.15
 
 • Send AMD AV1 tiles from the first key picture. Check OBU order and tile group ranges before decoding on all GPUs.

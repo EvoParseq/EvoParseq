@@ -65,6 +65,7 @@ pub(super) struct Decoder {
     codec: Codec,
     initialized: bool,
     pending_pictures: u8,
+    damaged: u8,
     buffer: Vec<Block>,
 }
 impl Drop for Decoder {
@@ -119,6 +120,7 @@ impl Decoder {
             codec,
             initialized: false,
             pending_pictures: 0,
+            damaged: 0,
             buffer: Vec::new(),
         };
 
@@ -223,6 +225,9 @@ impl Decoder {
             interface.Synchronize.context("missing sync")?(frame, 2000),
             "sync",
         )?;
+        // Synchronize completes before reading status. Do not map the surface
+        // or hand damaged AV1 output to the presenter.
+        validate_output(self.codec, (*frame).Data.Corrupted, &mut self.damaged)?;
         let mut raw = null_mut();
         let mut kind = 0;
         check(
@@ -238,6 +243,37 @@ impl Decoder {
         );
         consume(texture, crop.CropW.into(), crop.CropH.into())
     }
+}
+#[derive(Debug)]
+pub(super) struct DamagedAv1(pub u16);
+impl std::fmt::Display for DamagedAv1 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("oneVPL reported damaged AV1 output")
+    }
+}
+impl std::error::Error for DamagedAv1 {}
+fn validate_output(codec: Codec, flags: u16, count: &mut u8) -> Result<()> {
+    if codec == Codec::Av1 && flags != 0 {
+        ensure!(*count < 3, "persistent AV1 corruption in oneVPL");
+        *count += 1;
+        return Err(DamagedAv1(flags).into());
+    }
+    *count = 0;
+    Ok(())
+}
+#[test]
+fn damaged_av1_is_distinct_from_device_failure() {
+    let mut count = 0;
+    for bits in [1, 2, 16] {
+        let error = validate_output(Codec::Av1, bits, &mut count).unwrap_err();
+        assert_eq!(error.downcast_ref::<DamagedAv1>().unwrap().0, bits);
+    }
+    assert!(!validate_output(Codec::Av1, 18, &mut count)
+        .unwrap_err()
+        .is::<DamagedAv1>());
+    assert!(validate_output(Codec::Av1, 0, &mut count).is_ok());
+    assert_eq!(count, 0);
+    assert!(validate_output(Codec::Hevc, 2, &mut count).is_ok());
 }
 fn check(status: mfxStatus, step: &str) -> Result<()> {
     ensure!(status == MFX_ERR_NONE, "oneVPL {step}: {status}");
@@ -332,6 +368,7 @@ mod tests {
                 buffer: vec![],
                 initialized: false,
                 pending_pictures: 0,
+                damaged: 0,
             };
             unsafe {
                 assert!(d.decode(&[], |_, _, _| Ok(())).is_err());

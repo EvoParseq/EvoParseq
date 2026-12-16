@@ -305,6 +305,7 @@ pub(crate) struct Encoder {
     tuned: bool,
     pending: Option<(u64, u8)>,
     probe_av1: bool,
+    refresh_at: Option<u64>,
     av1_tiles: tile::Picture,
     // Last: all vendor objects and callback payloads must die before unloading.
     _library: Option<libloading::os::windows::Library>,
@@ -384,6 +385,7 @@ impl Encoder {
                 tuned,
                 pending: None,
                 probe_av1: split && video.codec == VideoCodec::Av1,
+                refresh_at: None,
                 av1_tiles: Default::default(),
                 idr: Cell::new(true),
                 _library: Some(library),
@@ -538,7 +540,14 @@ impl Encoder {
             let surface = Owned::new(surface)?;
             call!(surface.0, SetPts, (timestamp * 10) as i64);
             call!(surface.0, SetDuration, (10_000_000 / self.video.fps) as i64);
-            let idr = self.idr.get();
+            // Use one existing input after decoder startup. Never recapture,
+            // resubmit or switch output mode to refresh the reference chain.
+            let requested = self.idr.get();
+            let refresh = take_startup_refresh(&mut self.refresh_at, timestamp, requested);
+            if refresh {
+                log::info!(target:crate::diagnostics::TARGET,"amf_av1_reference=startup_refresh");
+            }
+            let idr = requested || refresh;
             if idr {
                 let properties: &[_] = match self.video.codec {
                     VideoCodec::H264 => &[
@@ -683,7 +692,10 @@ impl Encoder {
                     } else {
                         crate::subframe::pack(data_bytes, index, k == 2, key)?
                     };
-                    if k == 2 {
+                    if k == 2 && self.probe_av1 {
+                        if index > 0 {
+                            self.refresh_at = Some(timestamp.saturating_add(500_000));
+                        }
                         self.probe_av1 = false;
                     }
                     if k == 1 {
@@ -696,6 +708,27 @@ impl Encoder {
         }
         Ok((data_bytes.to_vec(), timestamp))
     }
+}
+fn take_startup_refresh(at: &mut Option<u64>, timestamp: u64, requested: bool) -> bool {
+    if requested {
+        *at = None;
+        return false;
+    }
+    if at.is_some_and(|deadline| timestamp >= deadline) {
+        *at = None;
+        return true;
+    }
+    false
+}
+#[test]
+fn refresh_is_one_shot_and_coalesces_with_requested_keys() {
+    let mut at = Some(500_000);
+    assert!(!take_startup_refresh(&mut at, 499_999, false));
+    assert!(take_startup_refresh(&mut at, 500_000, false));
+    assert!(!take_startup_refresh(&mut at, 999_999, false));
+    at = Some(500_000);
+    assert!(!take_startup_refresh(&mut at, 2, true));
+    assert!(!take_startup_refresh(&mut at, 500_000, false));
 }
 impl Drop for Encoder {
     fn drop(&mut self) {
@@ -1015,6 +1048,7 @@ mod tests {
                 tuned: true,
                 pending: None,
                 probe_av1: false,
+                refresh_at: None,
                 av1_tiles: Default::default(),
                 idr: Cell::new(true),
                 _library: None,
