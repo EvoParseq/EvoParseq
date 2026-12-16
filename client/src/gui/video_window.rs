@@ -1200,6 +1200,36 @@ mod tests {
                     evoparseq_core::control::RELATIVE
                 );
             }
+            // Local chrome/overlay hover is outside the remote pointer surface.
+            let mut outer = RECT::default();
+            GetWindowRect(hwnd, &mut outer);
+            SetCursorPos(outer.left + 5, outer.top + 5);
+            *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
+                cursor: Some(1),
+                permissions: [true, false, false],
+                ..Default::default()
+            });
+            window.panel.change(|s| {
+                s.buttons = 0;
+                s.desktop_pointer = Some([12345, 23456]);
+            });
+            window.update_desktop_pointer();
+            assert_eq!(window.panel.state().desktop_pointer, Some([0, 0]));
+            // During a held drag, only actual mapped mouse events advance its target.
+            window.panel.change(|s| {
+                s.buttons = 1;
+                s.desktop_pointer = Some([12345, 23456]);
+            });
+            window.update_desktop_pointer();
+            assert_eq!(window.panel.state().desktop_pointer, Some([12345, 23456]));
+            *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
+                cursor: Some(0),
+                permissions: [true, false, false],
+                ..Default::default()
+            });
+            window.update_desktop_pointer();
+            assert_eq!(window.panel.state().desktop_pointer, None);
+            window.panel.release();
             SetCursorPos(original_position.x, original_position.y);
             SetCursor(saved_cursor);
             window.panel.change(|s| s.input = 2);
