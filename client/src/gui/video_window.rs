@@ -658,6 +658,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 window.follow_host_input();
                 window.synchronize_relative_cursor();
                 window.update_desktop_pointer();
+                window.capture.lock().unwrap().cursor_changed(window);
                 let mut p = POINT::default();
                 if GetForegroundWindow() == hwnd
                     && GetCursorPos(&mut p) != 0
@@ -1235,6 +1236,19 @@ mod tests {
             }
             ClipCursor(&previous_clip);
             window.controls.lock().unwrap().capture = crate::session_controls::Capture::None;
+            // Visible desktop pointing retains access to the full video edge.
+            *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
+                cursor: Some(1),
+                permissions: [true, false, false],
+                ..Default::default()
+            });
+            window.capture.lock().unwrap().cursor_changed(&window);
+            let mut visible_clip = RECT::default();
+            GetClipCursor(&mut visible_clip);
+            let mut origin = POINT::default();
+            ClientToScreen(hwnd, &mut origin);
+            assert_eq!(visible_clip.left, origin.x);
+            window.capture.lock().unwrap().release();
             // Local chrome/overlay hover is outside the remote pointer surface.
             let mut outer = RECT::default();
             GetWindowRect(hwnd, &mut outer);

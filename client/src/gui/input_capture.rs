@@ -18,6 +18,7 @@ static DOWN: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
 #[derive(Default)]
 pub struct Capture {
     raw: bool,
+    camera: bool,
     clipped: Option<[i32; 4]>,
     hook: usize,
 }
@@ -46,7 +47,26 @@ impl Capture {
             self.hook = 0;
         }
     }
+    pub unsafe fn cursor_changed(&mut self, window: &Window) {
+        let hidden = window
+            .panel
+            .stats
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|s| s.cursor == Some(0));
+        if hidden != self.camera {
+            self.update(window);
+        }
+    }
     pub unsafe fn update(&mut self, window: &Window) {
+        self.camera = window
+            .panel
+            .stats
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|s| s.cursor == Some(0));
         let hwnd = window.handle();
         let focused = GetForegroundWindow() == hwnd
             && !window.closing.load(Ordering::Acquire)
@@ -92,7 +112,7 @@ impl Capture {
                         }
                         .rect()
                     });
-                let inset = if window.is_fullscreen() || IsZoomed(hwnd) != 0 {
+                let inset = if !self.camera || window.is_fullscreen() || IsZoomed(hwnd) != 0 {
                     0
                 } else {
                     (crate::desktop::RESIZE_BORDER
