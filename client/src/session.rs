@@ -209,7 +209,7 @@ mod tests {
                     .is::<evoparseq_core::h264::InvalidAv1>());
             }
             assert!(runtime
-                .block_on(video.frame(&[10, 1, 0, 26, 1, 16, 34, 1, 1, 34, 1, 2]))
+                .block_on(video.frame(&[10, 1, 0, 26, 1, 16, 34, 2, 0x80, 1, 34, 2, 0xe0, 2]))
                 .unwrap());
             assert!(runtime.block_on(video.frame(&delta)).unwrap());
             video.configuration_changed();

@@ -1,6 +1,6 @@
 EvoParseq Next — 1.0.0-next.15
 
-• Send AMD AV1 tiles from the first key picture and validate the assembled picture before decoding.
+• Send AMD AV1 tiles from the first key picture. Check OBU order and tile group ranges before decoding on all GPUs.
 • Request a new split key picture after a framing error. Keep full output after repeated failures without periodic encoder replacements.
 • Share additional verified Nostr reply relays inside the encrypted connection request. Update both endpoints together.
 

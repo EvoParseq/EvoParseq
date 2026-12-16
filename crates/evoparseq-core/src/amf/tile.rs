@@ -164,20 +164,20 @@ mod tests {
     #[test]
     fn aligned_last_after_probe_ignores_every_possible_leading_byte() {
         let mut picture = Picture::default();
-        let tile = [34, 1, 7];
+        let tile = [34, 2, 0xe0, 7];
         let first = picture
-            .pack(&[PREFIX, &tile].concat(), 0, false, true, true)
+            .pack(&[PREFIX, &[34, 2, 0x80, 7]].concat(), 0, false, true, true)
             .unwrap();
         let mut last = [tile.as_slice(), &[0x80; 16]].concat();
         let tail = picture.pack(&last, 1, true, false, true).unwrap();
         super::super::probe_tiles(first, || Ok(Some(tail.clone()))).unwrap();
         assert!(picture.aligned_output);
         // Include a suffix which happens to parse as a complete sized OBU.
-        last[4] = 14;
+        last[5] = 14;
         for leading in 0..=u8::MAX {
-            last[3] = leading;
+            last[4] = leading;
             let head = picture
-                .pack(&[26, 1, 48, 34, 4, 0, 0, 0, 0], 0, false, false, false)
+                .pack(&[26, 1, 48, 34, 4, 0x80, 0, 0, 0], 0, false, false, false)
                 .unwrap();
             let end = picture.pack(&last, 1, true, false, false).unwrap();
             assert_eq!(&end[2..], tile);
@@ -246,9 +246,9 @@ mod tests {
     fn nonzero_488_byte_reserve_after_638_declared_bytes() {
         // Synthetic split producing the recorded client offset and remainder.
         let mut picture = Picture::default();
-        let mut first = vec![26, 1, 48, 34, 226, 3];
+        let mut first = vec![26, 1, 48, 34, 226, 3, 0x80];
         first.resize(488, 5);
-        let mut last = vec![34, 147, 1];
+        let mut last = vec![34, 147, 1, 0xe0];
         last.resize(150, 7);
         last.resize(638, 0x80);
         let head = picture.pack(&first, 0, false, false, false).unwrap();
@@ -268,9 +268,9 @@ mod tests {
         let mut join = subframe::Join::default();
         // Sizes from three 1080p120 sessions. Synthetic payloads only.
         for (first, end, reserve) in [(108, 98, 112), (85, 57, 88), (98, 57, 104), (121, 69, 128)] {
-            let mut input = vec![26, 1, 48, 34, (first - 5) as u8];
+            let mut input = vec![26, 1, 48, 34, (first - 5) as u8, 0x80];
             input.resize(first, 11);
-            let mut last = vec![34, (end - 2) as u8];
+            let mut last = vec![34, (end - 2) as u8, 0xe0];
             last.resize(end, 22);
             let expected = [input.as_slice(), last.as_slice()].concat();
             last.resize(end + reserve, 0);
@@ -340,8 +340,8 @@ mod tests {
     #[test]
     fn normalize_before_joining_then_verify_with_the_client_parser() {
         let mut first = PREFIX.to_vec();
-        first.extend_from_slice(&[34, 3, 1, 0, 0, 0, 0]);
-        let second = [36, 8, 2, 0, 0];
+        first.extend_from_slice(&[34, 3, 0x80, 0, 0, 0, 0]);
+        let second = [36, 8, 0xe0, 0, 0];
         let head = pack(&first, 0, false, true, true).unwrap();
         let tail = pack(&second, 1, true, false, true).unwrap();
         assert_eq!(subframe::flags(&head).unwrap(), Some((0, false, true)));
@@ -349,7 +349,7 @@ mod tests {
         let picture = super::super::probe_tiles(head, || Ok(Some(tail.clone()))).unwrap();
         assert_eq!(
             &picture[PREFIX.len()..],
-            &[34, 3, 1, 0, 0, 38, 8, 3, 2, 0, 0]
+            &[34, 3, 0x80, 0, 0, 38, 8, 3, 0xe0, 0, 0]
         );
         assert_eq!(av1_picture(&picture).unwrap(), (true, true));
     }

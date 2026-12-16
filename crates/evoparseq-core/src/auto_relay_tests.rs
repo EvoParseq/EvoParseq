@@ -801,11 +801,13 @@ async fn early_reply_inboxes_survive_one_rate_limited_relay() {
     let network = f.network.clone();
     let url = f.urls[3].clone();
     let (rtt, socket) = probe_connected(&network, &url, 1).await.unwrap();
-    client
+    let verified = client
         .startup_probes
         .spawn(async move { StartupResult::Probe(url, Ok((rtt, Box::new(socket)))) });
     client.startup_probes.spawn(std::future::pending());
-    tokio::task::yield_now().await;
+    while !verified.is_finished() {
+        tokio::task::yield_now().await;
+    }
     let id = session_id().unwrap();
     let signal = client
         .with_reply_inbox(

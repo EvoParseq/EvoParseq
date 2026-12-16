@@ -745,15 +745,16 @@ fn av1_recovery_only_handles_split_framing_errors() {
     assert!(state.waiting);
     assert!(state.accept(Ok(true), false, true).unwrap());
     assert!(!state.request_full());
+    let mut state = Av1Recovery::default();
     assert!(!state.accept(invalid(), true, true).unwrap());
     assert!(!state.request_full());
     assert!(!state.skip(true, true));
     assert!(state.skip(true, false));
     assert!(state.accept(Ok(true), true, true).unwrap());
     assert!(!state.waiting);
+    // Even when every key picture succeeds, broken deltas must not cause
+    // an endless IDR cycle.
     assert!(!state.accept(invalid(), true, false).unwrap());
-    assert!(!state.request_full());
-    assert!(!state.accept(invalid(), true, true).unwrap());
     for _ in 0..3 {
         assert!(state.skip(true, true));
         assert!(state.request_full());
@@ -763,11 +764,19 @@ fn av1_recovery_only_handles_split_framing_errors() {
     assert!(state.skip(true, false));
     assert!(state.accept(Ok(true), true, true).unwrap());
     assert!(!state.waiting);
+    assert!(!state.accept(invalid(), true, false).unwrap());
+    assert!(state.request_full());
+    let mut consecutive = Av1Recovery::default();
+    assert!(!consecutive.accept(invalid(), true, true).unwrap());
+    assert!(!consecutive.request_full());
+    assert!(!consecutive.accept(invalid(), true, true).unwrap());
+    assert!(consecutive.request_full());
 }
 #[derive(Default)]
 struct Av1Recovery {
     waiting: bool,
     retry_split: bool,
+    split_retried: bool,
     requests: u8,
 }
 impl Av1Recovery {
@@ -788,7 +797,8 @@ impl Av1Recovery {
             Err(e) if split && e.is::<crate::h264::InvalidAv1>() => {
                 // Try one clean key picture before treating repeated invalid
                 // framing as incompatible with this session.
-                self.retry_split = !self.waiting;
+                self.retry_split = !self.split_retried;
+                self.split_retried = true;
                 let request = if self.retry_split {
                     "split_keyframe"
                 } else {
@@ -800,7 +810,11 @@ impl Av1Recovery {
                 Ok(false)
             }
             Ok(true) if self.waiting && key => {
-                *self = Self::default();
+                // A good key alone cannot prove that split inter pictures work.
+                // Keep the retry spent for this session, even after a valid IDR.
+                self.waiting = false;
+                self.retry_split = false;
+                self.requests = 0;
                 log::info!(target:crate::diagnostics::TARGET,"av1_recovery=keyframe_accepted split={split}");
                 Ok(true)
             }

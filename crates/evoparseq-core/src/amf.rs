@@ -1092,7 +1092,7 @@ mod tests {
     }
     #[test]
     fn av1_probe_accepts_complete_obus_and_rejects_bad_tile_streams() {
-        let data = [18, 0, 10, 1, 0, 26, 1, 16, 34, 2, 1, 2, 34, 1, 3];
+        let data = [18, 0, 10, 1, 0, 26, 1, 16, 34, 2, 0x80, 2, 34, 2, 0xe0, 3];
         let first = |bytes: &[u8]| crate::subframe::pack(bytes, 0, false, true).unwrap();
         for at in 1..data.len() {
             let mut last = Some(crate::subframe::pack(&data[at..], 1, true, false).unwrap());

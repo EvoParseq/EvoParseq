@@ -939,14 +939,14 @@ impl AutoMailbox {
             };
             match result {
                 Ok(StartupResult::Probe(url, Ok((rtt, socket)))) => {
+                    if !self.mailbox.attach(0, *socket).await {
+                        probing -= 1;
+                        continue;
+                    }
                     self.healthy.insert(url.clone(), (rtt, None));
                     self.cooldown.remove(&url);
                     self.startup_probes = tasks;
                     self.urls.push(url);
-                    ensure!(
-                        self.mailbox.attach(0, *socket).await,
-                        "no public inbox subscription could be opened"
-                    );
                     self.add_ready_inboxes();
                     let actual = self.active_urls();
                     self.advertise(&actual).await?;

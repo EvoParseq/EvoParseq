@@ -109,6 +109,56 @@ impl std::fmt::Display for InvalidAv1 {
         f.write_str("Invalid AV1 access unit")
     }
 }
+// AV1 5.11 and 6.11. A single group may have no range at all. Multiple
+// groups require explicit contiguous ranges, using the same index width.
+// Without the decoder's reference state we cannot always know the tile grid.
+// Reject only if *no* permitted width works. Never infer a grid from packets,
+// or use these candidates to truncate or rewrite any payload.
+#[derive(Default)]
+struct TileGroups {
+    count: usize,
+    // At most 64 columns and 64 rows: up to 6+6 index bits.
+    next: [u16; 12],
+}
+impl TileGroups {
+    fn push(&mut self, payload: &[u8]) -> Result<()> {
+        ensure!(!payload.is_empty(), "empty AV1 tile group");
+        let mut prefix = [0u8; 4];
+        let len = payload.len().min(prefix.len());
+        prefix[..len].copy_from_slice(&payload[..len]);
+        let word = u32::from_be_bytes(prefix);
+        for (i, next) in self.next.iter_mut().enumerate() {
+            if *next == u16::MAX {
+                continue;
+            }
+            let bits = i + 1;
+            let fields = 1 + 2 * bits;
+            let bytes = fields.div_ceil(8);
+            let mask = (1u32 << bits) - 1;
+            let start = ((word >> (31 - bits)) & mask) as u16;
+            let end = ((word >> (32 - fields)) & mask) as u16;
+            let pad = (word >> (32 - bytes * 8)) & ((1 << (bytes * 8 - fields)) - 1);
+            *next = if word >> 31 == 1
+                && start == *next
+                && end >= start
+                && pad == 0
+                && payload.len() > bytes + usize::from(end - start)
+            {
+                end + 1
+            } else {
+                u16::MAX
+            };
+        }
+        self.count += 1;
+        if self.count > 1 {
+            ensure!(
+                self.next.iter().any(|&n| n != u16::MAX),
+                "inconsistent AV1 tile group ranges"
+            );
+        }
+        Ok(())
+    }
+}
 /// Low-overhead AV1, one displayed picture per sample. Hardware sessions
 /// use normal sequence headers, no hidden pictures or display reordering.
 pub fn av1_picture(mut data: &[u8]) -> Result<(bool, bool)> {
@@ -119,6 +169,8 @@ pub fn av1_picture(mut data: &[u8]) -> Result<(bool, bool)> {
     let sample_size = data.len();
     let mut sequence = false;
     let mut picture = None;
+    let mut needs_tiles = false;
+    let mut groups = TileGroups::default();
     for _ in 0..256 {
         let Some((&header, rest)) = data.split_first() else {
             break;
@@ -126,6 +178,12 @@ pub fn av1_picture(mut data: &[u8]) -> Result<(bool, bool)> {
         if header & 0x83 != 2 {
             log::warn!(target:crate::diagnostics::TARGET,"av1_obu=invalid_header offset={} remaining={} zero_header={} forbidden={} has_size={} reserved={}",sample_size-data.len(),data.len(),header==0,header&128!=0,header&2!=0,header&1!=0);
             anyhow::bail!("invalid AV1 OBU header");
+        }
+        if header & 4 != 0 {
+            ensure!(
+                rest.first().is_some_and(|b| b & 7 == 0),
+                "invalid AV1 extension bits"
+            );
         }
         data = rest
             .get(usize::from(header & 4 != 0)..)
@@ -135,22 +193,32 @@ pub fn av1_picture(mut data: &[u8]) -> Result<(bool, bool)> {
         match (header >> 3) & 15 {
             1 => {
                 ensure!(
-                    !payload.is_empty() && payload[0] & 8 == 0,
+                    picture.is_none() && !payload.is_empty() && payload[0] & 8 == 0,
                     "invalid streaming sequence"
                 );
                 sequence = true;
+            }
+            2 => ensure!(
+                picture.is_none() && payload.is_empty(),
+                "misplaced AV1 temporal delimiter"
+            ),
+            4 => {
+                ensure!(needs_tiles, "unexpected AV1 tile group");
+                groups.push(payload)?;
             }
             3 | 6 => {
                 ensure!(
                     picture.is_none() && !payload.is_empty(),
                     "invalid AV1 picture"
                 );
+                needs_tiles = header >> 3 == 3 && payload[0] & 0x80 == 0;
                 picture = Some(payload[0] & 0xf0 == 0x10);
             }
             _ => {}
         }
     }
     ensure!(data.is_empty(), "too many OBUs");
+    ensure!(!needs_tiles || groups.count > 0, "missing AV1 tile group");
     Ok((
         picture.ok_or_else(|| anyhow::anyhow!("missing AV1 picture"))?,
         sequence,
@@ -160,6 +228,40 @@ pub fn av1_picture(mut data: &[u8]) -> Result<(bool, bool)> {
 mod modern_tests {
     use super::*;
     use crate::config::VideoCodec::*;
+    #[test]
+    fn av1_checks_group_order_independent_of_transport_boundaries() {
+        let frame = |headers: &[u8]| {
+            let mut input = vec![26, 1, 48];
+            for &h in headers {
+                input.extend_from_slice(&[34, 2, h, 7]);
+            }
+            av1_picture(&input)
+        };
+        assert!(frame(&[0x80, 0xe0]).is_ok());
+        assert!(frame(&[0x80, 0xa8, 0xd0, 0xf8]).is_ok());
+        assert!(frame(&[0]).is_ok());
+        assert!(av1_picture(&[26, 1, 128]).is_ok());
+        for headers in [
+            &[][..],
+            &[0x80, 0x80],
+            &[0xe0, 0x80],
+            &[0x80, 0xd0],
+            &[0, 0xe0],
+            &[0x80, 0xe1],
+        ] {
+            assert!(frame(headers).is_err());
+        }
+        for bad in [
+            &[34, 1, 7, 26, 1, 16][..],
+            &[26, 1, 48, 34, 0],
+            &[50, 1, 16, 34, 1, 7],
+            &[54, 1, 1, 16],
+            &[26, 1, 48, 18, 0],
+            &[50, 1, 16, 10, 1, 0],
+        ] {
+            assert!(av1_picture(bad).is_err());
+        }
+    }
     #[test]
     fn obu_bounds_and_random_access() {
         let key = [18, 0, 10, 1, 0, 50, 1, 16];
