@@ -44,7 +44,7 @@ impl Hello {
     pub fn implemented() -> Self {
         Self {
             major: crate::protocol::VERSION,
-            minor: 0,
+            minor: 1,
             codecs: vec![H264, HEVC, AV1],
             features: vec![
                 Feature {

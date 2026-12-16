@@ -712,6 +712,13 @@ pub struct Capture {
     _desktop: crate::desktop_access::Binding,
 }
 impl crate::media::Source for Capture {
+    fn drain_picture(&mut self) -> Result<Option<Vec<u8>>> {
+        #[cfg(feature = "native-encoders")]
+        if let Backend::Amd(encoder) = &mut self.encoder {
+            return encoder.drain_picture();
+        }
+        Ok(None)
+    }
     fn timestamp_us(&self) -> Option<u64> {
         self.timestamp_us
     }

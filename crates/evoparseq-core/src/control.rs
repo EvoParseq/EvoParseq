@@ -431,6 +431,7 @@ impl IcePath {
 }
 #[derive(Default)]
 pub struct Panel {
+    pub split_picture: std::sync::atomic::AtomicBool,
     #[cfg(windows)]
     pub(crate) clipboard: crate::clipboard::Commands,
     pub synchronizing: std::sync::atomic::AtomicBool,

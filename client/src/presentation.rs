@@ -167,7 +167,18 @@ fn stats_groups_at(
                 ),
                 metric(
                     "Encode subframe",
-                    applied.map(|_| "Off · full frame".into()),
+                    applied.map(|v| {
+                        if panel.split_picture.load(Ordering::Relaxed) {
+                            if v.video.codec == evoparseq_core::config::VideoCodec::Av1 {
+                                "On · tiles"
+                            } else {
+                                "On · slices"
+                            }
+                        } else {
+                            "Off · full frame"
+                        }
+                        .into()
+                    }),
                     "",
                 ),
                 metric(

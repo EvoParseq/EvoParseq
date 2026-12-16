@@ -134,7 +134,7 @@ impl Decoder {
                 component.0,
                 SetProperty,
                 w!("ReorderMode").as_ptr(),
-                integer(1)
+                integer(2)
             ),
             "low latency",
         )?;

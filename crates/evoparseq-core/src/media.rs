@@ -25,6 +25,9 @@ pub trait Source {
         None
     }
     fn poll(&mut self) -> Result<Option<Vec<u8>>>;
+    fn drain_picture(&mut self) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
     fn request_keyframe(&self) -> Result<()>;
     fn set_bitrate(&mut self, bitrate: u32) -> Result<()>;
     fn configure(&mut self, _: LiveVideo) -> Result<()> {
@@ -235,7 +238,8 @@ impl Worker {
                         generation = generation.wrapping_add(1);
                         source.request_keyframe()?;
                     }
-                    if let Some(bytes) = source.poll()? {
+                    let mut piece = source.poll()?;
+                    while let Some(bytes) = piece {
                         if tx
                             .blocking_send(Ok(Frame {
                                 timestamp_us: source.timestamp_us(),
@@ -245,8 +249,9 @@ impl Worker {
                             }))
                             .is_err()
                         {
-                            break;
+                            return Ok(());
                         }
+                        piece = source.drain_picture()?;
                     }
                 }
                 Ok(())

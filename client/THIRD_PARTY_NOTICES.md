@@ -119,3 +119,16 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+## Native AMD/Intel decoder API declarations
+
+AMF v1.5.2 API headers, copyright (c) 2016 Advanced Micro Devices, Inc.
+All rights reserved. Intel libvpl v2.16.0 API headers, copyright (c) 2020
+Intel Corporation. Both use the MIT permission and disclaimer reproduced
+above. Exact upstream licenses are retained in
+`crates/native-encode-sys/vendor/amf/LICENSE.txt` and
+`crates/native-encode-sys/vendor/vpl/LICENSE` in the source distribution.
+Only API declarations are used; no AMD/Intel SDK implementation or FFmpeg
+library is compiled or bundled. Vendor driver/dispatcher DLLs are separate
+runtime prerequisites. AMD's standards notice does not grant codec patent
+licenses. Bindgen 0.72.1 (BSD-3-Clause) is a CI build tool, not a runtime library.

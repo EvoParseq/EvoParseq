@@ -60,6 +60,7 @@ pub mod session;
 pub mod signaling;
 #[cfg(windows)]
 pub mod sound;
+pub mod subframe;
 pub mod transport;
 #[cfg(all(windows, feature = "host-capture"))]
 pub mod windows;

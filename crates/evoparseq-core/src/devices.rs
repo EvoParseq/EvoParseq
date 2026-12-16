@@ -672,6 +672,9 @@ fn physical_output(
     anyhow::bail!("display topology changed repeatedly")
 }
 impl Source for Desktop {
+    fn drain_picture(&mut self) -> Result<Option<Vec<u8>>> {
+        self.capture.as_mut().unwrap().drain_picture()
+    }
     fn epoch(&self) -> u32 {
         self.epoch
     }

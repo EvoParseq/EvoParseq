@@ -486,11 +486,13 @@ impl HostSession {
         let control = driver.run();
         tokio::pin!(control);
         let connection=&*self.active.insert(tokio::select!{result=endpoint.establish_prepared(&description,false)=>result?,_=&mut control=>bail!("candidate driver stopped")});
+        let remote_hello = crate::negotiation::Hello::decode(&description.hello)?;
+        ensure!(
+            video.codec == crate::config::VideoCodec::H264 || remote_hello.minor >= 1,
+            "modern codecs require ordered chunk support"
+        );
         let datagram = crate::negotiation::Hello::implemented()
-            .negotiate(
-                &crate::negotiation::Hello::decode(&description.hello)?,
-                video.codec as u16,
-            )?
+            .negotiate(&remote_hello, video.codec as u16)?
             .max_datagram;
         println!(
             "Authenticated EvoParseq {}; route={}; requested_client_carrier={attempt:?}",
@@ -603,7 +605,8 @@ async fn send_worker(
                 }
                 if generation!=Some(encoded.generation){repair.clear();outbox.clear();generation=Some(encoded.generation);}
                 let bytes=encoded.bytes;
-                let (keyframe,ends)=crate::h264::video_layout(&bytes,payload_limit,video.codec)?;
+                let chunk=crate::subframe::flags(&bytes)?;
+                let (keyframe,ends)=if let Some((_,_,key))=chunk{(key,Vec::new())}else{crate::h264::video_layout(&bytes,payload_limit,video.codec)?};
                 if first_encoded{log::info!(target:crate::diagnostics::TARGET,"first_encoded_frame bytes={} keyframe={keyframe} slice_aligned={}",bytes.len(),!ends.is_empty());first_encoded=false;}
                 if need_idr&&!keyframe{continue;}else if keyframe{need_idr=false;}
                 let parts=if ends.is_empty(){bytes.len().div_ceil(payload_limit)}else{ends.len()};
@@ -611,7 +614,7 @@ async fn send_worker(
                 let queued_at_us=start.elapsed().as_micros() as u64;
                 if diagnostics {
                     let (since,count,size,idrs)=&mut encoder_window;
-                    *count+=1;
+                    *count+=u64::from(chunk.is_none_or(|(_,last,_)|last));
                     *size+=bytes.len() as u64;
                     *idrs+=u64::from(keyframe);
                     let elapsed=queued_at_us.saturating_sub(*since);
@@ -726,6 +729,7 @@ async fn receive_frames(
     let controls = crate::services::controls(connection, services.panel.clone());
     tokio::pin!(controls);
     let mut assembly = Window::new(100_000)?;
+    let mut picture = crate::subframe::Join::default();
     let mut packet = [0u8; 1100];
     let mut feedback = Vec::with_capacity(33);
     let mut sequence = 0u32;
@@ -743,6 +747,7 @@ async fn receive_frames(
             .due()
             .into_iter()
             .chain(assembly.next_deadline_us())
+            .chain(picture.deadline())
             .chain(ack.newest.and(assembly.next_repair_us(last_feedback)))
             .chain(
                 (want_idr && assembly.needs_keyframe())
@@ -753,7 +758,7 @@ async fn receive_frames(
         biased;
         _=async {let deadline=start+Duration::from_micros(next.unwrap_or(0));if deadline>Instant::now(){tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;}},if next.is_some()=>{
             let now=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
-            if assembly.expire(now){want_idr=true;}
+            if assembly.expire(now)||picture.expire(now){picture=Default::default();assembly.require_keyframe();want_idr=true;}
             let request=want_idr && assembly.needs_keyframe() && (last_request==0 || now.saturating_sub(last_request)>=100_000);
             let (missing,missing_count)=assembly.missing(now);
             if cadence.due().is_none() && !request && missing_count==0 {continue;}
@@ -802,6 +807,8 @@ async fn receive_frames(
             if let Some(panel)=&services.panel{panel.recovered.fetch_add(1,Ordering::Relaxed);}
         }
         while let Some(complete)=assembly.ready(){
+            let (complete,split)=match picture.push(complete,now){Ok(Some(value))=>value,Ok(None)=>continue,Err(_)=>{picture=Default::default();assembly.require_keyframe();want_idr=true;cadence.force(now);break;}};
+            if let Some(panel)=&services.panel{panel.split_picture.store(split,Ordering::Relaxed);}
             let header=complete.header;
             if generation.is_some_and(|previous|previous!=header.generation){sink.configuration_changed();}
             generation=Some(header.generation);

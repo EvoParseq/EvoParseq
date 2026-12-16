@@ -227,12 +227,23 @@ pub(crate) struct Encoder {
     video: Video,
     rows: u32,
     idr: Cell<bool>,
+    split: bool,
+    pending: Option<(u64, u8)>,
     // Last: all vendor objects and callback payloads must die before unloading.
     _library: Option<libloading::os::windows::Library>,
 }
 impl Encoder {
     pub fn open(device: &ID3D11Device, video: Video, rows: u32) -> Result<Self> {
         video.validate()?;
+        if video.codec != VideoCodec::H264 {
+            if let Ok(encoder) = Self::open_mode(device, video, rows, true) {
+                return Ok(encoder);
+            }
+            log::info!(target:crate::diagnostics::TARGET,"amf_subframe=unavailable");
+        }
+        Self::open_mode(device, video, rows, false)
+    }
+    fn open_mode(device: &ID3D11Device, video: Video, rows: u32, split: bool) -> Result<Self> {
         // SAFETY: documented public AMF C entry point from the installed driver,
         // restricted to System32. No current-directory or PATH DLL search.
         unsafe {
@@ -288,6 +299,8 @@ impl Encoder {
                 }),
                 video,
                 rows,
+                split,
+                pending: None,
                 idr: Cell::new(true),
                 _library: Some(library),
             };
@@ -299,6 +312,16 @@ impl Encoder {
     unsafe fn initialize(&mut self) -> Result<()> {
         for (name, value) in settings(self.video, self.rows) {
             self.set(name, value)?;
+        }
+        if self.split {
+            if self.video.codec == VideoCodec::Av1 {
+                self.set(w!("Av1NumTilesPerFrame"), integer(2))?;
+                self.set(w!("Av1TileGroupObu"), boolean(true))?;
+                self.set(w!("AV1OutputMode"), integer(1))?;
+            } else {
+                self.set(w!("HevcSlicesPerFrame"), integer(2))?;
+                self.set(w!("HevcOutputMode"), integer(1))?;
+            }
         }
         check(
             call!(
@@ -426,79 +449,113 @@ impl Encoder {
             )?;
             self.idr.set(false);
             drop(surface);
-            let deadline = Instant::now() + Duration::from_secs(2);
-            let data = loop {
-                let mut raw = null_mut();
-                let result = call!(self.component.0, QueryOutput, &mut raw);
-                if !raw.is_null() {
-                    let owned = Owned::new(raw)?;
-                    check(result, "output")?;
-                    break owned;
-                }
-                ensure!(
-                    result == AMF_REPEAT || result == AMF_OK,
-                    "AMF output failed (status={result})"
-                );
-                ensure!(
-                    Instant::now() < deadline,
-                    "AMF H.264 output deadline elapsed"
-                );
-                std::thread::sleep(Duration::from_millis(1));
-            };
-            ensure!(
-                call!(data.0, GetPts) == (timestamp * 10) as i64,
-                "AMF output timestamp mismatch"
-            );
-            ensure!(
-                call!(data.0, GetMemoryType) == AMF_MEMORY_HOST
-                    && call!(data.0, GetDataType) == AMF_DATA_BUFFER,
-                "AMF compressed output is not a host buffer"
-            );
-            if self.video.codec == VideoCodec::H264 {
-                let mut kind = AMFVariantStruct::default();
-                check(
-                    call!(
-                        data.0,
-                        GetProperty,
-                        w!("OutputDataType").as_ptr(),
-                        &mut kind
-                    ),
-                    "frame_type",
-                )?;
-                ensure!(
-                    kind.type_ == AMF_VARIANT_INT64
-                        && kind.__bindgen_anon_1.int64Value
-                            != AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_B as i64,
-                    "AMF returned a B-frame"
-                );
-            }
-            let iid = AMFGuid {
-                data1: 0xb04b7248,
-                data2: 0xb6f0,
-                data3: 0x4321,
-                data41: 0xb6,
-                data42: 0x91,
-                data43: 0xba,
-                data44: 0xa4,
-                data45: 0x74,
-                data46: 0x0f,
-                data47: 0x9f,
-                data48: 0xcb,
-            };
-            let mut buffer: *mut c_void = null_mut();
-            check(
-                call!(data.0, QueryInterface, &iid, &mut buffer),
-                "query_buffer",
-            )?;
-            let buffer = Owned::new(buffer.cast::<AMFBuffer>())?;
-            let size = call!(buffer.0, GetSize);
-            let bytes = call!(buffer.0, GetNative).cast::<u8>();
-            ensure!(
-                !bytes.is_null() && size > 0 && size <= crate::protocol::MAX_FRAME,
-                "AMF invalid compressed output bounds"
-            );
-            Ok((std::slice::from_raw_parts(bytes, size).to_vec(), timestamp))
+            self.output(timestamp, 0, idr)
         }
+    }
+    pub fn drain_picture(&mut self) -> Result<Option<Vec<u8>>> {
+        let Some((timestamp, index)) = self.pending.take() else {
+            return Ok(None);
+        };
+        unsafe { self.output(timestamp, index, false).map(|p| Some(p.0)) }
+    }
+    unsafe fn output(&mut self, timestamp: u64, index: u8, key: bool) -> Result<(Vec<u8>, u64)> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let data = loop {
+            let mut raw = null_mut();
+            let result = call!(self.component.0, QueryOutput, &mut raw);
+            if !raw.is_null() {
+                let owned = Owned::new(raw)?;
+                check(result, "output")?;
+                break owned;
+            }
+            ensure!(
+                result == AMF_REPEAT || result == AMF_OK,
+                "AMF output failed (status={result})"
+            );
+            ensure!(
+                Instant::now() < deadline,
+                "AMF H.264 output deadline elapsed"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        ensure!(
+            call!(data.0, GetPts) == (timestamp * 10) as i64,
+            "AMF output timestamp mismatch"
+        );
+        ensure!(
+            call!(data.0, GetMemoryType) == AMF_MEMORY_HOST
+                && call!(data.0, GetDataType) == AMF_DATA_BUFFER,
+            "AMF compressed output is not a host buffer"
+        );
+        if self.video.codec == VideoCodec::H264 {
+            let mut kind = AMFVariantStruct::default();
+            check(
+                call!(
+                    data.0,
+                    GetProperty,
+                    w!("OutputDataType").as_ptr(),
+                    &mut kind
+                ),
+                "frame_type",
+            )?;
+            ensure!(
+                kind.type_ == AMF_VARIANT_INT64
+                    && kind.__bindgen_anon_1.int64Value
+                        != AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_B as i64,
+                "AMF returned a B-frame"
+            );
+        }
+        let iid = AMFGuid {
+            data1: 0xb04b7248,
+            data2: 0xb6f0,
+            data3: 0x4321,
+            data41: 0xb6,
+            data42: 0x91,
+            data43: 0xba,
+            data44: 0xa4,
+            data45: 0x74,
+            data46: 0x0f,
+            data47: 0x9f,
+            data48: 0xcb,
+        };
+        let mut buffer: *mut c_void = null_mut();
+        check(
+            call!(data.0, QueryInterface, &iid, &mut buffer),
+            "query_buffer",
+        )?;
+        let buffer = Owned::new(buffer.cast::<AMFBuffer>())?;
+        let size = call!(buffer.0, GetSize);
+        let bytes = call!(buffer.0, GetNative).cast::<u8>();
+        ensure!(
+            !bytes.is_null() && size > 0 && size <= crate::protocol::MAX_FRAME,
+            "AMF invalid compressed output bounds"
+        );
+        let data_bytes = std::slice::from_raw_parts(bytes, size);
+        if self.split {
+            let mut kind = AMFVariantStruct::default();
+            let name = if self.video.codec == VideoCodec::Av1 {
+                w!("AV1OutputBufferType")
+            } else {
+                w!("HevcOutputBufferType")
+            };
+            check(
+                call!(data.0, GetProperty, name.as_ptr(), &mut kind),
+                "chunk type",
+            )?;
+            ensure!(kind.type_ == AMF_VARIANT_INT64, "missing AMF output type");
+            match kind.__bindgen_anon_1.int64Value {
+                0 if index == 0 => {}
+                k @ (1 | 2) => {
+                    let chunk = crate::subframe::pack(data_bytes, index, k == 2, key)?;
+                    if k == 1 {
+                        self.pending = Some((timestamp, index + 1));
+                    }
+                    return Ok((chunk, timestamp));
+                }
+                _ => anyhow::bail!("invalid AMF chunk sequence"),
+            }
+        }
+        Ok((data_bytes.to_vec(), timestamp))
     }
 }
 impl Drop for Encoder {
@@ -815,6 +872,8 @@ mod tests {
                 }),
                 video: Video::default(),
                 rows: 8,
+                split: false,
+                pending: None,
                 idr: Cell::new(true),
                 _library: None,
             };
