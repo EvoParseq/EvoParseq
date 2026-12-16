@@ -277,20 +277,24 @@ impl Window {
             self.cursor_anchor.lock().unwrap().aligned();
         }
     }
-    fn relative_desktop_pointer(&self, input: u8) -> bool {
+    fn relative_desktop_pointer(&self, state: &evoparseq_core::control::State) -> bool {
         crate::session_controls::relative_desktop_pointer(
-            input,
+            state.input,
             self.panel
                 .stats
                 .lock()
                 .unwrap()
                 .as_ref()
                 .and_then(|s| s.cursor),
-        )
+        ) && self
+            .cursor_anchor
+            .lock()
+            .unwrap()
+            .allows_desktop(state.buttons)
     }
     unsafe fn update_desktop_pointer(&self) {
         let state = self.panel.state();
-        let target = if self.relative_desktop_pointer(state.input) {
+        let target = if self.relative_desktop_pointer(&state) {
             let mut point = POINT::default();
             // Captured drags keep their last mapped event position. Hovering
             // local overlay controls must not move the remote desktop pointer.
@@ -813,7 +817,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 };
                 let state = window.panel.state();
                 let absolute = state.input == evoparseq_core::control::ABSOLUTE;
-                let desktop = absolute || window.relative_desktop_pointer(state.input);
+                let desktop = absolute || window.relative_desktop_pointer(&state);
                 let down = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
                 let mut buttons = (wp as u8 & 3) | ((wp as u8 & 16) >> 2);
                 if desktop {
@@ -1261,6 +1265,32 @@ mod tests {
                 HTCLIENT as isize,
             );
             assert!(GetCursor().is_null());
+            // Showing a menu while a camera button is held must not release it
+            // through an invalid absolute target before the deferred anchor.
+            window.panel.change(|s| {
+                s.buttons = 1;
+                s.desktop_pointer = None;
+            });
+            *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
+                cursor: Some(1),
+                cursor_position: Some([32767, 32767]),
+                permissions: [true, false, false],
+                ..Default::default()
+            });
+            SendMessageW(hwnd, CURSOR_CHANGED, 0, 0);
+            let held = window.panel.state().wire_state();
+            assert_eq!(
+                (held.input, held.buttons),
+                (evoparseq_core::control::RELATIVE, 1)
+            );
+            let point = ((bounds.bottom as usize / 2) << 16) | (bounds.right as usize / 2);
+            SendMessageW(hwnd, WM_LBUTTONUP, 0, point as isize);
+            assert_eq!(window.panel.state().buttons, 0);
+            SendMessageW(hwnd, CURSOR_CHANGED, 0, 0);
+            assert_eq!(
+                window.panel.state().wire_state().input,
+                evoparseq_core::control::ABSOLUTE
+            );
             // Visible desktop pointing retains access to the full video edge.
             *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
                 cursor: Some(1),

@@ -220,10 +220,13 @@ mod follow_tests {
         let mut anchor = CursorAnchor::default();
         assert!(!anchor.observe(4, None, 0));
         assert!(!anchor.observe(4, Some(1), 1));
+        assert!(!anchor.allows_desktop(1));
+        assert!(anchor.allows_desktop(0));
         assert!(anchor.observe(4, Some(1), 0));
         // Missing geometry/position does not acknowledge the pending alignment.
         assert!(anchor.observe(4, Some(1), 0));
         anchor.aligned();
+        assert!(anchor.allows_desktop(1));
         anchor.reset();
         assert!(anchor.observe(4, Some(1), 0));
         assert!(!anchor.observe(0, Some(1), 0));
@@ -274,6 +277,11 @@ impl CursorAnchor {
         }
         self.hidden = Some(cursor == 0);
         self.pending && cursor != 0 && buttons == 0
+    }
+    /// A camera-to-desktop handover cannot synthesize a button release while
+    /// alignment is deferred. Released input may still wake an unready desktop.
+    pub fn allows_desktop(&self, buttons: u8) -> bool {
+        buttons == 0 || !self.pending
     }
     pub fn aligned(&mut self) {
         self.pending = false;
