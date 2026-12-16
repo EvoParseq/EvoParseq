@@ -1161,7 +1161,7 @@ fn run(
                     HWND(hwnd as *mut _),
                     (verify_synthetic_pixels, window.as_ref()),
                     preferred_gpu,
-                    frame.codec,
+                    (frame.codec, &frame.bytes),
                     hevc,
                     surface_generation,
                     (
@@ -1455,6 +1455,46 @@ fn run(
     Ok(())
 }
 
+#[cfg(evoparseq_product)]
+unsafe fn set_av1_geometry(
+    media: &IMFMediaType,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> windows::core::Result<()> {
+    let pair = |a: u32, b: u32| (u64::from(a) << 32) | u64::from(b);
+    media.SetUINT64(&MF_MT_FRAME_SIZE, pair(width, height))?;
+    media.SetUINT64(&MF_MT_FRAME_RATE, pair(fps, 1))?;
+    media.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pair(1, 1))?;
+    media.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)
+}
+#[cfg(all(test, evoparseq_product))]
+#[test]
+fn av1_transform_input_describes_coded_dimensions_before_output_selection() {
+    unsafe {
+        let _runtime = Runtime::start().unwrap();
+        let media = MFCreateMediaType().unwrap();
+        for (height, fps) in [(1080, 60), (1082, 120)] {
+            set_av1_geometry(&media, 1920, height, fps).unwrap();
+            assert_eq!(
+                media.GetUINT64(&MF_MT_FRAME_SIZE).unwrap(),
+                (1920u64 << 32) | u64::from(height)
+            );
+            assert_eq!(
+                media.GetUINT64(&MF_MT_FRAME_RATE).unwrap(),
+                (u64::from(fps) << 32) | 1
+            );
+            assert_eq!(
+                media.GetUINT64(&MF_MT_PIXEL_ASPECT_RATIO).unwrap(),
+                (1u64 << 32) | 1
+            );
+            assert_eq!(
+                media.GetUINT32(&MF_MT_INTERLACE_MODE).unwrap(),
+                MFVideoInterlace_Progressive.0 as u32
+            );
+        }
+    }
+}
 // Shared by capability probing and the live renderer; adapter selection is identical.
 unsafe fn create_device(
     preferred_gpu: Option<&crate::connection_settings::GpuPreference>,
@@ -1802,7 +1842,7 @@ impl Session {
         hwnd: HWND,
         (verify_synthetic_pixels, _window): (bool, &crate::window::Window),
         preferred_gpu: Option<&crate::connection_settings::GpuPreference>,
-        codec: crate::video_stream::Codec,
+        (codec, _startup): (crate::video_stream::Codec, &[u8]),
         hevc: Option<crate::video_stream::HevcConfiguration>,
         surface_generation: u64,
         policy: (bool, bool, PresentationMode),
@@ -1940,14 +1980,15 @@ impl Session {
         let mut renderer = Renderer::create(hwnd, preferred_gpu, presentation_mode)?;
         renderer.verify_synthetic_pixels = verify_synthetic_pixels;
         #[cfg(evoparseq_product)]
+        let request = _window
+            .panel
+            .video
+            .lock()
+            .unwrap()
+            .map(|live| live.video)
+            .ok_or_else(|| unavailable("video-request-missing"))?;
+        #[cfg(evoparseq_product)]
         {
-            let request = _window
-                .panel
-                .video
-                .lock()
-                .unwrap()
-                .map(|live| live.video)
-                .ok_or_else(|| unavailable("video-request-missing"))?;
             renderer.hdr = request.hdr;
             renderer.av1_1080 = codec == crate::video_stream::Codec::Av1
                 && (request.width, request.height) == (1920, 1080);
@@ -2069,6 +2110,21 @@ impl Session {
                 },
             ),
         )?;
+        #[cfg(evoparseq_product)]
+        if codec == crate::video_stream::Codec::Av1 {
+            let video = request;
+            let coded = evoparseq_core::h264::av1_sequence_size(_startup);
+            let (width, height) = coded.unwrap_or((video.width, video.height));
+            api(
+                "video-input-av1-format",
+                set_av1_geometry(&input, width, height, video.fps),
+            )?;
+            crate::event_log::record(
+                "INFO",
+                "video_mf_av1_input",
+                serde_json::json!({"width":width,"height":height,"fps":video.fps,"sequence_size":coded.is_some(),"ten_bit":ten_bit}),
+            );
+        }
         if codec == crate::video_stream::Codec::Hevc {
             let config = hevc.ok_or_else(|| unavailable("video-hevc-sps-missing"))?;
             if !matches!(
@@ -2165,6 +2221,7 @@ impl Session {
     }
     unsafe fn output_type(&mut self) -> Result<()> {
         let full = self.hevc.is_some_and(|h| h.chroma == 3);
+        let mut rejected = None;
         for index in 0..32 {
             let media = match self.mf()?.GetOutputAvailableType(0, index) {
                 Err(e) if e.code() == MF_E_NO_MORE_TYPES => break,
@@ -2179,6 +2236,13 @@ impl Session {
                     MFVideoFormat_NV12
                 }
             {
+                let selected = self.mf()?.SetOutputType(0, &media, 0);
+                if let Err(e) = &selected {
+                    if e.code() == MF_E_INVALIDMEDIATYPE {
+                        rejected = Some(e.clone());
+                        continue;
+                    }
+                }
                 api(
                     if full {
                         "video-output-set-ayuv"
@@ -2187,7 +2251,7 @@ impl Session {
                     } else {
                         "video-output-set-nv12"
                     },
-                    self.mf()?.SetOutputType(0, &media, 0),
+                    selected,
                 )?;
                 // Geometry can remain unspecified until the first decoded sample.
                 self.output_format = None;
@@ -2206,6 +2270,18 @@ impl Session {
                 }
                 return Ok(());
             }
+        }
+        if let Some(error) = rejected {
+            return api(
+                if full {
+                    "video-output-set-ayuv"
+                } else if self.ten_bit {
+                    "video-output-set-p010"
+                } else {
+                    "video-output-set-nv12"
+                },
+                Err(error),
+            );
         }
         Err(unavailable(if full {
             "video-output-ayuv-unavailable"

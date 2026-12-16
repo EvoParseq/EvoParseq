@@ -73,6 +73,18 @@ api! {
     sync: unsafe extern "C" fn(mfxSession, mfxSyncPoint, u32) -> mfxStatus => "MFXVideoCORE_SyncOperation",
 }
 
+const SLICE: u16 = MFX_PARTIAL_BITSTREAM_SLICE as u16;
+const BLOCK: u16 = MFX_PARTIAL_BITSTREAM_BLOCK as u16;
+const ANY: u16 = MFX_PARTIAL_BITSTREAM_ANY as u16;
+const BLOCK_BYTES: u32 = 8192;
+
+fn partial_modes(codec: VideoCodec, enabled: bool) -> &'static [u16] {
+    match (codec, enabled) {
+        (VideoCodec::Av1, true) => &[SLICE, BLOCK, ANY],
+        (VideoCodec::Hevc, true) => &[SLICE],
+        _ => &[],
+    }
+}
 struct Parameters {
     raw: mfxVideoParam,
     coding: Box<mfxExtCodingOption2>,
@@ -187,8 +199,13 @@ impl Parameters {
             result
         }
     }
-    fn enable_partial(&mut self) {
+    fn enable_partial(&mut self, mode: u16) {
         self.raw.NumExtParam = 3;
+        self.partial.Granularity = mode;
+        self.partial.BlockSize = if mode == BLOCK { BLOCK_BYTES } else { 0 };
+        if mode != SLICE {
+            return;
+        }
         // SAFETY: the encoder option union is the same member used by new().
         unsafe {
             let options = &mut self
@@ -602,25 +619,30 @@ impl Encoder {
             "set_gpu_allocator",
         )?;
         let mut partial = false;
-        if allow_partial && video.codec != VideoCodec::H264 {
+        for &mode in partial_modes(video.codec, allow_partial) {
             let mut request = Parameters::new(video, rows);
-            request.enable_partial();
+            request.enable_partial(mode);
             let mut answer = Parameters::new(video, rows);
-            answer.enable_partial();
+            answer.enable_partial(mode);
             let status = (encoder.api.query)(encoder.session, &mut request.raw, &mut answer.raw);
-            if status == MFX_ERR_NONE
-                && answer.partial.Granularity == MFX_PARTIAL_BITSTREAM_SLICE as u16
-                && answer.verify(video).is_ok()
-            {
-                let initialized = (encoder.api.init)(encoder.session, &mut request.raw);
-                if initialized == MFX_ERR_NONE || initialized == MFX_WRN_INCOMPATIBLE_VIDEO_PARAM {
-                    encoder.parameters = request;
-                    partial = true;
-                } else {
-                    ensure!(initialized < 0, "unexpected partial initialization status");
-                }
+            let supported = (status == MFX_ERR_NONE
+                || (video.codec == VideoCodec::Av1 && status == MFX_WRN_INCOMPATIBLE_VIDEO_PARAM))
+                && answer.raw.NumExtParam == 3
+                && answer.partial.Granularity == mode
+                && (mode != BLOCK || answer.partial.BlockSize == BLOCK_BYTES)
+                && answer.verify(video).is_ok();
+            log::info!(target:crate::diagnostics::TARGET,"qsv_partial_probe codec={:?} granularity={mode} query_status={status} compatible={supported}",video.codec);
+            if !supported {
+                continue;
             }
-            log::info!(target:crate::diagnostics::TARGET,"qsv_partial_requested={partial} query_status={status}");
+            let initialized = (encoder.api.init)(encoder.session, &mut request.raw);
+            if initialized == MFX_ERR_NONE || initialized == MFX_WRN_INCOMPATIBLE_VIDEO_PARAM {
+                encoder.parameters = request;
+                partial = true;
+                break;
+            }
+            ensure!(initialized < 0, "unexpected partial initialization status");
+            log::warn!(target:crate::diagnostics::TARGET,"qsv_partial_init granularity={mode} status={initialized}");
         }
         if !partial {
             let rc = (encoder.api.init)(encoder.session, &mut encoder.parameters.raw);
@@ -638,6 +660,7 @@ impl Encoder {
             check(rc, "encoder_init")?;
         }
         encoder.read_parameters()?;
+        log::info!(target:crate::diagnostics::TARGET,"qsv_partial_requested={partial} granularity={}",if partial {encoder.parameters.partial.Granularity}else{0});
         log::info!(target:crate::diagnostics::TARGET, "encoder_backend=intel_quicksync gpu_input=d3d11 async_depth=1 b_frames=0");
         Ok(encoder)
     }
@@ -679,6 +702,7 @@ impl Encoder {
     }
     fn change_rate(&mut self, video: Video) -> Result<()> {
         let partial = self.parameters.raw.NumExtParam == 3;
+        let mode = self.parameters.partial.Granularity;
         let change = self.parameters.retarget(video.bitrate);
         if change == Some(false) {
             return Ok(());
@@ -708,7 +732,7 @@ impl Encoder {
                 );
                 self.parameters = Parameters::new(video, self.rows);
                 if partial {
-                    self.parameters.enable_partial();
+                    self.parameters.enable_partial(mode);
                 }
                 check(
                     (self.api.init)(self.session, &mut self.parameters.raw),
@@ -831,14 +855,37 @@ impl Encoder {
         base: usize,
         used: usize,
     ) -> Result<Vec<u8>> {
-        let status = (self.api.sync)(self.session, sync, 2000);
-        let last = status == MFX_ERR_NONE;
-        ensure!(
-            last || (status == MFX_ERR_NONE_PARTIAL_OUTPUT
-                && self.parameters.raw.NumExtParam == 3
-                && index < 15),
-            "invalid Quick Sync output status {status}"
-        );
+        // ANY reports progress at a sync timeout. Use one short blocking
+        // wait, then a normal wait if the device has not produced any bytes.
+        let any =
+            self.parameters.raw.NumExtParam == 3 && self.parameters.partial.Granularity == ANY;
+        let mut wait = if any && index < 15 { 1 } else { 2000 };
+        let until = Instant::now() + Duration::from_secs(2);
+        let mut consumed = used;
+        let (last, range) = loop {
+            let status = (self.api.sync)(self.session, sync, wait);
+            if status == MFX_WRN_IN_EXECUTION && wait == 1 {
+                wait = 1999;
+                continue;
+            }
+            let last = status == MFX_ERR_NONE;
+            ensure!(
+                last || (status == MFX_ERR_NONE_PARTIAL_OUTPUT
+                    && self.parameters.raw.NumExtParam == 3),
+                "invalid Quick Sync output status {status}"
+            );
+            let start = self.bitstream.DataOffset as usize;
+            let length = self.bitstream.DataLength as usize;
+            let part = output_range(start, length, base, consumed, self.bytes.len() * 32)?;
+            if last || index < 15 {
+                break (last, part.start - (consumed - used)..part.end);
+            }
+            // Final wire slot: accumulate additional contiguous *compressed*
+            // ranges in the original bitstream until the frame is complete.
+            consumed += part.len();
+            wait = until.saturating_duration_since(Instant::now()).as_millis() as u32;
+            ensure!(wait > 0, "Quick Sync final chunk deadline");
+        };
         if last {
             ensure!(
                 self.bitstream.TimeStamp == ticks,
@@ -849,9 +896,6 @@ impl Encoder {
                 "Quick Sync returned a B-frame"
             );
         }
-        let start = self.bitstream.DataOffset as usize;
-        let length = self.bitstream.DataLength as usize;
-        let range = output_range(start, length, base, used, self.bytes.len() * 32)?;
         // Only the synchronized compressed prefix is read. The driver owns the rest.
         let bytes = std::slice::from_raw_parts(
             self.bytes.as_ptr().cast::<u8>().add(range.start),
@@ -1055,8 +1099,21 @@ mod tests {
     unsafe extern "C" fn query(
         _: mfxSession,
         _: *mut mfxVideoParam,
-        _: *mut mfxVideoParam,
+        answer: *mut mfxVideoParam,
     ) -> mfxStatus {
+        if (*answer).NumExtParam == 3 {
+            let ext = (*(*answer).ExtParam.add(2)).cast::<mfxExtPartialBitstreamParam>();
+            let mode = (*ext).Granularity;
+            if failing("no_partial")
+                || (failing("block_only") && mode != BLOCK)
+                || (failing("any_only") && mode != ANY)
+            {
+                return MFX_ERR_UNSUPPORTED;
+            }
+            if failing("block_only") {
+                return MFX_WRN_INCOMPATIBLE_VIDEO_PARAM;
+            }
+        }
         MFX_ERR_NONE
     }
     unsafe extern "C" fn init(_: mfxSession, _: *mut mfxVideoParam) -> mfxStatus {
@@ -1153,7 +1210,10 @@ mod tests {
         MFX_ERR_NONE
     }
     unsafe extern "C" fn sync(_: mfxSession, _: mfxSyncPoint, wait: u32) -> mfxStatus {
-        assert_eq!(wait, 2000);
+        if failing("any_only") && wait == 1 {
+            return MFX_WRN_IN_EXECUTION;
+        }
+        assert!(wait == 2000 || wait == 1999);
         if failing("partial") {
             TRACE.with(|t| t.borrow_mut().fail = "");
             return MFX_ERR_NONE_PARTIAL_OUTPUT;
@@ -1259,6 +1319,43 @@ mod tests {
         assert_ne!(encoder.parameters.raw.NumExtParam, 3);
         assert!(encoder.idr.get());
         encoder.ensure_full(&device).unwrap();
+    }
+    #[test]
+    fn av1_probes_supported_granularity_without_changing_other_codecs() {
+        assert_eq!(partial_modes(VideoCodec::Hevc, true), &[SLICE]);
+        assert!(partial_modes(VideoCodec::H264, true).is_empty());
+        assert!(partial_modes(VideoCodec::Av1, false).is_empty());
+        let _runtime = unsafe { crate::windows::Runtime::start().unwrap() };
+        let (device, texture) = crate::encoder_test::texture();
+        let sample = unsafe { MFCreateSample().unwrap() };
+        let video = Video {
+            codec: VideoCodec::Av1,
+            ..Default::default()
+        };
+        for (fail, mode) in [("block_only", BLOCK), ("any_only", ANY), ("no_partial", 0)] {
+            TRACE.with(|t| {
+                *t.borrow_mut() = Trace {
+                    fail,
+                    ..Default::default()
+                }
+            });
+            let mut e = unsafe { Encoder::with_api(api(), &device, 7, video, 0, true) }.unwrap();
+            assert_eq!(e.parameters.raw.NumExtParam, if mode == 0 { 2 } else { 3 });
+            if mode != 0 {
+                assert_eq!(e.parameters.partial.Granularity, mode);
+            }
+            assert_eq!(
+                e.parameters.partial.BlockSize,
+                if mode == BLOCK { BLOCK_BYTES } else { 0 }
+            );
+            let (bytes, _) = e.encode(&sample, &texture, 123456).unwrap();
+            assert!(crate::subframe::flags(&bytes).unwrap().is_none());
+            if mode != 0 {
+                TRACE.with(|t| t.borrow_mut().fail = "incompatible");
+                e.set_bitrate(7_000_000).unwrap();
+                assert_eq!(e.parameters.partial.Granularity, mode);
+            }
+        }
     }
     #[test]
     fn quicksync_sends_the_first_slice_before_final_sync() {

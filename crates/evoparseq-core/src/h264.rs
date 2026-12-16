@@ -162,6 +162,52 @@ impl TileGroups {
 #[path = "av1_grid.rs"]
 pub(crate) mod av1_grid;
 
+/// Startup hint for the hardware transform, never a substitute for the
+/// negotiated display aperture. Only inspect the leading sequence header.
+pub fn av1_sequence_size(mut data: &[u8]) -> Option<(u32, u32)> {
+    for _ in 0..256 {
+        let (&header, rest) = data.split_first()?;
+        if header & 0x83 != 2 || (header & 4 != 0 && rest.first()? & 7 != 0) {
+            return None;
+        }
+        let (payload, tail) = sized_obu(rest.get(usize::from(header & 4 != 0)..)?).ok()?;
+        match header >> 3 {
+            1 => {
+                let (w, h) = av1_grid::Sequence::read(payload)?.maximum;
+                return (w <= 8192 && h <= 8192).then_some((w as u32, h as u32));
+            }
+            2 | 5 | 15 => data = tail,
+            _ => return None,
+        }
+    }
+    None
+}
+#[test]
+fn av1_sequence_hint_accepts_delimiter_and_bounded_extensions() {
+    let seq = [0, 0, 0, 3, 191, 255, 248, 0, 0];
+    for prefix in [
+        &[10, 9][..],
+        &[18, 0, 14, 0, 9],
+        &[42, 1, 1, 122, 1, 2, 10, 9],
+    ] {
+        assert_eq!(
+            av1_sequence_size(&[prefix, &seq].concat()),
+            Some((256, 256))
+        );
+    }
+    for broken in [
+        &[][..],
+        &[10, 9],
+        &[14, 7, 9],
+        &[26, 1, 1],
+        &[10, 1, 0],
+        &[8],
+        &[14],
+    ] {
+        assert_eq!(av1_sequence_size(broken), None);
+    }
+}
+
 #[derive(Default)]
 pub struct Av1Inspector {
     sequence: Option<av1_grid::Sequence>,

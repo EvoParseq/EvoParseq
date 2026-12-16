@@ -1,3 +1,8 @@
+EvoParseq Next — 1.0.0-next.21
+
+• Supply coded AV1 dimensions before Media Foundation output negotiation and try compatible output types.
+• Probe Intel AV1 slice, block and timed partial output before choosing full pictures.
+
 EvoParseq Next — 1.0.0-next.20
 
 • Select the local decoder GPU in Stream settings independently of the remote encoder.

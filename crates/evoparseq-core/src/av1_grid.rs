@@ -58,7 +58,7 @@ impl<'a> Bits<'a> {
 pub(crate) struct Sequence {
     width_bits: usize,
     height_bits: usize,
-    maximum: (usize, usize),
+    pub(super) maximum: (usize, usize),
     delta: usize,
     id: usize,
     sb: usize,
