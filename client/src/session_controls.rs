@@ -43,18 +43,17 @@ pub fn relative(input: u8) -> bool {
 pub fn confine(controls: Controls, input: u8, focused: bool) -> bool {
     focused && input != 0 && (controls.capture.mouse() || relative(input))
 }
-/// Intersect the actual video area with the client interior, excluding native
-/// resize hit zones. Missing video geometry temporarily uses the known client.
-pub fn capture_rect(client: (i32, i32), video: Option<[i32; 4]>, inset: i32) -> Option<[i32; 4]> {
+/// Keep capture inside the stream client area. The native caption is outside
+/// it; the inset excludes resize hit zones only while the camera cursor hides.
+pub fn capture_rect(client: (i32, i32), inset: i32) -> Option<[i32; 4]> {
     if client.0 <= 0 || client.1 <= 0 || inset < 0 {
         return None;
     }
-    let [l, t, r, b] = video.unwrap_or([0, 0, client.0, client.1]);
     let rect = [
-        l.max(inset),
-        t.max(inset),
-        r.min(client.0.checked_sub(inset)?),
-        b.min(client.1.checked_sub(inset)?),
+        inset,
+        inset,
+        client.0.checked_sub(inset)?,
+        client.1.checked_sub(inset)?,
     ];
     (rect[0] < rect[2] && rect[1] < rect[3]).then_some(rect)
 }
@@ -75,7 +74,7 @@ pub fn release_capture(controls: &mut Controls, state: &mut evoparseq_core::cont
 mod tests {
     use super::*;
     #[test]
-    fn camera_capture_excludes_letterbox_caption_and_resize_edges_for_both_preferences() {
+    fn camera_capture_excludes_caption_and_resize_edges_for_both_preferences() {
         let controls = Controls::default();
         for input in [3, 4] {
             let effective = host_input_mode(input, Some(0), true, true).unwrap_or(input);
@@ -89,24 +88,12 @@ mod tests {
             release_capture(&mut prefs, &mut released);
             assert!(!confine(prefs, released.input, true));
         }
-        assert_eq!(
-            capture_rect((1024, 768), Some([0, 96, 1024, 672]), 7),
-            Some([7, 96, 1017, 672])
-        );
-        assert_eq!(
-            capture_rect((1920, 1080), Some([240, 0, 1680, 1080]), 14),
-            Some([240, 14, 1680, 1066])
-        );
-        assert_eq!(capture_rect((640, 480), None, 11), Some([11, 11, 629, 469]));
-        assert_eq!(capture_rect((640, 480), None, 0), Some([0, 0, 640, 480]));
-        for (size, video, inset) in [
-            ((0, 10), None, 0),
-            ((10, 0), None, 0),
-            ((10, 10), None, -1),
-            ((10, 10), None, 5),
-            ((100, 100), Some([50, 0, 10, 100]), 7),
-        ] {
-            assert_eq!(capture_rect(size, video, inset), None);
+        assert_eq!(capture_rect((1024, 768), 7), Some([7, 7, 1017, 761]));
+        assert_eq!(capture_rect((1920, 1080), 14), Some([14, 14, 1906, 1066]));
+        assert_eq!(capture_rect((640, 480), 11), Some([11, 11, 629, 469]));
+        assert_eq!(capture_rect((640, 480), 0), Some([0, 0, 640, 480]));
+        for (size, inset) in [((0, 10), 0), ((10, 0), 0), ((10, 10), -1), ((10, 10), 5)] {
+            assert_eq!(capture_rect(size, inset), None);
         }
     }
     #[test]

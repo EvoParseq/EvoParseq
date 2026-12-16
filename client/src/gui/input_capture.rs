@@ -97,21 +97,6 @@ impl Capture {
             let target = if GetClientRect(hwnd, &mut client) != 0
                 && ClientToScreen(hwnd, &mut origin) != 0
             {
-                let video = window
-                    .video_report
-                    .lock()
-                    .unwrap()
-                    .as_ref()
-                    .and_then(|report| {
-                        crate::viewport::Viewport {
-                            source: (report.width?, report.height?),
-                            client: (
-                                client.right.try_into().ok()?,
-                                client.bottom.try_into().ok()?,
-                            ),
-                        }
-                        .rect()
-                    });
                 let inset = if !self.camera || window.is_fullscreen() || IsZoomed(hwnd) != 0 {
                     0
                 } else {
@@ -120,7 +105,7 @@ impl Capture {
                         / 96.)
                         .ceil() as i32
                 };
-                crate::session_controls::capture_rect((client.right, client.bottom), video, inset)
+                crate::session_controls::capture_rect((client.right, client.bottom), inset)
                     .map(|[l, t, r, b]| [l + origin.x, t + origin.y, r + origin.x, b + origin.y])
             } else {
                 None

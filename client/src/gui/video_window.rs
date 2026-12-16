@@ -647,7 +647,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     && (wp == hwnd as usize || wp == window.surface.load(Ordering::Acquire)) =>
             {
                 let mut p = POINT::default();
-                if GetCursorPos(&mut p) != 0 && map_pointer_screen(window, hwnd, p).is_some() {
+                let camera_hidden = window
+                    .panel
+                    .stats
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|s| s.cursor == Some(0));
+                if GetCursorPos(&mut p) != 0
+                    && (camera_hidden || map_pointer_screen(window, hwnd, p).is_some())
+                {
                     window.select_cursor();
                 } else {
                     SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
@@ -864,7 +873,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             READY => {
                 if wp != 0 {
                     SetWindowTextW(hwnd, wide("EvoParseq").as_ptr());
-                    window.capture.lock().unwrap().update(window);
                     window.refresh_cursor();
                 }
                 return 0;
@@ -1204,7 +1212,7 @@ mod tests {
                     evoparseq_core::control::RELATIVE
                 );
             }
-            // Both native preferences confine captured input to the video,
+            // Both native preferences confine camera input to the client,
             // strictly inside the same resize zones used by native hit testing.
             let mut previous_clip = RECT::default();
             GetClipCursor(&mut previous_clip);
@@ -1238,6 +1246,21 @@ mod tests {
             }
             ClipCursor(&previous_clip);
             window.controls.lock().unwrap().capture = crate::session_controls::Capture::None;
+            // Hidden camera cursors stay hidden over letterboxing too.
+            let mut camera_point = POINT {
+                x: bounds.right / 2,
+                y: (viewport.rect().unwrap()[1] / 2).max(8),
+            };
+            ClientToScreen(hwnd, &mut camera_point);
+            SetCursorPos(camera_point.x, camera_point.y);
+            SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+            SendMessageW(
+                hwnd,
+                WM_SETCURSOR,
+                window.surface.load(Ordering::Acquire),
+                HTCLIENT as isize,
+            );
+            assert!(GetCursor().is_null());
             // Visible desktop pointing retains access to the full video edge.
             *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
                 cursor: Some(1),
