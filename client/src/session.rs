@@ -88,6 +88,7 @@ where
 }
 // Explicit fields only. Snapshot also contains OS strings and adapter names.
 fn decoder_sample(s: &crate::video_output::Snapshot) -> serde_json::Value {
+    let sample = |t: &crate::video_output::SampleTime| (t.count > 0).then_some(t.latest_ms);
     let timing = |t: &crate::video_output::Timing| (t.count > 0).then_some(t.latest_ms);
     let t = &s.local_timing;
     serde_json::json!({
@@ -100,8 +101,8 @@ fn decoder_sample(s: &crate::video_output::Snapshot) -> serde_json::Value {
     "queue_peak":s.queue_peak_depth,"queue_bytes":s.queue_bytes,"waiting_for_idr":s.waiting_for_idr,
     "recovering":s.recovering,"busy":s.presentations_busy,"not_visible":s.presentations_not_visible,
     "timing_ms":{"setup":timing(&t.decoder_setup),"queue":timing(&t.compressed_wait),
-    "vpl_submit":timing(&t.vpl_submit),"vpl_sync":timing(&t.vpl_sync),
-    "audio_wait":timing(&t.audio_wait),"audio_wait_count":t.audio_wait.count,
+    "vpl_submit":sample(&t.vpl_submit),"vpl_sync":sample(&t.vpl_sync),
+    "audio_wait":sample(&t.audio_wait),"audio_wait_count":t.audio_wait.count,
     "service":timing(&t.decoder_service),"residence":timing(&t.decoder_residence),
     "handoff":timing(&t.surface_dispatch),"prepare":timing(&t.presentation_prepare),
     "present":timing(&t.present_call)}

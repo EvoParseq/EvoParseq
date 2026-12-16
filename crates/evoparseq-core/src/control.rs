@@ -431,6 +431,7 @@ impl IcePath {
 }
 #[derive(Default)]
 pub struct Panel {
+    pub av1_resync: tokio::sync::Notify,
     pub av1_damage: tokio::sync::Notify,
     pub split_picture: std::sync::atomic::AtomicBool,
     pub split_after_encode: std::sync::atomic::AtomicBool,

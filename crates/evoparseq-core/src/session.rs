@@ -919,6 +919,13 @@ async fn receive_frames(
             sequence = sequence.wrapping_add(1);
             cadence.sent();if request {last_request=now;}
         }
+        _=async {if let Some(panel)=&damage_panel{panel.av1_resync.notified().await;}},if damage_panel.is_some()=>{
+            picture=Default::default();
+            assembly.require_keyframe();
+            want_idr=true;
+            cadence.force(start.elapsed().as_micros() as u64);
+            log::info!(target:crate::diagnostics::TARGET,"av1_recovery=startup_queue_ready");
+        }
         _=async {if let Some(panel)=&damage_panel{panel.av1_damage.notified().await;}},if damage_panel.is_some()=>{
             let split=damage_panel.as_ref().is_some_and(|p|p.split_picture.load(Ordering::Relaxed));
             recovery.damaged(split);

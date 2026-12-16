@@ -388,6 +388,10 @@ fn av1_backlog(q: &mut Queue, bytes: usize, key: bool) -> bool {
     {
         return false;
     }
+    if q.av1_deferred_refresh {
+        q.report.frames_dropped = q.report.frames_dropped.saturating_add(1);
+        return true;
+    }
     if q.report.queue_depth >= MAX_FRAMES || q.report.queue_bytes.saturating_add(bytes) > MAX_BYTES
     {
         crate::event_log::record(
@@ -398,6 +402,13 @@ fn av1_backlog(q: &mut Queue, bytes: usize, key: bool) -> bool {
                 "first_output_pending":q.report.frames_decoded==0,"incoming_key":key
             }),
         );
+        if q.report.frames_decoded == 0 && q.report.queue_depth > 0 {
+            // Let the first feed finish against the intact queue. The worker
+            // will request a fresh chain once, even on a static desktop.
+            q.av1_deferred_refresh = true;
+            q.report.frames_dropped = q.report.frames_dropped.saturating_add(1);
+            return true;
+        }
         q.clear();
         q.report.waiting_for_idr = true;
     }
@@ -407,6 +418,15 @@ fn av1_backlog(q: &mut Queue, bytes: usize, key: bool) -> bool {
     }
     false
 }
+#[cfg(evoparseq_product)]
+fn finish_av1_backlog(q: &mut Queue) -> bool {
+    if !q.av1_deferred_refresh {
+        return false;
+    }
+    q.clear();
+    q.report.waiting_for_idr = true;
+    true
+}
 #[cfg(all(test, evoparseq_product))]
 #[test]
 fn av1_pressure_keeps_the_decoder_and_waits_for_a_fresh_key() {
@@ -415,6 +435,19 @@ fn av1_pressure_keeps_the_decoder_and_waits_for_a_fresh_key() {
     let mut q = Queue::default();
     assert!(!av1_backlog(&mut q, 10, true));
     q.begin_native_call(NativeOperation::Setup, Instant::now());
+    for i in 0..MAX_FRAMES {
+        assert!(q.submit_codec(vec![1], i == 0, i == 0, i as i64, Av1));
+    }
+    for i in 0..(5 * MAX_FRAMES) {
+        assert!(av1_backlog(&mut q, 2, i % MAX_FRAMES == 0));
+        assert!(q.av1_deferred_refresh);
+        assert_eq!(q.report.queue_depth, MAX_FRAMES);
+    }
+    assert!(q.pop().unwrap().idr);
+    assert!(finish_av1_backlog(&mut q));
+    assert!(!finish_av1_backlog(&mut q));
+    assert_eq!(q.report.queue_depth, 0);
+    q.report.frames_decoded = 1;
     for _ in 0..5 {
         for i in 0..MAX_FRAMES {
             assert!(!av1_backlog(&mut q, 1, i == 0));
@@ -642,7 +675,8 @@ impl Pipeline {
                     && av1_backlog(&mut q, buffer.len(), info.idr)
                 {
                     q.recycle(buffer);
-                    return false;
+                    // Suppress repeated feedback until the worker is ready.
+                    return q.av1_deferred_refresh;
                 }
                 let accepted =
                     q.submit_codec(buffer, info.idr, info.parameters, timestamp, info.codec);
@@ -1272,6 +1306,12 @@ fn run(
                 failure = Some(error);
                 break;
             }
+            #[cfg(evoparseq_product)]
+            if frame.picture && q.reset_generation == generation && finish_av1_backlog(&mut q) {
+                awaiting_random_access = true;
+                window.panel.av1_resync.notify_one();
+                break;
+            }
             if frame.idr {
                 awaiting_random_access = false;
             }
@@ -1293,6 +1333,12 @@ fn run(
         if let Some(error) = failure {
             #[cfg(evoparseq_product)]
             if error.stage == "video-av1-damaged" {
+                let mut q = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                if q.reset_generation != generation {
+                    continue;
+                }
+                q.clear();
+                q.report.waiting_for_idr = true;
                 awaiting_random_access = true;
                 window.panel.av1_damage.notify_one();
                 continue;

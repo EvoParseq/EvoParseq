@@ -83,10 +83,21 @@ impl Timing {
 }
 
 #[derive(Clone, Default, Serialize)]
+pub struct SampleTime {
+    pub count: u64,
+    pub latest_ms: f64,
+}
+impl SampleTime {
+    pub fn record(&mut self, elapsed: Duration) {
+        self.count = self.count.saturating_add(1);
+        self.latest_ms = elapsed.as_secs_f64() * 1000.;
+    }
+}
+#[derive(Clone, Default, Serialize)]
 pub struct LocalTiming {
-    pub vpl_submit: Timing,
-    pub vpl_sync: Timing,
-    pub audio_wait: Timing,
+    pub vpl_submit: SampleTime,
+    pub vpl_sync: SampleTime,
+    pub audio_wait: SampleTime,
     pub decoder_setup: Timing,
     pub compressed_wait: Timing,
     pub decoder_service: Timing,
@@ -359,6 +370,7 @@ pub struct Queue {
     drop_newest_on_overflow: bool,
     overflow_drops: u64,
     recovery_healthy_since: Option<(Instant, u64)>,
+    pub av1_deferred_refresh: bool,
     optional_setup: bool,
     request_pending: bool,
     last_request: Option<Instant>,
@@ -386,6 +398,7 @@ impl Default for Queue {
             drop_newest_on_overflow: false,
             overflow_drops: 0,
             recovery_healthy_since: None,
+            av1_deferred_refresh: false,
             optional_setup: false,
             request_pending: false,
             last_request: None,
@@ -842,6 +855,7 @@ impl Queue {
     }
 
     pub fn clear(&mut self) {
+        self.av1_deferred_refresh = false;
         self.display_catch_up.reset();
         self.report.frames_dropped = self
             .report
@@ -1060,6 +1074,9 @@ mod tests {
             (6., 4., 6.)
         );
         assert_eq!(timing.total_ns, 8_000_000);
+        let mut sample = SampleTime::default();
+        sample.record(Duration::from_millis(5));
+        assert_eq!((sample.count, sample.latest_ms), (1, 5.));
         assert!(std::mem::size_of::<LocalTiming>() <= 512);
         assert!(std::mem::size_of::<InFlight>() <= 4096);
     }
