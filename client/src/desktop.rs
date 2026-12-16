@@ -126,6 +126,8 @@ pub const SCROLL_GUTTER: f32 = 22.;
 pub fn caption_hit(width: f32, point: (f32, f32)) -> bool {
     (120. ..width - 80.).contains(&point.0) && (7. ..CAPTION_HEIGHT).contains(&point.1)
 }
+pub const RESIZE_BORDER: f32 = 7.;
+
 pub fn resize_edge(size: (f32, f32), point: (f32, f32), maximized: bool) -> Option<(i8, i8)> {
     let (w, h) = size;
     let (x, y) = point;
@@ -133,9 +135,9 @@ pub fn resize_edge(size: (f32, f32), point: (f32, f32), maximized: bool) -> Opti
         return None;
     }
     let axis = |v, limit| {
-        if v < 7. {
+        if v < RESIZE_BORDER {
             -1
-        } else if v >= limit - 7. {
+        } else if v >= limit - RESIZE_BORDER {
             1
         } else {
             0

@@ -18,14 +18,14 @@ static DOWN: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
 #[derive(Default)]
 pub struct Capture {
     raw: bool,
-    clipped: bool,
+    clipped: Option<[i32; 4]>,
     hook: usize,
 }
 impl Capture {
     pub unsafe fn release(&mut self) {
-        if self.clipped {
+        if self.clipped.is_some() {
             ClipCursor(null());
-            self.clipped = false;
+            self.clipped = None;
         }
         if self.raw {
             let device = RAWINPUTDEVICE {
@@ -72,22 +72,63 @@ impl Capture {
             }
         }
         if crate::session_controls::confine(controls, mode, focused) {
-            let mut rect = RECT::default();
+            let mut client = RECT::default();
             let mut origin = POINT::default();
-            if GetClientRect(hwnd, &mut rect) != 0
+            let target = if GetClientRect(hwnd, &mut client) != 0
                 && ClientToScreen(hwnd, &mut origin) != 0
-                && rect.right > 0
-                && rect.bottom > 0
             {
-                rect.left += origin.x;
-                rect.right += origin.x;
-                rect.top += origin.y;
-                rect.bottom += origin.y;
-                self.clipped = ClipCursor(&rect) != 0;
+                let video = window
+                    .video_report
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(|report| {
+                        crate::viewport::Viewport {
+                            source: (report.width?, report.height?),
+                            client: (
+                                client.right.try_into().ok()?,
+                                client.bottom.try_into().ok()?,
+                            ),
+                        }
+                        .rect()
+                    });
+                let inset = if window.is_fullscreen() || IsZoomed(hwnd) != 0 {
+                    0
+                } else {
+                    (crate::desktop::RESIZE_BORDER
+                        * windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32
+                        / 96.)
+                        .ceil() as i32
+                };
+                crate::session_controls::capture_rect((client.right, client.bottom), video, inset)
+                    .map(|[l, t, r, b]| [l + origin.x, t + origin.y, r + origin.x, b + origin.y])
+            } else {
+                None
+            };
+            if target != self.clipped {
+                if let Some([left, top, right, bottom]) = target {
+                    let rect = RECT {
+                        left,
+                        top,
+                        right,
+                        bottom,
+                    };
+                    if ClipCursor(&rect) != 0 {
+                        self.clipped = target;
+                    } else {
+                        log::warn!("mouse_confinement_failed error={}", GetLastError());
+                        if self.clipped.take().is_some() {
+                            ClipCursor(null());
+                        }
+                    }
+                } else if self.clipped.is_some() {
+                    ClipCursor(null());
+                    self.clipped = None;
+                }
             }
-        } else if self.clipped {
+        } else if self.clipped.is_some() {
             ClipCursor(null());
-            self.clipped = false;
+            self.clipped = None;
         }
         if controls.capture.keyboard() && self.hook == 0 {
             for key in &DOWN {

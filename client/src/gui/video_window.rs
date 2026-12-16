@@ -861,6 +861,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             READY => {
                 if wp != 0 {
                     SetWindowTextW(hwnd, wide("EvoParseq").as_ptr());
+                    window.capture.lock().unwrap().update(window);
                     window.refresh_cursor();
                 }
                 return 0;
@@ -1200,6 +1201,40 @@ mod tests {
                     evoparseq_core::control::RELATIVE
                 );
             }
+            // Both native preferences confine captured input to the video,
+            // strictly inside the same resize zones used by native hit testing.
+            let mut previous_clip = RECT::default();
+            GetClipCursor(&mut previous_clip);
+            for input in [
+                evoparseq_core::control::ABSOLUTE,
+                evoparseq_core::control::RELATIVE,
+            ] {
+                window.panel.change(|s| {
+                    s.input = input;
+                    s.buttons = 0;
+                });
+                window.controls.lock().unwrap().capture = crate::session_controls::Capture::Mouse;
+                window.capture.lock().unwrap().update(&window);
+                let mut clip = RECT::default();
+                assert_ne!(GetClipCursor(&mut clip), 0);
+                let mut origin = POINT::default();
+                ClientToScreen(hwnd, &mut origin);
+                let mut client = RECT::default();
+                GetClientRect(hwnd, &mut client);
+                assert!(clip.left > origin.x && clip.right < origin.x + client.right);
+                assert!(clip.top >= origin.y && clip.bottom <= origin.y + client.bottom);
+                SetCursorPos(clip.left - 100, clip.top - 100);
+                let mut actual = POINT::default();
+                GetCursorPos(&mut actual);
+                let point = ((actual.y as u16 as usize) << 16) | actual.x as u16 as usize;
+                assert_eq!(
+                    SendMessageW(hwnd, WM_NCHITTEST, 0, point as isize),
+                    HTCLIENT as isize
+                );
+                window.capture.lock().unwrap().release();
+            }
+            ClipCursor(&previous_clip);
+            window.controls.lock().unwrap().capture = crate::session_controls::Capture::None;
             // Local chrome/overlay hover is outside the remote pointer surface.
             let mut outer = RECT::default();
             GetWindowRect(hwnd, &mut outer);
