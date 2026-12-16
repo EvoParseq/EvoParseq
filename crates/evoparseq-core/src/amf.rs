@@ -14,6 +14,8 @@ use windows::{
     Win32::{Graphics::Direct3D11::*, Media::MediaFoundation::IMFSample},
 };
 
+mod tile;
+
 fn check(code: AMF_RESULT, step: &str) -> Result<()> {
     if code != AMF_OK {
         log::warn!(target:crate::diagnostics::TARGET,"amf_stage={step} status={code}");
@@ -333,6 +335,7 @@ pub(crate) struct Encoder {
     tuned: bool,
     pending: Option<(u64, u8)>,
     probe_av1: bool,
+    av1_tiles: tile::Picture,
     // Last: all vendor objects and callback payloads must die before unloading.
     _library: Option<libloading::os::windows::Library>,
 }
@@ -411,6 +414,7 @@ impl Encoder {
                 tuned,
                 pending: None,
                 probe_av1: split && video.codec == VideoCodec::Av1,
+                av1_tiles: Default::default(),
                 idr: Cell::new(true),
                 _library: Some(library),
             };
@@ -715,7 +719,12 @@ impl Encoder {
             match kind.__bindgen_anon_1.int64Value {
                 0 if index == 0 => {}
                 k @ (1 | 2) => {
-                    let chunk = crate::subframe::pack(data_bytes, index, k == 2, key)?;
+                    let chunk = if self.video.codec == VideoCodec::Av1 {
+                        self.av1_tiles
+                            .pack(data_bytes, index, k == 2, key, self.probe_av1)?
+                    } else {
+                        crate::subframe::pack(data_bytes, index, k == 2, key)?
+                    };
                     if k == 1 {
                         self.pending = Some((timestamp, index + 1));
                     }
@@ -1045,6 +1054,7 @@ mod tests {
                 tuned: true,
                 pending: None,
                 probe_av1: false,
+                av1_tiles: Default::default(),
                 idr: Cell::new(true),
                 _library: None,
             };

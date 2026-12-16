@@ -83,6 +83,24 @@ pub fn video_layout(
     }
     Ok((keyframe, ends))
 }
+/// Split one size-prefixed OBU payload without interpreting its contents.
+pub(crate) fn sized_obu(mut data: &[u8]) -> Result<(&[u8], &[u8])> {
+    let mut size = 0u64;
+    for shift in (0..56).step_by(7) {
+        let (&b, rest) = data
+            .split_first()
+            .ok_or_else(|| anyhow::anyhow!("missing OBU length"))?;
+        data = rest;
+        size |= u64::from(b & 127) << shift;
+        if b < 128 {
+            break;
+        }
+        ensure!(shift < 49, "overlong OBU length");
+    }
+    ensure!(size <= data.len() as u64, "truncated OBU");
+
+    Ok(data.split_at(size as usize))
+}
 /// Low-overhead AV1, one displayed picture per sample. Hardware sessions
 /// use normal sequence headers, no hidden pictures or display reordering.
 pub fn av1_picture(mut data: &[u8]) -> Result<(bool, bool)> {
@@ -104,20 +122,7 @@ pub fn av1_picture(mut data: &[u8]) -> Result<(bool, bool)> {
         data = rest
             .get(usize::from(header & 4 != 0)..)
             .ok_or_else(|| anyhow::anyhow!("missing OBU extension"))?;
-        let mut size = 0u64;
-        for shift in (0..56).step_by(7) {
-            let (&b, rest) = data
-                .split_first()
-                .ok_or_else(|| anyhow::anyhow!("missing OBU length"))?;
-            data = rest;
-            size |= u64::from(b & 127) << shift;
-            if b < 128 {
-                break;
-            }
-            ensure!(shift < 49, "overlong OBU length");
-        }
-        ensure!(size <= data.len() as u64, "truncated OBU");
-        let (payload, rest) = data.split_at(size as usize);
+        let (payload, rest) = sized_obu(data)?;
         data = rest;
         match (header >> 3) & 15 {
             1 => {

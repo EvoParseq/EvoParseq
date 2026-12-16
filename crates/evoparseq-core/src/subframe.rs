@@ -29,19 +29,20 @@ pub fn completed_split(data: &[u8]) -> bool {
 }
 const MAX_CHUNKS: u8 = 16;
 pub fn pack(data: &[u8], index: u8, last: bool, key: bool) -> Result<Vec<u8>> {
+    let mut out = chunk(data.len(), index, last, key)?;
+    out.extend_from_slice(data);
+    Ok(out)
+}
+pub(crate) fn chunk(len: usize, index: u8, last: bool, key: bool) -> Result<Vec<u8>> {
     ensure!(
-        index < MAX_CHUNKS
-            && (!key || index == 0)
-            && !data.is_empty()
-            && data.len() <= MAX_FRAME - 2,
+        index < MAX_CHUNKS && (!key || index == 0) && (1..=MAX_FRAME - 2).contains(&len),
         "invalid encoded chunk"
     );
-    let mut out = Vec::with_capacity(data.len() + 2);
+    let mut out = Vec::with_capacity(len + 2);
     out.extend_from_slice(&[
         MAGIC,
         index | if last { LAST } else { 0 } | if key { KEY } else { 0 },
     ]);
-    out.extend_from_slice(data);
     Ok(out)
 }
 pub fn flags(data: &[u8]) -> Result<Option<(u8, bool, bool)>> {

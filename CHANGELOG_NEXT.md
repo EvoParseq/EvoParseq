@@ -1,3 +1,8 @@
+EvoParseq Next — 1.0.0-next.10
+
+• Normalize AMD AV1 tile-group sizes at the encoder buffer boundary before sending.
+• Log startup tile framing without media content. Keep full-frame recovery for invalid output.
+
 EvoParseq Next — 1.0.0-next.9
 
 • Request AMD AV1 alignment for 1920 × 1080 in both tile and full-frame modes.
