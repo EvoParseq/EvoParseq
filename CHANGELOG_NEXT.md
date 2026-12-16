@@ -1,6 +1,6 @@
 EvoParseq Next — 1.0.0-next.14
 
-• Retry AV1 split delivery after full-picture recovery with increasing delays.
+• Retry AV1 split delivery at intervals of 5, 10 and 20 seconds. Keep full pictures if all three probes fail.
 • Keep the working AMD or Intel encoder until a new split key picture passes framing checks.
 
 EvoParseq Next — 1.0.0-next.13

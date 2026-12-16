@@ -657,7 +657,7 @@ impl Encoder {
     ) -> Result<(Self, Vec<u8>, u64)> {
         // SAFETY: the capture worker holds the submitted texture and its device.
         let device = unsafe { texture.GetDevice()? };
-        let mut trial = Self::open(device, self.video, self.rows)?;
+        let mut trial = Self::open(&device, self.video, self.rows)?;
         ensure!(
             trial.parameters.raw.NumExtParam == 3,
             "Quick Sync partial output unavailable"
@@ -678,7 +678,9 @@ impl Encoder {
         timestamp: u64,
     ) -> Result<(Vec<u8>, u64)> {
         if self.retry.ready(Instant::now) {
+            let started = Instant::now();
             let trial = self.try_split(sample, texture, timestamp);
+            log::info!(target:crate::diagnostics::TARGET,"av1_split_probe elapsed_us={} accepted={}",started.elapsed().as_micros(),trial.is_ok());
             if let Some(output) = crate::subframe::retry::finish(self, trial, "qsv") {
                 return Ok(output);
             }

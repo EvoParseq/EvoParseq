@@ -595,19 +595,19 @@ impl Encoder {
             );
             // Synchronous offsets are transport boundaries only. Do not poll
             // the device or retain a pointer after unlocking the bitstream.
-            let bytes = if !self.retry.pending() && locked.numSlices == 2 && self.offsets.len() > 1
-            {
-                let (head, tail) = crate::subframe::split_completed(
-                    data,
-                    self.offsets[1] as usize,
-                    locked.pictureType == NV_ENC_PIC_TYPE::IDR
-                        || picture.encodePicFlags & NV_ENC_PIC_FLAG_FORCEIDR != 0,
-                )?;
-                self.tail = tail;
-                head
-            } else {
-                data.to_vec()
-            };
+            let bytes =
+                if !self.retry.full_output() && locked.numSlices == 2 && self.offsets.len() > 1 {
+                    let (head, tail) = crate::subframe::split_completed(
+                        data,
+                        self.offsets[1] as usize,
+                        locked.pictureType == NV_ENC_PIC_TYPE::IDR
+                            || picture.encodePicFlags & NV_ENC_PIC_FLAG_FORCEIDR != 0,
+                    )?;
+                    self.tail = tail;
+                    head
+                } else {
+                    data.to_vec()
+                };
             lock.release()?;
             mapped.release()?;
             Ok((bytes, timestamp / 10))

@@ -46,14 +46,20 @@ pub(crate) mod retry {
     pub(crate) struct Retry {
         due: Option<Instant>,
         previous: Option<Instant>,
-        failures: u8,
+        failures: usize,
+        exhausted: bool,
     }
+    const DELAYS: [u64; 3] = [5, 10, 20];
     impl Retry {
         pub(crate) fn pending(&self) -> bool {
             self.due.is_some()
         }
+        #[cfg(any(test, feature = "nvenc"))]
+        pub(crate) fn full_output(&self) -> bool {
+            self.pending() || self.exhausted
+        }
         pub(crate) fn schedule(&mut self, now: Instant) {
-            if self.pending() {
+            if self.pending() || self.exhausted {
                 return;
             }
             if self
@@ -62,8 +68,12 @@ pub(crate) mod retry {
             {
                 self.failures = 0;
             }
-            let delay = (5u64 << self.failures).min(60);
-            self.failures = (self.failures + 1).min(4);
+            let Some(&delay) = DELAYS.get(self.failures) else {
+                self.exhausted = true;
+                log::warn!(target:crate::diagnostics::TARGET,"av1_recovery=retry_exhausted output=full");
+                return;
+            };
+            self.failures += 1;
             self.due = Some(now + Duration::from_secs(delay));
             log::info!(target:crate::diagnostics::TARGET,"av1_recovery=retry_scheduled delay_s={delay}");
         }
@@ -116,7 +126,7 @@ pub(crate) mod retry {
     fn one_probe_per_deadline_with_backoff_and_stable_reset() {
         let mut now = Instant::now();
         let mut retry = Retry::default();
-        for delay in [5, 10, 20, 40, 60, 60] {
+        for delay in [5, 10, 20] {
             assert!(!retry.ready(|| panic!("no clock on split path")));
             retry.schedule(now);
             retry.schedule(now + Duration::from_secs(1));
@@ -126,6 +136,14 @@ pub(crate) mod retry {
             assert!(retry.ready(|| now));
             assert!(!retry.pending());
         }
+        let mut broken = retry;
+        broken.schedule(now);
+        assert!(broken.full_output());
+        assert!(!broken.pending());
+        broken.schedule(now + Duration::from_secs(300));
+        assert!(!broken.ready(|| panic!("no polling after budget exhausted")));
+        assert!(broken.full_output());
+        assert!(!retry.full_output());
         now += Duration::from_secs(120);
         retry.schedule(now);
         assert!(retry.ready(|| now + Duration::from_secs(5)));
