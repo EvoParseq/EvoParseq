@@ -1,6 +1,7 @@
 EvoParseq Next — 1.0.0-next.9
 
 • Request AMD AV1 alignment for 1920 × 1080 in both tile and full-frame modes.
+• Check the initial AV1 tile stream and retry full-frame encoding if it is malformed.
 • Hide the two padding rows when the decoder reports a 1920 × 1082 picture for a 1080p stream.
 
 EvoParseq Next — 1.0.0-next.8

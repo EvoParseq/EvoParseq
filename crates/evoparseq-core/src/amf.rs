@@ -290,6 +290,38 @@ fn negotiate<T>(codec: VideoCodec, mut open: impl FnMut(bool, bool) -> Result<T>
         full
     }
 }
+/// Check one complete random access picture before handing individual AMF
+/// tiles to the network. Only compressed bytes of the startup picture are
+/// joined here. The remaining pictures bypass this check.
+fn probe_tiles(
+    mut first: Vec<u8>,
+    mut next: impl FnMut() -> Result<Option<Vec<u8>>>,
+) -> Result<Vec<u8>> {
+    if let Some((index, last, key)) = crate::subframe::flags(&first)? {
+        ensure!(index == 0 && key, "missing initial AV1 key tile");
+        first.drain(..2);
+        let mut complete = last;
+        let mut expected = 1;
+        while !complete {
+            let tile = next()?.context("incomplete AV1 key picture")?;
+            let (index, last, _) =
+                crate::subframe::flags(&tile)?.context("missing AV1 tile metadata")?;
+            ensure!(
+                index == expected && first.len() + tile.len() - 2 <= crate::protocol::MAX_FRAME,
+                "invalid AV1 key tile"
+            );
+            first.extend_from_slice(&tile[2..]);
+            expected += 1;
+            complete = last;
+        }
+    }
+    ensure!(
+        crate::h264::av1_picture(&first)? == (true, true),
+        "AV1 startup requires a sequence header and key picture"
+    );
+    Ok(first)
+}
+
 pub(crate) struct Encoder {
     component: Owned<AMFComponent>,
     context: Owned<AMFContext>,
@@ -300,6 +332,7 @@ pub(crate) struct Encoder {
     split: bool,
     tuned: bool,
     pending: Option<(u64, u8)>,
+    probe_av1: bool,
     // Last: all vendor objects and callback payloads must die before unloading.
     _library: Option<libloading::os::windows::Library>,
 }
@@ -377,6 +410,7 @@ impl Encoder {
                 split,
                 tuned,
                 pending: None,
+                probe_av1: split && video.codec == VideoCodec::Av1,
                 idr: Cell::new(true),
                 _library: Some(library),
             };
@@ -405,6 +439,10 @@ impl Encoder {
                 self.set(w!("HevcSlicesPerFrame"), integer(2))?;
                 self.set(w!("HevcOutputMode"), integer(1))?;
             }
+        } else if self.video.codec == VideoCodec::Av1 && self.tuned {
+            // Request a single Frame OBU explicitly on the compatibility path.
+            // The reduced-property retry still works with older drivers.
+            self.set(w!("Av1TileGroupObu"), boolean(false))?;
         }
         check_codec(
             call!(
@@ -463,6 +501,53 @@ impl Encoder {
         Ok(())
     }
     pub fn encode(
+        &mut self,
+        sample: &IMFSample,
+        texture: &ID3D11Texture2D,
+        timestamp: u64,
+    ) -> Result<(Vec<u8>, u64)> {
+        let (first, stamp) = self.encode_picture(sample, texture, timestamp)?;
+        if !self.probe_av1 {
+            return Ok((first, stamp));
+        }
+        let mut output_error = false;
+        let probe = probe_tiles(first, || {
+            self.drain_picture().inspect_err(|_| output_error = true)
+        });
+        match probe {
+            Ok(bytes) => {
+                self.probe_av1 = false;
+                log::info!(target:crate::diagnostics::TARGET,"amf_av1_probe=accepted startup_bytes={}",bytes.len());
+                Ok((bytes, stamp))
+            }
+            Err(error) if output_error => Err(error),
+            Err(_) => {
+                // Keep the original sample alive across the one-time retry.
+                // No desktop recapture, pixel readback or GPU texture copy.
+                log::warn!(target:crate::diagnostics::TARGET,"amf_av1_probe=invalid_tile_stream retry=full_frame");
+                // SAFETY: the capture worker owns this live D3D11 texture.
+                let device = unsafe { texture.GetDevice()? };
+                let full = Self::open_mode(&device, self.video, self.rows, false, self.tuned)
+                    .or_else(|e| {
+                        if self.tuned {
+                            Self::open_mode(&device, self.video, self.rows, false, false)
+                        } else {
+                            Err(e)
+                        }
+                    })
+                    .context(crate::config::EncoderIssue::Initialization(VideoCodec::Av1))?;
+                *self = full;
+                let (bytes, pts) = self.encode_picture(sample, texture, timestamp)?;
+                ensure!(
+                    crate::h264::av1_picture(&bytes).is_ok_and(|info| info == (true, true)),
+                    crate::config::EncoderIssue::Initialization(VideoCodec::Av1)
+                );
+                log::info!(target:crate::diagnostics::TARGET,"amf_av1_full_frame=accepted");
+                Ok((bytes, pts))
+            }
+        }
+    }
+    fn encode_picture(
         &mut self,
         sample: &IMFSample,
         texture: &ID3D11Texture2D,
@@ -959,6 +1044,7 @@ mod tests {
                 split: false,
                 tuned: true,
                 pending: None,
+                probe_av1: false,
                 idr: Cell::new(true),
                 _library: None,
             };
@@ -1042,6 +1128,37 @@ mod tests {
                 assert_eq!(result.is_ok(), success < attempts.len());
             }
         }
+    }
+    #[test]
+    fn av1_probe_accepts_complete_obus_and_rejects_bad_tile_streams() {
+        let data = [18, 0, 10, 1, 0, 26, 1, 16, 34, 2, 1, 2, 34, 1, 3];
+        let first = |bytes: &[u8]| crate::subframe::pack(bytes, 0, false, true).unwrap();
+        for at in 1..data.len() {
+            let mut last = Some(crate::subframe::pack(&data[at..], 1, true, false).unwrap());
+            assert_eq!(
+                probe_tiles(first(&data[..at]), || Ok(last.take())).unwrap(),
+                data
+            );
+        }
+        assert_eq!(probe_tiles(data.to_vec(), || panic!()).unwrap(), data);
+        assert!(probe_tiles(first(&data), || Ok(None)).is_err());
+        assert!(probe_tiles(first(&data), || Ok(Some(vec![2]))).is_err());
+        assert!(probe_tiles(first(&data), || Ok(Some(crate::subframe::pack(
+            &[128],
+            1,
+            true,
+            false
+        )?)))
+        .is_err());
+        assert!(probe_tiles(first(&data), || Ok(Some(crate::subframe::pack(
+            &[1],
+            2,
+            true,
+            false
+        )?)))
+        .is_err());
+        assert!(probe_tiles(vec![50, 1, 16], || panic!()).is_err());
+        assert!(probe_tiles(vec![10, 1, 0, 50, 1, 48], || panic!()).is_err());
     }
     #[test]
     fn av1_1080_alignment_follows_live_size_across_all_attempts() {

@@ -90,13 +90,17 @@ pub fn av1_picture(mut data: &[u8]) -> Result<(bool, bool)> {
         data.len() <= crate::protocol::MAX_FRAME,
         "oversize AV1 sample"
     );
+    let sample_size = data.len();
     let mut sequence = false;
     let mut picture = None;
     for _ in 0..256 {
         let Some((&header, rest)) = data.split_first() else {
             break;
         };
-        ensure!(header & 0x83 == 2, "invalid AV1 OBU header");
+        if header & 0x83 != 2 {
+            log::warn!(target:crate::diagnostics::TARGET,"av1_obu=invalid_header offset={} forbidden={} has_size={} reserved={}",sample_size-data.len(),header&128!=0,header&2!=0,header&1!=0);
+            anyhow::bail!("invalid AV1 OBU header");
+        }
         data = rest
             .get(usize::from(header & 4 != 0)..)
             .ok_or_else(|| anyhow::anyhow!("missing OBU extension"))?;
