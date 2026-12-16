@@ -125,7 +125,7 @@ impl Capture {
             self.release();
             return;
         }
-        let controls = window.controls();
+        let controls = window.effective_controls();
         let relative = crate::session_controls::relative(mode);
         if relative != self.raw {
             let device = RAWINPUTDEVICE {
