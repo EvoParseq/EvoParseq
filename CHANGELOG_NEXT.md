@@ -1,3 +1,8 @@
+EvoParseq Next — 1.0.0-next.14
+
+• Retry AV1 split delivery after full-picture recovery with increasing delays.
+• Keep the working AMD or Intel encoder until a new split key picture passes framing checks.
+
 EvoParseq Next — 1.0.0-next.13
 
 • Recognize aligned AMD AV1 tile buffers at startup and handle nonzero trailing data.

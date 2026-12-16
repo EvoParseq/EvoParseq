@@ -1170,7 +1170,7 @@ impl Capture {
             && self
                 .meters
                 .av1_full
-                .load(std::sync::atomic::Ordering::Acquire)
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
         {
             match &mut self.encoder {
                 #[cfg(feature = "native-encoders")]

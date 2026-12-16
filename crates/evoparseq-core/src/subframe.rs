@@ -2,6 +2,135 @@
 //! access unit or a low-overhead AV1 OBU. Each chunk has its own FEC window.
 use crate::{protocol::MAX_FRAME, reassembly::Complete};
 use anyhow::{ensure, Result};
+#[cfg(all(windows, feature = "native-encoders"))]
+/// Validate a single AV1 random access picture before committing an encoder.
+/// Join only compressed probe bytes. Live pictures bypass this function.
+pub(crate) fn probe_tiles(
+    mut first: Vec<u8>,
+    mut next: impl FnMut() -> Result<Option<Vec<u8>>>,
+) -> Result<Vec<u8>> {
+    use anyhow::Context;
+    if let Some((index, last, key)) = crate::subframe::flags(&first)? {
+        ensure!(index == 0 && key, "missing initial AV1 key tile");
+        first.drain(..2);
+        let mut complete = last;
+        let mut expected = 1;
+        while !complete {
+            let tile = next()?.context("incomplete AV1 key picture")?;
+            let (index, last, _) =
+                crate::subframe::flags(&tile)?.context("missing AV1 tile metadata")?;
+            ensure!(
+                index == expected && first.len() + tile.len() - 2 <= crate::protocol::MAX_FRAME,
+                "invalid AV1 key tile"
+            );
+            first.extend_from_slice(&tile[2..]);
+            expected += 1;
+            complete = last;
+        }
+    }
+    ensure!(
+        crate::h264::av1_picture(&first)? == (true, true),
+        "AV1 startup requires a sequence header and key picture"
+    );
+    Ok(first)
+}
+
+#[cfg(any(
+    test,
+    all(windows, any(feature = "native-encoders", feature = "nvenc"))
+))]
+pub(crate) mod retry {
+    use std::time::{Duration, Instant};
+    /// Capture-thread only. No wakeup or clock read during normal streaming.
+    #[derive(Default, Clone, Copy)]
+    pub(crate) struct Retry {
+        due: Option<Instant>,
+        previous: Option<Instant>,
+        failures: u8,
+    }
+    impl Retry {
+        pub(crate) fn pending(&self) -> bool {
+            self.due.is_some()
+        }
+        pub(crate) fn schedule(&mut self, now: Instant) {
+            if self.pending() {
+                return;
+            }
+            if self
+                .previous
+                .is_some_and(|last| now.saturating_duration_since(last) >= Duration::from_secs(120))
+            {
+                self.failures = 0;
+            }
+            let delay = (5u64 << self.failures).min(60);
+            self.failures = (self.failures + 1).min(4);
+            self.due = Some(now + Duration::from_secs(delay));
+            log::info!(target:crate::diagnostics::TARGET,"av1_recovery=retry_scheduled delay_s={delay}");
+        }
+        pub(crate) fn ready(&mut self, clock: impl FnOnce() -> Instant) -> bool {
+            let Some(due) = self.due else { return false };
+            let now = clock();
+            if now < due {
+                return false;
+            }
+            self.previous = Some(now);
+            self.due = None;
+            true
+        }
+    }
+    #[cfg(any(test, feature = "native-encoders"))]
+    pub(crate) fn finish<T>(
+        active: &mut T,
+        trial: anyhow::Result<(T, Vec<u8>, u64)>,
+        backend: &str,
+    ) -> Option<(Vec<u8>, u64)> {
+        match trial {
+            Ok((candidate, bytes, stamp)) => {
+                *active = candidate;
+                log::info!(target:crate::diagnostics::TARGET,"av1_recovery=split_probe_accepted backend={backend}");
+                Some((bytes, stamp))
+            }
+            Err(_) => {
+                log::warn!(target:crate::diagnostics::TARGET,"av1_recovery=keep_full backend={backend}");
+                None
+            }
+        }
+    }
+    #[test]
+    fn only_a_validated_candidate_replaces_full_output() {
+        let mut active = "full";
+        assert!(finish(
+            &mut active,
+            Err(anyhow::anyhow!("bad key picture")),
+            "fixture"
+        )
+        .is_none());
+        assert_eq!(active, "full");
+        assert_eq!(
+            finish(&mut active, Ok(("tiles", vec![1, 2], 99)), "fixture"),
+            Some((vec![1, 2], 99))
+        );
+        assert_eq!(active, "tiles");
+    }
+    #[test]
+    fn one_probe_per_deadline_with_backoff_and_stable_reset() {
+        let mut now = Instant::now();
+        let mut retry = Retry::default();
+        for delay in [5, 10, 20, 40, 60, 60] {
+            assert!(!retry.ready(|| panic!("no clock on split path")));
+            retry.schedule(now);
+            retry.schedule(now + Duration::from_secs(1));
+            assert!(retry.pending());
+            now += Duration::from_secs(delay);
+            assert!(!retry.ready(|| now - Duration::from_millis(1)));
+            assert!(retry.ready(|| now));
+            assert!(!retry.pending());
+        }
+        now += Duration::from_secs(120);
+        retry.schedule(now);
+        assert!(retry.ready(|| now + Duration::from_secs(5)));
+    }
+}
 const MAGIC: u8 = 0xff;
 const LAST: u8 = 0x80;
 const KEY: u8 = 0x40;

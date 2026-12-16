@@ -292,38 +292,7 @@ fn negotiate<T>(codec: VideoCodec, mut open: impl FnMut(bool, bool) -> Result<T>
         full
     }
 }
-/// Check one complete random access picture before handing individual AMF
-/// tiles to the network. Only compressed bytes of the startup picture are
-/// joined here. The remaining pictures bypass this check.
-fn probe_tiles(
-    mut first: Vec<u8>,
-    mut next: impl FnMut() -> Result<Option<Vec<u8>>>,
-) -> Result<Vec<u8>> {
-    if let Some((index, last, key)) = crate::subframe::flags(&first)? {
-        ensure!(index == 0 && key, "missing initial AV1 key tile");
-        first.drain(..2);
-        let mut complete = last;
-        let mut expected = 1;
-        while !complete {
-            let tile = next()?.context("incomplete AV1 key picture")?;
-            let (index, last, _) =
-                crate::subframe::flags(&tile)?.context("missing AV1 tile metadata")?;
-            ensure!(
-                index == expected && first.len() + tile.len() - 2 <= crate::protocol::MAX_FRAME,
-                "invalid AV1 key tile"
-            );
-            first.extend_from_slice(&tile[2..]);
-            expected += 1;
-            complete = last;
-        }
-    }
-    ensure!(
-        crate::h264::av1_picture(&first)? == (true, true),
-        "AV1 startup requires a sequence header and key picture"
-    );
-    Ok(first)
-}
-
+use crate::subframe::probe_tiles;
 pub(crate) struct Encoder {
     component: Owned<AMFComponent>,
     context: Owned<AMFContext>,
@@ -332,6 +301,7 @@ pub(crate) struct Encoder {
     rows: u32,
     idr: Cell<bool>,
     split: bool,
+    retry: crate::subframe::retry::Retry,
     tuned: bool,
     pending: Option<(u64, u8)>,
     probe_av1: bool,
@@ -411,6 +381,7 @@ impl Encoder {
                 video,
                 rows,
                 split,
+                retry: Default::default(),
                 tuned,
                 pending: None,
                 probe_av1: split && video.codec == VideoCodec::Av1,
@@ -518,11 +489,33 @@ impl Encoder {
                     }
                 })
                 .context(crate::config::EncoderIssue::Initialization(VideoCodec::Av1))?;
+            let mut retry = self.retry;
+            retry.schedule(Instant::now());
             *self = full;
+            self.retry = retry;
             self.request_keyframe();
             log::warn!(target:crate::diagnostics::TARGET,"amf_av1_output=full_frame recovery=true");
         }
         Ok(())
+    }
+    fn try_split(
+        &mut self,
+        sample: &IMFSample,
+        texture: &ID3D11Texture2D,
+        timestamp: u64,
+    ) -> Result<(Self, Vec<u8>, u64)> {
+        // SAFETY: the capture worker holds the submitted texture and its device.
+        let device = unsafe { texture.GetDevice()? };
+        let mut trial = Self::open_mode(&device, self.video, self.rows, true, self.tuned)?;
+        let (first, stamp) = trial.encode_picture(sample, texture, timestamp)?;
+        ensure!(
+            trial.pending.is_some(),
+            "AMF did not produce early AV1 output"
+        );
+        let bytes = probe_tiles(first, || trial.drain_picture())?;
+        trial.probe_av1 = false;
+        trial.retry = self.retry;
+        Ok((trial, bytes, stamp))
     }
     pub fn encode(
         &mut self,
@@ -530,6 +523,13 @@ impl Encoder {
         texture: &ID3D11Texture2D,
         timestamp: u64,
     ) -> Result<(Vec<u8>, u64)> {
+        if self.retry.ready(Instant::now) {
+            let trial = self.try_split(sample, texture, timestamp);
+            if let Some(output) = crate::subframe::retry::finish(self, trial, "amf") {
+                return Ok(output);
+            }
+            self.retry.schedule(Instant::now());
+        }
         let (first, stamp) = self.encode_picture(sample, texture, timestamp)?;
         if !self.probe_av1 {
             return Ok((first, stamp));
@@ -1062,6 +1062,7 @@ mod tests {
                 video: Video::default(),
                 rows: 8,
                 split: false,
+                retry: Default::default(),
                 tuned: true,
                 pending: None,
                 probe_av1: false,
