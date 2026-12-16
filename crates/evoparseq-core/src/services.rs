@@ -560,7 +560,8 @@ mod tests {
                 timeouts: 1
             })
         );
-        assert_eq!(seq, 12);
+        assert_eq!(host.last, Some(12)); // Stale command 11 cannot replace accepted input.
+        assert_eq!(seq, 0); // Host reports have their own monotonic serial.
         assert_eq!(report.permissions, [false; 3]);
         assert!(!report.audio);
         assert_eq!(report.input, 0);
