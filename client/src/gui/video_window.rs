@@ -656,9 +656,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             CURSOR_CHANGED => {
                 window.follow_host_input();
+                // Restore desktop bounds before the one-time cursor anchor;
+                // a camera inset must not clamp a newly visible edge position.
+                window.capture.lock().unwrap().cursor_changed(window);
                 window.synchronize_relative_cursor();
                 window.update_desktop_pointer();
-                window.capture.lock().unwrap().cursor_changed(window);
                 let mut p = POINT::default();
                 if GetForegroundWindow() == hwnd
                     && GetCursorPos(&mut p) != 0
