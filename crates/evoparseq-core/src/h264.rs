@@ -159,70 +159,96 @@ impl TileGroups {
         Ok(())
     }
 }
+#[path = "av1_grid.rs"]
+pub(crate) mod av1_grid;
+
+#[derive(Default)]
+pub struct Av1Inspector {
+    sequence: Option<av1_grid::Sequence>,
+}
 /// Low-overhead AV1, one displayed picture per sample. Hardware sessions
 /// use normal sequence headers, no hidden pictures or display reordering.
-pub fn av1_picture(mut data: &[u8]) -> Result<(bool, bool)> {
-    ensure!(
-        data.len() <= crate::protocol::MAX_FRAME,
-        "oversize AV1 sample"
-    );
-    let sample_size = data.len();
-    let mut sequence = false;
-    let mut picture = None;
-    let mut needs_tiles = false;
-    let mut groups = TileGroups::default();
-    for _ in 0..256 {
-        let Some((&header, rest)) = data.split_first() else {
-            break;
-        };
-        if header & 0x83 != 2 {
-            log::warn!(target:crate::diagnostics::TARGET,"av1_obu=invalid_header offset={} remaining={} zero_header={} forbidden={} has_size={} reserved={}",sample_size-data.len(),data.len(),header==0,header&128!=0,header&2!=0,header&1!=0);
-            anyhow::bail!("invalid AV1 OBU header");
-        }
-        if header & 4 != 0 {
-            ensure!(
-                rest.first().is_some_and(|b| b & 7 == 0),
-                "invalid AV1 extension bits"
-            );
-        }
-        data = rest
-            .get(usize::from(header & 4 != 0)..)
-            .ok_or_else(|| anyhow::anyhow!("missing OBU extension"))?;
-        let (payload, rest) = sized_obu(data)?;
-        data = rest;
-        match (header >> 3) & 15 {
-            1 => {
+pub fn av1_picture(data: &[u8]) -> Result<(bool, bool)> {
+    Av1Inspector::default().inspect(data)
+}
+impl Av1Inspector {
+    pub fn inspect(&mut self, mut data: &[u8]) -> Result<(bool, bool)> {
+        let mut stream = self.sequence;
+        let mut grid = None;
+        let mut next = 0;
+        ensure!(
+            data.len() <= crate::protocol::MAX_FRAME,
+            "oversize AV1 sample"
+        );
+        let sample_size = data.len();
+        let mut sequence = false;
+        let mut picture = None;
+        let mut needs_tiles = false;
+        let mut groups = TileGroups::default();
+        for _ in 0..256 {
+            let Some((&header, rest)) = data.split_first() else {
+                break;
+            };
+            if header & 0x83 != 2 {
+                log::warn!(target:crate::diagnostics::TARGET,"av1_obu=invalid_header offset={} remaining={} zero_header={} forbidden={} has_size={} reserved={}",sample_size-data.len(),data.len(),header==0,header&128!=0,header&2!=0,header&1!=0);
+                anyhow::bail!("invalid AV1 OBU header");
+            }
+            if header & 4 != 0 {
                 ensure!(
-                    picture.is_none() && !payload.is_empty() && payload[0] & 8 == 0,
-                    "invalid streaming sequence"
+                    rest.first().is_some_and(|b| b & 7 == 0),
+                    "invalid AV1 extension bits"
                 );
-                sequence = true;
             }
-            2 => ensure!(
-                picture.is_none() && payload.is_empty(),
-                "misplaced AV1 temporal delimiter"
-            ),
-            4 => {
-                ensure!(needs_tiles, "unexpected AV1 tile group");
-                groups.push(payload)?;
+            data = rest
+                .get(usize::from(header & 4 != 0)..)
+                .ok_or_else(|| anyhow::anyhow!("missing OBU extension"))?;
+            let (payload, rest) = sized_obu(data)?;
+            data = rest;
+            match (header >> 3) & 15 {
+                1 => {
+                    ensure!(
+                        picture.is_none() && !payload.is_empty() && payload[0] & 8 == 0,
+                        "invalid streaming sequence"
+                    );
+                    sequence = true;
+                    stream = av1_grid::Sequence::read(payload);
+                }
+                2 => ensure!(
+                    picture.is_none() && payload.is_empty(),
+                    "misplaced AV1 temporal delimiter"
+                ),
+                4 => {
+                    ensure!(needs_tiles, "unexpected AV1 tile group");
+                    if let Some(layout) = grid {
+                        next = av1_grid::Grid::check(layout, payload, next)?;
+                    } else {
+                        groups.push(payload)?;
+                    }
+                }
+                3 | 6 => {
+                    ensure!(
+                        picture.is_none() && !payload.is_empty(),
+                        "invalid AV1 picture"
+                    );
+                    needs_tiles = header >> 3 == 3 && payload[0] & 0x80 == 0;
+                    if needs_tiles {
+                        grid = stream.and_then(|seq| seq.grid(payload));
+                    }
+                    picture = Some(payload[0] & 0xf0 == 0x10);
+                }
+                _ => {}
             }
-            3 | 6 => {
-                ensure!(
-                    picture.is_none() && !payload.is_empty(),
-                    "invalid AV1 picture"
-                );
-                needs_tiles = header >> 3 == 3 && payload[0] & 0x80 == 0;
-                picture = Some(payload[0] & 0xf0 == 0x10);
-            }
-            _ => {}
         }
+        ensure!(data.is_empty(), "too many OBUs");
+        if let Some(layout) = grid {
+            ensure!(layout.complete(next), "incomplete AV1 tile grid");
+        } else {
+            ensure!(!needs_tiles || groups.count > 0, "missing AV1 tile group");
+        }
+        let idr = picture.ok_or_else(|| anyhow::anyhow!("missing AV1 picture"))?;
+        self.sequence = stream;
+        Ok((idr, sequence))
     }
-    ensure!(data.is_empty(), "too many OBUs");
-    ensure!(!needs_tiles || groups.count > 0, "missing AV1 tile group");
-    Ok((
-        picture.ok_or_else(|| anyhow::anyhow!("missing AV1 picture"))?,
-        sequence,
-    ))
 }
 #[cfg(test)]
 mod modern_tests {

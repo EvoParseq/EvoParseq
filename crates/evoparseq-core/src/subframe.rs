@@ -94,6 +94,42 @@ pub fn flags(data: &[u8]) -> Result<Option<(u8, bool, bool)>> {
     );
     Ok(Some((index, data[1] & LAST != 0, key)))
 }
+// Some encoders repeat the complete prefix with each newly finished group.
+// Only collapse a byte-exact duplicate at a sized frame-header/group boundary.
+fn continuation<'a>(head: &[u8], incoming: &'a [u8]) -> &'a [u8] {
+    let Some(suffix) = incoming.strip_prefix(head) else {
+        return incoming;
+    };
+    if !matches!(suffix.first(), Some(34 | 38)) {
+        return incoming;
+    }
+    let mut data = head;
+    let mut frame = false;
+    let mut group = false;
+    for _ in 0..256 {
+        let Some((&h, rest)) = data.split_first() else {
+            break;
+        };
+        if h & 0x83 != 2 || (h & 4 != 0 && !rest.first().is_some_and(|b| b & 7 == 0)) {
+            return incoming;
+        }
+        let Ok((payload, tail)) = crate::h264::sized_obu(&rest[usize::from(h & 4 != 0)..]) else {
+            return incoming;
+        };
+        match h >> 3 {
+            1 | 2 | 5 if !frame => {}
+            3 if !frame && !payload.is_empty() => frame = true,
+            4 if frame && !payload.is_empty() => group = true,
+            _ => return incoming,
+        }
+        data = tail;
+    }
+    if data.is_empty() && group {
+        suffix
+    } else {
+        incoming
+    }
+}
 #[derive(Default)]
 pub struct Join {
     pending: Option<(Complete, u8, u64)>,
@@ -110,7 +146,15 @@ impl Join {
             false
         }
     }
-    pub fn push(&mut self, mut unit: Complete, now: u64) -> Result<Option<(Complete, bool)>> {
+    pub fn push(&mut self, unit: Complete, now: u64) -> Result<Option<(Complete, bool)>> {
+        self.push_codec(unit, now, false)
+    }
+    pub(crate) fn push_codec(
+        &mut self,
+        mut unit: Complete,
+        now: u64,
+        av1: bool,
+    ) -> Result<Option<(Complete, bool)>> {
         let Some((index, last, key)) = flags(&unit.bytes)? else {
             ensure!(
                 self.pending.take().is_none() || unit.header.keyframe,
@@ -141,11 +185,17 @@ impl Join {
                 && unit.header.frame == first.header.frame.wrapping_add(u32::from(index)),
             "chunk discontinuity"
         );
+        let incoming = &unit.bytes[2..];
+        let tail = if av1 {
+            continuation(&first.bytes, incoming)
+        } else {
+            incoming
+        };
         ensure!(
-            first.bytes.len() + unit.bytes.len() - 2 <= MAX_FRAME,
+            first.bytes.len() + tail.len() <= MAX_FRAME,
             "picture too large"
         );
-        first.bytes.extend_from_slice(&unit.bytes[2..]);
+        first.bytes.extend_from_slice(tail);
         if last {
             return Ok(Some((first, true)));
         }
@@ -157,6 +207,44 @@ impl Join {
 mod tests {
     use super::*;
     use crate::protocol::{Channel, Header};
+    #[test]
+    fn cumulative_av1_requires_exact_complete_prefix() {
+        let head = [18, 0, 26, 1, 16, 34, 2, 128, 9];
+        let tile = [34, 2, 224, 4];
+        let full = [head.as_slice(), &tile].concat();
+        for av1 in [true, false] {
+            let mut j = Join::default();
+            let mut first = unit(0, false);
+            first.bytes = pack(&head, 0, false, true).unwrap();
+            let mut last = unit(1, true);
+            last.bytes = pack(&full, 1, true, false).unwrap();
+            assert!(j.push_codec(first, 0, av1).unwrap().is_none());
+            let (out, split) = j.push_codec(last, 1, av1).unwrap().unwrap();
+            assert!(split);
+            assert_eq!(
+                out.bytes,
+                if av1 {
+                    full.clone()
+                } else {
+                    [head.as_slice(), &full].concat()
+                }
+            );
+        }
+        for prefix in [
+            &head[..3],
+            &head[..5],
+            &head[..8],
+            &head[5..],
+            &[0, 1],
+            &[30, 1, 2],
+            &[26, 2, 0],
+        ] {
+            let bad = [prefix, &tile].concat();
+            assert_eq!(continuation(prefix, &bad), bad);
+        }
+        assert_eq!(continuation(&head, &head), head);
+        assert_eq!(continuation(&head, &full[1..]), &full[1..]);
+    }
     fn unit(index: u8, last: bool) -> Complete {
         Complete {
             header: Header {

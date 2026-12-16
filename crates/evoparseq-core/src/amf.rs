@@ -507,6 +507,9 @@ impl Encoder {
         // SAFETY: original GPU texture/sample, context and driver are alive on
         // this capture worker. Only compressed AMFBuffer bytes reach CPU memory.
         unsafe {
+            if self.av1_tiles.ambiguous {
+                self.ensure_full(&texture.GetDevice()?)?;
+            }
             let lease = self
                 .leases
                 .iter()
@@ -575,7 +578,14 @@ impl Encoder {
         let Some((timestamp, index)) = self.pending.take() else {
             return Ok(None);
         };
-        unsafe { self.output(timestamp, index, false).map(|p| Some(p.0)) }
+        match unsafe { self.output(timestamp, index, false) } {
+            Err(_) if self.av1_tiles.ambiguous => {
+                log::warn!(target:crate::diagnostics::TARGET,"amf_av1_output=ambiguous_final_length action=full_next_picture");
+                self.request_keyframe();
+                Ok(None)
+            }
+            result => result.map(|p| Some(p.0)),
+        }
     }
     unsafe fn output(&mut self, timestamp: u64, index: u8, key: bool) -> Result<(Vec<u8>, u64)> {
         let deadline = Instant::now() + Duration::from_secs(2);

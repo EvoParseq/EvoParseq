@@ -95,6 +95,9 @@ pub async fn receive(settings: &Settings, output: &Path) -> Result<()> {
 /// A complete encoded access unit, borrowed until submission finishes. Native
 /// clients feed their existing decoder; no decoded pixels cross this boundary.
 pub trait VideoSink {
+    fn is_av1(&self) -> bool {
+        false
+    }
     fn configuration_changed(&mut self) {}
     fn panel(&self) -> Option<std::sync::Arc<crate::control::Panel>> {
         None
@@ -836,6 +839,7 @@ async fn receive_frames(
     let controls = crate::services::controls(connection, services.panel.clone());
     tokio::pin!(controls);
     let mut assembly = Window::new(100_000)?;
+    let av1 = sink.is_av1();
     let mut picture = crate::subframe::Join::default();
     let mut packet = [0u8; 1100];
     let mut feedback = Vec::with_capacity(33);
@@ -916,7 +920,7 @@ async fn receive_frames(
         }
         while let Some(complete)=assembly.ready(){
             let after_encode=crate::subframe::completed_split(&complete.bytes);
-            let (complete,split)=match picture.push(complete,now){Ok(Some(value))=>value,Ok(None)=>continue,Err(_)=>{picture=Default::default();assembly.require_keyframe();want_idr=true;cadence.force(now);break;}};
+            let (complete,split)=match picture.push_codec(complete,now,av1){Ok(Some(value))=>value,Ok(None)=>continue,Err(_)=>{picture=Default::default();assembly.require_keyframe();want_idr=true;cadence.force(now);break;}};
             if let Some(panel)=&services.panel{if panel.split_picture.load(Ordering::Relaxed)!=split || panel.split_after_encode.load(Ordering::Relaxed)!=after_encode {log::info!(target:crate::diagnostics::TARGET,"video_split={split} after_encode={after_encode}");}panel.split_picture.store(split,Ordering::Relaxed);panel.split_after_encode.store(after_encode,Ordering::Relaxed);}
             let header=complete.header;
             if generation.is_some_and(|previous|previous!=header.generation){sink.configuration_changed();}

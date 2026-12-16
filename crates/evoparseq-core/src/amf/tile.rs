@@ -15,70 +15,116 @@ enum Layout {
     Unrecognized { offset: usize },
 }
 
+#[cfg(test)]
 fn inspect(bytes: &[u8], expected_reserve: usize, aligned_output: bool) -> Layout {
-    let mut reserve_at = None;
-    let mut complete_tile = false;
-    let mut remaining = bytes;
-    for _ in 0..256 {
-        let offset = bytes.len() - remaining.len();
-        // Until this encoder demonstrates the aligned layout, give a
-        // complete sequence of sized trailing OBUs priority over a size match.
-        let unknown = match reserve_at {
-            Some(end) => Layout::Padded { end },
-            None => Layout::Unrecognized { offset },
-        };
-        let Some((&header, rest)) = remaining.split_first() else {
-            return Layout::Sized;
-        };
-        if header & 0x81 != 0 {
-            return unknown;
-        }
-        let extension = usize::from(header & 4 != 0);
-        let Some(body) = rest.get(extension..) else {
-            return unknown;
-        };
-        let group = header >> 3 == TILE_GROUP;
-        if header & HAS_SIZE == 0 {
-            if reserve_at.is_none()
-                && group
-                && !body.is_empty()
-                && (extension == 0 || rest[0] & 7 == 0)
-            {
-                return Layout::External {
-                    header: offset,
-                    payload: bytes.len() - body.len(),
-                };
+    Cursor::default().inspect(bytes, expected_reserve, aligned_output, true)
+}
+use crate::h264::av1_grid::{Grid, Sequence};
+#[derive(Default)]
+struct Cursor {
+    sequence: Option<Sequence>,
+    grid: Option<Grid>,
+    next: usize,
+}
+impl Cursor {
+    fn inspect(
+        &mut self,
+        bytes: &[u8],
+        expected_reserve: usize,
+        aligned_output: bool,
+        last: bool,
+    ) -> Layout {
+        let mut reserve_at = None;
+        let mut complete_tile = false;
+        let mut remaining = bytes;
+        for _ in 0..256 {
+            let offset = bytes.len() - remaining.len();
+            // Until this encoder demonstrates the aligned layout, give a
+            // complete sequence of sized trailing OBUs priority over a size match.
+            let unknown = match reserve_at {
+                Some(end) => Layout::Padded { end },
+                None => Layout::Unrecognized { offset },
+            };
+            let Some((&header, rest)) = remaining.split_first() else {
+                return Layout::Sized;
+            };
+            if header & 0x81 != 0 {
+                return unknown;
             }
-            return unknown;
-        }
-        let Ok((payload, tail)) = sized_obu(body) else {
-            return unknown;
-        };
-        // The 780M may report TILE_LAST with the preceding output's
-        // aligned length still included. This is an observed AMF layout,
-        // not an AV1 rule. Only cut at an explicitly sized OBU boundary.
-        complete_tile |= group && !payload.is_empty();
-        if complete_tile && !tail.is_empty() {
-            let end = bytes.len() - tail.len();
-            if tail.len() == expected_reserve {
-                if aligned_output {
+            let extension = usize::from(header & 4 != 0);
+            let Some(body) = rest.get(extension..) else {
+                return unknown;
+            };
+            let group = header >> 3 == TILE_GROUP;
+            if header & HAS_SIZE == 0 {
+                if reserve_at.is_none()
+                    && group
+                    && !body.is_empty()
+                    && (extension == 0 || rest[0] & 7 == 0)
+                {
+                    return Layout::External {
+                        header: offset,
+                        payload: bytes.len() - body.len(),
+                    };
+                }
+                return unknown;
+            }
+            let Ok((payload, tail)) = sized_obu(body) else {
+                return unknown;
+            };
+            if extension != 0 && rest[0] & 7 != 0 {
+                return unknown;
+            }
+            match header >> 3 {
+                1 => self.sequence = Sequence::read(payload),
+                3 => {
+                    self.grid = self.sequence.and_then(|seq| seq.grid(payload));
+                    self.next = 0;
+                }
+                TILE_GROUP => {
+                    if let Some(grid) = self.grid {
+                        let Ok(next) = grid.check(payload, self.next) else {
+                            return unknown;
+                        };
+                        self.next = next;
+                        // TILE_LAST with the entire signalled grid accounted for.
+                        // No alignment or scanning entropy bytes for an end marker.
+                        if last && grid.complete(next) && !tail.is_empty() {
+                            return Layout::Padded {
+                                end: bytes.len() - tail.len(),
+                            };
+                        }
+                    }
+                }
+                _ => {}
+            }
+            // The 780M may report TILE_LAST with the preceding output's
+            // aligned length still included. This is an observed AMF layout,
+            // not an AV1 rule. Only cut at an explicitly sized OBU boundary.
+            complete_tile |= group && !payload.is_empty();
+            if self.grid.is_none() && complete_tile && !tail.is_empty() {
+                let end = bytes.len() - tail.len();
+                if tail.len() == expected_reserve {
+                    if aligned_output {
+                        return Layout::Padded { end };
+                    }
+                    reserve_at = Some(end);
+                }
+                if reserve_at.is_none() && tail.iter().all(|&b| b == 0) {
                     return Layout::Padded { end };
                 }
-                reserve_at = Some(end);
             }
-            if reserve_at.is_none() && tail.iter().all(|&b| b == 0) {
-                return Layout::Padded { end };
-            }
+            remaining = tail;
         }
-        remaining = tail;
-    }
-    Layout::Unrecognized {
-        offset: bytes.len() - remaining.len(),
+        Layout::Unrecognized {
+            offset: bytes.len() - remaining.len(),
+        }
     }
 }
-
 #[derive(Default)]
 pub(super) struct Picture {
+    cursor: Cursor,
+    pub(super) ambiguous: bool,
     fragmented: bool,
     preceding_bytes: usize,
     aligned_output: bool,
@@ -97,6 +143,8 @@ impl Picture {
         probe: bool,
     ) -> Result<Vec<u8>> {
         if index == 0 {
+            self.cursor.grid = None;
+            self.cursor.next = 0;
             self.fragmented = false;
             self.preceding_bytes = 0;
         }
@@ -113,10 +161,19 @@ impl Picture {
             self.preceding_bytes += bytes.len();
             0
         };
-        let framing = inspect(bytes, expected_reserve, self.aligned_output);
+        let framing = self
+            .cursor
+            .inspect(bytes, expected_reserve, self.aligned_output, last);
+        if last && self.preceding_bytes != 0 && matches!(framing, Layout::External { .. }) {
+            // A second, independent length is unavailable for this buffer.
+            // Never send a possibly uninitialized suffix as compressed data.
+            self.ambiguous = true;
+            anyhow::bail!("ambiguous AMF AV1 final tile length");
+        }
         // Learn from the first TILE_LAST without holding earlier tiles.
         // The receiver checks the assembled picture before decoding.
-        if probe
+        if self.cursor.grid.is_none()
+            && probe
             && expected_reserve != 0
             && matches!(framing, Layout::Padded {end} if bytes.len()-end == expected_reserve)
         {
@@ -158,6 +215,30 @@ impl Picture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn declared_grid_overrides_alignment_and_never_guesses_missing_size() {
+        let mut picture = Picture::default();
+        let seq = [0u8, 0u8, 0u8, 3u8, 191u8, 255u8, 248u8, 0u8, 0u8];
+        let mut bytes = vec![10, seq.len() as u8];
+        bytes.extend(seq);
+        bytes.extend([26, 2, 0x19, 128, 34, 2, 128, 5]);
+        picture.pack(&bytes, 0, false, true, true).unwrap();
+        assert!(picture.cursor.grid.is_some());
+        for len in [1, 3, 7, 17, 257] {
+            let mut last = vec![34, 2, 224, 6];
+            last.resize(4 + len, 0x99);
+            picture.pack(&bytes, 0, false, true, true).unwrap();
+            assert_eq!(
+                &picture.pack(&last, 1, true, false, true).unwrap()[2..],
+                &last[..4]
+            );
+        }
+        picture.pack(&bytes, 0, false, true, true).unwrap();
+        assert!(picture
+            .pack(&[32, 224, 6, 0], 1, true, false, false)
+            .is_err());
+        assert!(picture.ambiguous);
+    }
     fn layout(bytes: &[u8], expected_reserve: usize) -> Layout {
         inspect(bytes, expected_reserve, false)
     }

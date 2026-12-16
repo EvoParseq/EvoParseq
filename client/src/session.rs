@@ -14,6 +14,7 @@ struct Video<S, R, B> {
     request: R,
     rebuild: B,
     inspector: Inspector,
+    av1: evoparseq_core::h264::Av1Inspector,
     codec: evoparseq_core::config::VideoCodec,
     need_sequence: bool,
     panel: Option<Arc<evoparseq_core::control::Panel>>,
@@ -24,7 +25,11 @@ where
     R: FnMut() -> bool,
     B: FnMut(),
 {
+    fn is_av1(&self) -> bool {
+        self.codec == evoparseq_core::config::VideoCodec::Av1
+    }
     fn configuration_changed(&mut self) {
+        self.av1 = Default::default();
         self.need_sequence = true;
         (self.rebuild)();
     }
@@ -38,7 +43,9 @@ where
         use crate::video_stream::{Codec, PacketInfo};
         use evoparseq_core::config::VideoCodec;
         let info = if self.codec == VideoCodec::Av1 {
-            let (idr, parameters) = evoparseq_core::h264::av1_picture(bytes)
+            let (idr, parameters) = self
+                .av1
+                .inspect(bytes)
                 .context(evoparseq_core::h264::InvalidAv1)?;
             if self.need_sequence && !(idr && parameters) {
                 return Err(anyhow::anyhow!(
@@ -126,7 +133,7 @@ pub fn run(
     );
     let start = Instant::now();
     let result=runtime.block_on(async {
-        let mut video=Video{submit:|bytes:&[u8],info,at|pipeline.submit_at(bytes,info,at),request:||pipeline.take_keyframe_request().is_some(),rebuild:||pipeline.encoder_rebuilt(),inspector:Inspector::default(),codec:settings.video.codec,need_sequence:true,panel:Some(window.panel.clone())};
+        let mut video=Video{submit:|bytes:&[u8],info,at|pipeline.submit_at(bytes,info,at),request:||pipeline.take_keyframe_request().is_some(),rebuild:||pipeline.encoder_rebuilt(),inspector:Inspector::default(),av1:Default::default(),codec:settings.video.codec,need_sequence:true,panel:Some(window.panel.clone())};
         let stop=async {
             if window.closing.load(Ordering::Acquire){return Ok(())}
             let mut tick=tokio::time::interval(Duration::from_millis(50));let mut reported=false;let mut last=Instant::now();let mut cursor=None;let mut dimensions=None;
@@ -196,6 +203,7 @@ mod tests {
             request: || false,
             rebuild: || (),
             inspector: Inspector::default(),
+            av1: Default::default(),
             codec: evoparseq_core::config::VideoCodec::Av1,
             need_sequence: true,
             panel: None,
@@ -231,6 +239,7 @@ mod tests {
                 request: || true,
                 rebuild: || (),
                 inspector: Inspector::default(),
+                av1: Default::default(),
                 codec: Default::default(),
                 need_sequence: true,
                 panel: None,
