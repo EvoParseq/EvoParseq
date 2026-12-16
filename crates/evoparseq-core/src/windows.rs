@@ -1164,15 +1164,22 @@ impl Capture {
         Ok(Some(bytes))
     }
     pub fn poll_access_unit(&mut self) -> Result<Option<Vec<u8>>> {
-        #[cfg(feature = "native-encoders")]
+        #[cfg(any(feature = "native-encoders", feature = "nvenc"))]
         if (self.refresh.get() || self.frames == 0)
+            && self.video.codec == crate::config::VideoCodec::Av1
             && self
                 .meters
                 .av1_full
                 .load(std::sync::atomic::Ordering::Acquire)
         {
-            if let Backend::Amd(encoder) = &mut self.encoder {
-                encoder.ensure_full(&self._device)?;
+            match &mut self.encoder {
+                #[cfg(feature = "native-encoders")]
+                Backend::Amd(encoder) => encoder.ensure_full(&self._device)?,
+                #[cfg(feature = "native-encoders")]
+                Backend::Intel(encoder) => encoder.ensure_full(&self._device)?,
+                #[cfg(feature = "nvenc")]
+                Backend::Nvidia(encoder) => encoder.ensure_full(),
+                Backend::MediaFoundation(_) => {}
             }
         }
         if self

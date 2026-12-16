@@ -258,6 +258,7 @@ pub(crate) struct Encoder {
     bitstream: NV_ENC_OUTPUT_PTR,
     resources: Vec<Resource>,
     offsets: Vec<u32>,
+    whole_output: bool,
     tail: Option<Vec<u8>>,
     config: Box<NV_ENC_CONFIG>,
     video: Video,
@@ -284,6 +285,7 @@ impl Encoder {
             bitstream: null_mut(),
             resources: Vec::with_capacity(2),
             offsets: Vec::new(),
+            whole_output: false,
             tail: None,
             config: Box::new(pod()),
             video,
@@ -413,6 +415,11 @@ impl Encoder {
     }
     pub(crate) fn slice_rows(&self) -> u32 {
         self.rows
+    }
+    // NVENC has already completed the bitstream at lock. Preserve the
+    // configured offsets buffer but hand the transport the entire picture.
+    pub(crate) fn ensure_full(&mut self) {
+        self.whole_output = true;
     }
     pub(crate) fn request_keyframe(&self) {
         self.force.set(true);
@@ -584,7 +591,7 @@ impl Encoder {
             );
             // Synchronous offsets are transport boundaries only. Do not poll
             // the device or retain a pointer after unlocking the bitstream.
-            let bytes = if locked.numSlices == 2 && self.offsets.len() > 1 {
+            let bytes = if !self.whole_output && locked.numSlices == 2 && self.offsets.len() > 1 {
                 let (head, tail) = crate::subframe::split_completed(
                     data,
                     self.offsets[1] as usize,
@@ -1077,6 +1084,9 @@ mod tests {
         let tail = encoder.drain_picture().unwrap();
         assert_eq!([&head[2..], &tail[2..]].concat(), BYTES);
         assert!(crate::subframe::completed_split(&tail));
+        encoder.ensure_full();
+        let (whole, _) = encoder.encode(&texture, 12340).unwrap();
+        assert_eq!(whole, BYTES);
         assert!(encoder.drain_picture().is_none());
     }
     #[test]

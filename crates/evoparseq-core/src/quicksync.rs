@@ -426,6 +426,21 @@ pub(crate) struct Encoder {
 }
 impl Encoder {
     pub fn open(device: &ID3D11Device, video: Video, rows: u32) -> Result<Self> {
+        Self::open_mode(device, video, rows, true)
+    }
+    pub fn ensure_full(&mut self, device: &ID3D11Device) -> Result<()> {
+        if self.parameters.raw.NumExtParam == 3 {
+            *self = Self::open_mode(device, self.video, self.rows, false)?;
+            log::info!(target:crate::diagnostics::TARGET,"qsv_av1_output=full_frame recovery=true");
+        }
+        Ok(())
+    }
+    fn open_mode(
+        device: &ID3D11Device,
+        video: Video,
+        rows: u32,
+        allow_partial: bool,
+    ) -> Result<Self> {
         video.validate()?;
         // SAFETY: supported dispatcher functions, stable boxed API payloads and
         // the selected physical D3D11 device; all calls remain on capture worker.
@@ -448,7 +463,14 @@ impl Encoder {
             }
             let adapter_index =
                 selected_index.context("Quick Sync selected GPU is absent from DXGI")?;
-            Self::with_api(Api::load()?, device, adapter_index, video, rows)
+            Self::with_api(
+                Api::load()?,
+                device,
+                adapter_index,
+                video,
+                rows,
+                allow_partial,
+            )
         }
     }
     unsafe fn with_api(
@@ -457,6 +479,7 @@ impl Encoder {
         adapter_index: u32,
         video: Video,
         rows: u32,
+        allow_partial: bool,
     ) -> Result<Self> {
         let selected: IDXGIDevice = device.cast()?;
         let expected = selected.GetAdapter()?.GetDesc()?.AdapterLuid;
@@ -538,7 +561,7 @@ impl Encoder {
             "set_gpu_allocator",
         )?;
         let mut partial = false;
-        if video.codec != VideoCodec::H264 {
+        if allow_partial && video.codec != VideoCodec::H264 {
             let mut request = Parameters::new(video, rows);
             request.enable_partial();
             let mut answer = Parameters::new(video, rows);
@@ -1072,6 +1095,20 @@ mod tests {
         }
     }
     #[test]
+    fn av1_recovery_skips_partial_output_negotiation() {
+        let _runtime = unsafe { crate::windows::Runtime::start().unwrap() };
+        let (device, _texture) = crate::encoder_test::texture();
+        TRACE.with(|t| *t.borrow_mut() = Trace::default());
+        let video = Video {
+            codec: VideoCodec::Av1,
+            ..Default::default()
+        };
+        let mut encoder = unsafe { Encoder::with_api(api(), &device, 7, video, 0, false) }.unwrap();
+        assert_ne!(encoder.parameters.raw.NumExtParam, 3);
+        assert!(encoder.idr.get());
+        encoder.ensure_full(&device).unwrap();
+    }
+    #[test]
     fn quicksync_sends_the_first_slice_before_final_sync() {
         let _runtime = unsafe { crate::windows::Runtime::start().unwrap() };
         let (device, texture) = crate::encoder_test::texture();
@@ -1086,7 +1123,7 @@ mod tests {
             codec: VideoCodec::Hevc,
             ..Default::default()
         };
-        let mut encoder = unsafe { Encoder::with_api(api(), &device, 7, video, 0) }.unwrap();
+        let mut encoder = unsafe { Encoder::with_api(api(), &device, 7, video, 0, true) }.unwrap();
         let (head, pts) = encoder.encode(&sample, &texture, 123456).unwrap();
         assert_eq!(pts, 123456);
         assert_eq!(
@@ -1128,7 +1165,7 @@ mod tests {
                     ..Default::default()
                 }
             });
-            let result = unsafe { Encoder::with_api(api(), &device, 7, Video::default(), 8) };
+            let result = unsafe { Encoder::with_api(api(), &device, 7, Video::default(), 8, true) };
             if fail.is_empty() {
                 let mut encoder = result.unwrap();
                 assert_eq!(encoder.slice_rows(), 8);

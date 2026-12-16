@@ -244,7 +244,18 @@ impl Inbox {
         tokio::time::timeout(Duration::from_secs(8), async {
             if let Self::Automatic(m) = self {
                 m.peer_observed = false;
-                m.recipient().await?;
+                let refresh = m.recipient().await;
+                // The original offer may arrive during the metadata query.
+                // Keep its session in that case, since the host awaits its answer.
+                if let Some(offer) = m.take_pending(Some(id))? {
+                    if matches!(
+                        offer.body,
+                        Body::Offer { .. } | Body::Reject | Body::Unavailable
+                    ) {
+                        return Ok(offer);
+                    }
+                }
+                refresh?;
             }
             let next = session_id()?;
             self.request(&next, route, stream.clone()).await?;
@@ -1062,6 +1073,8 @@ impl AutoMailbox {
                 destinations.push(url.clone());
             }
         }
+        self.collect_publications();
+        self.filter_writes(&mut destinations);
         let destinations = destinations
             .into_iter()
             .map(|url| {

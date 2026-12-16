@@ -723,7 +723,7 @@ async fn receive_video<W: AsyncWrite + Unpin>(
     receive_frames(connection, &mut Recording(file), datagram).await
 }
 // Authenticated feedback, retried at the existing IDR cadence until
-// the sink accepts a complete, unsplit random access picture.
+// the sink accepts a keyframe or the full-picture retry budget expires.
 const AV1_FULL_IDR: u8 = 2;
 #[test]
 fn av1_recovery_only_handles_split_framing_errors() {
@@ -744,23 +744,47 @@ fn av1_recovery_only_handles_split_framing_errors() {
     assert!(!state.accept(Ok(false), false, true).unwrap());
     assert!(state.waiting);
     assert!(state.accept(Ok(true), false, true).unwrap());
+    assert!(!state.request_full());
+    assert!(!state.accept(invalid(), true, true).unwrap());
+    for _ in 0..3 {
+        assert!(state.skip(true, true));
+        assert!(state.request_full());
+    }
+    assert!(!state.request_full());
+    assert!(!state.skip(true, true));
+    assert!(state.skip(true, false));
+    assert!(state.accept(Ok(true), true, true).unwrap());
     assert!(!state.waiting);
 }
 #[derive(Default)]
 struct Av1Recovery {
     waiting: bool,
+    requests: u8,
 }
 impl Av1Recovery {
+    // At the normal 100 ms IDR cadence, allow a validated split IDR again
+    // after three unanswered requests. Never discard good recovery frames indefinitely.
+    fn request_full(&mut self) -> bool {
+        if !self.waiting || self.requests >= 3 {
+            return false;
+        }
+        self.requests += 1;
+        true
+    }
+    fn skip(&self, split: bool, key: bool) -> bool {
+        self.waiting && (!key || (split && self.requests < 3))
+    }
     fn accept(&mut self, result: Result<bool>, split: bool, key: bool) -> Result<bool> {
         match result {
             Err(e) if split && e.is::<crate::h264::InvalidAv1>() => {
                 log::warn!(target:crate::diagnostics::TARGET,"av1_recovery=invalid_split_obu request=full_frame");
+                self.requests = 0;
                 self.waiting = true;
                 Ok(false)
             }
-            Ok(true) if self.waiting && !split && key => {
+            Ok(true) if self.waiting && key => {
                 self.waiting = false;
-                log::info!(target:crate::diagnostics::TARGET,"av1_recovery=full_keyframe_accepted");
+                log::info!(target:crate::diagnostics::TARGET,"av1_recovery=keyframe_accepted split={split}");
                 Ok(true)
             }
             other => other,
@@ -815,7 +839,7 @@ async fn receive_frames(
             let request=want_idr && assembly.needs_keyframe() && (last_request==0 || now.saturating_sub(last_request)>=100_000);
             let (missing,missing_count)=assembly.missing(now);
             if cadence.due().is_none() && !request && missing_count==0 {continue;}
-            let body=if request && recovery.waiting{vec![AV1_FULL_IDR]}else if ack.newest.is_none(){vec![1]}else{Feedback{ack,delay_us:now.saturating_sub(newest_at).min(100_000) as u32,request_idr:request,missing,missing_count}.encode()?};
+            let body=if request && recovery.request_full(){vec![AV1_FULL_IDR]}else if ack.newest.is_none(){vec![1]}else{Feedback{ack,delay_us:now.saturating_sub(newest_at).min(100_000) as u32,request_idr:request,missing,missing_count}.encode()?};
             Header {
                 channel: Channel::Feedback,
                 keyframe: false,
@@ -866,7 +890,7 @@ async fn receive_frames(
             let header=complete.header;
             if generation.is_some_and(|previous|previous!=header.generation){sink.configuration_changed();}
             generation=Some(header.generation);
-            let accepted=if recovery.waiting && (split || !header.keyframe){false}else{
+            let accepted=if recovery.skip(split,header.keyframe){false}else{
                 recovery.accept(sink.frame_timed(&complete.bytes,header.timestamp_us).await,split,header.keyframe)?
             };
             if first_frame{log::info!(target:crate::diagnostics::TARGET,"first_assembled_frame bytes={} keyframe={} sink_accepted={accepted}",complete.bytes.len(),header.keyframe);first_frame=false;}

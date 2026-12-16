@@ -124,7 +124,7 @@ pub fn av1_picture(mut data: &[u8]) -> Result<(bool, bool)> {
             break;
         };
         if header & 0x83 != 2 {
-            log::warn!(target:crate::diagnostics::TARGET,"av1_obu=invalid_header offset={} forbidden={} has_size={} reserved={}",sample_size-data.len(),header&128!=0,header&2!=0,header&1!=0);
+            log::warn!(target:crate::diagnostics::TARGET,"av1_obu=invalid_header offset={} remaining={} zero_header={} forbidden={} has_size={} reserved={}",sample_size-data.len(),data.len(),header==0,header&128!=0,header&2!=0,header&1!=0);
             anyhow::bail!("invalid AV1 OBU header");
         }
         data = rest
