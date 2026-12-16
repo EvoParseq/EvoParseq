@@ -132,6 +132,11 @@ mod tests {
     }
 }
 
+/// Missing visibility remains unknown; only a known visible native cursor
+/// supplies an absolute desktop target alongside relative camera counters.
+pub fn relative_desktop_pointer(input: u8, cursor: Option<u8>) -> bool {
+    input == evoparseq_core::control::RELATIVE && cursor.is_some_and(|cursor| cursor != 0)
+}
 /// Follow the same host-hidden cursor policy used by the dev desktop adapters.
 pub fn host_input_mode(input: u8, cursor: Option<u8>, allowed: bool, follow: bool) -> Option<u8> {
     use evoparseq_core::control::{ABSOLUTE, RELATIVE};
@@ -144,6 +149,17 @@ pub fn host_input_mode(input: u8, cursor: Option<u8>, allowed: bool, follow: boo
 #[cfg(test)]
 mod follow_tests {
     use super::CursorAnchor;
+    #[test]
+    fn only_a_known_visible_relative_cursor_uses_desktop_coordinates() {
+        for input in [0, 2, 3, 4] {
+            for cursor in [None, Some(0), Some(1), Some(15)] {
+                assert_eq!(
+                    super::relative_desktop_pointer(input, cursor),
+                    input == 4 && matches!(cursor, Some(1 | 15))
+                );
+            }
+        }
+    }
     #[test]
     fn relative_cursor_anchors_once_without_rewinding_on_position_or_shape_reports() {
         let mut anchor = CursorAnchor::default();

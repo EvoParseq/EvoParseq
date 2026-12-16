@@ -277,6 +277,35 @@ impl Window {
             self.cursor_anchor.lock().unwrap().aligned();
         }
     }
+    fn relative_desktop_pointer(&self, input: u8) -> bool {
+        crate::session_controls::relative_desktop_pointer(
+            input,
+            self.panel
+                .stats
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|s| s.cursor),
+        )
+    }
+    unsafe fn update_desktop_pointer(&self) {
+        let state = self.panel.state();
+        let target = if self.relative_desktop_pointer(state.input) {
+            let mut point = POINT::default();
+            Some(
+                if GetForegroundWindow() == self.handle() && GetCursorPos(&mut point) != 0 {
+                    map_pointer_screen(self, self.handle(), point)
+                        .map(|(x, y)| [x, y])
+                        .unwrap_or([0, 0])
+                } else {
+                    [0, 0]
+                },
+            )
+        } else {
+            None
+        };
+        self.panel.change(|s| s.desktop_pointer = target);
+    }
     unsafe fn select_cursor(&self) {
         if self
             .panel
@@ -619,6 +648,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             CURSOR_CHANGED => {
                 window.follow_host_input();
                 window.synchronize_relative_cursor();
+                window.update_desktop_pointer();
                 let mut p = POINT::default();
                 if GetForegroundWindow() == hwnd
                     && GetCursorPos(&mut p) != 0
@@ -762,9 +792,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 };
                 let state = window.panel.state();
                 let absolute = state.input == evoparseq_core::control::ABSOLUTE;
+                let desktop = absolute || window.relative_desktop_pointer(state.input);
                 let down = matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN);
                 let mut buttons = (wp as u8 & 3) | ((wp as u8 & 16) >> 2);
-                if absolute {
+                if desktop {
                     let Some((x, y)) = map_pointer(window, hwnd, msg, lp, state.buttons != 0)
                     else {
                         if matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP) {
@@ -780,8 +811,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         buttons &= state.buttons;
                     }
                     window.panel.change(|s| {
-                        s.x = x;
-                        s.y = y;
+                        if absolute {
+                            s.x = x;
+                            s.y = y;
+                        } else {
+                            s.desktop_pointer = Some([x, y]);
+                        }
                         if msg != WM_MOUSEWHEEL {
                             s.buttons = buttons;
                         }
@@ -1134,6 +1169,23 @@ mod tests {
                 GetCursorPos(&mut actual);
                 assert_eq!((actual.x, actual.y), (inside.x, inside.y));
                 assert_eq!((window.panel.state().x, window.panel.state().y), counters);
+                let mapped = map_pointer_screen(&window, hwnd, inside).unwrap();
+                let local = window.panel.state();
+                let sent = evoparseq_core::control::State::decode(&local.encode()).unwrap();
+                assert_eq!(sent.input, evoparseq_core::control::ABSOLUTE);
+                assert_eq!((sent.x, sent.y), mapped);
+                // Raw camera counters stay cumulative and no local warp occurred.
+                *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
+                    cursor: Some(0),
+                    permissions: [true, false, false],
+                    ..Default::default()
+                });
+                SendMessageW(hwnd, CURSOR_CHANGED, 0, 0);
+                assert_eq!(window.panel.state().desktop_pointer, None);
+                assert_eq!(
+                    window.panel.state().wire_state().input,
+                    evoparseq_core::control::RELATIVE
+                );
                 assert_eq!(
                     window.panel.state().input,
                     evoparseq_core::control::RELATIVE

@@ -21,6 +21,9 @@ pub struct State {
     pub x: u16,
     pub y: u16,
     pub wheel: i16,
+    /// Local desired-state metadata; encode resolves it through the existing
+    /// absolute wire mode without replacing cumulative raw relative counters.
+    pub desktop_pointer: Option<[u16; 2]>,
 }
 pub const ABSOLUTE: u8 = 3;
 pub const RELATIVE: u8 = 4;
@@ -146,6 +149,7 @@ pub struct VideoStatus {
 }
 impl State {
     pub fn release(&mut self) {
+        self.desktop_pointer = None;
         if self.input == ABSOLUTE {
             self.x = 0;
             self.y = 0;
@@ -167,18 +171,38 @@ impl State {
     pub fn pressed(&self, index: usize) -> bool {
         index < 256 && self.keys[index / 8] & (1 << (index % 8)) != 0
     }
+    /// A visible desktop pointer uses exact normalized coordinates; hidden
+    /// game cursors retain raw relative counters and the requested UI mode.
+    pub fn wire_state(mut self) -> Self {
+        if self.input == RELATIVE {
+            if let Some([x, y]) = self.desktop_pointer {
+                self.input = ABSOLUTE;
+                if x != 0 && y != 0 {
+                    self.x = x;
+                    self.y = y;
+                } else {
+                    self.x = 0;
+                    self.y = 0;
+                    self.buttons = 0;
+                }
+            }
+        }
+        self.desktop_pointer = None;
+        self
+    }
     pub fn encode(self) -> [u8; 42] {
+        let state = self.wire_state();
         let mut b = [0; 42];
         b[..4].copy_from_slice(&[
-            self.input,
-            self.display,
-            u8::from(self.audio) | ((self.codec as u8) << 1),
-            self.buttons,
+            state.input,
+            state.display,
+            u8::from(state.audio) | ((state.codec as u8) << 1),
+            state.buttons,
         ]);
-        b[4..36].copy_from_slice(&self.keys);
-        b[36..38].copy_from_slice(&self.x.to_be_bytes());
-        b[38..40].copy_from_slice(&self.y.to_be_bytes());
-        b[40..].copy_from_slice(&self.wheel.to_be_bytes());
+        b[4..36].copy_from_slice(&state.keys);
+        b[36..38].copy_from_slice(&state.x.to_be_bytes());
+        b[38..40].copy_from_slice(&state.y.to_be_bytes());
+        b[40..].copy_from_slice(&state.wheel.to_be_bytes());
         b
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
@@ -208,6 +232,7 @@ impl State {
             x,
             y,
             wheel: i16::from_be_bytes(b[40..].try_into()?),
+            desktop_pointer: None,
         })
     }
     pub fn allowed(mut self, p: Permissions) -> Self {
@@ -405,6 +430,9 @@ impl Panel {
         let (state, q) = &mut *guard;
         let old = *state;
         apply(state);
+        if state.input != old.input {
+            state.desktop_pointer = None;
+        }
         if *state == old {
             return;
         }
@@ -412,10 +440,18 @@ impl Panel {
             q.clear();
             state.release();
         }
-        if let Some(last) = q.back_mut().filter(|last| {
-            last.keys == state.keys && last.buttons == state.buttons && last.input == state.input
-        }) {
-            *last = *state;
+        let same_controls = |a: &State, b: &State| {
+            a.keys == b.keys
+                && a.buttons == b.buttons
+                && a.wire_state().input == b.wire_state().input
+        };
+        // Never overwrite the position attached to a press/release or mode edge.
+        // Only a subsequent continuous-motion snapshot may be coalesced.
+        let coalesce = q.len() >= 2
+            && same_controls(&q[q.len() - 2], &q[q.len() - 1])
+            && same_controls(q.back().unwrap(), state);
+        if coalesce {
+            *q.back_mut().unwrap() = *state;
         } else {
             q.push_back(*state);
         }
@@ -452,6 +488,92 @@ impl Panel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn visible_relative_pointer_uses_exact_wire_coordinates_without_changing_raw_state() {
+        let mut state = State {
+            input: RELATIVE,
+            x: 65535,
+            y: 17,
+            wheel: 3,
+            buttons: 1,
+            desktop_pointer: Some([12345, 54321]),
+            ..Default::default()
+        };
+        state.key(30, true);
+        let wire = State::decode(&state.encode()).unwrap();
+        assert_eq!(wire.input, ABSOLUTE);
+        assert_eq!((wire.x, wire.y), (12345, 54321));
+        assert_eq!((wire.keys, wire.buttons, wire.wheel), (state.keys, 1, 3));
+        assert_eq!(wire.desktop_pointer, None);
+        assert_eq!((state.input, state.x, state.y), (RELATIVE, 65535, 17));
+        state.x = state.x.wrapping_add(2);
+        state.desktop_pointer = None; // Hidden game cursor: resume raw counters, including wrap.
+        assert_eq!(State::decode(&state.encode()).unwrap(), state);
+        assert_eq!(state.wire_state().x, 1);
+        for point in [[0, 0], [1, 0], [0, 1]] {
+            state.desktop_pointer = Some(point);
+            let wire = State::decode(&state.encode()).unwrap();
+            assert_eq!(
+                (wire.input, wire.x, wire.y, wire.buttons),
+                (ABSOLUTE, 0, 0, 0)
+            );
+        }
+        state.release();
+        assert_eq!(state.desktop_pointer, None);
+        assert_eq!((state.x, state.y, state.buttons), (1, 17, 0));
+        assert!(!state.pressed(30));
+        state.desktop_pointer = Some([100, 200]);
+        let denied = state.allowed(Permissions::default()).wire_state();
+        assert_eq!(
+            (denied.input, denied.x, denied.y, denied.buttons),
+            (0, 0, 0, 0)
+        );
+        assert_eq!(denied.desktop_pointer, None);
+        state.input = 2;
+        assert_eq!(state.wire_state().input, 2);
+        assert_eq!((state.wire_state().x, state.wire_state().y), (1, 17));
+    }
+    #[tokio::test]
+    async fn queued_relative_desktop_clicks_keep_their_own_position_and_raw_mode_edges() {
+        let panel = Panel::default();
+        panel.change(|s| s.input = RELATIVE);
+        panel.change(|s| s.desktop_pointer = Some([100, 200]));
+        panel.change(|s| s.buttons = 1);
+        panel.change(|s| s.desktop_pointer = Some([300, 400]));
+        panel.change(|s| s.desktop_pointer = Some([500, 600]));
+        panel.change(|s| s.buttons = 0);
+        let mut seen = Vec::new();
+        while !panel.inner.lock().unwrap().1.is_empty() {
+            seen.push(panel.next().await.wire_state());
+        }
+        let press = seen.iter().find(|s| s.buttons == 1).unwrap();
+        assert_eq!((press.x, press.y), (100, 200));
+        assert!(seen
+            .iter()
+            .any(|s| s.buttons == 1 && (s.x, s.y) == (500, 600)));
+        assert_eq!(
+            (seen.last().unwrap().x, seen.last().unwrap().buttons),
+            (500, 0)
+        );
+        assert_eq!(panel.state().input, RELATIVE);
+        panel.change(|s| {
+            s.x = 65535;
+            s.y = 25;
+            s.desktop_pointer = None;
+        });
+        assert_eq!(panel.next().await.input, RELATIVE);
+        panel.change(|s| s.desktop_pointer = Some([700, 800]));
+        panel.change(|s| s.input = ABSOLUTE);
+        assert_eq!(panel.state().desktop_pointer, None);
+        panel.release();
+        assert!(panel.inner.lock().unwrap().1.is_empty());
+        assert_eq!(panel.state().desktop_pointer, None);
+        // Existing bounded overflow still releases held controls rather than growing.
+        for i in 0..70 {
+            panel.change(|s| s.buttons = (i % 2 + 1) as u8);
+        }
+        assert!(panel.inner.lock().unwrap().1.len() <= 64);
+    }
     #[test]
     fn windows_relative_state_preserves_cumulative_motion_and_rejects_removed_display() {
         let mut state = State {
