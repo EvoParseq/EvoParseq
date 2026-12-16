@@ -25,9 +25,6 @@ where
     R: FnMut() -> bool,
     B: FnMut(),
 {
-    fn is_av1(&self) -> bool {
-        self.codec == evoparseq_core::config::VideoCodec::Av1
-    }
     fn configuration_changed(&mut self) {
         self.av1 = Default::default();
         self.need_sequence = true;

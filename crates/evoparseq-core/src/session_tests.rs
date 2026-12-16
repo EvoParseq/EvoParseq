@@ -81,7 +81,10 @@ async fn decoder_backpressure_and_recovery_use_authenticated_feedback() {
             }
         }
     };
-    let (result, ()) = tokio::join!(receive_frames(&bc, &mut sink, 1100), peer);
+    let (result, ()) = tokio::join!(
+        receive_frames(&bc, &mut sink, 1100, crate::config::VideoCodec::H264),
+        peer
+    );
     assert!(result
         .unwrap_err()
         .to_string()
@@ -462,6 +465,48 @@ async fn authenticated_session_repairs_one_missing_part_and_reports_denied_devic
 }
 
 #[tokio::test]
+async fn recording_joins_cumulative_av1_once() {
+    let (a, b, tx, rx) = pair().await;
+    use tokio::io::AsyncReadExt;
+    let (mut output, mut input) = tokio::io::duplex(128);
+    let picture = [26, 1, 16, 34, 2, 128, 9, 34, 2, 224, 7];
+    let sender = async {
+        for (index, data) in [&picture[..7], &picture[..]].into_iter().enumerate() {
+            let bytes = crate::subframe::pack(data, index as u8, index == 1, index == 0).unwrap();
+            let mut packet = Vec::new();
+            Header {
+                channel: Channel::Video,
+                keyframe: index == 0,
+                sequence: index as u32,
+                frame: index as u32,
+                part: 0,
+                parts: 1,
+                timestamp_us: 100,
+                generation: 1,
+                budget_10ms: 30,
+            }
+            .encode(&bytes, &mut packet)
+            .unwrap();
+            tx.write(&packet, None).await.unwrap();
+        }
+        let mut actual = [0; 11];
+        input.read_exact(&mut actual).await.unwrap();
+        assert_eq!(actual, picture);
+    };
+    tokio::time::timeout(Duration::from_secs(4),async{
+        let mut sink=Recording(&mut output);
+        tokio::select!{
+            result=receive_frames(&rx,&mut sink,1100,crate::config::VideoCodec::Av1)=>panic!("early receiver exit {result:?}"),
+            ()=sender=>{}
+        }
+    }).await.unwrap();
+    let _ = tx.close().await;
+    let _ = rx.close().await;
+    a.close().await;
+    b.close().await;
+}
+
+#[tokio::test]
 async fn encrypted_receiver_drains_interleaved_frames_and_recovers_two_erased_parts() {
     struct Sink {
         frames: Vec<(u64, Vec<u8>)>,
@@ -519,7 +564,10 @@ async fn encrypted_receiver_drains_interleaved_frames_and_recovers_two_erased_pa
         tx.write(&packet, None).await.unwrap();
     };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(3), async {
-        tokio::join!(receive_frames(&rx, &mut sink, 1100), sender)
+        tokio::join!(
+            receive_frames(&rx, &mut sink, 1100, crate::config::VideoCodec::H264),
+            sender
+        )
     })
     .await
     .unwrap();

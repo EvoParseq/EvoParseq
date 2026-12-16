@@ -95,9 +95,6 @@ pub async fn receive(settings: &Settings, output: &Path) -> Result<()> {
 /// A complete encoded access unit, borrowed until submission finishes. Native
 /// clients feed their existing decoder; no decoded pixels cross this boundary.
 pub trait VideoSink {
-    fn is_av1(&self) -> bool {
-        false
-    }
     fn configuration_changed(&mut self) {}
     fn panel(&self) -> Option<std::sync::Arc<crate::control::Panel>> {
         None
@@ -208,7 +205,7 @@ pub async fn receive_into_with_turn(
             let path=endpoint.report_selection(attempt);
             if let Some(p)=sink.panel(){*p.ice.lock().unwrap()=path;*p.route.lock().unwrap()=format!("{} ({attempt:?})",endpoint.selected_route().unwrap_or("Unknown"));}
 
-            tokio::select! { result=step("video_receive",receive_frames(active.as_ref().unwrap(),sink,datagram))=>result,_=&mut control=>bail!("candidate driver stopped") }
+            tokio::select! { result=step("video_receive",receive_frames(active.as_ref().unwrap(),sink,datagram,settings.video.codec))=>result,_=&mut control=>bail!("candidate driver stopped") }
         }=>result};
         if let Some(connection) = active {
             let _ = connection.close().await;
@@ -723,7 +720,13 @@ async fn receive_video<W: AsyncWrite + Unpin>(
     file: &mut W,
     datagram: u16,
 ) -> Result<()> {
-    receive_frames(connection, &mut Recording(file), datagram).await
+    receive_frames(
+        connection,
+        &mut Recording(file),
+        datagram,
+        crate::config::VideoCodec::H264,
+    )
+    .await
 }
 // Authenticated feedback, retried at the existing IDR cadence until
 // the sink accepts a keyframe or the full-picture retry budget expires.
@@ -829,6 +832,7 @@ async fn receive_frames(
     connection: &DTLSConn,
     sink: &mut impl VideoSink,
     datagram: u16,
+    codec: crate::config::VideoCodec,
 ) -> Result<()> {
     let start = Instant::now();
     let mut services = crate::services::Receiver::default();
@@ -839,7 +843,7 @@ async fn receive_frames(
     let controls = crate::services::controls(connection, services.panel.clone());
     tokio::pin!(controls);
     let mut assembly = Window::new(100_000)?;
-    let av1 = sink.is_av1();
+    let av1 = codec == crate::config::VideoCodec::Av1;
     let mut picture = crate::subframe::Join::default();
     let mut packet = [0u8; 1100];
     let mut feedback = Vec::with_capacity(33);
