@@ -77,11 +77,15 @@ pub fn run(
         let mut video=Video{submit:|bytes:&[u8],info,at|pipeline.submit_at(bytes,info,at),request:||pipeline.take_keyframe_request().is_some(),rebuild:||pipeline.encoder_rebuilt(),inspector:Inspector::default(),panel:Some(window.panel.clone())};
         let stop=async {
             if window.closing.load(Ordering::Acquire){return Ok(())}
-            let mut tick=tokio::time::interval(Duration::from_millis(50));let mut reported=false;let mut last=Instant::now();let mut cursor=None;
+            let mut tick=tokio::time::interval(Duration::from_millis(50));let mut reported=false;let mut last=Instant::now();let mut cursor=None;let mut geometry=None;
             loop{tick.tick().await;
                 if window.closing.load(Ordering::Acquire){return Ok(())}
                 let shape=window.panel.stats.lock().unwrap().as_ref().map(|s|crate::session_controls::cursor_signature(s,window.panel.cursor_ack.load(Ordering::Acquire)));
                 if shape!=cursor {cursor=shape;window.refresh_cursor();}
+                // Observe published metadata on the existing cursor tick. READY
+                // can precede publication; a later size change must still reclip.
+                let size=window.video_report.lock().unwrap().as_ref().and_then(|s|s.width.zip(s.height));
+                if size!=geometry {geometry=size;window.refresh_capture();}
                 if let Some(stage)=pipeline.failure(){anyhow::bail!("EvoParseq video failed: {stage}");}
                 if last.elapsed()>=Duration::from_secs(1){
                     let snapshot=pipeline.snapshot();

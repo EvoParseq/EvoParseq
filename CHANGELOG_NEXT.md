@@ -4,7 +4,8 @@ Relative desktop pointer alignment
 
 • Visible native desktop cursors use exact viewport-mapped coordinates while the selected relative mode retains cumulative raw camera counters.
 • Hidden game cursors continue to use raw relative motion; delayed host positions do not continuously warp the local cursor.
-• Captured pointers stay inside the video area, outside caption and resize hit zones, with DPI-aware bounds.
+• Captured pointers stay inside the video area, outside caption and resize hit zones, with DPI-aware bounds and refresh after published size changes.
+• Native absolute/relative pointer routes retain the same host input seat, held controls and failure backoff; raw counters are rebased on camera entry.
 • Queued button and input-mode edges retain their own pointer position while continuous motion remains coalesced within the existing queue bound.
 
 EvoParseq Next — 1.0.0-next.3

@@ -293,12 +293,13 @@ impl<D> InputSession<D> {
         open: impl FnOnce(State) -> Result<D>,
         sync: impl FnOnce(&mut D, State) -> Result<()>,
     ) -> InputEvent {
-        if state.input != self.mode {
+        let family = |mode| if mode == RELATIVE { ABSOLUTE } else { mode };
+        if family(state.input) != family(self.mode) {
             self.device.take();
-            self.mode = state.input;
             self.retry_at = now;
             self.failed = false;
         }
+        self.mode = state.input;
         if self.mode == 0 {
             return InputEvent::None;
         }
@@ -727,6 +728,81 @@ mod tests {
             .encode()
         )
         .is_err());
+    }
+    #[test]
+    fn native_pointer_routes_share_one_seat_without_releasing_held_controls() {
+        use std::{cell::Cell, rc::Rc};
+        struct Device(Rc<Cell<u32>>);
+        impl Drop for Device {
+            fn drop(&mut self) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        let drops = Rc::new(Cell::new(0));
+        let mut session = InputSession::default();
+        let mut state = State {
+            input: ABSOLUTE,
+            x: 1,
+            y: 1,
+            buttons: 1,
+            ..Default::default()
+        };
+        state.key(30, true);
+        for (i, input) in [ABSOLUTE, RELATIVE, ABSOLUTE, RELATIVE]
+            .into_iter()
+            .enumerate()
+        {
+            state.input = input;
+            assert_eq!(
+                session.apply(
+                    state,
+                    i as u64,
+                    |_| {
+                        assert_eq!(i, 0, "native cursor visibility must not reopen the seat");
+                        Ok(Device(drops.clone()))
+                    },
+                    |_, s| {
+                        assert_eq!(s.buttons, 1);
+                        assert!(s.pressed(30));
+                        Ok(())
+                    }
+                ),
+                InputEvent::None
+            );
+            assert_eq!(drops.get(), 0);
+        }
+        state.input = 0;
+        session.apply(state, 10, |_| panic!("off"), |_, _| panic!("off"));
+        assert_eq!(drops.get(), 1);
+        state.input = 2;
+        session.apply(state, 11, |_| Ok(Device(drops.clone())), |_, _| Ok(()));
+        state.input = ABSOLUTE;
+        session.apply(state, 12, |_| Ok(Device(drops.clone())), |_, _| Ok(()));
+        assert_eq!(drops.get(), 2, "HID remains a separate device family");
+        assert_eq!(
+            session.apply(
+                state,
+                13,
+                |_| panic!("already open"),
+                |_, _| anyhow::bail!("synthetic")
+            ),
+            InputEvent::SyncFailed
+        );
+        assert_eq!(drops.get(), 3);
+        state.input = RELATIVE;
+        assert_eq!(
+            session.apply(
+                state,
+                14,
+                |_| panic!("route change cannot bypass backoff"),
+                |_, _| panic!("backoff")
+            ),
+            InputEvent::None
+        );
+        assert_eq!(
+            session.apply(state, 250_013, |_| Ok(Device(drops.clone())), |_, _| Ok(())),
+            InputEvent::Recovered
+        );
     }
     #[test]
     fn input_device_failures_retry_with_fresh_state_and_release_before_reopen() {

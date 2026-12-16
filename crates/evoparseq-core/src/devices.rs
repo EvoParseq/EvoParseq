@@ -187,6 +187,13 @@ impl Seat {
                 }
             }
         }
+        let mode_changed = state.input != self.previous.input;
+        if mode_changed && state.input == crate::control::RELATIVE {
+            // Desktop coordinates are not cumulative relative counters. Keep
+            // held keys/buttons, but consume the new route's initial baseline.
+            self.previous.x = state.x;
+            self.previous.y = state.y;
+        }
         if state.input == ABSOLUTE {
             let output = *meters.output.lock().unwrap();
             if self.guard.filter(output, &mut state) {
@@ -200,7 +207,8 @@ impl Seat {
                 self.previous.wheel = state.wheel;
             }
             let press = state.buttons & !self.previous.buttons != 0;
-            if state.x != self.previous.x
+            if mode_changed
+                || state.x != self.previous.x
                 || state.y != self.previous.y
                 || press
                 || state.wheel != self.previous.wheel
@@ -1101,6 +1109,51 @@ mod tests {
             .unwrap();
         assert_eq!(switching.previous.wheel, 55);
         assert_eq!(*g.0.borrow(), ["Left false", "move 0 0"]);
+        // Cursor visibility changes keep the same native seat and held controls.
+        let native = Fake::default();
+        let mut held = State {
+            input: ABSOLUTE,
+            buttons: 1,
+            x: 1,
+            y: 1,
+            ..Default::default()
+        };
+        held.key(30, true);
+        let mut native_seat = Seat {
+            guard: Default::default(),
+            transition: Default::default(),
+            desktop: None,
+            keyboard: Box::new(native.clone()),
+            mouse: Box::new(native.clone()),
+            previous: held,
+        };
+        let mut relative = State {
+            input: crate::control::RELATIVE,
+            x: 65535,
+            y: 100,
+            ..held
+        };
+        native_seat.sync(relative, &ready).unwrap();
+        assert!(
+            native.0.borrow().is_empty(),
+            "no key/button release and no baseline jump"
+        );
+        relative.x = 1;
+        relative.y = 99;
+        native_seat.sync(relative, &ready).unwrap();
+        assert_eq!(*native.0.borrow(), ["move 2 -1"]);
+        native_seat.sync(held, &ready).unwrap();
+        let events = native.0.borrow();
+        assert!(events.iter().any(|e| e.starts_with("absolute ")));
+        assert!(!events
+            .iter()
+            .any(|e| e.contains("false") || e.contains("true")));
+        drop(events);
+        drop(native_seat);
+        assert_eq!(
+            &native.0.borrow()[native.0.borrow().len() - 2..],
+            ["A false", "Left false"]
+        );
         let idle = InputWorker::spawn(Default::default());
         idle.send(State::default());
         drop(idle);
