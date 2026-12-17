@@ -1,3 +1,8 @@
+EvoParseq Next — 1.0.0-next.29
+
+• Request Windows Advanced Color on the active Alluno virtual display even when HDR capability flags are initially empty. Retry failed requests up to 30 times total and verify PQ output.
+• Keep the driver-provided EDID and the same virtual display throughout HDR activation.
+
 EvoParseq Next — 1.0.0-next.28
 
 • Verify Alluno display state and retry HDR negotiation once on the session's virtual display when Windows reports missing support.

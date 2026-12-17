@@ -62,8 +62,6 @@ pub mod signaling;
 pub mod sound;
 pub mod subframe;
 pub mod transport;
-#[cfg(all(windows, feature = "devices"))]
-mod vdd_edid;
 #[cfg(all(windows, feature = "host-capture"))]
 pub mod windows;
 

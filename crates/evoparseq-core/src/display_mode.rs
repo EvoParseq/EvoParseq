@@ -82,22 +82,8 @@ struct ColorInfo2 {
     mode: i32,
 }
 const GET_COLOR_2: dc::DISPLAYCONFIG_DEVICE_INFO_TYPE = dc::DISPLAYCONFIG_DEVICE_INFO_TYPE(15);
-const SET_HDR: dc::DISPLAYCONFIG_DEVICE_INFO_TYPE = dc::DISPLAYCONFIG_DEVICE_INFO_TYPE(16);
 
-fn hdr_action(
-    modern: bool,
-    flags: u32,
-    active: bool,
-) -> Option<dc::DISPLAYCONFIG_DEVICE_INFO_TYPE> {
-    let (supported, enabled, request) = if modern {
-        (1 << 4, 1 << 5, SET_HDR)
-    } else {
-        (1, 2, dc::DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE)
-    };
-    (!active && flags & supported != 0 && flags & (enabled | 8) == 0).then_some(request)
-}
-
-pub(crate) fn target_header(
+fn target_header(
     target: &alluno_vdd::AddResult,
     kind: dc::DISPLAYCONFIG_DEVICE_INFO_TYPE,
     size: usize,
@@ -112,42 +98,65 @@ pub(crate) fn target_header(
         },
     }
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HdrStatus {
-    Pending,
-    Unsupported,
-    Policy,
-    Submitted,
-    Active,
+
+const MAX_REQUESTS: u8 = 30;
+
+#[derive(Default)]
+pub(crate) struct HdrActivation {
+    attempts: u8,
+    accepted: Option<(i64, u32)>,
 }
-fn hdr_status(modern: bool, flags: u32, active: bool) -> HdrStatus {
-    if active {
-        HdrStatus::Active
-    } else if flags & 8 != 0 {
-        HdrStatus::Policy
-    } else if flags & (if modern { 16 } else { 1 }) == 0 {
-        HdrStatus::Unsupported
-    } else if flags & (if modern { 32 } else { 2 }) != 0 {
-        HdrStatus::Submitted
-    } else {
-        HdrStatus::Pending
+
+impl HdrActivation {
+    // The caller refreshes the session-owned target and paces retries at 100 ms.
+    // Empty capability flags are common during virtual monitor arrival.
+    fn submit(
+        &mut self,
+        target: (i64, u32),
+        flags: u32,
+        active: bool,
+        enable: impl FnOnce() -> i32,
+    ) {
+        if self.accepted != Some(target) {
+            self.accepted = None;
+        }
+        if active || flags & 8 != 0 || self.accepted.is_some() || self.attempts >= MAX_REQUESTS {
+            return;
+        }
+        self.attempts += 1;
+        let rc = enable();
+        log::info!(target:crate::diagnostics::TARGET,
+            "vdd_hdr enable=advanced_color attempt={} status={rc}", self.attempts);
+        if rc == 0 {
+            self.accepted = Some(target);
+        }
+    }
+
+    pub(crate) fn request(&mut self, target: &alluno_vdd::AddResult) -> Result<()> {
+        let _desktop =
+            crate::desktop_access::Binding::attach().context(crate::windows::DesktopUnavailable)?;
+        let Some((flags, active)) = read_color(target) else {
+            return Ok(());
+        };
+        let packet = dc::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE {
+            header: target_header(
+                target,
+                dc::DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE,
+                std::mem::size_of::<dc::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE>(),
+            ),
+            Anonymous: dc::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE_0 { value: 1 },
+        };
+        self.submit((target.adapter_luid, target.target_id), flags, active, || {
+            // SAFETY: packet starts with the SDK header and lives through this synchronous call.
+            unsafe { dc::DisplayConfigSetDeviceInfo(std::ptr::from_ref(&packet).cast()) }
+        });
+        // Windows acknowledging the request does not establish HDR. Capture::target
+        // checks DXGI PQ/BT.2020 on each poll, including the final attempt.
+        Ok(())
     }
 }
-#[test]
-fn hdr_state_separates_policy_user_request_and_active_mode() {
-    use HdrStatus::*;
-    for (modern, mask, enabled) in [(true, 16, 32), (false, 1, 2)] {
-        assert_eq!(hdr_status(modern, 0, false), Unsupported);
-        assert_eq!(hdr_status(modern, mask | 8, false), Policy);
-        assert_eq!(hdr_status(modern, mask | enabled, false), Submitted);
-        assert_eq!(hdr_status(modern, mask, false), Pending);
-        assert_eq!(hdr_status(modern, mask | enabled, true), Active);
-    }
-    assert_eq!(hdr_status(true, 65, false), Unsupported);
-}
-pub(crate) fn request_hdr(target: &alluno_vdd::AddResult, sent: bool) -> Result<HdrStatus> {
-    let _desktop =
-        crate::desktop_access::Binding::attach().context(crate::windows::DesktopUnavailable)?;
+
+fn read_color(target: &alluno_vdd::AddResult) -> Option<(u32, bool)> {
     let header = |kind, size| target_header(target, kind, size);
     let mut info = ColorInfo2 {
         header: header(GET_COLOR_2, std::mem::size_of::<ColorInfo2>()),
@@ -170,62 +179,49 @@ pub(crate) fn request_hdr(target: &alluno_vdd::AddResult, sent: bool) -> Result<
                 unsafe { dc::DisplayConfigGetDeviceInfo(std::ptr::from_mut(&mut legacy).cast()) };
             if rc != 0 {
                 log::warn!(target:crate::diagnostics::TARGET,"vdd_hdr query=legacy status={rc}");
-                return Ok(HdrStatus::Pending);
+                return None;
             }
-            (
-                false,
-                unsafe { legacy.Anonymous.value },
-                legacy.bitsPerColorChannel,
-                false,
-            )
+            let flags = unsafe { legacy.Anonymous.value };
+            (false, flags, legacy.bitsPerColorChannel, flags & 2 != 0)
         }
         rc => {
             log::warn!(target:crate::diagnostics::TARGET,"vdd_hdr query=modern status={rc}");
-            return Ok(HdrStatus::Pending);
+            return None;
         }
     };
     log::info!(target:crate::diagnostics::TARGET,"vdd_hdr modern={modern} flags={flags:#x} bits={bits} active={active}");
-    let state = hdr_status(modern, flags, active);
-    if sent {
-        return Ok(state);
-    }
-    let Some(kind) = hdr_action(modern, flags, active) else {
-        return Ok(state);
-    };
-    // SET_HDR_STATE and SET_ADVANCED_COLOR_STATE have identical layouts
-    // (target header followed by one DWORD with bit 0 set).
-    let packet = dc::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE {
-        header: header(
-            kind,
-            std::mem::size_of::<dc::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE>(),
-        ),
-        Anonymous: dc::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE_0 { value: 1 },
-    };
-    let rc = unsafe { dc::DisplayConfigSetDeviceInfo(std::ptr::from_ref(&packet).cast()) };
-    log::info!(target:crate::diagnostics::TARGET,"vdd_hdr enable=true modern={modern} status={rc}");
-    // Success only acknowledges the request. DXGI must still report PQ.
-    Ok(if rc == 0 {
-        HdrStatus::Submitted
-    } else {
-        HdrStatus::Pending
-    })
+    Some((flags, active))
 }
 
 #[test]
-fn hdr_is_not_wide_color_and_policy_is_respected() {
+fn empty_flags_retry_failures_but_stop_on_acceptance() {
+    let mut hdr = HdrActivation::default();
+    let target = (11, 2);
+    hdr.submit(target, 0, false, || 87);
+    hdr.submit(target, 0, false, || 0);
+    hdr.submit(target, 0, false, || panic!("duplicate request"));
+    assert_eq!(hdr.attempts, 2);
+    assert_eq!(hdr.accepted, Some(target));
+    hdr.submit((11, 3), 17, false, || 0);
+    assert_eq!(hdr.accepted, Some((11, 3)));
+    hdr.submit((12, 3), 1, false, || 0);
+    assert_eq!(hdr.attempts, 4);
+}
+
+#[test]
+fn hdr_budget_survives_target_changes_and_respects_policy() {
     assert_eq!(std::mem::size_of::<ColorInfo2>(), 36);
-    assert_eq!(hdr_action(true, 17, false), Some(SET_HDR));
-    assert_eq!(
-        hdr_action(false, 1, false),
-        Some(dc::DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE)
-    );
-    for flags in [0, 1, 65, 17 | 8, 17 | 32] {
-        assert_eq!(hdr_action(true, flags, false), None);
+    let mut hdr = HdrActivation::default();
+    for flags in [8, 9, 17 | 8] {
+        hdr.submit((1, 0), flags, false, || panic!("policy"));
     }
-    assert_eq!(hdr_action(true, 17, true), None);
-    for flags in [0, 3, 9] {
-        assert_eq!(hdr_action(false, flags, false), None);
+    hdr.submit((1, 0), 17, true, || panic!("active"));
+    assert_eq!(hdr.attempts, 0);
+    for id in 0..50 {
+        hdr.submit((1, id), 0, false, || 50);
     }
+    assert_eq!(hdr.attempts, 30);
+    assert_eq!(hdr.accepted, None);
 }
 #[cfg(test)]
 mod tests {
