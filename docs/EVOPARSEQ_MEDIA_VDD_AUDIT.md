@@ -1,4 +1,4 @@
-# EvoParseq GPU and Alluno VDD audit
+# EvoParseq GPU and Rubylight VDD audit
 
 Audit date: 2026-12-13. Applies to the independent native Rust client and host.
 Code references describe application behavior; hardware timing, driver copies,
@@ -125,33 +125,17 @@ References:
 - [D3D11 Media Foundation device sharing](https://learn.microsoft.com/en-us/windows/win32/medfound/supporting-direct3d-11-video-decoding-in-media-foundation)
 - [VideoProcessorBlt output operation](https://learn.microsoft.com/en-us/windows/win32/api/d3d11/nf-d3d11-id3d11videocontext-videoprocessorblt)
 
-## Alluno API inventory and integration boundaries
+## Rubylight display and cursor boundary
 
-Pinned source: `dc256235047e30b685ce652f52edc06ff7fb8ebe` from
-[alluno-vdd](https://github.com/alluno-io/alluno-vdd). The dependency is the Rust
-`alluno-vdd` crate, not the C API wrapper. No new C/C++ application helper is used.
-The external Windows driver is a separate installed component.
+The host uses the [7.9.6 display protocol](https://github.com/RamazanKara/Rubylight/tree/v7.9.6/rust/drivers/rubylight-vdisplay-proto). Only authorized sessions create a monitor. Pin the requested render LUID before ADD, match the active Windows target by adapter and target ID, then set the advertised mode and verify it. UPDATE_MODES changes the list in place. REMOVE and HEARTBEAT name only the current session. Closing the control handle also releases the driver's lease. No global clear or global display topology write is used.
 
-The README's protocol version claim is not a substitute for inspecting the pinned
-wire ABI: its Rust version constants are 1.0.1 build 4, while the crate is 1.2.0.
-`is_compatible` checks driver major equality and minimum minor. Do not silently
-assume a v2 driver is compatible or update this pin without contract tests.
+The hardware cursor section contains cursor metadata and two shape slots only. Check generation, shape sequence, pitch, dimensions and hotspot before sending a changed image on the existing authenticated cursor channel. A hidden pointer selects camera control. When the driver cannot separate the cursor, preserve the existing embedded-cursor checks and Windows capture fallback.
 
-| API/capability | Use and limits |
-| --- | --- |
-| `new` / `get_version` / `is_compatible` | Open the installed device and verify its supported ABI before monitor creation. Opening/closing the handle does not itself remove monitors. |
-| `add_display` / `add_display_ex` | Create one SDR session display with its own GUID. Up to 16 is a driver capacity, not a reason to create unused monitors. Rational refresh is available in the extended API, but the current video model uses integer FPS. |
-| `remove_display` | The session's owned GUID is removed through RAII on normal close, cancellation, capture failure, and source destruction. Never use global removal to clean a session. A removal failure is logged, not reported as success. |
-| `list_displays` | Check whether other VDD monitors already exist before changing global render selection. This is not an atomic interprocess reservation; the driver offers no exclusive ownership lease. |
-| `set_render_adapter` | Uses the selected physical GPU LUID before creating a session monitor. This is global; reject conflicting existing VDD use. No supported getter exists to restore an arbitrary previous setting. |
-| `update_mode` / `update_mode_ex` | Used for live session video changes. The pinned driver actually performs departure/recreation/arrival with the same GUID/connector. Stop duplication first and reacquire it afterwards; do not promise an uninterrupted swapchain. Restore the previous mode on rejection where possible. |
-| `resolve_gdi_device_name` | Resolve the specific created target for capture. Do not pick an unrelated monitor based on its product name. |
-| `get_watchdog` / `ping` | Inspect watchdog availability and keep the active owned monitor alive. A disabled watchdog is reported as unavailable crash cleanup. The pinned watchdog is global and expires by disconnecting all monitors. Do not change its timeout underneath another application. |
-| `set_watchdog` | Supported, but deliberately not automatically modified: no per-session timeout or ownership scope exists. Graceful disconnect uses GUID removal; process crashes depend on driver watchdog configuration. |
-| `remove_all` | Not used: it would also remove another application's displays. |
-| `set_hdr` / metadata / advanced color | Not enabled for the current 8-bit SDR H.264 stream. A driver HDR/FP16 capability does not establish an HDR capture, encode, decode and presentation chain. |
-| `set_custom_edid` | Available, but unnecessary for the implemented SDR mode negotiation. Do not import arbitrary EDIDs or silently alter physical displays. |
-| Primary/topology/window relocation helpers | Not called automatically: these change the user's wider desktop and other applications. |
+### Phase 3 assessment
+
+Keep Desktop Duplication for now. It can submit the source texture directly to the existing conversion into encoder input. The [driver push implementation](https://github.com/RamazanKara/Rubylight/blob/v7.9.6/rust/drivers/rubylight-vdisplay/driver/src/frame_ring.rs) writes each frame into a shared texture with CopyResource. A D3D12 copy queue could overlap a transfer but cannot eliminate its bandwidth cost. At 1920 × 1080 and 120 fps a single BGRA copy moves 0.995 GB/s of image payload, FP16 1.991 GB/s, before counting both reads and writes. The driver's four-slot ring would occupy about 31.6 or 63.3 MiB respectively. Under backpressure the driver can retain another texture. No video ring or copy queue is requested here.
+
+Compare matched AMD, Intel and NVIDIA hosts under static UI and high-motion workloads at 60 and 120 Hz, SDR and HDR. Record capture-to-submit and capture-to-present p50/p95/p99, GPU copy-engine utilization, VRAM and missed frame deadlines. Include lock/unlock, UAC, driver recovery and repeated mode changes. Reconsider frame push only if avoiding duplication stalls outweighs the transfer and synchronization costs in measured tail latency. GPU color conversion remains GPU-resident work. Neither hardware latency nor compositor copies can be inferred from source inspection.
 
 Automatic display choice queries active Windows display paths. A connected
 physical output wins; an actually headless topology may create the session VDD.
@@ -166,8 +150,7 @@ and 8 (timestamped PCM/AAC). Unknown optional capability TLVs remain skippable.
 Matching current host/client builds are required.
 
 Pointer/key snapshots stay 42 bytes. Their audio byte uses bit 0 for enabled and
-bit 1 for AAC-LC (clear for PCM16). Input mode 1 is retired; 0/2/3 are off, Alluno
-relative and Windows absolute. A separate 24-byte `ECF1` message carries width,
+bit 1 for AAC-LC (clear for PCM16). Inputs 0/3/4 are off, HID absolute and HID relative. A separate 24-byte `ECF1` message carries width,
 height, FPS, bitrate cap and slice rows as five big-endian u32 values. Pending
 requests are idempotent and repeated until acknowledged by host telemetry.
 The host retains ACK history when the client's bitrate cap changes.

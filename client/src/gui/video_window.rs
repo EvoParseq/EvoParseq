@@ -41,7 +41,6 @@ pub struct Window {
     controls: Mutex<crate::session_controls::Controls>,
     custom_cursor: Mutex<(u32, Option<evoparseq_core::cursor_image::platform::Cursor>)>,
     capture: Mutex<super::input_capture::Capture>,
-    pointer_position: Mutex<Option<(i16, i16)>>,
     cursor_anchor: Mutex<crate::session_controls::CursorAnchor>,
     thread: u32,
     handle: AtomicUsize,
@@ -77,7 +76,6 @@ impl Window {
             controls: Default::default(),
             custom_cursor: Default::default(),
             capture: Default::default(),
-            pointer_position: Default::default(),
             cursor_anchor: Default::default(),
             thread: unsafe { GetCurrentThreadId() },
             handle: AtomicUsize::new(0),
@@ -213,7 +211,6 @@ impl Window {
                 s.y = 0;
                 s.input = mode;
             });
-            *self.pointer_position.lock().unwrap() = None;
             self.refresh_capture();
         }
     }
@@ -834,7 +831,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 window.cursor_anchor.lock().unwrap().reset();
                 window.capture.lock().unwrap().release();
                 window.panel.release();
-                *window.pointer_position.lock().unwrap() = None;
             }
             WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP
                 if (wp != 0x7a
@@ -950,16 +946,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     window.panel.wheel((wp >> 16) as i16);
                 } else if state.input == evoparseq_core::control::RELATIVE {
                     window.panel.change(|s| s.buttons = buttons);
-                } else if state.input == 2 {
-                    let point = (lp as i16, (lp >> 16) as i16);
-                    let old = window.pointer_position.lock().unwrap().replace(point);
-                    window.panel.change(|s| {
-                        if let Some((x, y)) = old {
-                            s.x = s.x.wrapping_add_signed(point.0.wrapping_sub(x));
-                            s.y = s.y.wrapping_add_signed(point.1.wrapping_sub(y));
-                        }
-                        s.buttons = buttons;
-                    });
                 }
                 if window.panel.state().buttons == 0 && GetCapture() == hwnd {
                     ReleaseCapture();
@@ -1172,7 +1158,9 @@ mod tests {
                 GetCursor(),
                 LoadCursorW(null_mut(), 32644usize as *const u16)
             );
-            window.panel.change(|s| s.input = 2);
+            window
+                .panel
+                .change(|s| s.input = evoparseq_core::control::RELATIVE);
             window.select_cursor();
             assert!(GetCursor().is_null());
             window.panel.change(|s| s.input = 0);
@@ -1525,7 +1513,9 @@ mod tests {
             window.panel.release();
             SetCursorPos(original_position.x, original_position.y);
             SetCursor(saved_cursor);
-            window.panel.change(|s| s.input = 2);
+            window
+                .panel
+                .change(|s| s.input = evoparseq_core::control::RELATIVE);
             SetForegroundWindow(hwnd);
             windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd);
             SendMessageW(hwnd, WM_KEYDOWN, 65, 30 << 16);

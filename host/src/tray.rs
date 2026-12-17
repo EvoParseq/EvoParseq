@@ -38,7 +38,8 @@ const CHECK_UPDATE: usize = 109;
 const DOWNLOAD_UPDATE: usize = 110;
 const CHANGELOG: usize = 111;
 const VDD: usize = 112;
-const VDD_URL: &str = "https://github.com/alluno-io/alluno-vdd/releases/latest";
+const VDD_URL: &str =
+    "https://github.com/RamazanKara/Rubylight/tree/v7.9.6/rust/drivers/rubylight-vdisplay";
 #[derive(Clone, Copy)]
 struct Adapter {
     call: fn(&Request) -> Result<Reply>,
@@ -660,7 +661,7 @@ unsafe fn form(context: &Context, class: &[u16]) -> Result<HWND> {
     );
     child(
         "BUTTON",
-        "Get Alluno VDD…",
+        "Rubylight VDD help…",
         BS_PUSHBUTTON as u32,
         350,
         475,

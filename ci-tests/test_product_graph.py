@@ -23,7 +23,7 @@ class ProductGraphTests(unittest.TestCase):
         self.assertIn("turn", validate(graph("host", features=("host-capture",)), "host"))
 
     def test_legacy_and_host_features_are_rejected_in_client(self):
-        for package in ("webrtc", "lowlat-client", "evoparseq-host-interop", "mini-nvcodec", "alluno-vdd"):
+        for package in ("webrtc", "lowlat-client", "evoparseq-host-interop", "mini-nvcodec", "rubylight-vdisplay-proto", "rubylight-vgamepad-proto"):
             with self.subTest(package=package), self.assertRaises(ValueError):
                 validate(graph(extra=(package,)), "client")
         for feature in ("host-capture", "devices", "nvenc", "native-encoders"):

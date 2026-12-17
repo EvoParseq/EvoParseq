@@ -91,35 +91,6 @@ above apply with these retained copyright notices:
 - tracing 0.1.44: Copyright (c) 2019 Tokio Contributors.
 - base64 0.23.1: Copyright (c) 2025 Alice Maz, Marshall Pierce.
 
-## Alluno user-mode Windows adapters
-
-The host links alluno-input-core and alluno-input-windows from
-[alluno-input](https://github.com/alluno-io/alluno-input/tree/a125fc1c9a9781160e06cb0b0ccd87ac0bd5bf8f)
-and alluno-vdd from [alluno-vdd](https://github.com/alluno-io/alluno-vdd/tree/dc256235047e30b685ce652f52edc06ff7fb8ebe).
-Both use the following license. The separate drivers are not bundled.
-
-MIT License
-
-Copyright (c) 2026 Alluno
-
-Permission is hereby granted, free of charge, to any person obtaining a copy
-of this software and associated documentation files (the "Software"), to deal
-in the Software without restriction, including without limitation the rights
-to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-copies of the Software, and to permit persons to whom the Software is
-furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all
-copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-SOFTWARE.
-
 ## Native AMD/Intel decoder API declarations
 
 AMF v1.5.2 API headers, copyright (c) 2016 Advanced Micro Devices, Inc.

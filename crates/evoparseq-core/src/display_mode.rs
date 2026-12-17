@@ -84,7 +84,7 @@ struct ColorInfo2 {
 const GET_COLOR_2: dc::DISPLAYCONFIG_DEVICE_INFO_TYPE = dc::DISPLAYCONFIG_DEVICE_INFO_TYPE(15);
 
 fn target_header(
-    target: &alluno_vdd::AddResult,
+    target: &crate::vdd::Target,
     kind: dc::DISPLAYCONFIG_DEVICE_INFO_TYPE,
     size: usize,
 ) -> dc::DISPLAYCONFIG_DEVICE_INFO_HEADER {
@@ -132,7 +132,7 @@ impl HdrActivation {
         }
     }
 
-    pub(crate) fn request(&mut self, target: &alluno_vdd::AddResult) -> Result<()> {
+    pub(crate) fn request(&mut self, target: &crate::vdd::Target) -> Result<()> {
         let _desktop =
             crate::desktop_access::Binding::attach().context(crate::windows::DesktopUnavailable)?;
         let Some((flags, active)) = read_color(target) else {
@@ -158,7 +158,7 @@ impl HdrActivation {
     }
 }
 
-fn read_color(target: &alluno_vdd::AddResult) -> Option<(u32, bool)> {
+fn read_color(target: &crate::vdd::Target) -> Option<(u32, bool)> {
     let header = |kind, size| target_header(target, kind, size);
     let mut info = ColorInfo2 {
         header: header(GET_COLOR_2, std::mem::size_of::<ColorInfo2>()),

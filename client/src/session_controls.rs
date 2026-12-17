@@ -280,7 +280,7 @@ mod follow_tests {
     use super::CursorAnchor;
     #[test]
     fn only_a_known_visible_relative_cursor_uses_desktop_coordinates() {
-        for input in [0, 2, 3, 4] {
+        for input in [0, 3, 4] {
             for cursor in [None, Some(0), Some(1), Some(15)] {
                 assert_eq!(
                     super::relative_desktop_pointer(input, cursor),

@@ -81,7 +81,7 @@ pub enum Page {
     Details,
 }
 pub const NAVIGATION: [(Page, &str); 2] = [(Page::Hosts, "Hosts"), (Page::Settings, "Settings")];
-pub const INPUTS: [&str; 3] = ["Off", "Windows absolute", "Windows relative"];
+pub const INPUTS: [&str; 3] = ["Off", "HID absolute", "HID relative"];
 pub const DISPLAYS: [&str; 3] = ["Automatic", "Virtual stream size", "Physical"];
 pub fn display_mode(index: usize) -> Option<u8> {
     [0, 2, 3].get(index).copied()
@@ -372,7 +372,7 @@ mod tests {
         }
         assert_eq!(display_mode(3), None);
         assert_eq!(display_label(255), "Automatic");
-        assert_eq!(INPUTS, ["Off", "Windows absolute", "Windows relative"]);
+        assert_eq!(INPUTS, ["Off", "HID absolute", "HID relative"]);
     }
     #[test]
     fn overlay_origins_remain_reachable_after_folding_dragging_and_resize() {

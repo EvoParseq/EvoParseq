@@ -1547,12 +1547,26 @@ impl Capture {
                             }
                             let owner = duplication.clone();
                             acquired.0 = Some(move || owner.ReleaseFrame());
-                            let composition = self.cursor_composition.update(
-                                info.LastMouseUpdateTime != 0,
-                                info.PointerPosition.Visible.as_bool(),
-                                crate::cursor::sample,
-                                self.capture_bounds,
-                            );
+                            #[cfg(feature = "devices")]
+                            let separate = self
+                                .meters
+                                .driver_pointer
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .is_some_and(crate::vdd::Pointer::active);
+                            #[cfg(not(feature = "devices"))]
+                            let separate = false;
+                            let composition = if separate {
+                                2
+                            } else {
+                                self.cursor_composition.update(
+                                    info.LastMouseUpdateTime != 0,
+                                    info.PointerPosition.Visible.as_bool(),
+                                    crate::cursor::sample,
+                                    self.capture_bounds,
+                                )
+                            };
                             self.meters.set_cursor_composition(composition);
                             if !self.video.hdr && composition == 1 && !self.cursorless_attempted {
                                 self.cursorless_attempted = true;

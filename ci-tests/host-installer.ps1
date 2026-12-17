@@ -10,12 +10,13 @@ $program = Join-Path $env:ProgramFiles 'EvoParseqHost'
 $hostExe = Join-Path $root 'host/target/x86_64-pc-windows-msvc/release/evoparseq-host.exe'
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 if ((Get-Service EvoParseqHost -ErrorAction SilentlyContinue) -or (Test-Path $hostProfilePath) -or (Test-Path $program)) { throw 'Expected a clean disposable runner' }
-function Install-Msi([string]$Path, [string]$Mode, [int]$Expected = 0) {
+function Install-Msi([string]$Path, [string]$Mode, [int]$Expected = 0, [string]$Features = '') {
   $log = [IO.Path]::ChangeExtension($Path, "$Mode.log")
   $start = [Diagnostics.ProcessStartInfo]::new('msiexec.exe')
   $start.UseShellExecute = $false
   $start.CreateNoWindow = $true
   foreach ($arg in @("/$Mode",$Path,'/qn','/norestart','/L*v',$log)) { $start.ArgumentList.Add($arg) }
+  if ($Features) { $start.ArgumentList.Add("ADDLOCAL=$Features") }
   $process = [Diagnostics.Process]::Start($start)
   if (-not $process.WaitForExit(120000)) { throw 'MSI lifecycle timed out' }
   if ($Expected -eq 1603 -and -not (Select-String -LiteralPath $log -SimpleMatch 'CustomAction TestFailure returned actual error code 1' -Quiet)) {
@@ -90,13 +91,19 @@ $script:snapshot=@(Get-ChildItem $hostProfilePath -File | ForEach-Object {
   @{Path=$_.FullName;Hash=(Get-FileHash -LiteralPath $_.FullName).Hash;Bytes=[IO.File]::ReadAllBytes($_.FullName);Log=$_.Extension -eq '.jsonl'}
 })
 Install-Msi $first 'i'
+if (Get-ChildItem -LiteralPath $program -Filter 'rubylight_*') { throw 'Driver components must be opt-in' }
 Assert-Installed
 Assert-Preserved
 Install-Msi $first 'fa'
 Assert-Installed
 Assert-Preserved
 [IO.File]::AppendAllText((Join-Path $program 'README.md'), 'CI update replacement fixture')
-Install-Msi $output 'i'
+# UI-less package verification never registers PnP devices or publishers.
+Install-Msi $output 'i' 0 'HostFeature,VDisplay,VInput'
+foreach ($line in Get-Content (Join-Path $root 'host/drivers.sha256')) {
+  $name,$hash=$line.Split(' ')
+  if ((Get-FileHash (Join-Path $program $name)).Hash -ne $hash) { throw "Driver payload mismatch: $name" }
+}
 if ((Get-FileHash (Join-Path $program 'README.md')).Hash -ne (Get-FileHash (Join-Path $root 'host/README.md')).Hash) { throw 'Upgrade did not replace an outdated installed payload' }
 Assert-Installed
 Assert-Preserved

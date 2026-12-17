@@ -1,12 +1,6 @@
 # Native session input and image refresh
 
-Windows input now offers Off, Windows absolute, and Windows relative. The
-Alluno VHID option is hidden while its signed-driver backend is unresolved;
-its platform implementation is retained. Relative input uses foreground-only
-Win32 Raw Input and cumulative signed counters, delivered through the existing
-authenticated control snapshots to the ordinary Windows input adapter. It does
-not require the Alluno HID driver. Games that reject injected Windows input or
-require a particular signed driver may still reject this path.
+Off, HID absolute and HID relative use authenticated control snapshots. Both active modes require the signed Rubylight HID driver. The host opens the keyboard and mouse only for an authorized input session. The client uses foreground Raw Input for camera movement. Relative movement and explicit button edges are separate HID reports. Driver absence is reported as an input failure.
 
 Settings saves a default capture choice (none, mouse, keyboard, both). Session
 controls can change it without changing the saved default. Mouse capture confines
@@ -16,7 +10,7 @@ key chords instead of applying the client's local Escape/F11 actions. Windows'
 secure attention sequence remains OS-owned. Focus loss, closing and disconnect
 release local capture and remote held keys/buttons.
 
-- Ctrl+Shift+G releases capture, preserves Off, and returns relative input to Windows absolute with reset coordinates.
+- Ctrl+Shift+G releases capture, preserves Off, and returns relative input to HID absolute with reset coordinates.
 - Ctrl+Shift+H completely hides/restores both overlay windows.
 - Ctrl+Shift+O retains the existing compact/expanded overlay control.
 
@@ -68,7 +62,7 @@ These are platform APIs, not W3C/IETF protocols.
 
 ### Host-guided mouse transitions
 
-Windows absolute follows authenticated host cursor visibility, matching the dev adapters' hidden-cursor policy. A hidden host cursor requests relative camera input. A visible cursor restores absolute desktop input with counters reset. Off and host input denial remain authoritative. Explicit Windows relative selection remains manual. Ctrl+Shift+G suspends automatic reacquisition until an input mode is selected again. Cursor visibility is a policy hint rather than proof that an application is a game.
+HID absolute follows authenticated host cursor visibility, matching the dev adapters' hidden-cursor policy. A hidden host cursor requests relative camera input. A visible cursor restores absolute desktop input with counters reset. Off and host input denial remain authoritative. Explicit HID relative selection remains manual. Ctrl+Shift+G suspends automatic reacquisition until an input mode is selected again. Cursor visibility is a policy hint rather than proof that an application is a game.
 
 ### Cursor-free monitor frames
 

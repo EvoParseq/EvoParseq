@@ -42,6 +42,12 @@ fn preserve_policy(root: &Path, owner: &str) -> Result<bool> {
 
 /// No caller-supplied paths or executables are accepted by the elevated actions.
 pub fn run(action: &str, owner: Option<&str>) -> Result<()> {
+    if action == "driver-prompt" {
+        return super::drivers::prompt(owner.context("missing driver choice")?);
+    }
+    if action == "drivers" {
+        return super::drivers::install(owner.context("missing driver choice")?);
+    }
     ensure!(
         matches!(
             action,
@@ -112,6 +118,7 @@ pub fn run(action: &str, owner: Option<&str>) -> Result<()> {
         "commit" => remove_if_present(&profile.root.join(STATE))?,
         "remove-rule" => firewall::uninstall(&executable)?,
         "purge" => {
+            super::drivers::uninstall()?;
             purge_files(&profile.root)?;
             drop(private);
             std::fs::remove_dir(&profile.root)?;

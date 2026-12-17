@@ -190,21 +190,13 @@ they do not measure display scanout or speaker/DAC latency.
 letterboxing-aware coordinates and cursor shapes. Focus loss and the input
 timeout release held keys/buttons. Failed devices are released and may reopen
 on fresh snapshots after a bounded retry delay. Short best-effort taps are not
-guaranteed delivery. Windows relative uses the ordinary Windows input adapter for camera movement; the Alluno VHID choice is currently hidden. Game-specific input restrictions still apply. See [session controls](../docs/native-session-controls.md).
+guaranteed delivery. HID relative uses foreground camera input. See [session controls](../docs/native-session-controls.md).
 
-## Alluno display/device lifecycle
+## Optional signed drivers
 
-Install compatible signed Alluno VDD/VHID drivers separately when needed.
-Automatic display selection prefers an active physical connector. Confirmed
-headless operation may create a session VDD; unknown topology is not treated
-as headless. Explicit physical/virtual selection is available.
+Select Rubylight HID for remote keyboard and mouse. Select Rubylight virtual display for headless use or a session monitor (Windows 11 23H2 or later). Both choices start unchecked on a new install. Windows may require administrator and publisher approval after host setup. Declining leaves the host installed. No publisher certificates are imported. Existing driver installations are preserved. Windows manages the shared driver store. Uninstall removes only the private device instances created for EvoParseq.
 
-Session-owned VDD monitors are removed by GUID on disconnect, cancellation
-or error. Unrelated monitors are preserved; global `remove_all` is not used.
-The Alluno render-adapter setting/watchdog have global scope. Conflicting VDD
-use is rejected before changing the adapter. Watchdog settings are inspected,
-not silently changed; a disabled watchdog cannot supply crash cleanup.
-See the [Alluno API audit](../docs/EVOPARSEQ_MEDIA_VDD_AUDIT.md).
+A connected physical display wins in automatic mode. Each session virtual display receives the selected render adapter, resolution and refresh rate. Its owner sends a heartbeat and removes it on disconnect. See [capture trade-offs](../docs/EVOPARSEQ_MEDIA_VDD_AUDIT.md).
 
 ## Security and protocol
 
@@ -357,13 +349,7 @@ cleared until the replacement output is ready. Encoder activation failures are
 not reclassified as desktop permission/mode failures. Persistent failure still
 ends the session with the original error. Live Winlogon/GPU validation is required.
 
-Windows absolute mode sends one zero-displacement Alluno user-mode mouse input
-when capture bounds become available, independently of the first decoded client
-frame. It maps capture coordinates to physical virtual-desktop pixels and sends a real
-Alluno absolute SendInput movement, including on offset and scaled displays.
-It no longer warps the pointer separately before sending a zero-distance move.
-It does not add pointer acceleration or change HID relative-camera handling.
-
+HID absolute mode wakes the virtual mouse when the capture bounds become available. Host virtual-desktop coordinates are mapped to the device's 15-bit absolute axes. HID relative uses signed deltas and never warps the pointer on the host.
 
 ### Cursor and failed-route observations
 

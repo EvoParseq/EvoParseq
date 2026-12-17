@@ -82,31 +82,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "alluno-input-core"
-version = "2.0.0"
-source = "git+https://github.com/alluno-io/alluno-input?rev=a125fc1c9a9781160e06cb0b0ccd87ac0bd5bf8f#a125fc1c9a9781160e06cb0b0ccd87ac0bd5bf8f"
-dependencies = [
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "alluno-input-windows"
-version = "2.0.0"
-source = "git+https://github.com/alluno-io/alluno-input?rev=a125fc1c9a9781160e06cb0b0ccd87ac0bd5bf8f#a125fc1c9a9781160e06cb0b0ccd87ac0bd5bf8f"
-dependencies = [
- "alluno-input-core",
- "windows",
-]
-
-[[package]]
-name = "alluno-vdd"
-version = "1.2.0"
-source = "git+https://github.com/alluno-io/alluno-vdd?rev=dc256235047e30b685ce652f52edc06ff7fb8ebe#dc256235047e30b685ce652f52edc06ff7fb8ebe"
-dependencies = [
- "windows",
-]
-
-[[package]]
 name = "anyhow"
 version = "1.0.105"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -825,9 +800,6 @@ dependencies = [
 name = "evoparseq-core"
 version = "0.1.0"
 dependencies = [
- "alluno-input-core",
- "alluno-input-windows",
- "alluno-vdd",
  "anyhow",
  "base64",
  "dtls",
@@ -841,6 +813,8 @@ dependencies = [
  "mini-nvcodec",
  "nostr",
  "rand 0.10.5",
+ "rubylight-vdisplay-proto",
+ "rubylight-vgamepad-proto",
  "rcgen",
  "rustls",
  "semver",
@@ -2027,6 +2001,16 @@ dependencies = [
  "untrusted",
  "windows-sys 0.52.0",
 ]
+
+[[package]]
+name = "rubylight-vdisplay-proto"
+version = "0.1.0"
+source = "git+https://github.com/RamazanKara/Rubylight?rev=0e4c6cef33a0766dc0a81ca4b2eb56b39c9fac3c#0e4c6cef33a0766dc0a81ca4b2eb56b39c9fac3c"
+
+[[package]]
+name = "rubylight-vgamepad-proto"
+version = "0.1.0"
+source = "git+https://github.com/RamazanKara/Rubylight?rev=0e4c6cef33a0766dc0a81ca4b2eb56b39c9fac3c#0e4c6cef33a0766dc0a81ca4b2eb56b39c9fac3c"
 
 [[package]]
 name = "rustc-hash"

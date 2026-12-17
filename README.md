@@ -32,9 +32,8 @@ unaffected. Use matching client and host builds from this branch.
   changes immediately; changing the encoding GPU requires reconnecting.
 - **AAC-LC or PCM stereo audio**, WASAPI loopback capture, bounded audio queues
   and application A/V scheduling using common capture timestamps.
-- **Windows absolute input**, cursor shape/coordinate handling, and optional
-  Alluno virtual HID input. Alluno virtual displays are created and removed
-  for the session; automatic display selection prefers a physical display.
+- **Virtual HID keyboard and mouse** with absolute desktop and relative camera modes.
+  Rubylight virtual displays are scoped to a session. Automatic display selection prefers a physical display.
 - **Private host presence**: authenticated Online/Busy/Offline states with a
   bounded lease and Unknown when liveness cannot be established. See
   [presence and lifecycle](docs/HOST_PRESENCE_AND_SERVICE.md).
@@ -114,7 +113,7 @@ Use an interactive Windows desktop with a supported GPU and current vendor
 driver. NVIDIA requires the supported NVENC driver API; Intel requires the
 official oneVPL dispatcher runtime (`libvpl.dll`). The host reports unsupported
 or failed hardware initialization rather than silently using software.
-Alluno VDD/VHID features require their separately installed signed drivers.
+Select the signed Rubylight HID component for remote input and the display component for virtual or headless operation in the Windows host MSI.
 
 For physical capture, select the GPU to which the monitor is attached. For a
 virtual display, select the physical GPU used to render and encode it. Arbitrary

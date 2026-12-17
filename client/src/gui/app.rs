@@ -1200,7 +1200,7 @@ mod tests {
         assert_eq!(app.edit.decoder.as_ref(), Some(&local));
         for event in [
             Message::DefaultDisplay("Virtual stream size".into()),
-            Message::DefaultInput("Windows absolute".into()),
+            Message::DefaultInput("HID absolute".into()),
             Message::DefaultAudio(true),
             Message::VideoCodec("HEVC".into()),
             Message::FullChroma(true),
@@ -1344,7 +1344,7 @@ mod tests {
         app.peer = Some("fixture".into());
         assert!(app.is_active_host("fixture"));
         assert!(!app.is_active_host("other"));
-        let _ = app.update(Message::Input("Windows absolute".into()));
+        let _ = app.update(Message::Input("HID absolute".into()));
         let _ = app.update(Message::Audio(true));
         let _ = app.update(Message::Display("Virtual stream size".into()));
         assert_eq!(
@@ -1361,7 +1361,7 @@ mod tests {
             s.key(30, true);
             s.buttons = 1;
         });
-        let _ = app.update(Message::Input("Windows absolute".into()));
+        let _ = app.update(Message::Input("HID absolute".into()));
         assert_eq!(handle.panel.state().input, 3);
         assert_eq!(handle.panel.state().keys, [0; 32]);
         assert_eq!(handle.panel.state().buttons, 0);

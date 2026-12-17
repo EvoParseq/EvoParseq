@@ -235,7 +235,7 @@ pub struct Host {
     last: Option<u32>,
     cursor_feedback: crate::cursor::Feedback,
     cursor: crate::cursor::Poll,
-    custom: Option<(u32, crate::cursor_image::Image, Vec<u8>)>,
+    custom: Option<(u32, std::sync::Arc<crate::cursor_image::Image>, Vec<u8>)>,
     cursor_serial: u32,
     cursor_ack: u32,
     next_image: u64,
@@ -331,13 +331,39 @@ impl Host {
         r: &Repair,
     ) -> Option<(u32, Stats)> {
         self.last?;
-        let cursor = self.cursor.read(now, crate::cursor::sample);
-        let composition = worker.meters.cursor_composition.load(Ordering::Acquire);
+        #[cfg(all(feature = "devices", windows))]
+        let native = (*worker.meters.output.lock().unwrap()).and_then(|bounds| {
+            worker
+                .meters
+                .driver_pointer
+                .lock()
+                .unwrap()
+                .as_mut()?
+                .sample(bounds)
+        });
+        #[cfg(not(all(feature = "devices", windows)))]
+        let native: Option<(
+            crate::cursor::Sample,
+            Option<std::sync::Arc<crate::cursor_image::Image>>,
+        )> = None;
+        let cursor = native
+            .as_ref()
+            .map(|(s, _)| *s)
+            .unwrap_or_else(|| self.cursor.read(now, crate::cursor::sample));
+        let composition = if native.is_some() {
+            2
+        } else {
+            worker.meters.cursor_composition.load(Ordering::Acquire)
+        };
         if now >= self.next_image {
             self.next_image = now.saturating_add(50_000);
             #[cfg(windows)]
-            let image = if cursor.shape.is_none() {
-                crate::cursor_image::platform::capture().ok()
+            let image = if let Some((_, image)) = native {
+                image
+            } else if cursor.shape.is_none() {
+                crate::cursor_image::platform::capture()
+                    .ok()
+                    .map(std::sync::Arc::new)
             } else {
                 None
             };
@@ -578,7 +604,7 @@ mod tests {
         };
         let bytes = image.encode().unwrap();
         let mut host = Host {
-            custom: Some((7, image.clone(), bytes)),
+            custom: Some((7, std::sync::Arc::new(image.clone()), bytes)),
             ..Default::default()
         };
         let panel = Arc::new(Panel::default());
@@ -641,7 +667,7 @@ mod tests {
         assert!(host.report(0, &worker, &c, &r).is_none());
         let s = State {
             display: 2,
-            input: 2,
+            input: crate::control::RELATIVE,
             audio: true,
             ..Default::default()
         };

@@ -51,5 +51,5 @@ wildcards = "allow"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-allow-git = ["https://github.com/nomi-san/lowlat", "https://github.com/alluno-io/alluno-input", "https://github.com/alluno-io/alluno-vdd"]
+allow-git = ["https://github.com/nomi-san/lowlat", "https://github.com/RamazanKara/Rubylight"]
 required-git-spec = "rev"

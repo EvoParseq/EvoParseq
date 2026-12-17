@@ -23,6 +23,8 @@ pub mod deadline;
 #[cfg(all(windows, feature = "host-capture"))]
 mod desktop_access;
 #[cfg(all(windows, feature = "devices"))]
+mod device_io;
+#[cfg(all(windows, feature = "devices"))]
 mod devices;
 pub mod diagnostics;
 #[cfg(all(windows, feature = "devices"))]
@@ -62,6 +64,8 @@ pub mod signaling;
 pub mod sound;
 pub mod subframe;
 pub mod transport;
+#[cfg(all(windows, feature = "devices"))]
+mod vdd;
 #[cfg(all(windows, feature = "host-capture"))]
 pub mod windows;
 

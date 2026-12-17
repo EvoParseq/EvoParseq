@@ -5,7 +5,7 @@ transport, session policy and control models. The client and host consume this
 crate directly; neither application depends on the other's executable package.
 
 The default graph is receiver-capable and has no host capture implementation,
-vendor encoder ABI or Alluno device dependency. `host-capture` enables the
+vendor encoder ABI or Rubylight device dependency. `host-capture` enables the
 Windows capture/session entry point. `devices`, `nvenc` and `native-encoders`
 enable the existing host adapters and imply `host-capture`.
 

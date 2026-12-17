@@ -1,14 +1,14 @@
-//! Alluno user-mode APIs. Only open devices selected by an authorized session.
+//! Session-owned display and native Windows input adapters.
+mod input;
 use crate::{
     config::Video,
     control::{State, ABSOLUTE},
     media::{Meters, Source},
+    vdd::{Driver, Target},
     windows::{take_frame_reset, Capture},
 };
-use alluno_input_core::{Host, Key, Keyboard, Mouse, MouseButton};
-use alluno_input_windows::{scan, Input};
-use alluno_vdd::{AddResult, AllunoVdd};
 use anyhow::{ensure, Result};
+use input::{Keyboard, Mouse, MouseButton, Native};
 use std::{
     sync::{
         atomic::{AtomicU64, AtomicU8, Ordering},
@@ -30,7 +30,7 @@ fn physical(rect: [i32; 4], x: u16, y: u16) -> Option<(i32, i32)> {
     Some((axis(rect[0], rect[2], x)?, axis(rect[1], rect[3], y)?))
 }
 
-// Map a physical pixel to the centre of its SendInput virtual-desktop cell.
+// Map a physical pixel to the centre of its normalized virtual-desktop cell.
 // This sends movement itself, rather than warping then sending zero movement.
 fn absolute_coordinates(rect: [i32; 4], point: (i32, i32)) -> Option<(u16, u16)> {
     let axis = |start: i32, end: i32, point: i32| {
@@ -81,7 +81,7 @@ fn absolute_motion(mouse: &mut dyn Mouse, point: (i32, i32), desktop: [i32; 4]) 
     Ok(())
 }
 /// Input-enabled absolute sessions must publish mouse activity before the first
-/// decoded frame supplies client pointer coordinates. Never activate HID/off.
+/// decoded frame supplies client pointer coordinates. Ignore other modes.
 fn activate_mouse(input: u8, mouse: &mut dyn Mouse) -> Result<()> {
     if input == ABSOLUTE {
         mouse.move_rel(0, 0)?;
@@ -123,17 +123,12 @@ struct Seat {
 }
 impl Seat {
     fn open(state: State) -> Result<Self> {
-        let desktop = if matches!(state.input, ABSOLUTE | crate::control::RELATIVE) {
-            crate::desktop_access::Binding::input()?
-        } else {
-            crate::desktop_access::Binding::attach()?
-        };
-        let host = Input::open(Default::default())?;
-        let (keyboard, mouse) = match state.input {
-            ABSOLUTE | crate::control::RELATIVE => (host.user_keyboard()?, host.user_mouse()?),
-            2 => (host.bus_keyboard()?, host.bus_mouse()?),
-            _ => anyhow::bail!("unknown input mode"),
-        };
+        ensure!(
+            matches!(state.input, ABSOLUTE | crate::control::RELATIVE),
+            "unsupported input mode"
+        );
+        let desktop = crate::desktop_access::Binding::input()?;
+        let (keyboard, mouse) = Native::open()?;
         let mut previous = state;
         previous.release();
         Ok(Self {
@@ -153,17 +148,12 @@ impl Seat {
             .transpose()?
             .unwrap_or(false);
         if changed {
-            for &key in Key::ALL {
-                if let Some((code, extended)) = scan::of(key) {
-                    if self
-                        .previous
-                        .pressed(usize::from(code) + 128 * usize::from(extended))
-                    {
-                        let _ = self.keyboard.key(key, false);
-                    }
+            for index in 0..256 {
+                if self.previous.pressed(index) {
+                    let _ = self.keyboard.key(index, false);
                 }
             }
-            for (i, &button) in MouseButton::ALL[..3].iter().enumerate() {
+            for (i, &button) in MouseButton::ALL.iter().enumerate() {
                 if self.previous.buttons & (1 << i) != 0 {
                     let _ = self.mouse.button(button, false);
                 }
@@ -175,14 +165,10 @@ impl Seat {
         }
         self.transition.filter(changed, &mut state);
         if state.keys != self.previous.keys {
-            for &key in Key::ALL {
-                let Some((code, extended)) = scan::of(key) else {
-                    continue;
-                };
-                let index = usize::from(code) + 128 * usize::from(extended);
+            for index in 0..256 {
                 let down = state.pressed(index);
                 if down != self.previous.pressed(index) {
-                    self.keyboard.key(key, down)?;
+                    self.keyboard.key(index, down)?;
                     self.previous.key(index, down);
                 }
             }
@@ -224,7 +210,7 @@ impl Seat {
                 self.mouse.move_rel(i32::from(dx), i32::from(dy))?;
             }
         }
-        for (i, &button) in MouseButton::ALL[..3].iter().enumerate() {
+        for (i, &button) in MouseButton::ALL.iter().enumerate() {
             let mask = 1 << i;
             if (self.previous.buttons ^ state.buttons) & mask != 0 {
                 self.mouse.button(button, state.buttons & mask != 0)?;
@@ -233,7 +219,7 @@ impl Seat {
         }
         let steps = state.wheel.wrapping_sub(self.previous.wheel).clamp(-32, 32);
         if steps != 0 {
-            self.mouse.wheel(0, i32::from(steps))?;
+            self.mouse.wheel(i32::from(steps))?;
         }
         self.previous = state;
         Ok(())
@@ -241,14 +227,12 @@ impl Seat {
 }
 impl Drop for Seat {
     fn drop(&mut self) {
-        for &key in Key::ALL {
-            if let Some((c, e)) = scan::of(key) {
-                if self.previous.pressed(usize::from(c) + 128 * usize::from(e)) {
-                    let _ = self.keyboard.key(key, false);
-                }
+        for index in 0..256 {
+            if self.previous.pressed(index) {
+                let _ = self.keyboard.key(index, false);
             }
         }
-        for (i, &button) in MouseButton::ALL[..3].iter().enumerate() {
+        for (i, &button) in MouseButton::ALL.iter().enumerate() {
             if self.previous.buttons & (1 << i) != 0 {
                 let _ = self.mouse.button(button, false);
             }
@@ -370,8 +354,8 @@ impl Drop for InputWorker {
     }
 }
 struct Monitor {
-    driver: AllunoVdd,
-    added: AddResult,
+    driver: Driver,
+    added: Target,
     last_ping: Instant,
     pending_mode: Option<(u32, u32, u32)>,
 }
@@ -379,16 +363,10 @@ impl Monitor {
     fn open(
         video: Video,
         mode: u8,
+        meters: &Arc<Meters>,
         preferred: Option<&crate::connection_settings::GpuPreference>,
     ) -> Result<Self> {
-        let driver = AllunoVdd::new()?;
-        ensure!(driver.is_compatible()?, "incompatible AllunoVDD");
-        // Adapter and watchdog controls are driver-global. Never rebind or
-        // change crash cleanup underneath another application's monitors.
-        ensure!(
-            driver.list_displays()?.is_empty(),
-            "AllunoVDD is already in use; refusing to change another display's render adapter"
-        );
+        let mut driver = Driver::open(video.hdr, meters.clone())?;
         let adapters = crate::gpu_windows::enumerate()?;
         let identities: Vec<_> = adapters.iter().map(|a| a.preference.clone()).collect();
         let index = if let Some(preferred) = preferred {
@@ -401,61 +379,14 @@ impl Monitor {
         let gpu = identities
             .get(index)
             .ok_or_else(|| anyhow::anyhow!("no hardware render GPU"))?;
-        driver.set_render_adapter(gpu.luid as i64)?;
-        let watchdog = driver.get_watchdog()?;
-        if watchdog.timeout_ms == 0 {
-            log::warn!(target:crate::diagnostics::TARGET,"vdd_watchdog=disabled crash_cleanup=unavailable");
-        }
         let (w, h, hz) = dimensions(video, mode);
-        let (depth, hdr) = display_color(video);
-        let added = driver.add_display(w, h, hz, "EvoParseq", depth, hdr)?;
+        let added = driver.add(gpu.luid, w, h, hz)?;
         Ok(Self {
             driver,
             added,
             last_ping: Instant::now(),
             pending_mode: Some((w, h, hz)),
         })
-    }
-    // The Alluno GUID survives a driver departure/arrival. DisplayConfig
-    // target IDs and GDI names do not. Resolve again before any mode write.
-    fn refresh_target(&mut self, report: bool) -> Result<bool> {
-        let displays = self.driver.list_displays()?;
-        let Some(info) = displays
-            .iter()
-            .find(|e| e.monitor_guid == self.added.monitor_guid && e.active)
-        else {
-            log::info!(target:crate::diagnostics::TARGET,"vdd_hdr driver_target=pending");
-            return Ok(false);
-        };
-        let changed =
-            self.added.adapter_luid != info.adapter_luid || self.added.target_id != info.target_id;
-        if changed || report {
-            log::info!(target:crate::diagnostics::TARGET,"vdd_hdr driver_target=active changed={changed} bpc={} hdr_mode={} width={} height={} refresh_millihz={}",info.bits_per_channel,info.hdr_mode,info.width,info.height,info.refresh_rate);
-        }
-        self.added.adapter_luid = info.adapter_luid;
-        self.added.target_id = info.target_id;
-        Ok(true)
-    }
-    fn output(&self) -> Option<String> {
-        alluno_vdd::resolve_gdi_device_name(self.added.adapter_luid, self.added.target_id)
-    }
-}
-impl Drop for Monitor {
-    fn drop(&mut self) {
-        if self
-            .driver
-            .remove_display(&self.added.monitor_guid)
-            .is_err()
-        {
-            log::warn!(target:crate::diagnostics::TARGET,"vdd_remove=failed");
-        }
-    }
-}
-fn display_color(video: Video) -> (u32, u32) {
-    if video.hdr {
-        (10, alluno_vdd::ALLUNO_VDD_HDR_HDR10)
-    } else {
-        (8, alluno_vdd::ALLUNO_VDD_HDR_OFF)
     }
 }
 fn dimensions(v: Video, _mode: u8) -> (u32, u32, u32) {
@@ -554,6 +485,7 @@ impl Desktop {
             self.monitor = Some(Monitor::open(
                 self.video,
                 effective,
+                &self.meters,
                 self.meters.encoder.as_ref(),
             )?);
         }
@@ -571,6 +503,7 @@ impl Desktop {
             self.monitor = Some(Monitor::open(
                 self.video,
                 effective,
+                &self.meters,
                 self.meters.encoder.as_ref(),
             )?);
             self.reopen_with_attempts(30)?;
@@ -598,24 +531,7 @@ impl Desktop {
                 stage = "resolve_output";
                 let name = if let Some(monitor) = &mut self.monitor {
                     monitor.driver.ping()?;
-                    if self.video.hdr
-                        && !monitor.refresh_target(polls == 1 || monitor.pending_mode.is_some())?
-                    {
-                        return Ok(None);
-                    }
-                    let name = monitor.output();
-                    if self.video.hdr {
-                        let Some(output) = &name else {
-                            return Ok(None);
-                        };
-                        if !alluno_vdd::list_system_displays()
-                            .iter()
-                            .any(|display| display.device_name == *output)
-                        {
-                            stage = "hdr_wait_active";
-                            return Ok(None);
-                        }
-                    }
+                    let name = monitor.driver.output(&mut monitor.added)?;
                     if let (Some(name), Some(requested)) = (&name, monitor.pending_mode) {
                         stage = "apply_mode";
                         if !crate::display_mode::apply(name, requested)? {
@@ -882,10 +798,7 @@ impl Source for Desktop {
                 let mode = self.meters.active.load(Ordering::Relaxed);
                 let (w, h, hz) = dimensions(value.video, mode);
                 monitor.driver.ping()?;
-                let (depth, hdr) = display_color(value.video);
-                monitor
-                    .driver
-                    .update_mode(&monitor.added.monitor_guid, w, h, hz, depth, hdr)?;
+                monitor.driver.update(w, h, hz)?;
                 monitor.last_ping = Instant::now();
                 monitor.pending_mode = Some((w, h, hz));
             }
@@ -1169,21 +1082,7 @@ mod tests {
     }
     #[test]
     fn bounded_display_profiles_and_physical_keys() {
-        assert_eq!(
-            display_color(Video::default()),
-            (8, alluno_vdd::ALLUNO_VDD_HDR_OFF)
-        );
-        assert_eq!(
-            display_color(Video {
-                hdr: true,
-                codec: crate::config::VideoCodec::Av1,
-                ..Default::default()
-            }),
-            (10, alluno_vdd::ALLUNO_VDD_HDR_HDR10)
-        );
         assert_eq!(dimensions(Video::default(), 2), (1920, 1080, 60));
-        assert_eq!(scan::of(Key::A), Some((30, false)));
-        assert_eq!(scan::of(Key::ControlRight), Some((29, true)));
         assert!(Seat::open(State::default()).is_err());
     }
 
@@ -1193,25 +1092,25 @@ mod tests {
         #[derive(Clone, Default)]
         struct Fake(Rc<RefCell<Vec<String>>>);
         impl Keyboard for Fake {
-            fn key(&mut self, key: Key, down: bool) -> alluno_input_core::Result<()> {
+            fn key(&mut self, key: usize, down: bool) -> Result<()> {
                 self.0.borrow_mut().push(format!("{key:?} {down}"));
                 Ok(())
             }
         }
         impl Mouse for Fake {
-            fn move_abs(&mut self, x: u16, y: u16) -> alluno_input_core::Result<()> {
+            fn move_abs(&mut self, x: u16, y: u16) -> Result<()> {
                 self.0.borrow_mut().push(format!("absolute {x} {y}"));
                 Ok(())
             }
-            fn move_rel(&mut self, x: i32, y: i32) -> alluno_input_core::Result<()> {
+            fn move_rel(&mut self, x: i32, y: i32) -> Result<()> {
                 self.0.borrow_mut().push(format!("move {x} {y}"));
                 Ok(())
             }
-            fn button(&mut self, b: MouseButton, down: bool) -> alluno_input_core::Result<()> {
+            fn button(&mut self, b: MouseButton, down: bool) -> Result<()> {
                 self.0.borrow_mut().push(format!("{b:?} {down}"));
                 Ok(())
             }
-            fn wheel(&mut self, _: i32, y: i32) -> alluno_input_core::Result<()> {
+            fn wheel(&mut self, y: i32) -> Result<()> {
                 self.0.borrow_mut().push(format!("wheel {y}"));
                 Ok(())
             }
@@ -1256,11 +1155,11 @@ mod tests {
         assert_eq!(
             *f.0.borrow(),
             [
-                "A true",
+                "30 true",
                 "move -1 4",
                 "Left true",
                 "wheel 32",
-                "A false",
+                "30 false",
                 "Left false"
             ]
         );
@@ -1354,7 +1253,7 @@ mod tests {
         drop(native_seat);
         assert_eq!(
             &native.0.borrow()[native.0.borrow().len() - 2..],
-            ["A false", "Left false"]
+            ["30 false", "Left false"]
         );
         let idle = InputWorker::spawn(Default::default());
         idle.send(State::default());
@@ -1374,7 +1273,7 @@ mod tests {
         assert_eq!(queue.next(Duration::ZERO).unwrap().x, 64);
         assert_eq!(queue.next(Duration::ZERO), Some(State::default()));
         queue.send(State {
-            input: 2,
+            input: crate::control::RELATIVE,
             buttons: 1,
             ..Default::default()
         });

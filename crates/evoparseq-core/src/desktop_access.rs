@@ -16,8 +16,7 @@ impl Drop for Opened {
 const CAPTURE_ACCESS: DESKTOP_ACCESS_FLAGS =
     DESKTOP_ACCESS_FLAGS(DESKTOP_READOBJECTS.0 | DESKTOP_WRITEOBJECTS.0 | DESKTOP_CREATEWINDOW.0);
 #[cfg(any(feature = "devices", test))]
-const INPUT_ACCESS: DESKTOP_ACCESS_FLAGS =
-    DESKTOP_ACCESS_FLAGS(CAPTURE_ACCESS.0 | DESKTOP_JOURNALPLAYBACK.0);
+const INPUT_ACCESS: DESKTOP_ACCESS_FLAGS = CAPTURE_ACCESS;
 fn current(access: DESKTOP_ACCESS_FLAGS) -> Result<Opened> {
     unsafe {
         Ok(Opened(OpenInputDesktop(
@@ -67,9 +66,7 @@ impl Binding {
     }
     #[cfg(feature = "devices")]
     pub(crate) fn input() -> Result<Self> {
-        // SetThreadDesktop uses the granted mask for subsequent SendInput
-        // calls too. Request playback, without recording, hooks, DACL writes
-        // or switching the visible desktop. No journal hook is installed.
+        // HID delivery needs no journal or hook permissions.
         Self::with_access(INPUT_ACCESS)
     }
     fn with_access(access: DESKTOP_ACCESS_FLAGS) -> Result<Self> {
@@ -171,9 +168,9 @@ mod tests {
         );
     }
     #[test]
-    fn input_binding_retains_playback_access_when_refreshing_the_desktop() {
+    fn input_binding_never_needs_journal_access() {
         assert_eq!(CAPTURE_ACCESS.0 & DESKTOP_JOURNALPLAYBACK.0, 0);
-        assert_ne!(INPUT_ACCESS.0 & DESKTOP_JOURNALPLAYBACK.0, 0);
+        assert_eq!(INPUT_ACCESS.0 & DESKTOP_JOURNALPLAYBACK.0, 0);
         assert_eq!(
             INPUT_ACCESS.0
                 & (DESKTOP_JOURNALRECORD.0 | DESKTOP_HOOKCONTROL.0 | DESKTOP_SWITCHDESKTOP.0),
@@ -184,7 +181,7 @@ mod tests {
             let granted_request = binding.access.0;
             binding.ensure_current(true).unwrap();
             assert_eq!(binding.access.0, granted_request);
-            assert_ne!(binding.access.0 & DESKTOP_JOURNALPLAYBACK.0, 0);
+            assert_eq!(binding.access.0 & DESKTOP_JOURNALPLAYBACK.0, 0);
             assert_eq!(name(binding.opened.0).unwrap(), binding.name);
         }
     }

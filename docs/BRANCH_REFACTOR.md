@@ -21,7 +21,7 @@ Preserve these implemented behaviors and their meaningful regression tests:
 | Video | D3D11 capture/conversion, NVENC/AMF/Quick Sync, original decoder surfaces, codec parsing and recovery |
 | Audio | AAC/PCM, WASAPI and common capture timestamps/A/V scheduling |
 | Input | Absolute/relative/HID, focus-loss releases, cursor styles and coordinates |
-| Display | Alluno ownership/cleanup, physical/virtual selection, live configuration and reconnect GPU choice |
+| Display | Rubylight ownership/cleanup, physical/virtual selection, live configuration and reconnect GPU choice |
 | UI/storage | Iced themes/overlay, window geometry/resize/restore, saved defaults, host book and protected credentials |
 | Diagnostics | Real measurements, existing event identifiers, bounds and secret redaction |
 

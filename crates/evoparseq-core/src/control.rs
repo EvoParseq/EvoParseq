@@ -237,7 +237,7 @@ impl State {
     pub fn decode(b: &[u8]) -> Result<Self> {
         ensure!(
             b.len() == 42
-                && matches!(b[0], 0 | 2 | ABSOLUTE | RELATIVE)
+                && matches!(b[0], 0 | ABSOLUTE | RELATIVE)
                 && matches!(b[1], 0 | 2 | 3)
                 && b[2] <= 3
                 && b[3] < 8,
@@ -648,7 +648,7 @@ mod tests {
         );
         assert_eq!(denied.desktop_pointer, None);
         state.input = 2;
-        assert_eq!(state.wire_state().input, 2);
+        assert!(State::decode(&state.encode()).is_err());
         assert_eq!((state.wire_state().x, state.wire_state().y), (1, 17));
     }
     #[tokio::test]
@@ -917,11 +917,13 @@ mod tests {
         state.input = 0;
         session.apply(state, 10, |_| panic!("off"), |_, _| panic!("off"));
         assert_eq!(drops.get(), 1);
-        state.input = 2;
+        state.input = RELATIVE;
         session.apply(state, 11, |_| Ok(Device(drops.clone())), |_, _| Ok(()));
+        state.input = 0;
+        session.apply(state, 11, |_| panic!("off"), |_, _| panic!("off"));
         state.input = ABSOLUTE;
         session.apply(state, 12, |_| Ok(Device(drops.clone())), |_, _| Ok(()));
-        assert_eq!(drops.get(), 2, "HID remains a separate device family");
+        assert_eq!(drops.get(), 2, "off closes the virtual endpoints");
         assert_eq!(
             session.apply(
                 state,
@@ -1054,7 +1056,7 @@ mod tests {
         let panel = Panel::default();
         for down in [true, false] {
             panel.change(|s| {
-                s.input = 2;
+                s.input = RELATIVE;
                 s.key(30, down);
                 s.key(256, true);
                 s.buttons = u8::from(down);

@@ -64,16 +64,16 @@ secondary-GPU Media Foundation activation path. AMD uses native AMF and Intel us
 Quick Sync/oneVPL; see the [host runtime requirements](../host/README.md#capture-and-hardware-encoding).
 Both combinations still need validation on the actual host's installed drivers.
 
-* **Windows absolute** is the default input. Video letterboxing and capture
+* **HID absolute** is the default input. Video letterboxing and capture
   origins determine coordinates; black-bar clicks are ignored and drags clamp
   to the video. Standard cursor identities include resize, text and hand.
-* **Windows relative** uses foreground Raw Input and Windows relative injection for game camera movement, independent of the hidden Alluno VHID option.
+* **HID relative** uses foreground Raw Input and the host virtual mouse for camera movement. Both input modes require the signed Rubylight HID driver.
 * **Capture input** offers None, Mouse, Keyboard, or Mouse and keyboard in Settings (saved default) and the session overlay (current session). Ctrl+Shift+G releases capture; Ctrl+Shift+H completely hides/restores the overlay. Escape and F11 reach the host while keyboard capture is selected. See [session controls and limitations](../docs/native-session-controls.md).
 * **Automatic** display prefers a connected physical display; confirmed
-  headless startup may create one Alluno VDD. Explicit physical/virtual choices
+  headless startup may create one Rubylight VDD. Explicit physical/virtual choices
   are also available. Session-created displays are removed on disconnect/error.
   A VDD driver must already be installed. Global watchdog/render-adapter limits
-  are documented in the [Alluno audit](../docs/EVOPARSEQ_MEDIA_VDD_AUDIT.md).
+  are documented in the [Rubylight audit](../docs/EVOPARSEQ_MEDIA_VDD_AUDIT.md).
 * Audio can use **AAC-LC** (default codec, 128 kbps) or **PCM16** (about 1.54 Mbps),
   both 48 kHz stereo. Host audio itself is initially off. WASAPI loopback captures
   playback on the host's default render endpoint, including other applications;

@@ -91,6 +91,8 @@ impl Configuration {
 }
 #[derive(Default)]
 pub struct Meters {
+    #[cfg(all(windows, feature = "devices"))]
+    pub(crate) driver_pointer: std::sync::Mutex<Option<crate::vdd::Pointer>>,
     pub av1_full: AtomicBool,
     pub cursor_composition: std::sync::atomic::AtomicU8,
     pub cursor_changed: tokio::sync::Notify,

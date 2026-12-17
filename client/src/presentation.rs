@@ -91,7 +91,7 @@ pub fn host_metrics(stats: &evoparseq_core::control::Stats) -> String {
         || "N/A".into(),
         |h| format!("{} failures | {} recoveries", h.failures, h.recoveries),
     );
-    format!("Capture {} | Encode {}\r\nRTT {} | Jitter {}\r\n{:.1} Mbps | Retries {} | Parity {}\r\nInput {} | Audio {} | Display {}\r\nInput device: {health}",ms(stats.capture_us),ms(stats.encode_us),ms(stats.rtt_us),ms(stats.jitter_us),stats.bitrate as f64/1e6,stats.retries,stats.parity,["off","N/A","HID","absolute","relative"].get(stats.input as usize).unwrap_or(&"N/A"),if stats.audio{"on"}else{"off"},if stats.display==0{"physical"}else{"virtual"})
+    format!("Capture {} | Encode {}\r\nRTT {} | Jitter {}\r\n{:.1} Mbps | Retries {} | Parity {}\r\nInput {} | Audio {} | Display {}\r\nInput device: {health}",ms(stats.capture_us),ms(stats.encode_us),ms(stats.rtt_us),ms(stats.jitter_us),stats.bitrate as f64/1e6,stats.retries,stats.parity,["off","N/A","N/A","absolute","relative"].get(stats.input as usize).unwrap_or(&"N/A"),if stats.audio{"on"}else{"off"},if stats.display==0{"physical"}else{"virtual"})
 }
 pub struct Metric {
     pub label: &'static str,
@@ -140,16 +140,10 @@ fn stats_groups_at(
     let applied = host.and_then(|h| h.video).and_then(|v| v.applied);
     let health = host.and_then(|h| h.input_health);
     let input = |value: u8| {
-        [
-            "Off",
-            "N/A",
-            "Alluno VHID relative",
-            "Windows absolute",
-            "Windows relative",
-        ]
-        .get(value as usize)
-        .unwrap_or(&"N/A")
-        .to_string()
+        ["Off", "N/A", "N/A", "HID absolute", "HID relative"]
+            .get(value as usize)
+            .unwrap_or(&"N/A")
+            .to_string()
     };
     vec![
         MetricGroup {

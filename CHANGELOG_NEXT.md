@@ -1,16 +1,21 @@
+EvoParseq Next — 1.0.0-next.31
+
+• Select signed Rubylight display and HID drivers independently during Windows setup. Keyboard and mouse require the HID component.
+• Route virtual display modes, GPU selection and hardware cursors through the session-owned driver. Keep desktop video on DXGI.
+
 EvoParseq Next — 1.0.0-next.30
 
 • Check desktop frame release before encoder submission. Recover once from a DXGI frame ownership error without disconnecting the session.
 
 EvoParseq Next — 1.0.0-next.29
 
-• Request Windows Advanced Color on the active Alluno virtual display even when HDR capability flags are initially empty. Retry failed requests up to 30 times total and verify PQ output.
+• Request Windows Advanced Color on the active virtual display even when HDR capability flags are initially empty. Retry failed requests up to 30 times total and verify PQ output.
 • Keep the driver-provided EDID and the same virtual display throughout HDR activation.
 
 EvoParseq Next — 1.0.0-next.28
 
-• Verify Alluno display state and retry HDR negotiation once on the session's virtual display when Windows reports missing support.
-• Check HDR descriptors, repair missing virtual color primaries on known Alluno displays and report driver, Windows and capture status.
+• Verify display state and retry HDR negotiation once on the session's virtual display when Windows reports missing support.
+• Check HDR descriptors, repair missing virtual color primaries on known displays and report driver, Windows and capture status.
 
 EvoParseq Next — 1.0.0-next.27
 
@@ -36,7 +41,7 @@ EvoParseq Next — 1.0.0-next.24
 
 EvoParseq Next — 1.0.0-next.23
 
-• Enable Windows HDR on the session's Alluno virtual display when requested.
+• Enable Windows HDR on the session's virtual display when requested.
 • Check additional GPU video processor profiles for direct P010 conversion.
 
 EvoParseq Next — 1.0.0-next.22
@@ -125,7 +130,7 @@ EvoParseq Next — 1.0.0-next.7
 • Select H.264, HEVC or AV1 before connecting. Update both endpoints together.
 • AMD and Intel clients use AMF and oneVPL. Media Foundation with D3D11 output is primary on NVIDIA and an automatic fallback on AMD and Intel. Connection stats shows the active decoder.
 • HDR requires compatible displays and hardware. HEVC 4:4:4 requires compatible encoder and decoder profiles. Stats show actual tile or slice delivery separately from full-frame decoding.
-• Host Settings links to the Alluno VDD releases.
+• Host Settings links to the display driver releases.
 
 EvoParseq Next — 1.0.0-next.6
 

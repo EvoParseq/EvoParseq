@@ -18,6 +18,33 @@ $payload = @(
   @{Id='Changelog';Component='Documentation';Name='CHANGES.MD|CHANGELOG_NEXT.md';Path=(Join-Path $root 'CHANGELOG_NEXT.md')},
   @{Id='License';Component='Documentation';Name='LICENSE';Path=(Join-Path $root 'LICENSE')}
 )
+# Only the two upstream driver packages are distributed. Never execute upstream scripts.
+$driverCache = Join-Path $env:RUNNER_TEMP 'evoparseq-rubylight-7.9.6'
+[IO.Directory]::CreateDirectory($driverCache) | Out-Null
+$archive = Join-Path $driverCache 'release.zip'
+if (-not (Test-Path -LiteralPath $archive)) {
+  Invoke-WebRequest -Uri 'https://github.com/RamazanKara/Rubylight/releases/download/v7.9.6/rubylight-7.9.6-windows-x64.zip' -OutFile $archive -MaximumRetryCount 3
+}
+if ((Get-FileHash -LiteralPath $archive).Hash -ne '97eb1e1fff0778c125654fede1cbefb58ed171d3303e22aed5e93d8b7be5cdb7') { throw 'Unexpected driver release digest' }
+$bundle = [IO.Compression.ZipFile]::OpenRead($archive)
+try {
+  foreach ($line in Get-Content (Join-Path $root 'host/drivers.sha256')) {
+    $filename, $expected = $line.Split(' ')
+    $display = $filename.StartsWith('rubylight_vdisplay.')
+    $kind = if ($display) { 'display' } else { 'gamepad' }
+    $component = if ($display) { 'VDisplay' } else { 'VInput' }
+    $ext = [IO.Path]::GetExtension($filename).Substring(1)
+    $source = Join-Path $work $filename
+    $entry = $bundle.GetEntry("butterpollo-rust-release/drivers/rubylight-$kind/$filename")
+    [IO.Compression.ZipFileExtensions]::ExtractToFile($entry,$source)
+    if ((Get-FileHash -LiteralPath $source).Hash -ne $expected) { throw "Driver digest mismatch: $filename" }
+    if ($ext -in 'dll','cat') {
+      $sig = Get-AuthenticodeSignature -LiteralPath $source
+      if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Thumbprint -ne '78D6AF811EC589A4379D6A5ED0084691EB0D2D13') { throw "Invalid driver signature: $filename" }
+    }
+    $payload += @{Id="$component$ext"; Component=$component; Name="$component.$ext|$filename"; Path=$source}
+  }
+} finally { $bundle.Dispose() }
 foreach ($file in $payload) {
   if (-not (Test-Path -LiteralPath $file.Path -PathType Leaf)) { throw "Missing MSI payload: $($file.Id)" }
 }
@@ -86,11 +113,12 @@ New-Table RemoveFile '`FileKey` CHAR(72) NOT NULL, `Component_` CHAR(72) NOT NUL
 New-Table TextStyle '`TextStyle` CHAR(72) NOT NULL, `FaceName` CHAR(32) NOT NULL, `Size` SHORT NOT NULL, `Color` LONG, `StyleBits` SHORT' @('TextStyle')
 New-Table Dialog '`Dialog` CHAR(72) NOT NULL, `HCentering` SHORT NOT NULL, `VCentering` SHORT NOT NULL, `Width` SHORT NOT NULL, `Height` SHORT NOT NULL, `Attributes` LONG, `Title` CHAR(128) LOCALIZABLE, `Control_First` CHAR(50), `Control_Default` CHAR(50), `Control_Cancel` CHAR(50)' @('Dialog')
 New-Table Control '`Dialog_` CHAR(72) NOT NULL, `Control` CHAR(50) NOT NULL, `Type` CHAR(20) NOT NULL, `X` SHORT NOT NULL, `Y` SHORT NOT NULL, `Width` SHORT NOT NULL, `Height` SHORT NOT NULL, `Attributes` LONG, `Property` CHAR(72), `Text` CHAR(0) LOCALIZABLE, `Control_Next` CHAR(50), `Help` CHAR(50) LOCALIZABLE' @('Dialog_','Control')
+New-Table CheckBox '`Property` CHAR(72) NOT NULL, `Value` CHAR(64)' @('Property')
 New-Table ControlEvent '`Dialog_` CHAR(72) NOT NULL, `Control_` CHAR(50) NOT NULL, `Event` CHAR(50) NOT NULL, `Argument` CHAR(255), `Condition` CHAR(255), `Ordering` SHORT' @('Dialog_','Control_','Event','Argument','Condition')
 $upgrade='{14CE465F-A411-482A-BC73-162678C98A82}'
 $properties=@{
   ProductCode=('{'+[Guid]::NewGuid().ToString().ToUpperInvariant()+'}'); ProductName='EvoParseq Host'; ProductVersion=$Version; ProductLanguage='1033'; Manufacturer='EvoParseq'; UpgradeCode=$upgrade;
-  ALLUSERS='1'; ARPNOMODIFY='1'; ARPCOMMENTS='EvoParseq Host service and tray controller'; REINSTALLMODE='amus'; DefaultUIFont='DefaultFont';
+  INSTALLLEVEL='1'; ALLUSERS='1'; ARPNOMODIFY='1'; ARPCOMMENTS='EvoParseq Host service and tray controller'; REINSTALLMODE='amus'; DefaultUIFont='DefaultFont';
   SecureCustomProperties='OLDPRODUCTS;NEWERPRODUCTS;REINSTALL;REINSTALLMODE;REMOVE'
 }
 foreach($key in $properties.Keys) { Add-Row Property @($key,$properties[$key]) }
@@ -104,6 +132,12 @@ foreach($component in @(@('Host','{A06887E8-D5B7-4396-AD94-9D150A45F350}','HostE
   Add-Row FeatureComponents @('HostFeature',$component[0])
 }
 Add-Row Feature @('HostFeature',$null,'EvoParseq Host','Windows host service and tray',1,1,$null,0)
+foreach ($option in @(@('VDisplay','{F4C4D423-7B7B-4A99-9421-61F9B47F0182}','Virtual display'),@('VInput','{2491F6EC-CCF0-4D05-BDAA-D6365C9129A2}','Virtual keyboard and mouse'))) {
+  $id=$option[0]
+  Add-Row Component @($id,$option[1],'INSTALLFOLDER',256,$null,($id+'inf'))
+  Add-Row Feature @($id,$null,$option[2],'Signed Rubylight driver package',2,2,$null,0)
+  Add-Row FeatureComponents @($id,$id)
+}
 $sequence=0
 foreach($file in $payload) {
   $sequence++
@@ -145,17 +179,30 @@ $execute=@(
   @('PurgeProfile','REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE',6500),@('CommitProfile','NOT REMOVE~="ALL"',6510),@('InstallExecute',$null,6540),@('RemoveExistingProducts',$null,6550),@('InstallFinalize',$null,6600)
 )
 foreach($action in $execute) { Add-Row InstallExecuteSequence $action }
+foreach ($choice in @('display','input','both')) {
+  Add-Row CustomAction @(('Ask'+$choice),66,'InstallerActions',('installer driver-prompt '+$choice),$null)
+}
+Add-Row InstallUISequence @('Askdisplay','VDD AND NOT VHID AND NOT REMOVE',1310)
+Add-Row InstallUISequence @('Askinput','VHID AND NOT VDD AND NOT REMOVE',1320)
+Add-Row InstallUISequence @('Askboth','VDD AND VHID AND NOT REMOVE',1330)
 foreach($action in @(@('FindRelatedProducts',$null,25),@('LaunchConditions',$null,100),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('MigrateFeatureStates',$null,1200),@('MaintenanceDialog','Installed',1250),@('SetupDialog','NOT Installed',1260),@('ExecuteAction',$null,1300),@('CompleteDialog',$null,-1))) { Add-Row InstallUISequence $action }
 Add-Row TextStyle @('DefaultFont','Segoe UI',9,$null,$null)
 function Add-Text([string]$Dialog,[string]$Id,[int]$Y,[int]$Height,[string]$Text) { Add-Row Control @($Dialog,$Id,'Text',20,$Y,330,$Height,3,$null,$Text,$null,$null) }
 function Add-Button([string]$Dialog,[string]$Id,[int]$X,[int]$Y,[string]$Text,[string]$Next) { Add-Row Control @($Dialog,$Id,'PushButton',$X,$Y,70,20,3,$null,$Text,$Next,$null) }
 function Add-Event([string]$Dialog,[string]$Control,[string]$Event,[string]$Argument,[int]$Order) { Add-Row ControlEvent @($Dialog,$Control,$Event,$Argument,'1',$Order) }
-Add-Row Dialog @('SetupDialog',50,50,370,160,3,'EvoParseq Host','Install','Install','Cancel')
-Add-Text SetupDialog Title 15 20 ('Install EvoParseq Host '+(Get-Content (Join-Path $root 'VERSION_NEXT') -Raw).Trim())
-Add-Text SetupDialog Details 45 60 'Installs the host service and tray controller. Updating preserves existing keys, settings and logs. Administrator approval is required.'
-Add-Button SetupDialog Install 205 125 'Install' Cancel
-Add-Button SetupDialog Cancel 285 125 'Cancel' Install
-Add-Event SetupDialog Install EndDialog Return 1
+Add-Row Dialog @('SetupDialog',50,50,370,198,3,'EvoParseq Host','DisplayOption','Install','Cancel')
+Add-Text SetupDialog Title 12 20 ('Install EvoParseq Host '+(Get-Content (Join-Path $root 'VERSION_NEXT') -Raw).Trim())
+Add-Text SetupDialog Details 39 48 'Installs the host service and tray controller. Updating preserves existing keys, settings and logs. Administrator approval is required.'
+Add-Row CheckBox @('VDD','1')
+Add-Row CheckBox @('VHID','1')
+Add-Row Control @('SetupDialog','DisplayOption','CheckBox',20,90,330,16,3,'VDD','Rubylight virtual display (Windows 11 23H2+)','InputOption',$null)
+Add-Row Control @('SetupDialog','InputOption','CheckBox',20,109,330,16,3,'VHID','Rubylight HID (required for remote keyboard and mouse)','Install',$null)
+Add-Text SetupDialog Approval 131 30 'Windows may ask you to approve the selected signed drivers after host installation. No trusted publishers are added.'
+Add-Row ControlEvent @('SetupDialog','Install','AddLocal','VDisplay','VDD',1)
+Add-Row ControlEvent @('SetupDialog','Install','AddLocal','VInput','VHID',2)
+Add-Button SetupDialog Install 205 166 'Install' Cancel
+Add-Button SetupDialog Cancel 285 166 'Cancel' DisplayOption
+Add-Event SetupDialog Install EndDialog Return 3
 Add-Event SetupDialog Cancel EndDialog Exit 1
 Add-Row Dialog @('MaintenanceDialog',50,50,370,170,3,'EvoParseq Host','Repair','Repair','Cancel')
 Add-Text MaintenanceDialog Title 15 20 'Maintain EvoParseq Host'

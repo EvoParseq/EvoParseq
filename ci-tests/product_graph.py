@@ -39,7 +39,7 @@ def validate(metadata, product):
     if product == "client":
         if host_features & set(cores[0]["features"]):
             raise ValueError("Host adapter features leaked into the client")
-        forbidden_host = {"evoparseq-host", "evoparseq-native-encode-sys", "mini-nvcodec", "alluno-input-windows", "alluno-vdd"}
+        forbidden_host = {"evoparseq-host", "evoparseq-native-encode-sys", "mini-nvcodec", "rubylight-vdisplay-proto", "rubylight-vgamepad-proto"}
         if names & forbidden_host:
             raise ValueError("Host-only implementation leaked into the client")
     else:
