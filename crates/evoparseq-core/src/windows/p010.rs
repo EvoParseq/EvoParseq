@@ -2,9 +2,10 @@
 //! texture. Separate draws avoid overlapping video views. No staging images.
 use anyhow::{ensure, Context, Result};
 use windows::{
-    core::{s, PCSTR},
+    core::{s, Interface, PCSTR},
     Win32::Graphics::{
         Direct3D::{Fxc::D3DCompile, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST},
+        Direct3D10::ID3D10Multithread,
         Direct3D11::*,
         Dxgi::Common::*,
     },
@@ -65,13 +66,31 @@ fn compile<T>(entry: PCSTR, profile: PCSTR, create: impl FnOnce(&[u8]) -> Result
 }
 
 pub(super) struct Converter {
-    context: ID3D11DeviceContext,
+    context: ID3D11DeviceContext1,
+    lock: ID3D10Multithread,
+    state: ID3DDeviceContextState,
     triangle: ID3D11VertexShader,
     y: ID3D11PixelShader,
     uv: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
     width: u32,
     height: u32,
+}
+
+struct Restore<'a> {
+    converter: &'a Converter,
+    previous: Option<ID3DDeviceContextState>,
+}
+impl Drop for Restore<'_> {
+    fn drop(&mut self) {
+        // SAFETY: constructed immediately after Enter on the drawing thread.
+        unsafe {
+            self.converter
+                .context
+                .SwapDeviceContextState(self.previous.as_ref(), None);
+            self.converter.lock.Leave();
+        }
+    }
 }
 
 impl Converter {
@@ -103,8 +122,21 @@ impl Converter {
                 },
                 Some(&mut sampler),
             )?;
+            let context: ID3D11DeviceContext1 = device.GetImmediateContext()?.cast()?;
+            let lock: ID3D10Multithread = context.cast()?;
+            let mut state = None;
+            device.cast::<ID3D11Device1>()?.CreateDeviceContextState(
+                0,
+                &[device.GetFeatureLevel()],
+                D3D11_SDK_VERSION,
+                &ID3D11Device::IID,
+                None,
+                Some(&mut state),
+            )?;
             Ok(Self {
-                context: device.GetImmediateContext()?,
+                context,
+                lock,
+                state: state.context("missing P010 context state")?,
                 triangle,
                 y,
                 uv,
@@ -171,11 +203,17 @@ impl Converter {
     ) -> Result<()> {
         let ctx = &self.context;
         let mut srv = None;
-        // SAFETY: private capture device. Acquire every view before binding,
+        // SAFETY: capture device shared with the encoder. Acquire every view before binding,
         // then release all references before the encoder takes the sample.
         unsafe {
             device.CreateShaderResourceView(source, None, Some(&mut srv))?;
             ensure!(srv.is_some(), "missing capture shader view");
+            self.lock.Enter();
+            let mut guard = Restore {
+                converter: self,
+                previous: None,
+            };
+            ctx.SwapDeviceContextState(&self.state, Some(&mut guard.previous));
             ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.VSSetShader(&self.triangle, None);
             ctx.PSSetShaderResources(0, Some(&[srv]));
@@ -279,6 +317,9 @@ mod tests {
                 ([0xff0000u32; 4], [250; 4], [409, 960, 409, 960]),
                 ([0u32, 0, 0xff, 0], [64, 64, 127, 64], [512, 512, 736, 491]),
             ] {
+                ctx.IASetPrimitiveTopology(
+                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_LINELIST,
+                );
                 let pixels = [row, row];
                 ctx.UpdateSubresource(&source, 0, None, pixels.as_ptr().cast(), 16, 0);
                 shader.draw(
@@ -287,6 +328,10 @@ mod tests {
                     Converter::target(&device, &y, DXGI_FORMAT_R16_UINT)?,
                     Converter::target(&device, &uv, DXGI_FORMAT_R16G16_UINT)?,
                 )?;
+                assert_eq!(
+                    ctx.IAGetPrimitiveTopology(),
+                    windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_LINELIST
+                );
                 assert_eq!(read(&y)?, expected_y.map(|v: u16| v << 6));
                 assert_eq!(read(&uv)?, expected_uv.map(|v: u16| v << 6));
             }
