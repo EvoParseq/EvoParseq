@@ -1351,7 +1351,7 @@ fn run(
         header_bytes = 0;
         if let Some(error) = failure {
             #[cfg(evoparseq_product)]
-            if error.stage == "video-av1-damaged" {
+            if matches!(error.stage, "video-av1-damaged" | "video-av1-major") {
                 let mut q = shared.0.lock().unwrap_or_else(|e| e.into_inner());
                 if q.reset_generation != generation {
                     continue;
@@ -1359,6 +1359,12 @@ fn run(
                 q.clear();
                 q.report.waiting_for_idr = true;
                 awaiting_random_access = true;
+                if error.stage == "video-av1-major" {
+                    window
+                        .panel
+                        .av1_major_damage
+                        .store(true, std::sync::atomic::Ordering::Release);
+                }
                 window.panel.av1_damage.notify_one();
                 continue;
             }
@@ -2403,7 +2409,11 @@ impl Session {
                         "av1_decoder_corruption",
                         serde_json::json!({"flags":damage.0,"key":frame.idr}),
                     );
-                    return unavailable("video-av1-damaged");
+                    return unavailable(if damage.major() {
+                        "video-av1-major"
+                    } else {
+                        "video-av1-damaged"
+                    });
                 }
                 presentation_error.unwrap_or_else(|| {
                     update(shared, |s| {

@@ -22,6 +22,7 @@ fn inspect(bytes: &[u8], expected_reserve: usize, aligned_output: bool) -> Layou
 use crate::h264::av1_grid::{Grid, Sequence};
 #[derive(Default)]
 struct Cursor {
+    reported_inter: Option<bool>,
     sequence: Option<Sequence>,
     grid: Option<Grid>,
     next: usize,
@@ -79,6 +80,16 @@ impl Cursor {
                 1 => self.sequence = Sequence::read(payload),
                 3 => {
                     self.grid = self.sequence.and_then(|seq| seq.grid(payload));
+                    // Normal displayed INTER_FRAME: show_existing_frame=0,
+                    // frame_type=01, show_frame=1, then error_resilient_mode.
+                    if self.reported_inter.is_none()
+                        && self.grid.is_some()
+                        && payload.first().is_some_and(|b| b & 0xf0 == 0x30)
+                    {
+                        let resilient = payload[0] & 8 != 0;
+                        self.reported_inter = Some(resilient);
+                        log::info!(target:crate::diagnostics::TARGET,"amf_av1_inter error_resilient={resilient}");
+                    }
                     self.next = 0;
                 }
                 TILE_GROUP => {
@@ -215,6 +226,25 @@ impl Picture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reports_only_valid_displayed_inter_headers() {
+        for flag in [0u8, 8] {
+            let mut cursor = Cursor::default();
+            cursor.inspect(
+                &[10, 9, 0, 0, 0, 3, 191, 255, 248, 0, 0, 26, 2, 0x19, 128],
+                0,
+                false,
+                false,
+            );
+            assert_eq!(cursor.reported_inter, None);
+            cursor.inspect(&[26, 1, 0x30 | flag], 0, false, false);
+            assert_eq!(cursor.reported_inter, None);
+            let mut picture = vec![26, 16, 0x30 | flag];
+            picture.extend([0; 15]);
+            cursor.inspect(&picture, 0, false, false);
+            assert_eq!(cursor.reported_inter, Some(flag != 0));
+        }
+    }
     #[test]
     fn declared_grid_overrides_alignment_and_never_guesses_missing_size() {
         let mut picture = Picture::default();

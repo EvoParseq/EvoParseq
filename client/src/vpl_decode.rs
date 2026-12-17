@@ -280,6 +280,11 @@ impl Decoder {
 }
 #[derive(Debug)]
 pub(super) struct DamagedAv1(pub u16);
+impl DamagedAv1 {
+    pub(super) fn major(&self) -> bool {
+        self.0 & ((MFX_CORRUPTION_MAJOR | MFX_CORRUPTION_REFERENCE_FRAME) as u16) != 0
+    }
+}
 impl std::fmt::Display for DamagedAv1 {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("oneVPL reported damaged AV1 output")
@@ -300,7 +305,9 @@ fn damaged_av1_is_distinct_from_device_failure() {
     let mut count = 0;
     for bits in [1, 2, 16] {
         let error = validate_output(Codec::Av1, bits, &mut count).unwrap_err();
-        assert_eq!(error.downcast_ref::<DamagedAv1>().unwrap().0, bits);
+        let damage = error.downcast_ref::<DamagedAv1>().unwrap();
+        assert_eq!(damage.0, bits);
+        assert_eq!(damage.major(), bits != 1);
     }
     assert!(!validate_output(Codec::Av1, 18, &mut count)
         .unwrap_err()

@@ -830,9 +830,23 @@ async fn receive_video<W: AsyncWrite + Unpin>(
 // the sink accepts a keyframe or the full-picture retry budget expires.
 const AV1_FULL_IDR: u8 = 2;
 #[test]
+fn major_split_damage_requests_full_on_first_failure() {
+    let mut state = Av1Recovery::default();
+    state.decoder_damage(true, true);
+    assert!(state.request_full());
+    assert!(state.skip(true, true));
+    assert!(state.skip(false, false));
+    assert!(!state.skip(false, true));
+    assert!(state.accept(Ok(true), false, true).unwrap());
+    assert!(!state.request_full());
+    state.decoder_damage(false, true);
+    assert!(!state.request_full());
+    assert!(!state.skip(false, true));
+}
+#[test]
 fn av1_damage_requests_one_split_key_before_full() {
     let mut state = Av1Recovery::default();
-    state.damaged(true);
+    state.decoder_damage(true, false);
     assert!(!state.request_full());
     assert!(state.skip(true, false));
     assert!(state.accept(Ok(true), true, true).unwrap());
@@ -910,6 +924,12 @@ impl Av1Recovery {
     }
     fn skip(&self, split: bool, key: bool) -> bool {
         self.waiting && (!key || (split && !self.retry_split && self.requests < 3))
+    }
+    fn decoder_damage(&mut self, split: bool, major: bool) {
+        // A major decoder error can survive a syntactically valid split
+        // key. Do not wait for another damaged picture on an idle desktop.
+        self.split_retried |= split && major;
+        self.damaged(split);
     }
     fn damaged(&mut self, split: bool) {
         self.waiting = true;
@@ -1026,12 +1046,13 @@ async fn receive_frames(
         }
         _=async {if let Some(panel)=&damage_panel{panel.av1_damage.notified().await;}},if damage_panel.is_some()=>{
             let split=damage_panel.as_ref().is_some_and(|p|p.split_picture.load(Ordering::Relaxed));
-            recovery.damaged(split);
+            let major=damage_panel.as_ref().is_some_and(|p|p.av1_major_damage.swap(false,Ordering::AcqRel));
+            recovery.decoder_damage(split,major);
             picture=Default::default();
             assembly.require_keyframe();
             want_idr=true;
             cadence.force(start.elapsed().as_micros() as u64);
-            log::warn!(target:crate::diagnostics::TARGET,"av1_recovery=decoder_damage split={split} retry_split={}",recovery.retry_split);
+            log::warn!(target:crate::diagnostics::TARGET,"av1_recovery=decoder_damage split={split} major={major} retry_split={}",recovery.retry_split);
         }
         _=&mut clipboard=>unreachable!(),
         result=&mut controls=>return result.inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=controls")),

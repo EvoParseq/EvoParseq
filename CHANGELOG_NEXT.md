@@ -1,3 +1,8 @@
+EvoParseq Next — 1.0.0-next.27
+
+• Request error-resilient AMD AV1 tiles without carrying frame-end entropy updates into subsequent pictures.
+• Request a full-picture key on the first major Intel AV1 split decode failure. Keep the split retry for minor errors.
+
 EvoParseq Next — 1.0.0-next.26
 
 • Prevent small capture wakeup delays from accumulating and report cumulative decoder work for interval measurements.

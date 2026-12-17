@@ -450,6 +450,12 @@ impl Encoder {
             if self.video.codec == VideoCodec::Av1 {
                 self.set(w!("Av1NumTilesPerFrame"), integer(2))?;
                 self.set(w!("Av1TileGroupObu"), boolean(true))?;
+                // Avoid carrying entropy context from a damaged tile into later
+                // inter pictures. Preserve tile-local adaptation and early output.
+                // Older runtimes can reject either hint independently.
+                let resilient = self.set(w!("Av1ErrorResilientMode"), boolean(true)).is_ok();
+                let independent = self.set(w!("Av1CdfFrameEndUpdateMode"), integer(0)).is_ok();
+                log::info!(target:crate::diagnostics::TARGET,"amf_av1_split resilient_accepted={resilient} cdf_end_disable_accepted={independent}");
                 if self.tuned {
                     self.set(w!("Av1FillerData"), boolean(false))?;
                 }
@@ -854,7 +860,13 @@ mod tests {
                 .properties
                 .push(PCWSTR(key).to_string().unwrap())
         });
-        if failing("property") {
+        if failing("property")
+            || (failing("resilience")
+                && matches!(
+                    name.as_str(),
+                    "Av1ErrorResilientMode" | "Av1CdfFrameEndUpdateMode"
+                ))
+        {
             AMF_FAIL
         } else {
             AMF_OK
@@ -1131,6 +1143,38 @@ mod tests {
                     assert!(encoder.idr.get());
                     encoder.encode(&sample, &texture, 900_321).unwrap();
                     assert!(encoder.encode(&sample, &texture, u64::MAX).is_err());
+                    encoder.video.codec = VideoCodec::Av1;
+                    encoder.split = true;
+                    for failure in ["", "resilience"] {
+                        TRACE.with(|t| {
+                            let mut trace = t.borrow_mut();
+                            trace.properties.clear();
+                            trace.fail = failure;
+                        });
+                        unsafe { encoder.initialize() }.unwrap();
+                        TRACE.with(|t| {
+                            let trace = t.borrow();
+                            for name in [
+                                "Av1ErrorResilientMode",
+                                "Av1CdfFrameEndUpdateMode",
+                                "AV1OutputMode",
+                            ] {
+                                assert!(trace.properties.iter().any(|v| v == name));
+                            }
+                        });
+                    }
+                    encoder.split = false;
+                    TRACE.with(|t| {
+                        let mut trace = t.borrow_mut();
+                        trace.properties.clear();
+                        trace.fail = "";
+                    });
+                    unsafe { encoder.initialize() }.unwrap();
+                    TRACE.with(|t| {
+                        assert!(!t.borrow().properties.iter().any(
+                            |v| v == "Av1ErrorResilientMode" || v == "Av1CdfFrameEndUpdateMode"
+                        ))
+                    });
                 } else {
                     assert!(result.is_err(), "{fail}");
                 }
