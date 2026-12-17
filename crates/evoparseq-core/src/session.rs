@@ -561,7 +561,7 @@ async fn send_worker(
     let mut first_encoded = true;
     let mut encoder_window = (0u64, 0u64, 0u64, 0u64);
     let diagnostics = log::log_enabled!(target:crate::diagnostics::TARGET,log::Level::Info);
-    log::info!(target:crate::diagnostics::TARGET,"encoder_start codec={:?} hdr={} full_chroma={} width={} height={} fps={} cap_bps={} datagram={datagram}",video.codec,video.hdr,video.full_chroma,video.width,video.height,video.fps,video.bitrate);
+    log::info!(target:crate::diagnostics::TARGET,"encoder_start codec={:?} hdr={} ten_bit={} full_chroma={} width={} height={} fps={} cap_bps={} datagram={datagram}",video.codec,video.hdr,video.is_10bit(),video.full_chroma,video.width,video.height,video.fps,video.bitrate);
     let mut first_sent = true;
     let mut first_expired = true;
     let mut feedback = [0u8; 1100];

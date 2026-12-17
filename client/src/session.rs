@@ -122,7 +122,7 @@ pub fn run(
     settings.validate()?;
     network.validate()?;
     log::info!(target:evoparseq_core::diagnostics::TARGET,"connection_policy route={} direct_preferred={} turn_enabled={}",settings.route,network.route == crate::network::Route::Automatic,network.enabled);
-    log::info!(target:evoparseq_core::diagnostics::TARGET,"video_request codec={:?} hdr={} full_chroma={} width={} height={} fps={}",settings.video.codec,settings.video.hdr,settings.video.full_chroma,settings.video.width,settings.video.height,settings.video.fps);
+    log::info!(target:evoparseq_core::diagnostics::TARGET,"video_request codec={:?} hdr={} ten_bit={} full_chroma={} width={} height={} fps={}",settings.video.codec,settings.video.hdr,settings.video.is_10bit(),settings.video.full_chroma,settings.video.width,settings.video.height,settings.video.fps);
     let mut provider = service.provider(network);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

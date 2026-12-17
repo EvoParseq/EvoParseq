@@ -1,3 +1,9 @@
+EvoParseq Next — 1.0.0-next.22
+
+• Request 10-bit SDR video independently of HDR for AV1 and HEVC.
+• Probe Intel AV1 tile groups and reduced encoder options for partial output.
+• Retry missing virtual outputs and report capture and HDR startup stages.
+
 EvoParseq Next — 1.0.0-next.21
 
 • Supply coded AV1 dimensions before Media Foundation output negotiation and try compatible output types.

@@ -2003,8 +2003,14 @@ impl Session {
                 vendor,
                 _allow_vendor,
                 || {
-                    crate::amf_decode::Decoder::open(device, codec, width, height, request.hdr)
-                        .map(Hardware::Amd)
+                    crate::amf_decode::Decoder::open(
+                        device,
+                        codec,
+                        width,
+                        height,
+                        request.is_10bit(),
+                    )
+                    .map(Hardware::Amd)
                 },
                 || crate::vpl_decode::Decoder::open(device, codec).map(Hardware::Intel),
             )
@@ -2023,7 +2029,7 @@ impl Session {
                     hevc,
                     rotation: 0,
                     in_flight: Default::default(),
-                    ten_bit: request.hdr,
+                    ten_bit: request.is_10bit(),
                     surface_generation,
                     low_latency_request_accepted: true,
                     decoder: None,
@@ -2048,6 +2054,9 @@ impl Session {
             "video-dxgi-reset",
             manager.ResetDevice(&renderer.device, token),
         )?;
+        #[cfg(evoparseq_product)]
+        let ten_bit = request.is_10bit();
+        #[cfg(not(evoparseq_product))]
         let ten_bit = renderer.hdr || hevc.is_some_and(|h| h.bit_depth == 10);
         let decoder = create_decoder(codec, ten_bit, hevc.is_some_and(|h| h.chroma == 3))?;
         let attrs = api("video-decoder-attributes", decoder.GetAttributes())?;
@@ -2318,7 +2327,7 @@ impl Session {
                             && desc.Format
                                 == if self.hevc.is_some_and(|h| h.chroma == 3) {
                                     DXGI_FORMAT_AYUV
-                                } else if renderer.hdr {
+                                } else if self.ten_bit {
                                     DXGI_FORMAT_P010
                                 } else {
                                     DXGI_FORMAT_NV12
@@ -2354,7 +2363,7 @@ impl Session {
                         s.width = Some(width);
                         s.height = Some(height);
                         s.nominal_range = Some(2);
-                        s.decoded_bit_depth = Some(if renderer.hdr { 10 } else { 8 });
+                        s.decoded_bit_depth = Some(if self.ten_bit { 10 } else { 8 });
                         s.decoded_chroma = Some(if matches!(desc.Format, DXGI_FORMAT_AYUV) {
                             "4:4:4"
                         } else {

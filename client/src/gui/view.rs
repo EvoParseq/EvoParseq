@@ -803,6 +803,14 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                             && app.edit.video.codec == evoparseq_core::config::VideoCodec::Hevc)
                             .then_some(Message::FullChroma)
                     ),
+                toggler(app.edit.video.ten_bit || app.edit.video.hdr)
+                    .label("10-bit video · HEVC or AV1")
+                    .on_toggle_maybe(
+                        (enabled
+                            && !app.edit.video.hdr
+                            && app.edit.video.codec != evoparseq_core::config::VideoCodec::H264)
+                            .then_some(Message::TenBit)
+                    ),
                 toggler(app.edit.video.hdr)
                     .label("HDR · requires an active HDR display")
                     .on_toggle_maybe(

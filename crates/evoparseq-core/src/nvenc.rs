@@ -119,7 +119,7 @@ fn surface(
     NV_ENC_BUFFER_FORMAT,
 ) {
     use windows::Win32::Graphics::Dxgi::Common::*;
-    if video.hdr {
+    if video.is_10bit() {
         (DXGI_FORMAT_P010, NV_ENC_BUFFER_FORMAT::YUV420_10BIT)
     } else if video.full_chroma {
         (DXGI_FORMAT_AYUV, NV_ENC_BUFFER_FORMAT::AYUV)
@@ -157,7 +157,7 @@ fn configuration(mut config: NV_ENC_CONFIG, video: Video, rows: u32) -> NV_ENC_C
     config.version = VERSION.config_ver();
     config.profileGUID = match video.codec {
         VideoCodec::H264 => NV_ENC_H264_PROFILE_HIGH_GUID,
-        VideoCodec::Hevc if video.hdr => NV_ENC_HEVC_PROFILE_MAIN10_GUID,
+        VideoCodec::Hevc if video.is_10bit() => NV_ENC_HEVC_PROFILE_MAIN10_GUID,
         VideoCodec::Hevc if video.full_chroma => NV_ENC_HEVC_PROFILE_FREXT_GUID,
         VideoCodec::Hevc => NV_ENC_HEVC_PROFILE_MAIN_GUID,
         VideoCodec::Av1 => NV_ENC_AV1_PROFILE_MAIN_GUID,
@@ -178,7 +178,7 @@ fn configuration(mut config: NV_ENC_CONFIG, video: Video, rows: u32) -> NV_ENC_C
     // The preset query and initialization both use codec_guid(video.codec).
     if video.codec == VideoCodec::Av1 {
         let av1 = unsafe { &mut config.encodeCodecConfig.av1Config };
-        if video.hdr {
+        if video.is_10bit() {
             av1.inputBitDepth = NV_ENC_BIT_DEPTH::DEPTH_10;
             av1.outputBitDepth = NV_ENC_BIT_DEPTH::DEPTH_10;
         }
@@ -195,7 +195,7 @@ fn configuration(mut config: NV_ENC_CONFIG, video: Video, rows: u32) -> NV_ENC_C
     }
     if video.codec == VideoCodec::Hevc {
         let hevc = unsafe { &mut config.encodeCodecConfig.hevcConfig };
-        if video.hdr {
+        if video.is_10bit() {
             hevc.inputBitDepth = NV_ENC_BIT_DEPTH::DEPTH_10;
             hevc.outputBitDepth = NV_ENC_BIT_DEPTH::DEPTH_10;
         }
@@ -384,9 +384,13 @@ impl Encoder {
         if let Some(query) = table.nvEncGetEncodeCaps {
             for (requested, cap, issue) in [
                 (
-                    self.video.hdr,
+                    self.video.is_10bit(),
                     NV_ENC_CAPS::SUPPORT_10BIT_ENCODE,
-                    EncoderIssue::HdrFormat,
+                    if self.video.hdr {
+                        EncoderIssue::HdrFormat
+                    } else {
+                        EncoderIssue::TenBit
+                    },
                 ),
                 (
                     self.video.full_chroma,
@@ -745,6 +749,14 @@ mod tests {
                 let hdr = Video { hdr: true, ..video };
                 let config = configuration(pod(), hdr, 0);
                 assert_eq!(surface(hdr).0, DXGI_FORMAT_P010);
+                assert_eq!(
+                    surface(Video {
+                        ten_bit: true,
+                        ..video
+                    })
+                    .0,
+                    DXGI_FORMAT_P010
+                );
                 unsafe {
                     if codec == VideoCodec::Hevc {
                         assert_eq!(

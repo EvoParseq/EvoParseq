@@ -143,7 +143,7 @@ fn settings(video: Video, rows: u32) -> Vec<(PCWSTR, AMFVariantStruct)> {
             (w!("Av1Usage"), integer(2)),
             (
                 w!("Av1ColorBitDepth"),
-                integer(if video.hdr { 10 } else { 8 }),
+                integer(if video.is_10bit() { 10 } else { 8 }),
             ),
             (w!("Av1FrameSize"), size),
             (w!("Av1GOPSize"), integer(0)),
@@ -175,7 +175,7 @@ fn settings(video: Video, rows: u32) -> Vec<(PCWSTR, AMFVariantStruct)> {
             (w!("HevcUsage"), integer(1)),
             (
                 w!("HevcColorBitDepth"),
-                integer(if video.hdr { 10 } else { 8 }),
+                integer(if video.is_10bit() { 10 } else { 8 }),
             ),
             (w!("HevcFrameSize"), size),
             (w!("HevcGOPSPerIDR"), integer(0)),
@@ -285,7 +285,7 @@ fn startup_settings(video: Video, rows: u32, tuned: bool) -> Vec<(PCWSTR, AMFVar
                     | "Av1FrameRate"
                     | "Av1RateControlMethod"
                     | "Av1TargetBitrate"
-            ) || (video.hdr
+            ) || (video.is_10bit()
                 && matches!(
                     name.as_str(),
                     "Av1ColorBitDepth"
@@ -465,7 +465,7 @@ impl Encoder {
             call!(
                 self.component.0,
                 Init,
-                if self.video.hdr {
+                if self.video.is_10bit() {
                     AMF_SURFACE_P010
                 } else {
                     AMF_SURFACE_NV12

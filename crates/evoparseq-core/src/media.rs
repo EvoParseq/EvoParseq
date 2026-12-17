@@ -54,10 +54,17 @@ impl Configuration {
         value.validate()?;
         let mut state = self.desired.lock().unwrap();
         anyhow::ensure!(
-            state
-                .applied
-                .is_none_or(|v| (v.video.codec, v.video.hdr, v.video.full_chroma)
-                    == (value.video.codec, value.video.hdr, value.video.full_chroma)),
+            state.applied.is_none_or(|v| (
+                v.video.codec,
+                v.video.hdr,
+                v.video.ten_bit,
+                v.video.full_chroma
+            ) == (
+                value.video.codec,
+                value.video.hdr,
+                value.video.ten_bit,
+                value.video.full_chroma
+            )),
             "codec change requires reconnect"
         );
         if state.requested != Some(value) {

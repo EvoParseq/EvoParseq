@@ -76,7 +76,7 @@ impl Decoder {
         codec: Codec,
         width: u32,
         height: u32,
-        hdr: bool,
+        ten_bit: bool,
     ) -> Result<Self> {
         let library = libloading::os::windows::Library::load_with_flags("amfrt64.dll", 0x800)
             .context("AMD AMF driver runtime unavailable in System32")?;
@@ -142,7 +142,7 @@ impl Decoder {
             call!(
                 component.0,
                 Init,
-                if hdr {
+                if ten_bit {
                     AMF_SURFACE_P010
                 } else {
                     AMF_SURFACE_NV12

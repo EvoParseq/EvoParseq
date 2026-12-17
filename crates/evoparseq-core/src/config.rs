@@ -227,6 +227,7 @@ pub enum EncoderIssue {
     Unsupported(VideoCodec),
     Initialization(VideoCodec),
     HdrDisplay,
+    TenBit,
     HdrFormat,
     Chroma,
     HdrInit,
@@ -237,6 +238,8 @@ impl EncoderIssue {
     pub fn startup(video: Video, encoder: bool) -> Self {
         if video.hdr {
             Self::HdrInit
+        } else if video.ten_bit {
+            Self::TenBit
         } else if video.full_chroma {
             Self::ChromaInit
         } else if encoder {
@@ -255,6 +258,7 @@ impl EncoderIssue {
             Self::HdrInit => [6, 0],
             Self::ChromaInit => [7, 0],
             Self::Capture => [8, 0],
+            Self::TenBit => [9, 0],
         }
     }
     pub fn parse(bytes: &[u8]) -> Result<Self> {
@@ -267,6 +271,7 @@ impl EncoderIssue {
             [6, 0] => Ok(Self::HdrInit),
             [7, 0] => Ok(Self::ChromaInit),
             [8, 0] => Ok(Self::Capture),
+            [9, 0] => Ok(Self::TenBit),
             _ => anyhow::bail!("invalid host encoder report"),
         }
     }
@@ -279,7 +284,7 @@ impl std::fmt::Display for EncoderIssue {
             Self::Chroma => f.write_str("The host cannot use HEVC 4:4:4 on this GPU. Turn off full chroma or change GPU."),
             Self::HdrInit => f.write_str("HDR startup failed on the host. Check the display and GPU settings or turn off HDR."),
             Self::ChromaInit => f.write_str("HEVC 4:4:4 startup failed on the host. Check the GPU driver or turn off full chroma."),
-            Self::Capture => f.write_str("The host could not start desktop capture. Check the selected display and GPU."),
+            Self::TenBit=>f.write_str("The host could not start 10-bit SDR. Check GPU support or select 8-bit video."), Self::Capture => f.write_str("The host could not start desktop capture. Check the selected display and GPU."),
             Self::Unsupported(c) => write!(f,"The host GPU does not support {} encoding with this driver. Choose another GPU or codec.",c.label()),
             Self::Initialization(c) => write!(f,"The host could not start {} encoding. Check the GPU driver or try another format.",c.label()),
         }
@@ -302,6 +307,7 @@ fn encoder_reports_are_bounded_and_distinguish_unsupported_from_init() {
         }
     }
     for issue in [
+        EncoderIssue::TenBit,
         EncoderIssue::HdrDisplay,
         EncoderIssue::HdrFormat,
         EncoderIssue::Chroma,
@@ -325,6 +331,8 @@ pub struct Video {
     #[serde(default)]
     pub hdr: bool,
     #[serde(default)]
+    pub ten_bit: bool,
+    #[serde(default)]
     pub full_chroma: bool,
     pub width: u32,
     pub height: u32,
@@ -332,9 +340,13 @@ pub struct Video {
     pub bitrate: u32,
 }
 impl Video {
+    pub fn is_10bit(self) -> bool {
+        self.hdr || self.ten_bit
+    }
     pub const MAXIMUM: Self = Self {
         codec: VideoCodec::H264,
         hdr: false,
+        ten_bit: false,
         full_chroma: false,
         width: 7680,
         height: 4320,
@@ -343,7 +355,7 @@ impl Video {
     };
     pub fn validate(self) -> Result<Self> {
         ensure!(
-            self.codec != VideoCodec::H264 || !(self.hdr || self.full_chroma),
+            self.codec != VideoCodec::H264 || !(self.is_10bit() || self.full_chroma),
             "advanced color requires HEVC or AV1"
         );
         ensure!(
@@ -351,8 +363,8 @@ impl Video {
             "AV1 Main does not support 4:4:4"
         );
         ensure!(
-            !(self.full_chroma && self.hdr),
-            "HDR and 4:4:4 require different surface formats"
+            !(self.full_chroma && self.is_10bit()),
+            "10-bit and 4:4:4 require different surface formats"
         );
         if self.width < 64
             || self.height < 64
@@ -380,6 +392,7 @@ impl Default for Video {
         Self {
             codec: VideoCodec::H264,
             hdr: false,
+            ten_bit: false,
             full_chroma: false,
             width: 1920,
             height: 1080,

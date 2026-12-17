@@ -85,12 +85,28 @@ fn partial_modes(codec: VideoCodec, enabled: bool) -> &'static [u16] {
         _ => &[],
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Probe {
+    Standard,
+    Tiles,
+    MinimalTiles,
+    Minimal,
+}
+fn probes(codec: VideoCodec) -> &'static [Probe] {
+    if codec == VideoCodec::Av1 {
+        &[Probe::Tiles, Probe::MinimalTiles, Probe::Minimal]
+    } else {
+        &[Probe::Standard]
+    }
+}
 struct Parameters {
     raw: mfxVideoParam,
     coding: Box<mfxExtCodingOption2>,
     signal: Box<mfxExtVideoSignalInfo>,
     partial: Box<mfxExtPartialBitstreamParam>,
-    _extensions: Box<[*mut mfxExtBuffer; 3]>,
+    tiles: Box<mfxExtAV1TileParam>,
+    probe: Option<Probe>,
+    extensions: Box<[*mut mfxExtBuffer; 4]>,
 }
 impl Parameters {
     fn new(video: Video, rows: u32) -> Self {
@@ -106,7 +122,7 @@ impl Parameters {
                 CodecId: codec_id(video.codec),
                 CodecProfile: match video.codec {
                     VideoCodec::H264 => MFX_PROFILE_AVC_HIGH,
-                    VideoCodec::Hevc if video.hdr => MFX_PROFILE_HEVC_MAIN10,
+                    VideoCodec::Hevc if video.is_10bit() => MFX_PROFILE_HEVC_MAIN10,
                     VideoCodec::Hevc if video.full_chroma => MFX_PROFILE_HEVC_REXT,
                     VideoCodec::Hevc => MFX_PROFILE_HEVC_MAIN,
                     VideoCodec::Av1 => MFX_PROFILE_AV1_MAIN,
@@ -114,7 +130,7 @@ impl Parameters {
                 ..Default::default()
             };
             let info = &mut mfx.FrameInfo;
-            info.FourCC = if video.hdr {
+            info.FourCC = if video.is_10bit() {
                 info.BitDepthLuma = 10;
                 info.BitDepthChroma = 10;
                 info.Shift = 1;
@@ -181,10 +197,19 @@ impl Parameters {
                 BufferSz: std::mem::size_of::<mfxExtPartialBitstreamParam>() as u32,
             };
             partial.Granularity = MFX_PARTIAL_BITSTREAM_SLICE as u16;
+            let mut tiles = Box::<mfxExtAV1TileParam>::default();
+            tiles.Header = mfxExtBuffer {
+                BufferId: MFX_EXTBUFF_AV1_TILE_PARAM as u32,
+                BufferSz: std::mem::size_of::<mfxExtAV1TileParam>() as u32,
+            };
+            tiles.NumTileRows = 1;
+            tiles.NumTileColumns = 2;
+            tiles.NumTileGroups = 2;
             let mut extensions = Box::new([
                 &mut coding.Header as *mut _,
                 &mut signal.Header as *mut _,
                 &mut partial.Header as *mut _,
+                &mut tiles.Header as *mut _,
             ]);
             raw.ExtParam = extensions.as_mut_ptr();
             raw.NumExtParam = 2;
@@ -193,17 +218,35 @@ impl Parameters {
                 coding,
                 signal,
                 partial,
-                _extensions: extensions,
+                tiles,
+                probe: None,
+                extensions,
             };
             result.bitrate(video);
             result
         }
     }
-    fn enable_partial(&mut self, mode: u16) {
-        self.raw.NumExtParam = 3;
+    fn tile_grid(&self) -> (u16, u16, u16) {
+        (
+            self.tiles.NumTileRows,
+            self.tiles.NumTileColumns,
+            self.tiles.NumTileGroups,
+        )
+    }
+    fn enable_partial(&mut self, mode: u16, probe: Probe) {
+        self.probe = Some(probe);
+        // Keep VUI for all profiles, including HDR. Minimal probes omit CodingOption2.
+        let range = match probe {
+            Probe::Standard => 0..3,
+            Probe::Tiles => 0..4,
+            Probe::MinimalTiles => 1..4,
+            Probe::Minimal => 1..3,
+        };
+        self.raw.NumExtParam = range.len() as u16;
+        self.raw.ExtParam = self.extensions[range].as_mut_ptr();
         self.partial.Granularity = mode;
         self.partial.BlockSize = if mode == BLOCK { BLOCK_BYTES } else { 0 };
-        if mode != SLICE {
+        if probe == Probe::Standard && mode != SLICE {
             return;
         }
         // SAFETY: the encoder option union is the same member used by new().
@@ -214,7 +257,12 @@ impl Parameters {
                 .mfx
                 .__bindgen_anon_1
                 .__bindgen_anon_1;
-            options.NumSlice = 2;
+            options.NumSlice = if probe == Probe::Standard { 2 } else { 0 };
+            if matches!(probe, Probe::Minimal | Probe::MinimalTiles) {
+                options.GopOptFlag = 0;
+                options.NumRefFrame = 0;
+                options.TargetUsage = 0;
+            }
         }
     }
     fn bitrate(&mut self, video: Video) {
@@ -264,7 +312,7 @@ impl Parameters {
                     && self.raw.IOPattern == MFX_IOPATTERN_IN_VIDEO_MEMORY as u16
                     && mfx.CodecId == codec_id(video.codec)
                     && mfx.FrameInfo.FourCC
-                        == if video.hdr {
+                        == if video.is_10bit() {
                             MFX_FOURCC_P010 as u32
                         } else if video.full_chroma {
                             MFX_FOURCC_AYUV as u32
@@ -487,7 +535,7 @@ impl Encoder {
         Self::open_mode(device, video, rows, true)
     }
     pub fn ensure_full(&mut self, device: &ID3D11Device) -> Result<()> {
-        if self.parameters.raw.NumExtParam == 3 {
+        if self.parameters.probe.is_some() {
             *self = Self::open_mode(device, self.video, self.rows, false)?;
             log::info!(target:crate::diagnostics::TARGET,"qsv_av1_output=full_frame recovery=true");
         }
@@ -618,31 +666,50 @@ impl Encoder {
             (encoder.api.allocator)(encoder.session, &mut *encoder.callbacks),
             "set_gpu_allocator",
         )?;
+        if video.codec == VideoCodec::Av1 && allow_partial {
+            let mut caps = mfxVideoParam::default();
+            caps.__bindgen_anon_1.mfx.CodecId = codec_id(video.codec);
+            let mut ext = mfxExtPartialBitstreamParam {
+                Header: encoder.parameters.partial.Header,
+                ..Default::default()
+            };
+            let mut header = &mut ext.Header as *mut _;
+            caps.NumExtParam = 1;
+            caps.ExtParam = &mut header;
+            let status = (encoder.api.query)(encoder.session, null_mut(), &mut caps);
+            log::info!(target:crate::diagnostics::TARGET,"qsv_partial_capability codec=Av1 query_status={status} granularity={}",ext.Granularity);
+        }
         let mut partial = false;
-        for &mode in partial_modes(video.codec, allow_partial) {
-            let mut request = Parameters::new(video, rows);
-            request.enable_partial(mode);
-            let mut answer = Parameters::new(video, rows);
-            answer.enable_partial(mode);
-            let status = (encoder.api.query)(encoder.session, &mut request.raw, &mut answer.raw);
-            let supported = (status == MFX_ERR_NONE
-                || (video.codec == VideoCodec::Av1 && status == MFX_WRN_INCOMPATIBLE_VIDEO_PARAM))
-                && answer.raw.NumExtParam == 3
-                && answer.partial.Granularity == mode
-                && (mode != BLOCK || answer.partial.BlockSize == BLOCK_BYTES)
-                && answer.verify(video).is_ok();
-            log::info!(target:crate::diagnostics::TARGET,"qsv_partial_probe codec={:?} granularity={mode} query_status={status} compatible={supported}",video.codec);
-            if !supported {
-                continue;
+        'probe: for &probe in probes(video.codec) {
+            for &mode in partial_modes(video.codec, allow_partial) {
+                let mut request = Parameters::new(video, rows);
+                request.enable_partial(mode, probe);
+                let mut answer = Parameters::new(video, rows);
+                answer.enable_partial(mode, probe);
+                let status =
+                    (encoder.api.query)(encoder.session, &mut request.raw, &mut answer.raw);
+                let supported = (status == MFX_ERR_NONE
+                    || (video.codec == VideoCodec::Av1
+                        && status == MFX_WRN_INCOMPATIBLE_VIDEO_PARAM))
+                    && answer.raw.NumExtParam == request.raw.NumExtParam
+                    && (!matches!(probe, Probe::Tiles | Probe::MinimalTiles)
+                        || answer.tile_grid() == (1, 2, 2))
+                    && answer.partial.Granularity == mode
+                    && (mode != BLOCK || answer.partial.BlockSize == BLOCK_BYTES)
+                    && answer.verify(video).is_ok();
+                log::info!(target:crate::diagnostics::TARGET,"qsv_partial_probe codec={:?} profile={probe:?} granularity={mode} query_status={status} compatible={supported}",video.codec);
+                if !supported {
+                    continue;
+                }
+                let initialized = (encoder.api.init)(encoder.session, &mut request.raw);
+                if initialized == MFX_ERR_NONE || initialized == MFX_WRN_INCOMPATIBLE_VIDEO_PARAM {
+                    encoder.parameters = request;
+                    partial = true;
+                    break 'probe;
+                }
+                ensure!(initialized < 0, "unexpected partial initialization status");
+                log::warn!(target:crate::diagnostics::TARGET,"qsv_partial_init granularity={mode} status={initialized}");
             }
-            let initialized = (encoder.api.init)(encoder.session, &mut request.raw);
-            if initialized == MFX_ERR_NONE || initialized == MFX_WRN_INCOMPATIBLE_VIDEO_PARAM {
-                encoder.parameters = request;
-                partial = true;
-                break;
-            }
-            ensure!(initialized < 0, "unexpected partial initialization status");
-            log::warn!(target:crate::diagnostics::TARGET,"qsv_partial_init granularity={mode} status={initialized}");
         }
         if !partial {
             let rc = (encoder.api.init)(encoder.session, &mut encoder.parameters.raw);
@@ -701,7 +768,8 @@ impl Encoder {
         Ok(())
     }
     fn change_rate(&mut self, video: Video) -> Result<()> {
-        let partial = self.parameters.raw.NumExtParam == 3;
+        let selected_probe = self.parameters.probe;
+        let partial = selected_probe.is_some();
         let mode = self.parameters.partial.Granularity;
         let change = self.parameters.retarget(video.bitrate);
         if change == Some(false) {
@@ -731,8 +799,8 @@ impl Encoder {
                     "Quick Sync encoder close failed (status={status})"
                 );
                 self.parameters = Parameters::new(video, self.rows);
-                if partial {
-                    self.parameters.enable_partial(mode);
+                if let Some(probe) = selected_probe {
+                    self.parameters.enable_partial(mode, probe);
                 }
                 check(
                     (self.api.init)(self.session, &mut self.parameters.raw),
@@ -857,8 +925,7 @@ impl Encoder {
     ) -> Result<Vec<u8>> {
         // ANY reports progress at a sync timeout. Use one short blocking
         // wait, then a normal wait if the device has not produced any bytes.
-        let any =
-            self.parameters.raw.NumExtParam == 3 && self.parameters.partial.Granularity == ANY;
+        let any = self.parameters.probe.is_some() && self.parameters.partial.Granularity == ANY;
         let mut wait = if any && index < 15 { 1 } else { 2000 };
         let until = Instant::now() + Duration::from_secs(2);
         let mut consumed = used;
@@ -870,8 +937,7 @@ impl Encoder {
             }
             let last = status == MFX_ERR_NONE;
             ensure!(
-                last || (status == MFX_ERR_NONE_PARTIAL_OUTPUT
-                    && self.parameters.raw.NumExtParam == 3),
+                last || (status == MFX_ERR_NONE_PARTIAL_OUTPUT && self.parameters.probe.is_some()),
                 "invalid Quick Sync output status {status}"
             );
             let start = self.bitstream.DataOffset as usize;
@@ -1101,8 +1167,16 @@ mod tests {
         _: *mut mfxVideoParam,
         answer: *mut mfxVideoParam,
     ) -> mfxStatus {
-        if (*answer).NumExtParam == 3 {
-            let ext = (*(*answer).ExtParam.add(2)).cast::<mfxExtPartialBitstreamParam>();
+        let n = (*answer).NumExtParam as usize;
+        if n >= 2 {
+            let index = if n == 4 { 2 } else { 1 };
+            let ext = (*(*answer).ExtParam.add(index)).cast::<mfxExtPartialBitstreamParam>();
+            if (*ext).Header.BufferId != MFX_EXTBUFF_PARTIAL_BITSTREAM_PARAM as u32 {
+                return MFX_ERR_NONE;
+            }
+            if (failing("minimal_tiles") && n > 3) || (failing("minimal_only") && n > 2) {
+                return MFX_ERR_UNSUPPORTED;
+            }
             let mode = (*ext).Granularity;
             if failing("no_partial")
                 || (failing("block_only") && mode != BLOCK)
@@ -1274,6 +1348,25 @@ mod tests {
         }
     }
     #[test]
+    fn sdr_ten_bit_uses_p010_without_pq() {
+        for codec in [VideoCodec::Av1, VideoCodec::Hevc] {
+            let video = Video {
+                codec,
+                ten_bit: true,
+                ..Default::default()
+            };
+            let params = Parameters::new(video, 0);
+            params.verify(video).unwrap();
+            assert_eq!(params.signal.TransferCharacteristics, 1);
+            let info = unsafe { params.raw.__bindgen_anon_1.mfx.FrameInfo };
+            assert_eq!(
+                (info.BitDepthLuma, info.BitDepthChroma, info.Shift),
+                (10, 10, 1)
+            );
+            assert_eq!(info.FourCC, MFX_FOURCC_P010 as u32);
+        }
+    }
+    #[test]
     fn incompatible_cbr_reset_reopens_only_the_component() {
         let _runtime = unsafe { crate::windows::Runtime::start().unwrap() };
         let (device, _texture) = crate::encoder_test::texture();
@@ -1316,7 +1409,7 @@ mod tests {
             ..Default::default()
         };
         let mut encoder = unsafe { Encoder::with_api(api(), &device, 7, video, 0, false) }.unwrap();
-        assert_ne!(encoder.parameters.raw.NumExtParam, 3);
+        assert!(encoder.parameters.probe.is_none());
         assert!(encoder.idr.get());
         encoder.ensure_full(&device).unwrap();
     }
@@ -1332,7 +1425,13 @@ mod tests {
             codec: VideoCodec::Av1,
             ..Default::default()
         };
-        for (fail, mode) in [("block_only", BLOCK), ("any_only", ANY), ("no_partial", 0)] {
+        for (fail, mode) in [
+            ("block_only", BLOCK),
+            ("any_only", ANY),
+            ("no_partial", 0),
+            ("minimal_tiles", SLICE),
+            ("minimal_only", SLICE),
+        ] {
             TRACE.with(|t| {
                 *t.borrow_mut() = Trace {
                     fail,
@@ -1340,7 +1439,16 @@ mod tests {
                 }
             });
             let mut e = unsafe { Encoder::with_api(api(), &device, 7, video, 0, true) }.unwrap();
-            assert_eq!(e.parameters.raw.NumExtParam, if mode == 0 { 2 } else { 3 });
+            assert_eq!(
+                e.parameters.probe,
+                match fail {
+                    "no_partial" => None,
+                    "minimal_tiles" => Some(Probe::MinimalTiles),
+                    "minimal_only" => Some(Probe::Minimal),
+                    _ => Some(Probe::Tiles),
+                }
+            );
+            assert_eq!(e.parameters.tile_grid(), (1, 2, 2));
             if mode != 0 {
                 assert_eq!(e.parameters.partial.Granularity, mode);
             }

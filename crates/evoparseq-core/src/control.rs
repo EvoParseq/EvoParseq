@@ -85,6 +85,7 @@ impl TryFrom<[u32; 5]> for LiveVideo {
         Self {
             video: crate::config::Video {
                 codec: crate::config::VideoCodec::from_id(1 + (v[4] >> 16))?,
+                ten_bit: v[4] & 0x2000 != 0,
                 hdr: v[4] & 0x8000 != 0,
                 full_chroma: v[4] & 0x4000 != 0,
                 width: v[0],
@@ -92,15 +93,51 @@ impl TryFrom<[u32; 5]> for LiveVideo {
                 fps: v[2],
                 bitrate: v[3],
             },
-            slice_rows: v[4] & 0x3fff,
+            slice_rows: v[4] & 0x1fff,
         }
         .validate()
     }
 }
+#[test]
+fn sdr_depth_roundtrips_independently_of_hdr() {
+    use crate::config::{EncoderIssue, Video, VideoCodec};
+    for codec in VideoCodec::ALL {
+        let video = Video {
+            codec,
+            ten_bit: true,
+            ..Default::default()
+        };
+        assert!(video.is_10bit());
+        assert!(Video {
+            full_chroma: true,
+            ..video
+        }
+        .validate()
+        .is_err());
+        assert!(Video {
+            hdr: true,
+            ten_bit: false,
+            ..video
+        }
+        .is_10bit());
+        assert_eq!(EncoderIssue::startup(video, true), EncoderIssue::TenBit);
+        let live = LiveVideo {
+            video,
+            slice_rows: 0,
+        };
+        let decoded = LiveVideo::try_from(<[u32; 5]>::from(live));
+        if codec == VideoCodec::H264 {
+            assert!(decoded.is_err())
+        } else {
+            assert_eq!(decoded.unwrap(), live)
+        }
+    }
+}
 impl LiveVideo {
-    // The low 14 bits hold rows. Zero high bits preserve H.264 ECF1 packets.
+    // The low 13 bits hold rows. Zero high bits preserve H.264 ECF1 packets.
     fn format_word(self) -> u32 {
         ((self.video.codec as u32 - 1) << 16)
+            | (u32::from(self.video.ten_bit) << 13)
             | (u32::from(self.video.hdr) << 15)
             | (u32::from(self.video.full_chroma) << 14)
             | self.slice_rows

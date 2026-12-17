@@ -916,6 +916,13 @@ impl Capture {
                 }
             }
             let (adapter, output, identity) = found.context(OutputUnavailable)?;
+            if video.hdr {
+                let hdr_output: IDXGIOutput6 = output.cast()?;
+                let desc = hdr_output.GetDesc1()?;
+                let pq = desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+                log::info!(target:crate::diagnostics::TARGET,"capture_hdr pq2020={pq} bits_per_color={}",desc.BitsPerColor);
+                ensure!(pq, crate::config::EncoderIssue::HdrDisplay);
+            }
             let adapter_desc = adapter.GetDesc1()?;
             log::info!(target:crate::diagnostics::TARGET,"capture_vendor=0x{:04X} application_adapter_transfer=none provider_internal_copies=unverified", identity.vendor_id);
             // GetDesc may return DPI-virtualized bounds. Match the physical
@@ -965,10 +972,6 @@ impl Capture {
             );
             let duplication = if video.hdr {
                 let hdr_output: IDXGIOutput6 = output.cast()?;
-                ensure!(
-                    hdr_output.GetDesc1()?.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
-                    crate::config::EncoderIssue::HdrDisplay
-                );
                 hdr_output.DuplicateOutput1(&device, 0, &[DXGI_FORMAT_R16G16B16A16_FLOAT])
             } else {
                 output.DuplicateOutput(&device)
@@ -1014,7 +1017,7 @@ impl Capture {
                 "BGRA video input unsupported"
             );
             ensure!(
-                enumerator.CheckVideoProcessorFormat(if video.hdr {
+                enumerator.CheckVideoProcessorFormat(if video.is_10bit() {
                     DXGI_FORMAT_P010
                 } else if video.full_chroma {
                     DXGI_FORMAT_AYUV
@@ -1024,6 +1027,8 @@ impl Capture {
                     != 0,
                 if video.hdr {
                     crate::config::EncoderIssue::HdrFormat
+                } else if video.ten_bit {
+                    crate::config::EncoderIssue::TenBit
                 } else if video.full_chroma {
                     crate::config::EncoderIssue::Chroma
                 } else {
@@ -1042,6 +1047,20 @@ impl Capture {
                         )?
                         .as_bool(),
                     crate::config::EncoderIssue::HdrFormat
+                );
+            }
+            if video.ten_bit && !video.hdr {
+                ensure!(
+                    enumerator
+                        .cast::<ID3D11VideoProcessorEnumerator1>()?
+                        .CheckVideoProcessorFormatConversion(
+                            DXGI_FORMAT_B8G8R8A8_UNORM,
+                            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                            DXGI_FORMAT_P010,
+                            DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+                        )?
+                        .as_bool(),
+                    crate::config::EncoderIssue::TenBit
                 );
             }
             let processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
@@ -1108,7 +1127,7 @@ impl Capture {
                 &attributes,
                 &media_type(
                     allocation_video,
-                    if video.hdr {
+                    if video.is_10bit() {
                         &MFVideoFormat_P010
                     } else if video.full_chroma {
                         &MFVideoFormat_AYUV

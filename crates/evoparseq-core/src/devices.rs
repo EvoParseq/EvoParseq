@@ -535,7 +535,24 @@ impl Desktop {
                 self.meters.encoder.as_ref(),
             )?);
         }
-        self.reopen()?;
+        log::info!(target:crate::diagnostics::TARGET,"capture_select requested={mode} effective={effective} hdr={}",self.video.hdr);
+        let mut effective = effective;
+        if let Err(error) = self.reopen() {
+            if !recover_missing_output(mode, self.monitor.is_some(), &error) {
+                return Err(error);
+            }
+            log::warn!(target:crate::diagnostics::TARGET,"capture_recovery action=provision_virtual previous_virtual={}",self.monitor.is_some());
+            self.monitor.take();
+            if effective == 0 {
+                effective = 2;
+            }
+            self.monitor = Some(Monitor::open(
+                self.video,
+                effective,
+                self.meters.encoder.as_ref(),
+            )?);
+            self.reopen_with_attempts(30)?;
+        }
         self.meters.active.store(effective, Ordering::Relaxed);
         Ok(())
     }
@@ -545,12 +562,17 @@ impl Desktop {
     fn reopen_with_attempts(&mut self, attempts: usize) -> Result<()> {
         self.capture.take();
         *self.meters.output.lock().unwrap() = None;
+        let mut stage = "topology";
+        let mut polls = 0;
         let capture = retry_capture(
             || {
+                polls += 1;
+                stage = "resolve_output";
                 let name = if let Some(monitor) = &mut self.monitor {
                     monitor.driver.ping()?;
                     let name = monitor.output();
                     if let (Some(name), Some(requested)) = (&name, monitor.pending_mode) {
+                        stage = "apply_mode";
                         if !crate::display_mode::apply(name, requested)? {
                             return Ok(None);
                         }
@@ -560,16 +582,58 @@ impl Desktop {
                 } else {
                     physical_output(self.meters.encoder.as_ref())?
                 };
-                name.map(|name| Capture::target(self.video, Some(&name), self.meters.clone()))
-                    .transpose()
+                let Some(name) = name else {
+                    return Ok(None);
+                };
+                stage = "open_output";
+                match Capture::target(self.video, Some(&name), self.meters.clone()) {
+                    Ok(capture) => Ok(Some(capture)),
+                    Err(error)
+                        if self.monitor.is_some()
+                            && self.video.hdr
+                            && polls < attempts
+                            && error.downcast_ref::<crate::config::EncoderIssue>()
+                                == Some(&crate::config::EncoderIssue::HdrDisplay) =>
+                    {
+                        stage = "hdr_activation";
+                        Ok(None)
+                    }
+                    Err(error) => Err(error),
+                }
             },
             || thread::sleep(Duration::from_millis(100)),
             attempts,
-        )?;
+        );
+        let capture = capture.inspect_err(|_| {
+            log::warn!(target:crate::diagnostics::TARGET,
+                "capture_start_failed stage={stage} polls={polls} virtual={}",self.monitor.is_some());
+        })?;
         self.capture = Some(capture);
         self.epoch = self.epoch.wrapping_add(1);
         Ok(())
     }
+}
+// Only retry a missing output once. Never replace a requested physical
+// monitor or reinterpret an encoder or permission error as a topology change.
+fn recover_missing_output(mode: u8, owned: bool, error: &anyhow::Error) -> bool {
+    (mode == 0 || owned) && error.is::<crate::windows::OutputUnavailable>()
+}
+#[test]
+fn recover_only_missing_auto_or_owned_targets() {
+    let missing = crate::windows::OutputUnavailable.into();
+    assert!(recover_missing_output(0, false, &missing));
+    assert!(recover_missing_output(2, true, &missing));
+    assert!(!recover_missing_output(3, false, &missing));
+    assert!(!recover_missing_output(
+        2,
+        true,
+        &crate::windows::DesktopUnavailable.into()
+    ));
+    assert!(!recover_missing_output(
+        0,
+        false,
+        &crate::config::EncoderIssue::HdrDisplay.into()
+    ));
 }
 /// Retry only documented output/topology transitions. Encoder/permission/driver
 /// failures retain their original cause instead of becoming a display timeout.

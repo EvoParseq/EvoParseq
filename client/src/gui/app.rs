@@ -101,6 +101,7 @@ pub enum Message {
     DefaultDisplay(String),
     DefaultAudio(bool),
     Hdr(bool),
+    TenBit(bool),
     FullChroma(bool),
     VideoCodec(String),
     DefaultCodec(String),
@@ -461,6 +462,7 @@ impl App {
                 | Message::DefaultDisplay(_)
                 | Message::DefaultAudio(_)
                 | Message::Hdr(_)
+                | Message::TenBit(_)
                 | Message::FullChroma(_)
                 | Message::VideoCodec(_)
                 | Message::DefaultCodec(_)
@@ -477,6 +479,12 @@ impl App {
                     active.window.set_controls(controls);
                 }
             }
+            Message::TenBit(on) => {
+                self.edit.video.ten_bit = on;
+                if on {
+                    self.edit.video.full_chroma = false;
+                }
+            }
             Message::Hdr(on) => {
                 self.edit.video.hdr = on;
                 if on {
@@ -487,6 +495,7 @@ impl App {
                 self.edit.video.full_chroma = on;
                 if on {
                     self.edit.video.hdr = false;
+                    self.edit.video.ten_bit = false;
                 }
             }
             Message::VideoCodec(value) => {
@@ -500,6 +509,7 @@ impl App {
                     }
                     if c == evoparseq_core::config::VideoCodec::H264 {
                         self.edit.video.hdr = false;
+                        self.edit.video.ten_bit = false;
                         self.edit.video.full_chroma = false;
                     }
                 }
@@ -1194,6 +1204,7 @@ mod tests {
             Message::DefaultAudio(true),
             Message::VideoCodec("HEVC".into()),
             Message::FullChroma(true),
+            Message::TenBit(true),
             Message::Hdr(true),
             Message::VideoCodec("H.264".into()),
             Message::VideoCodec("AV1".into()),
