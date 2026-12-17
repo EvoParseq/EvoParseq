@@ -2,6 +2,38 @@
 use anyhow::Result;
 use dtls::conn::DTLSConn;
 use std::time::{Duration, Instant};
+/// Anchor small wakeup errors to the scheduled capture, but never issue a
+/// catch-up burst after idle capture, reconfiguration or a slow encoder.
+#[cfg(any(all(windows, feature = "host-capture"), test))]
+pub(crate) fn next_capture(scheduled: Instant, woke: Instant, period: Duration) -> Instant {
+    if woke.saturating_duration_since(scheduled) > period / 2 {
+        woke + period
+    } else {
+        scheduled + period
+    }
+}
+
+#[test]
+fn capture_deadlines_do_not_accumulate_sleep_jitter_or_replay_missed_ticks() {
+    let start = Instant::now();
+    for fps in [60, 90, 120, 144] {
+        // Use whole microseconds so the equality check also holds on Windows.
+        let period = Duration::from_micros(1_000_000 / fps);
+        let mut due = start;
+        for tick in 1..=240 {
+            let woke = due + Duration::from_micros(450);
+            due = next_capture(due, woke, period);
+            assert_eq!(due, start + period * tick);
+        }
+        assert_eq!(next_capture(due, due + period / 2, period), due + period);
+        let late = due + period * 4;
+        assert_eq!(next_capture(due, late, period), late + period);
+        assert_eq!(
+            next_capture(late + period, late + period, period),
+            late + period * 2
+        );
+    }
+}
 pub fn remaining(now: u64, deadline: u64) -> Option<Duration> {
     deadline
         .checked_sub(now)

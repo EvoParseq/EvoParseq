@@ -103,6 +103,8 @@ fn decoder_sample(s: &crate::video_output::Snapshot) -> serde_json::Value {
     "timing_ms":{"setup":timing(&t.decoder_setup),"queue":timing(&t.compressed_wait),
     "vpl_submit":sample(&t.vpl_submit),"vpl_sync":sample(&t.vpl_sync),
     "audio_wait":sample(&t.audio_wait),"audio_wait_count":t.audio_wait.count,
+    "service_count":t.decoder_service.count,
+    "service_total_ns":t.decoder_service.total_ns,
     "service":timing(&t.decoder_service),"residence":timing(&t.decoder_residence),
     "handoff":timing(&t.surface_dispatch),"prepare":timing(&t.presentation_prepare),
     "present_interval":timing(&t.present_interval),"present":timing(&t.present_call)}
@@ -193,7 +195,12 @@ mod tests {
         s.local_timing.vpl_submit.record(Duration::from_millis(1));
         s.local_timing.vpl_sync.record(Duration::from_millis(2));
         s.local_timing.audio_wait.record(Duration::from_millis(4));
+        s.local_timing
+            .decoder_service
+            .record(Duration::from_millis(6));
         let measured = decoder_sample(&s);
+        assert_eq!(measured["timing_ms"]["service_count"], 2);
+        assert_eq!(measured["timing_ms"]["service_total_ns"], 9_000_000);
         assert_eq!(measured["timing_ms"]["vpl_submit"], 1.0);
         assert_eq!(measured["timing_ms"]["vpl_sync"], 2.0);
         assert_eq!(measured["timing_ms"]["audio_wait"], 4.0);

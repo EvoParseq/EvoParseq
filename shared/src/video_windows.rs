@@ -1701,7 +1701,7 @@ fn decoder_selection_only_probes_matching_vendor_once() {
 #[cfg(evoparseq_product)]
 enum Hardware {
     Amd(crate::amf_decode::Decoder),
-    Intel(crate::vpl_decode::Decoder),
+    Intel(Box<crate::vpl_decode::Decoder>),
 }
 struct Session {
     #[cfg(evoparseq_product)]
@@ -2020,7 +2020,11 @@ impl Session {
                     )
                     .map(Hardware::Amd)
                 },
-                || crate::vpl_decode::Decoder::open(device, codec).map(Hardware::Intel),
+                || {
+                    crate::vpl_decode::Decoder::open(device, codec)
+                        .map(Box::new)
+                        .map(Hardware::Intel)
+                },
             )
             .unwrap_or_else(|_| {
                 fallback = Some("Native decoder initialization failed".into());

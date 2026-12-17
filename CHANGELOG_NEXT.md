@@ -1,5 +1,6 @@
 EvoParseq Next — 1.0.0-next.26
 
+• Prevent small capture wakeup delays from accumulating and report cumulative decoder work for interval measurements.
 • Check AMD AV1 key headers before sending and wait for random access on each AV1 stream generation.
 • Present validated pairs of AV1 tile groups to Intel oneVPL as one group while preserving early tile delivery.
 

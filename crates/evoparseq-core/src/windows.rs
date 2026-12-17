@@ -1439,8 +1439,11 @@ impl Capture {
                         if self.next_frame > now {
                             std::thread::sleep(self.next_frame - now);
                         }
-                        self.next_frame = Instant::now()
-                            + Duration::from_nanos(1_000_000_000 / u64::from(self.video.fps));
+                        self.next_frame = crate::deadline::next_capture(
+                            self.next_frame,
+                            Instant::now(),
+                            Duration::from_nanos(1_000_000_000 / u64::from(self.video.fps)),
+                        );
                         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                         let mut acquired = None;
                         let mut cursorless_frame = None;
