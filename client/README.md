@@ -253,3 +253,13 @@ With input enabled and the stream focused, copied or cut Unicode text is shared 
 The host never schedules automatic still-image refinement. An unchanged original GPU surface can be reused only for an explicit decoder-recovery keyframe. Lossy encoding and 4:2:0 sampling can still soften fine coloured edges.
 
 Version and manual updates: see [native update policy](../README.md#native-version-and-manual-updates) and [changelog](../CHANGELOG_NEXT.md). Settings uses the current light/dark theme for version, check/download actions and release notes.
+
+## EvoHEVC compute probe
+
+Run `EvoParseq.exe --evohevc-probe intel` or `EvoParseq.exe --evohevc-probe amd` in a separate process. The default `all` runs each matching hardware adapter. The probe exits without opening a session and writes `%LOCALAPPDATA%\EvoParseq\evohevc.jsonl`. A successful run returns zero. The normal client never selects this experimental backend.
+
+Each dispatch batch uses 64 independent synthetic Annex B access units. Seven valid vectors and one intentionally truncated input are repeated eight times. The expected error code for the truncated input is 10. For every other case the expected code is zero. All mismatch counters must be zero. Timings are GPU microseconds per synthetic batch when available. They do not measure real stream throughput, occupancy or end-to-end delay. Group dimensions are candidates for Intel Xe-LPG/Xe2 and AMD RDNA 2/3, not guaranteed hardware wave sizes.
+
+The implemented subset is a single 32×32 intra CTU with no subdivision, no SAO or deblocking, no custom scaling, limited QP, DC and restricted first-order luma AC coefficients. The vectors include 4:2:0 and 4:4:4 at 8 and 10 bits, including PQ-tagged input. Comparison is in YCbCr code values. This does not exercise HDR display output. The probe has no external media input. Multi-CTU prediction, general transform trees and residuals, inter prediction, reference management and loop filters are still required for streaming NVENC pictures.
+
+The GPU handles NAL parsing, CABAC, reconstruction and reference comparisons. Rust creates the device, submits work and logs status counters and timestamps. No decoded pixels are read back. The Windows CI test uses WARP only for deterministic offline verification. Hardware measurements require the explicit probe.

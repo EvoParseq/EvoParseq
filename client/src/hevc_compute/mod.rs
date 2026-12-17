@@ -1,0 +1,399 @@
+//! EvoHEVC offline HEVC compute conformance probe. No session inputs or decoder fallback.
+//! The GPU verifies synthetic samples. Only a status word per test leaves the device.
+mod kernel;
+use anyhow::{ensure, Context, Result};
+use serde_json::json;
+use std::{io::Write, path::PathBuf};
+use windows::{
+    core::{s, Interface, PCSTR},
+    Win32::{
+        Foundation::HMODULE,
+        Graphics::{
+            Direct3D::{Fxc::D3DCompile, *},
+            Direct3D11::*,
+            Dxgi::IDXGIAdapter,
+        },
+    },
+};
+
+const INTEL: u32 = 0x8086;
+const AMD: u32 = 0x1002;
+const BATCH: u32 = 64;
+const PIXELS: u32 = 32 * 32;
+
+// One independent 32x32 IDR per vector. Locally generated with libx265,
+// decoded independently by FFmpeg. The GPU gets only Annex B bytes.
+const VECTORS:[&[u8];7]=[
+b"\x00\x00\x00\x01\x40\x01\x0c\x01\xff\xff\x04\x08\x00\x00\x03\x00\x9f\xa8\x00\x00\x03\x00\x00\x1e\xba\x02\x40\x00\x00\x00\x01\x42\x01\x01\x04\x08\x00\x00\x03\x00\x9f\xa8\x00\x00\x03\x00\x00\x1e\xa0\x42\x08\x59\x6e\xae\x4c\x2b\x01\x68\x08\x00\x00\x03\x00\x08\x00\x00\x03\x00\x08\x40\x00\x00\x00\x01\x44\x01\xc0\x71\x81\xa4\x80\x00\x00\x01\x28\x01\xac\x7c\xe4\x4f\xff\xd2\x51\x47\xfc\x88\x8e\x5e\xee\xe3\x80",
+b"\x00\x00\x00\x01\x40\x01\x0c\x01\xff\xff\x04\x08\x00\x00\x03\x00\x9d\xa8\x00\x00\x03\x00\x00\x1e\xba\x02\x40\x00\x00\x00\x01\x42\x01\x01\x04\x08\x00\x00\x03\x00\x9d\xa8\x00\x00\x03\x00\x00\x1e\xa0\x42\x08\x4d\x96\xea\xe4\xc2\xb0\x16\x80\x80\x00\x00\x03\x00\x80\x00\x00\x03\x00\x84\x00\x00\x00\x01\x44\x01\xc0\x71\x81\xa4\x80\x00\x00\x01\x28\x01\xac\x7c\xe4\x4e\x8d\xeb\x0b\x1b\x90",
+b"\x00\x00\x00\x01\x40\x01\x0c\x01\xff\xff\x04\x08\x00\x00\x03\x00\x9e\x28\x00\x00\x03\x00\x00\x1e\xba\x02\x40\x00\x00\x00\x01\x42\x01\x01\x04\x08\x00\x00\x03\x00\x9e\x28\x00\x00\x03\x00\x00\x1e\x90\x08\x41\x0b\x2d\xd5\xc9\x85\x60\x2d\x01\x00\x00\x03\x00\x01\x00\x00\x03\x00\x01\x08\x00\x00\x00\x01\x44\x01\xc0\x70\x30\x60\x1a\x48\x00\x00\x01\x28\x01\xac\x7c\xe4\x4f\xff\xe6\xe9\xbd\xfe\xe3\xc9\x7f\x8a\x16",
+b"\x00\x00\x00\x01\x40\x01\x0c\x01\xff\xff\x04\x08\x00\x00\x03\x00\x9f\xa8\x00\x00\x03\x00\x00\x1e\xba\x02\x40\x00\x00\x00\x01\x42\x01\x01\x04\x08\x00\x00\x03\x00\x9f\xa8\x00\x00\x03\x00\x00\x1e\xa0\x42\x08\x59\x6e\xae\x4c\x2b\x01\x68\x08\x00\x00\x03\x00\x08\x00\x00\x03\x00\x08\x40\x00\x00\x00\x01\x44\x01\xc0\x71\x81\xa4\x80\x00\x00\x01\x28\x01\xac\x7c\xe9\xa7\xff\xfa\xe6\xe1",
+b"\x00\x00\x00\x01\x40\x01\x0c\x01\xff\xff\x04\x08\x00\x00\x03\x00\x9d\xa8\x00\x00\x03\x00\x00\x1e\xba\x02\x40\x00\x00\x00\x01\x42\x01\x01\x04\x08\x00\x00\x03\x00\x9d\xa8\x00\x00\x03\x00\x00\x1e\xa0\x42\x08\x4d\x96\xea\xe4\xc2\xb0\x16\xa1\x22\x01\x20\x80\x00\x00\x03\x00\x80\x00\x00\x03\x00\x84\x00\x00\x00\x01\x44\x01\xc0\x71\x81\xa4\x80\x00\x00\x01\x28\x01\xac\x7c\xe4\x4f\xff\xd1\xf4\xc7\xfc\x7e\x8e\x5e\xf0\xb1\x80",
+b"\x00\x00\x00\x01\x40\x01\x0c\x01\xff\xff\x04\x08\x00\x00\x03\x00\x9c\x28\x00\x00\x03\x00\x00\x1e\xba\x02\x40\x00\x00\x00\x01\x42\x01\x01\x04\x08\x00\x00\x03\x00\x9c\x28\x00\x00\x03\x00\x00\x1e\x90\x08\x41\x09\xb2\xdd\x5c\x98\x56\x02\xd4\x24\x40\x24\x10\x00\x00\x03\x00\x10\x00\x00\x03\x00\x10\x80\x00\x00\x00\x01\x44\x01\xc0\x70\x30\x60\x1a\x48\x00\x00\x01\x28\x01\xac\x7c\xe4\x4f\xff\xe6\xe9\xbd\xfe\xe5\xa9\x7f\x8a\x16",
+b"\x00\x00\x00\x01\x40\x01\x0c\x01\xff\xff\x04\x08\x00\x00\x03\x00\x9f\xa8\x00\x00\x03\x00\x00\x1e\xba\x02\x40\x00\x00\x00\x01\x42\x01\x01\x04\x08\x00\x00\x03\x00\x9f\xa8\x00\x00\x03\x00\x00\x1e\xa0\x42\x08\x59\x6e\xae\x4c\x2b\x01\x68\x08\x00\x00\x03\x00\x08\x00\x00\x03\x00\xc8\x40\x00\x00\x00\x01\x44\x01\xc0\x71\x81\xa4\x80\x00\x00\x01\x28\x01\xac\x7c\xe9\x86\xa5\x48\x95\xc0",
+];
+const LABELS: [&str; 8] = [
+    "420_red",
+    "420_10_white",
+    "444_blue",
+    "420_black",
+    "420_10_pq_red",
+    "444_10_pq_blue",
+    "420_ac",
+    "truncated",
+];
+fn fixture_batch() -> Vec<u32> {
+    let mut batch = vec![0; BATCH as usize * 64];
+    for (i, slot) in batch.chunks_exact_mut(64).enumerate() {
+        let bytes = VECTORS.get(i % 8).copied().unwrap_or(&VECTORS[0][..50]);
+        slot[0] = bytes.len() as u32;
+        for (n, byte) in bytes.iter().enumerate() {
+            slot[1 + n / 4] |= u32::from(*byte) << (8 * (n % 4));
+        }
+    }
+    batch
+}
+
+#[derive(Clone, Copy)]
+struct Layout {
+    lanes: u32,
+    x: u32,
+    y: u32,
+}
+fn layouts(vendor: u32) -> [Layout; 2] {
+    let common = Layout {
+        lanes: 32,
+        x: 16,
+        y: 8,
+    };
+    if vendor == AMD {
+        [
+            common,
+            Layout {
+                lanes: 64,
+                x: 32,
+                y: 4,
+            },
+        ]
+    } else {
+        [
+            Layout {
+                lanes: 16,
+                x: 8,
+                y: 8,
+            },
+            common,
+        ]
+    }
+}
+struct Gpu {
+    device: ID3D11Device,
+    ctx: ID3D11DeviceContext,
+}
+impl Gpu {
+    fn new(adapter: Option<&IDXGIAdapter>, kind: D3D_DRIVER_TYPE) -> Result<Self> {
+        let mut device = None;
+        let mut ctx = None;
+        // SAFETY: explicit feature level and live COM output slots.
+        unsafe {
+            D3D11CreateDevice(
+                adapter,
+                kind,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_FLAG(0),
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut ctx),
+            )?;
+        }
+        Ok(Self {
+            device: device.context("device")?,
+            ctx: ctx.context("context")?,
+        })
+    }
+    fn shader(&self, layout: Layout, entry: PCSTR) -> Result<ID3D11ComputeShader> {
+        let Layout { lanes, x, y } = layout;
+        let src = format!(
+            "#define GROUP_X {x}\n#define GROUP_Y {y}\n#define GROUP_LANES {lanes}\n{}",
+            kernel::SOURCE
+        );
+        let mut blob = None;
+        let mut diagnostic = None;
+        let mut shader = None;
+        // SAFETY: source is compiled from static program text and bounded
+        // layouts, without a filesystem include handler or remote input.
+        unsafe {
+            let result = D3DCompile(
+                src.as_ptr().cast(),
+                src.len(),
+                PCSTR::null(),
+                None,
+                None,
+                entry,
+                s!("cs_5_0"),
+                0,
+                0,
+                &mut blob,
+                Some(&mut diagnostic),
+            );
+            #[cfg(test)]
+            if let Some(log) = diagnostic {
+                eprintln!(
+                    "{}",
+                    String::from_utf8_lossy(std::slice::from_raw_parts(
+                        log.GetBufferPointer().cast(),
+                        log.GetBufferSize()
+                    ))
+                );
+            }
+            result?;
+            let b = blob.context("bytecode")?;
+            self.device.CreateComputeShader(
+                std::slice::from_raw_parts(b.GetBufferPointer().cast(), b.GetBufferSize()),
+                None,
+                Some(&mut shader),
+            )?;
+        }
+        shader.context("shader")
+    }
+    fn buffer(&self, words: u32, input: Option<&[u32]>) -> Result<ID3D11Buffer> {
+        let mut out = None;
+        ensure!(
+            input.is_none_or(|v| v.len() == words as usize),
+            "fixture size"
+        );
+        let desc = D3D11_BUFFER_DESC {
+            ByteWidth: words * 4,
+            BindFlags: if input.is_some() {
+                D3D11_BIND_SHADER_RESOURCE
+            } else {
+                D3D11_BIND_UNORDERED_ACCESS
+            }
+            .0 as u32,
+            MiscFlags: D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0 as u32,
+            StructureByteStride: 4,
+            ..Default::default()
+        };
+        let data = input.map(|v| D3D11_SUBRESOURCE_DATA {
+            pSysMem: v.as_ptr().cast(),
+            ..Default::default()
+        });
+        // SAFETY: the slice size matches ByteWidth for the synchronous upload.
+        unsafe {
+            self.device.CreateBuffer(
+                &desc,
+                data.as_ref().map(std::ptr::from_ref),
+                Some(&mut out),
+            )?;
+        }
+        out.context("buffer")
+    }
+    fn view(&self, buffer: &ID3D11Buffer) -> Result<ID3D11UnorderedAccessView> {
+        let mut view = None;
+        unsafe {
+            self.device
+                .CreateUnorderedAccessView(buffer, None, Some(&mut view))?;
+        }
+        view.context("view")
+    }
+    fn query(&self, kind: D3D11_QUERY) -> Result<ID3D11Query> {
+        let mut out = None;
+        unsafe {
+            self.device.CreateQuery(
+                &D3D11_QUERY_DESC {
+                    Query: kind,
+                    MiscFlags: 0,
+                },
+                Some(&mut out),
+            )?;
+        }
+        out.context("query")
+    }
+    fn verify(&self, layout: Layout, log: &mut dyn Write) -> Result<()> {
+        let entropy = self
+            .shader(layout, s!("entropy"))
+            .context("compile entropy")?;
+        let reconstruct = self
+            .shader(layout, s!("reconstruct"))
+            .context("compile reconstruction")?;
+        let input = self.buffer(BATCH * 64, Some(&fixture_batch()))?;
+        let jobs = self.buffer(BATCH * 11, None)?;
+        let picture = self.buffer(BATCH * PIXELS, None)?;
+        let verifier = self
+            .shader(layout, s!("verify"))
+            .context("compile verification")?;
+        let report = self.buffer(BATCH, None)?;
+        let views = [
+            Some(self.view(&jobs)?),
+            Some(self.view(&picture)?),
+            Some(self.view(&report)?),
+        ];
+        let timer = self.query(D3D11_QUERY_TIMESTAMP_DISJOINT)?;
+        let start = self.query(D3D11_QUERY_TIMESTAMP)?;
+        let middle = self.query(D3D11_QUERY_TIMESTAMP)?;
+        let end = self.query(D3D11_QUERY_TIMESTAMP)?;
+        let mut stamps = [0u64; 3];
+        let mut clock = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
+        let mut failures = 0;
+        // SAFETY: the diagnostic context is private, with three UAV slots.
+        // Each entry point covers exactly the allocated records and pixels.
+        unsafe {
+            let mut srv = None;
+            self.device
+                .CreateShaderResourceView(&input, None, Some(&mut srv))?;
+            let mut stage = None;
+            let size = BATCH * 4;
+            self.device.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: size,
+                    Usage: D3D11_USAGE_STAGING,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut stage),
+            )?;
+            let stage = stage.context("synthetic output")?;
+            let c = &self.ctx;
+            c.CSSetShaderResources(0, Some(&[srv]));
+            c.CSSetUnorderedAccessViews(0, 3, Some(views.as_ptr()), None);
+            c.Begin(&timer);
+            c.End(&start);
+            c.CSSetShader(&entropy, None);
+            c.Dispatch(BATCH / layout.lanes, 1, 1);
+            c.End(&middle);
+            c.CSSetShader(&reconstruct, None);
+            c.Dispatch(32 / layout.x, 32 / layout.y, BATCH);
+            c.End(&end);
+            c.End(&timer);
+            c.CSSetShader(&verifier, None);
+            c.Dispatch(BATCH / 32, 1, 1);
+            c.ClearState();
+            c.CopyResource(&stage, &report);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            c.Map(&stage, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let records = std::slice::from_raw_parts(mapped.pData.cast::<u32>(), BATCH as usize);
+            let mut summary = [(0usize, 0u32); 8];
+            for (i, &record) in records.iter().enumerate() {
+                let entry = &mut summary[i % 8];
+                entry.1 |= (record >> 16) & 0x7fff;
+                entry.0 += if record >> 31 == 0 {
+                    PIXELS as usize
+                } else {
+                    (record & 0xffff) as usize
+                };
+            }
+            c.Unmap(&stage, 0);
+            for (i, (errors, status)) in summary.into_iter().enumerate() {
+                failures += errors;
+                writeln!(
+                    log,
+                    "{}",
+                    json!({"case":LABELS[i],"stage_code":status,"mismatches":errors})
+                )?;
+            }
+            // Staging synchronization above follows all timestamp writes.
+            c.GetData(
+                &timer,
+                Some(std::ptr::from_mut(&mut clock).cast()),
+                std::mem::size_of_val(&clock) as u32,
+                0,
+            )?;
+            for (q, v) in [&start, &middle, &end].into_iter().zip(&mut stamps) {
+                c.GetData(q, Some(std::ptr::from_mut(v).cast()), 8, 0)?;
+            }
+        }
+        let micros = |a: u64, b: u64| {
+            (clock.Frequency > 0 && !clock.Disjoint.as_bool() && a != 0 && b >= a)
+                .then(|| (b - a) as f64 * 1e6 / clock.Frequency as f64)
+        };
+        writeln!(
+            log,
+            "{}",
+            json!({"batch":BATCH,"entropy_us":micros(stamps[0],stamps[1]),"reconstruct_us":micros(stamps[1],stamps[2]),"mismatches":failures})
+        )?;
+        ensure!(failures == 0, "HEVC synthetic pixel mismatch");
+        Ok(())
+    }
+}
+
+fn run_probe(log: &mut dyn Write, requested: &str) -> Result<()> {
+    ensure!(
+        matches!(requested, "intel" | "amd" | "all"),
+        "Use intel, amd or all"
+    );
+    let mut found = 0;
+    let mut failed = 0;
+    for gpu in crate::gpu_windows::enumerate()? {
+        let v = gpu.preference.vendor_id;
+        let vendor = match v {
+            INTEL => "intel",
+            AMD => "amd",
+            _ => continue,
+        };
+        if requested != "all" && requested != vendor {
+            continue;
+        }
+        found += 1;
+        writeln!(
+            log,
+            "{}",
+            json!({"backend":"d3d11-compute","vendor":vendor,"adapter_index":found,"synthetic":true,"resolution":"32x32"})
+        )?;
+        let a: IDXGIAdapter = gpu.handle.cast()?;
+        let gpu = Gpu::new(Some(&a), D3D_DRIVER_TYPE_UNKNOWN)?;
+        for layout in layouts(v) {
+            writeln!(
+                log,
+                "{}",
+                json!({"entropy_group":layout.lanes,"reconstruction_group":[layout.x,layout.y]})
+            )?;
+            if let Err(e) = gpu.verify(layout, log) {
+                failed += 1;
+                let hr = e
+                    .downcast_ref::<windows::core::Error>()
+                    .map(|error| error.code().0);
+                writeln!(log, "{}", json!({"failed":true,"hresult":hr}))?;
+            }
+        }
+    }
+    ensure!(found > 0, "No matching hardware adapter");
+    ensure!(failed == 0, "HEVC compute check failed");
+    Ok(())
+}
+pub fn probe(requested: &str) -> Result<()> {
+    let dir =
+        PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Local app data unavailable")?)
+            .join("EvoParseq");
+    std::fs::create_dir_all(&dir)?;
+    let mut log = std::fs::File::create(dir.join("evohevc.jsonl"))?;
+    writeln!(
+        log,
+        "{}",
+        json!({"backend":"EvoHEVC","version":env!("CARGO_PKG_VERSION")})
+    )?;
+    let result = run_probe(&mut log, requested);
+    writeln!(log, "{}", json!({"complete":true,"success":result.is_ok()}))?;
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn warp_reference_vectors() -> Result<()> {
+        // CI software rasterizer only. Never used by probe() or live sessions.
+        let gpu = Gpu::new(None, D3D_DRIVER_TYPE_WARP)?;
+        let mut bytes = Vec::new();
+        for layout in [layouts(INTEL)[0], layouts(INTEL)[1], layouts(AMD)[1]] {
+            let r = gpu.verify(layout, &mut bytes);
+            eprintln!("{}", String::from_utf8_lossy(&bytes));
+            r?;
+            bytes.clear();
+        }
+        assert!(run_probe(&mut bytes, "warp").is_err());
+        Ok(())
+    }
+}

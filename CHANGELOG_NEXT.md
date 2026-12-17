@@ -1,3 +1,7 @@
+EvoParseq Next — 1.0.0-next.35
+
+• Add the isolated EvoHEVC compute probe for Intel and AMD with synthetic intra pictures. Live decoder selection is unchanged.
+
 EvoParseq Next — 1.0.0-next.34
 
 • Switch the session virtual monitor back to Windows SDR for both 8-bit and 10-bit SDR streams and confirm the output color space before capture.

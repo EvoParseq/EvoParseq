@@ -8,6 +8,14 @@ fn main() {
         return;
     }
     #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--evohevc-probe")) {
+        let target = std::env::args().nth(2).unwrap_or_else(|| "all".into());
+        if evoparseq_client::hevc_compute::probe(&target).is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(windows)]
     if let Err(error) = evoparseq_client::gui::run() {
         evoparseq_client::gui::show_error(&error.to_string());
     }

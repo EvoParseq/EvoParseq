@@ -103,3 +103,29 @@ Only API declarations are used; no AMD/Intel SDK implementation or FFmpeg
 library is compiled or bundled. Vendor driver/dispatcher DLLs are separate
 runtime prerequisites. AMD's standards notice does not grant codec patent
 licenses. Bindgen 0.72.1 (BSD-3-Clause) is a CI build tool, not a runtime library.
+
+## EvoHEVC CABAC tables
+
+ITU-T H.265 section 9.3. Range data repacked from the MIT-licensed tables in [rust_h265](https://github.com/roticv/rust_h265). No CPU decoder dependency.
+
+MIT License
+
+Copyright (c) 2025 roticv
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
