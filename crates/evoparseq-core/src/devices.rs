@@ -369,7 +369,57 @@ impl Drop for InputWorker {
         }
     }
 }
+#[derive(Default)]
+struct HdrActivation {
+    sent: bool,
+    unsupported: u8,
+}
+impl HdrActivation {
+    fn retry_driver(
+        &mut self,
+        status: crate::display_mode::HdrStatus,
+        already_reconnected: bool,
+    ) -> bool {
+        use crate::display_mode::HdrStatus;
+        if status == HdrStatus::Submitted {
+            self.sent = true;
+        }
+        if status != HdrStatus::Unsupported || self.sent || already_reconnected {
+            self.unsupported = 0;
+            return false;
+        }
+        self.unsupported = self.unsupported.saturating_add(1);
+        self.unsupported == 3
+    }
+}
+#[test]
+fn reconnect_only_on_repeated_missing_hdr_support() {
+    use crate::display_mode::HdrStatus::*;
+    let mut h = HdrActivation::default();
+    for status in [
+        Unsupported,
+        Unsupported,
+        Pending,
+        Unsupported,
+        Policy,
+        Active,
+        Unsupported,
+        Unsupported,
+    ] {
+        assert!(!h.retry_driver(status, false));
+    }
+    assert!(h.retry_driver(Unsupported, false));
+    for _ in 0..10 {
+        assert!(!h.retry_driver(Unsupported, true));
+    }
+    assert!(!h.retry_driver(Submitted, false));
+    assert!(h.sent);
+    for _ in 0..10 {
+        assert!(!h.retry_driver(Unsupported, false));
+    }
+}
 struct Monitor {
+    hdr_reconnected: bool,
     driver: AllunoVdd,
     added: AddResult,
     last_ping: Instant,
@@ -414,7 +464,44 @@ impl Monitor {
             added,
             last_ping: Instant::now(),
             pending_mode: Some((w, h, hz)),
+            hdr_reconnected: false,
         })
+    }
+    // The Alluno GUID survives a driver departure/arrival. DisplayConfig
+    // target IDs and GDI names do not. Resolve again before any mode write.
+    fn refresh_target(&mut self, report: bool) -> Result<bool> {
+        let displays = self.driver.list_displays()?;
+        let Some(info) = displays
+            .iter()
+            .find(|e| e.monitor_guid == self.added.monitor_guid && e.active)
+        else {
+            log::info!(target:crate::diagnostics::TARGET,"vdd_hdr driver_target=pending");
+            return Ok(false);
+        };
+        let changed =
+            self.added.adapter_luid != info.adapter_luid || self.added.target_id != info.target_id;
+        if changed || report {
+            log::info!(target:crate::diagnostics::TARGET,"vdd_hdr driver_target=active changed={changed} bpc={} hdr_mode={} width={} height={} refresh_millihz={}",info.bits_per_channel,info.hdr_mode,info.width,info.height,info.refresh_rate);
+        }
+        self.added.adapter_luid = info.adapter_luid;
+        self.added.target_id = info.target_id;
+        Ok(true)
+    }
+    fn renegotiate_hdr(&mut self, video: Video) -> Result<()> {
+        let custom = crate::vdd_edid::probe(&self.added);
+        let id = &self.added.monitor_guid;
+        if let Some(data) = custom {
+            let accepted = self.driver.set_custom_edid(id, &data).is_ok();
+            log::info!(target:crate::diagnostics::TARGET,"vdd_hdr custom_edid_accepted={accepted}");
+        }
+        let (depth, hdr) = display_color(video);
+        // SetCustomEdid stages the descriptor. SetHdr causes the driver to
+        // rebuild the target. No old Windows target is used after this call.
+        let result = self.driver.set_hdr(id, hdr, depth);
+        log::info!(target:crate::diagnostics::TARGET,"vdd_hdr set_hdr_accepted={} bpc={depth} hdr_mode={hdr}",result.is_ok());
+        result.map_err(|_| crate::config::EncoderIssue::HdrDisplay)?;
+        self.pending_mode = Some((video.width, video.height, video.fps));
+        Ok(())
     }
     fn output(&self) -> Option<String> {
         alluno_vdd::resolve_gdi_device_name(self.added.adapter_luid, self.added.target_id)
@@ -563,7 +650,13 @@ impl Desktop {
         self.capture.take();
         *self.meters.output.lock().unwrap() = None;
         let mut stage = "topology";
-        let mut hdr_sent = false;
+        let mut hdr = HdrActivation::default();
+        let mut inspect_after = false;
+        let attempts = if self.video.hdr && self.monitor.is_some() {
+            attempts.max(35)
+        } else {
+            attempts
+        };
         let mut polls = 0;
         let capture = retry_capture(
             || {
@@ -571,6 +664,11 @@ impl Desktop {
                 stage = "resolve_output";
                 let name = if let Some(monitor) = &mut self.monitor {
                     monitor.driver.ping()?;
+                    if self.video.hdr
+                        && !monitor.refresh_target(polls == 1 || monitor.pending_mode.is_some())?
+                    {
+                        return Ok(None);
+                    }
                     let name = monitor.output();
                     if let (Some(name), Some(requested)) = (&name, monitor.pending_mode) {
                         stage = "apply_mode";
@@ -579,18 +677,20 @@ impl Desktop {
                         }
                         monitor.pending_mode = None;
                     }
-                    if self.video.hdr && name.is_some() && !hdr_sent {
+                    if self.video.hdr && name.is_some() {
                         stage = "hdr_target";
-                        let target = &monitor.added;
-                        let owned = monitor.driver.list_displays()?.iter().any(|entry| {
-                            entry.monitor_guid == target.monitor_guid
-                                && entry.target_id == target.target_id
-                                && entry.adapter_luid == target.adapter_luid
-                        });
-                        if !owned {
+                        if inspect_after {
+                            let _ = crate::vdd_edid::probe(&monitor.added);
+                            inspect_after = false;
+                        }
+                        let status = crate::display_mode::request_hdr(&monitor.added, hdr.sent)?;
+                        if hdr.retry_driver(status, monitor.hdr_reconnected) {
+                            stage = "hdr_reconnect";
+                            monitor.hdr_reconnected = true;
+                            monitor.renegotiate_hdr(self.video)?;
+                            inspect_after = true;
                             return Ok(None);
                         }
-                        hdr_sent = crate::display_mode::request_hdr(target)?;
                     }
                     name
                 } else {
@@ -601,7 +701,12 @@ impl Desktop {
                 };
                 stage = "open_output";
                 match Capture::target(self.video, Some(&name), self.meters.clone()) {
-                    Ok(capture) => Ok(Some(capture)),
+                    Ok(capture) => {
+                        if self.monitor.is_some() && self.video.hdr {
+                            log::info!(target:crate::diagnostics::TARGET,"vdd_hdr capture=ready polls={polls}");
+                        }
+                        Ok(Some(capture))
+                    }
                     Err(error)
                         if self.monitor.is_some()
                             && self.video.hdr

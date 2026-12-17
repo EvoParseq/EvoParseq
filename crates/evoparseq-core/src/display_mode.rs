@@ -97,10 +97,12 @@ fn hdr_action(
     (!active && flags & supported != 0 && flags & (enabled | 8) == 0).then_some(request)
 }
 
-pub(crate) fn request_hdr(target: &alluno_vdd::AddResult) -> Result<bool> {
-    let _desktop =
-        crate::desktop_access::Binding::attach().context(crate::windows::DesktopUnavailable)?;
-    let header = |kind, size: usize| dc::DISPLAYCONFIG_DEVICE_INFO_HEADER {
+pub(crate) fn target_header(
+    target: &alluno_vdd::AddResult,
+    kind: dc::DISPLAYCONFIG_DEVICE_INFO_TYPE,
+    size: usize,
+) -> dc::DISPLAYCONFIG_DEVICE_INFO_HEADER {
+    dc::DISPLAYCONFIG_DEVICE_INFO_HEADER {
         r#type: kind,
         size: size as u32,
         id: target.target_id,
@@ -108,7 +110,45 @@ pub(crate) fn request_hdr(target: &alluno_vdd::AddResult) -> Result<bool> {
             LowPart: target.adapter_luid as u32,
             HighPart: (target.adapter_luid >> 32) as i32,
         },
-    };
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HdrStatus {
+    Pending,
+    Unsupported,
+    Policy,
+    Submitted,
+    Active,
+}
+fn hdr_status(modern: bool, flags: u32, active: bool) -> HdrStatus {
+    if active {
+        HdrStatus::Active
+    } else if flags & 8 != 0 {
+        HdrStatus::Policy
+    } else if flags & (if modern { 16 } else { 1 }) == 0 {
+        HdrStatus::Unsupported
+    } else if flags & (if modern { 32 } else { 2 }) != 0 {
+        HdrStatus::Submitted
+    } else {
+        HdrStatus::Pending
+    }
+}
+#[test]
+fn hdr_state_separates_policy_user_request_and_active_mode() {
+    use HdrStatus::*;
+    for (modern, mask, enabled) in [(true, 16, 32), (false, 1, 2)] {
+        assert_eq!(hdr_status(modern, 0, false), Unsupported);
+        assert_eq!(hdr_status(modern, mask | 8, false), Policy);
+        assert_eq!(hdr_status(modern, mask | enabled, false), Submitted);
+        assert_eq!(hdr_status(modern, mask, false), Pending);
+        assert_eq!(hdr_status(modern, mask | enabled, true), Active);
+    }
+    assert_eq!(hdr_status(true, 65, false), Unsupported);
+}
+pub(crate) fn request_hdr(target: &alluno_vdd::AddResult, sent: bool) -> Result<HdrStatus> {
+    let _desktop =
+        crate::desktop_access::Binding::attach().context(crate::windows::DesktopUnavailable)?;
+    let header = |kind, size| target_header(target, kind, size);
     let mut info = ColorInfo2 {
         header: header(GET_COLOR_2, std::mem::size_of::<ColorInfo2>()),
         ..Default::default()
@@ -130,7 +170,7 @@ pub(crate) fn request_hdr(target: &alluno_vdd::AddResult) -> Result<bool> {
                 unsafe { dc::DisplayConfigGetDeviceInfo(std::ptr::from_mut(&mut legacy).cast()) };
             if rc != 0 {
                 log::warn!(target:crate::diagnostics::TARGET,"vdd_hdr query=legacy status={rc}");
-                return Ok(false);
+                return Ok(HdrStatus::Pending);
             }
             (
                 false,
@@ -141,12 +181,16 @@ pub(crate) fn request_hdr(target: &alluno_vdd::AddResult) -> Result<bool> {
         }
         rc => {
             log::warn!(target:crate::diagnostics::TARGET,"vdd_hdr query=modern status={rc}");
-            return Ok(false);
+            return Ok(HdrStatus::Pending);
         }
     };
     log::info!(target:crate::diagnostics::TARGET,"vdd_hdr modern={modern} flags={flags:#x} bits={bits} active={active}");
+    let state = hdr_status(modern, flags, active);
+    if sent {
+        return Ok(state);
+    }
     let Some(kind) = hdr_action(modern, flags, active) else {
-        return Ok(active || flags & (if modern { 32 } else { 2 }) != 0);
+        return Ok(state);
     };
     // SET_HDR_STATE and SET_ADVANCED_COLOR_STATE have identical layouts
     // (target header followed by one DWORD with bit 0 set).
@@ -160,7 +204,11 @@ pub(crate) fn request_hdr(target: &alluno_vdd::AddResult) -> Result<bool> {
     let rc = unsafe { dc::DisplayConfigSetDeviceInfo(std::ptr::from_ref(&packet).cast()) };
     log::info!(target:crate::diagnostics::TARGET,"vdd_hdr enable=true modern={modern} status={rc}");
     // Success only acknowledges the request. DXGI must still report PQ.
-    Ok(rc == 0)
+    Ok(if rc == 0 {
+        HdrStatus::Submitted
+    } else {
+        HdrStatus::Pending
+    })
 }
 
 #[test]

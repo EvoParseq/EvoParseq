@@ -21,9 +21,9 @@ use windows::{
         },
     },
 };
-struct Apartment(std::marker::PhantomData<std::rc::Rc<()>>);
+pub(crate) struct Apartment(std::marker::PhantomData<std::rc::Rc<()>>);
 impl Apartment {
-    fn open() -> Result<Self> {
+    pub(crate) fn open() -> Result<Self> {
         unsafe {
             RoInitialize(RO_INIT_MULTITHREADED)?;
         }

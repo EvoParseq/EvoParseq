@@ -9,7 +9,7 @@ publish = false
 [features]
 default = []
 host-capture = ["windows/Win32_System_StationsAndDesktops", "windows/Win32_System_Threading", "windows/Win32_System_Power"]
-devices = ["host-capture", "dep:alluno-input-core", "dep:alluno-input-windows", "dep:alluno-vdd"]
+devices = ["host-capture", "windows/Devices_Display", "dep:alluno-input-core", "dep:alluno-input-windows", "dep:alluno-vdd"]
 nvenc = ["host-capture", "dep:mini-nvcodec", "dep:libloading"]
 native-encoders = ["host-capture", "dep:evoparseq-native-encode-sys", "dep:libloading"]
 

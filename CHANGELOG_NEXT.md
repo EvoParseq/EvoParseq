@@ -1,3 +1,8 @@
+EvoParseq Next — 1.0.0-next.28
+
+• Verify Alluno display state and retry HDR negotiation once on the session's virtual display when Windows reports missing support.
+• Check HDR descriptors, repair missing virtual color primaries on known Alluno displays and report driver, Windows and capture status.
+
 EvoParseq Next — 1.0.0-next.27
 
 • Request error-resilient AMD AV1 tiles without carrying frame-end entropy updates into subsequent pictures.
