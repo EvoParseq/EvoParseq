@@ -1,0 +1,296 @@
+//! Direct SDR conversion into the two planes of an encoder-owned P010
+//! texture. Separate draws avoid overlapping video views. No staging images.
+use anyhow::{ensure, Context, Result};
+use windows::{
+    core::{s, PCSTR},
+    Win32::Graphics::{
+        Direct3D::{Fxc::D3DCompile, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST},
+        Direct3D11::*,
+        Dxgi::Common::*,
+    },
+};
+
+// Shader Model 5. BGRA UNORM sampling returns nonlinear RGB in logical
+// channel order. BT.709 studio range, left-sited 4:2:0, six zero low bits.
+const SOURCE: &str = r#"
+Texture2D<float4> image : register(t0);
+SamplerState linearClamp : register(s0);
+struct Vertex { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
+Vertex triangle(uint id : SV_VertexID) {
+    Vertex v;
+    v.uv = float2((id << 1) & 2, id & 2);
+    v.pos = float4(v.uv * float2(2,-2) + float2(-1,1), 0, 1);
+    return v;
+}
+float luma(float3 rgb) { return dot(rgb, float3(0.2126,0.7152,0.0722)); }
+uint yPlane(Vertex v) : SV_Target {
+    float y = luma(image.SampleLevel(linearClamp,v.uv,0).rgb);
+    return uint(round(64.0 + 876.0*y)) << 6;
+}
+uint2 uvPlane(Vertex v) : SV_Target {
+    // At 1:1, bilinear filtering averages the two rows. The horizontal
+    // taps form a 1:2:1 filter around the left luma sample.
+    float2 left = v.uv - 0.5*ddx(v.uv);
+    float3 rgb = 0.5*(image.SampleLevel(linearClamp,left,0).rgb +
+                      image.SampleLevel(linearClamp,v.uv,0).rgb);
+    float2 cbcr = (rgb.br - luma(rgb)) / float2(1.8556,1.5748);
+    return uint2(round(512.0 + 896.0*cbcr)) << 6;
+}
+"#;
+
+fn compile<T>(entry: PCSTR, profile: PCSTR, create: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
+    let mut blob = None;
+    // SAFETY: immutable built-in source, no include handler. The blob
+    // outlives the synchronous shader creation and contains only bytecode.
+    unsafe {
+        D3DCompile(
+            SOURCE.as_ptr().cast(),
+            SOURCE.len(),
+            PCSTR::null(),
+            None,
+            None,
+            entry,
+            profile,
+            0,
+            0,
+            &mut blob,
+            None,
+        )?;
+        let blob = blob.context("missing P010 shader bytecode")?;
+        create(std::slice::from_raw_parts(
+            blob.GetBufferPointer().cast(),
+            blob.GetBufferSize(),
+        ))
+    }
+}
+
+pub(super) struct Converter {
+    context: ID3D11DeviceContext,
+    triangle: ID3D11VertexShader,
+    y: ID3D11PixelShader,
+    uv: ID3D11PixelShader,
+    sampler: ID3D11SamplerState,
+    width: u32,
+    height: u32,
+}
+
+impl Converter {
+    pub(super) fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
+        // SAFETY: all output slots are initialized and belong to this device.
+        unsafe {
+            let triangle = compile(s!("triangle"), s!("vs_5_0"), |bytes| {
+                let mut out = None;
+                device.CreateVertexShader(bytes, None, Some(&mut out))?;
+                out.context("missing P010 vertex shader")
+            })?;
+            let pixel = |bytes: &[u8]| {
+                let mut out = None;
+                device.CreatePixelShader(bytes, None, Some(&mut out))?;
+                out.context("missing P010 pixel shader")
+            };
+            let y = compile(s!("yPlane"), s!("ps_5_0"), pixel)?;
+            let uv = compile(s!("uvPlane"), s!("ps_5_0"), pixel)?;
+            let mut sampler = None;
+            device.CreateSamplerState(
+                &D3D11_SAMPLER_DESC {
+                    Filter: D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT,
+                    AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    MaxAnisotropy: 1,
+                    ComparisonFunc: D3D11_COMPARISON_NEVER,
+                    ..Default::default()
+                },
+                Some(&mut sampler),
+            )?;
+            Ok(Self {
+                context: device.GetImmediateContext()?,
+                triangle,
+                y,
+                uv,
+                sampler: sampler.context("missing P010 sampler")?,
+                width,
+                height,
+            })
+        }
+    }
+
+    fn target(
+        device: &ID3D11Device,
+        texture: &ID3D11Texture2D,
+        format: DXGI_FORMAT,
+    ) -> Result<ID3D11RenderTargetView> {
+        let desc = D3D11_RENDER_TARGET_VIEW_DESC {
+            Format: format,
+            ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        let mut view = None;
+        // SAFETY: the format selects the video plane, mip 0.
+        unsafe {
+            device.CreateRenderTargetView(texture, Some(&desc), Some(&mut view))?;
+        }
+        view.context("missing P010 plane")
+    }
+
+    pub(super) fn convert(
+        &self,
+        device: &ID3D11Device,
+        source: &ID3D11Texture2D,
+        dest: &ID3D11Texture2D,
+    ) -> Result<()> {
+        let mut input = D3D11_TEXTURE2D_DESC::default();
+        let mut output = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            source.GetDesc(&mut input);
+            dest.GetDesc(&mut output);
+        }
+        ensure!(
+            input.Format == DXGI_FORMAT_B8G8R8A8_UNORM
+                && input.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0,
+            "capture surface cannot be sampled directly"
+        );
+        ensure!(
+            output.Format == DXGI_FORMAT_P010
+                && output.Width >= self.width
+                && output.Height >= self.height
+                && output.ArraySize == 1,
+            "unexpected P010 surface"
+        );
+        let y = Self::target(device, dest, DXGI_FORMAT_R16_UINT)?;
+        let uv = Self::target(device, dest, DXGI_FORMAT_R16G16_UINT)?;
+        self.draw(device, source, y, uv)
+    }
+
+    fn draw(
+        &self,
+        device: &ID3D11Device,
+        source: &ID3D11Texture2D,
+        y: ID3D11RenderTargetView,
+        uv: ID3D11RenderTargetView,
+    ) -> Result<()> {
+        let ctx = &self.context;
+        let mut srv = None;
+        // SAFETY: private capture device. Acquire every view before binding,
+        // then release all references before the encoder takes the sample.
+        unsafe {
+            device.CreateShaderResourceView(source, None, Some(&mut srv))?;
+            ensure!(srv.is_some(), "missing capture shader view");
+            ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.VSSetShader(&self.triangle, None);
+            ctx.PSSetShaderResources(0, Some(&[srv]));
+            ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            for (plane, shader, scale) in [(y, &self.y, 1), (uv, &self.uv, 2)] {
+                ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                    Width: (self.width / scale) as f32,
+                    Height: (self.height / scale) as f32,
+                    MaxDepth: 1.,
+                    ..Default::default()
+                }]));
+                ctx.OMSetRenderTargets(Some(&[Some(plane)]), None);
+                ctx.PSSetShader(shader, None);
+                ctx.Draw(3, 0);
+            }
+            ctx.OMSetRenderTargets(None, None);
+            ctx.PSSetShaderResources(0, Some(&[None]));
+            ctx.PSSetSamplers(0, Some(&[None]));
+            ctx.PSSetShader(None, None);
+            ctx.VSSetShader(None, None);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "native-encoders"))]
+mod tests {
+    use super::*;
+    // Offline WARP only. Standalone integer targets exercise the same shaders
+    // even on CI runners without planar P010 render-target support.
+    #[test]
+    fn studio_range_and_left_sited_uv_are_packed_into_high_bits() -> Result<()> {
+        let (device, _) = crate::encoder_test::texture();
+        let shader = Converter::new(&device, 4, 2)?;
+        let ctx = &shader.context;
+        unsafe {
+            let make = |width, height, format, flags| {
+                let mut out = None;
+                device.CreateTexture2D(
+                    &D3D11_TEXTURE2D_DESC {
+                        Width: width,
+                        Height: height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: format,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        BindFlags: flags,
+                        Usage: D3D11_USAGE_DEFAULT,
+                        ..Default::default()
+                    },
+                    None,
+                    Some(&mut out),
+                )?;
+                out.context("test texture")
+            };
+            let source = make(
+                4,
+                2,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            )?;
+            let y = make(
+                4,
+                2,
+                DXGI_FORMAT_R16_UINT,
+                D3D11_BIND_RENDER_TARGET.0 as u32,
+            )?;
+            let uv = make(
+                2,
+                1,
+                DXGI_FORMAT_R16G16_UINT,
+                D3D11_BIND_RENDER_TARGET.0 as u32,
+            )?;
+            assert!(shader.convert(&device, &source, &y).is_err());
+            assert!(shader.convert(&device, &uv, &y).is_err());
+            let read = |texture: &ID3D11Texture2D| -> Result<[u16; 4]> {
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                texture.GetDesc(&mut desc);
+                desc.BindFlags = 0;
+                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                desc.Usage = D3D11_USAGE_STAGING;
+                let mut temp = None;
+                device.CreateTexture2D(&desc, None, Some(&mut temp))?;
+                let temp = temp.unwrap();
+                ctx.CopyResource(&temp, texture);
+                let mut data = D3D11_MAPPED_SUBRESOURCE::default();
+                ctx.Map(&temp, 0, D3D11_MAP_READ, 0, Some(&mut data))?;
+                let values = data.pData.cast::<[u16; 4]>().read_unaligned();
+                ctx.Unmap(&temp, 0);
+                Ok(values)
+            };
+            for (row, expected_y, expected_uv) in [
+                (
+                    [0u32, 0, 0xffffff, 0xffffff],
+                    [64, 64, 940, 940],
+                    [512, 512, 512, 512],
+                ),
+                ([0xff0000u32; 4], [250; 4], [409, 960, 409, 960]),
+                ([0u32, 0, 0xff, 0], [64, 64, 127, 64], [512, 512, 736, 491]),
+            ] {
+                let pixels = [row, row];
+                ctx.UpdateSubresource(&source, 0, None, pixels.as_ptr().cast(), 16, 0);
+                shader.draw(
+                    &device,
+                    &source,
+                    Converter::target(&device, &y, DXGI_FORMAT_R16_UINT)?,
+                    Converter::target(&device, &uv, DXGI_FORMAT_R16G16_UINT)?,
+                )?;
+                assert_eq!(read(&y)?, expected_y.map(|v: u16| v << 6));
+                assert_eq!(read(&uv)?, expected_uv.map(|v: u16| v << 6));
+            }
+        }
+        Ok(())
+    }
+}

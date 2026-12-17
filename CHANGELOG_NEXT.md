@@ -1,3 +1,7 @@
+EvoParseq Next — 1.0.0-next.24
+
+• Write 10-bit SDR directly into the encoder's P010 planes when the GPU video processor declines BGRA conversion.
+
 EvoParseq Next — 1.0.0-next.23
 
 • Enable Windows HDR on the session's Alluno virtual display when requested.

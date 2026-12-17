@@ -1,6 +1,7 @@
 //! Windows capture/encode bring-up. GPU BGRA -> NV12 conversion is intentional;
 //! this is GPU-resident processing, not the application's Zero copy mode.
 //! Only compressed H.264 bytes are copied into CPU memory.
+mod p010;
 use crate::config::Video;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use std::{
@@ -689,6 +690,15 @@ fn p010_tries_supported_usages_in_speed_order() {
     assert!(select_p010::<()>(|_| Ok(None)).unwrap().is_none());
     assert!(select_p010::<()>(|_| Err(anyhow::anyhow!("device lost"))).is_err());
 }
+enum Conversion {
+    Processor {
+        video_device: ID3D11VideoDevice,
+        context: ID3D11VideoContext1,
+        enumerator: ID3D11VideoProcessorEnumerator,
+        processor: ID3D11VideoProcessor,
+    },
+    Sdr10(p010::Converter),
+}
 enum Backend {
     MediaFoundation(Encoder),
     #[cfg(feature = "nvenc")]
@@ -789,10 +799,7 @@ pub struct Capture {
     duplication: Option<IDXGIOutputDuplication>,
     output: IDXGIOutput1,
     capture_bounds: [i32; 4],
-    video_device: ID3D11VideoDevice,
-    context: ID3D11VideoContext1,
-    enumerator: ID3D11VideoProcessorEnumerator,
-    processor: ID3D11VideoProcessor,
+    conversion: Conversion,
     allocator: IMFVideoSampleAllocatorEx,
     video: Video,
     frames: u64,
@@ -885,6 +892,80 @@ impl crate::media::Source for Capture {
     }
 }
 impl Capture {
+    unsafe fn convert_frame(
+        &mut self,
+        desktop: &ID3D11Texture2D,
+        texture: &ID3D11Texture2D,
+    ) -> Result<()> {
+        match &self.conversion {
+            Conversion::Sdr10(shader) => {
+                shader.convert(&self._device, desktop, texture)
+                    .inspect_err(|_| {
+                        log::warn!(target:crate::diagnostics::TARGET,"capture_p010 shader_view=failed");
+                    })
+                    .context(crate::config::EncoderIssue::TenBit)?;
+            }
+            Conversion::Processor {
+                video_device,
+                context,
+                enumerator,
+                processor,
+            } => {
+                let mut input = None;
+                video_device
+                    .CreateVideoProcessorInputView(
+                        desktop,
+                        enumerator,
+                        &D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                            ..Default::default()
+                        },
+                        Some(&mut input),
+                    )
+                    .map_err(|error| {
+                        capture_error(error, "processor_input_view", || {
+                            self._desktop.capture_changed(true)
+                        })
+                    })?;
+                let mut output = None;
+
+                video_device
+                    .CreateVideoProcessorOutputView(
+                        texture,
+                        enumerator,
+                        &D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+                            ..Default::default()
+                        },
+                        Some(&mut output),
+                    )
+                    .map_err(|error| {
+                        capture_error(error, "processor_output_view", || {
+                            self._desktop.capture_changed(true)
+                        })
+                    })?;
+                let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
+                    Enable: true.into(),
+                    pInputSurface: ManuallyDrop::new(input),
+                    ..Default::default()
+                };
+                let converted = context.VideoProcessorBlt(
+                    processor,
+                    &output.context("conversion view missing")?,
+                    0,
+                    std::slice::from_ref(&stream),
+                );
+                drop(ManuallyDrop::take(&mut stream.pInputSurface));
+                converted.map_err(|error| {
+                    capture_error(error, "processor_blit", || {
+                        self._desktop.capture_changed(true)
+                    })
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn open(video: Video) -> Result<Self> {
         Self::target(video, None, Default::default())
     }
@@ -1058,22 +1139,35 @@ impl Capture {
                         crate::config::EncoderIssue::TenBit,
                     )
                 };
-                select_p010(|usage| {
-                    let profile = D3D11_VIDEO_PROCESSOR_CONTENT_DESC { Usage: usage, ..desc };
+                let selected = select_p010(|usage| {
+                    let profile = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                        Usage: usage,
+                        ..desc
+                    };
                     let candidate = video_device.CreateVideoProcessorEnumerator(&profile)?;
                     let read = candidate.CheckVideoProcessorFormat(input)?
-                        & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32 != 0;
+                        & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32
+                        != 0;
                     let write = candidate.CheckVideoProcessorFormat(DXGI_FORMAT_P010)?
-                        & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32 != 0;
-                    let convert = read && write && candidate
-                        .cast::<ID3D11VideoProcessorEnumerator1>()?
-                        .CheckVideoProcessorFormatConversion(
-                            input, source, DXGI_FORMAT_P010, destination,
-                        )?.as_bool();
+                        & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32
+                        != 0;
+                    let convert = read
+                        && write
+                        && candidate
+                            .cast::<ID3D11VideoProcessorEnumerator1>()?
+                            .CheckVideoProcessorFormatConversion(
+                                input,
+                                source,
+                                DXGI_FORMAT_P010,
+                                destination,
+                            )?
+                            .as_bool();
                     log::info!(target:crate::diagnostics::TARGET,
                         "capture_p010 usage={} input={read} output={write} conversion={convert}", usage.0);
                     Ok(convert.then_some(candidate))
-                })?.context(issue)?
+                })?;
+                ensure!(!video.hdr || selected.is_some(), issue);
+                selected
             } else {
                 let candidate = video_device.CreateVideoProcessorEnumerator(&desc)?;
                 ensure!(
@@ -1095,41 +1189,57 @@ impl Capture {
                         crate::config::EncoderIssue::Capture
                     }
                 );
-                candidate
+                Some(candidate)
             };
-            let processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
-            let video_context: ID3D11VideoContext1 = context.cast()?;
-            video_context.VideoProcessorSetStreamFrameFormat(
-                &processor,
-                0,
-                D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-            );
-            video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
-            video_context.VideoProcessorSetStreamColorSpace1(
-                &processor,
-                0,
-                if video.hdr {
-                    DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
-                } else {
-                    DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
-                },
-            );
-            video_context.VideoProcessorSetOutputColorSpace1(
-                &processor,
-                if video.hdr {
-                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020
-                } else {
-                    DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
-                },
-            );
-            let target = RECT {
-                left: 0,
-                top: 0,
-                right: video.width as i32,
-                bottom: video.height as i32,
+            let conversion = if let Some(enumerator) = enumerator {
+                let processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
+                let video_context: ID3D11VideoContext1 = context.cast()?;
+                video_context.VideoProcessorSetStreamFrameFormat(
+                    &processor,
+                    0,
+                    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                );
+                video_context.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
+                video_context.VideoProcessorSetStreamColorSpace1(
+                    &processor,
+                    0,
+                    if video.hdr {
+                        DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709
+                    } else {
+                        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709
+                    },
+                );
+                video_context.VideoProcessorSetOutputColorSpace1(
+                    &processor,
+                    if video.hdr {
+                        DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020
+                    } else {
+                        DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
+                    },
+                );
+                let target = RECT {
+                    left: 0,
+                    top: 0,
+                    right: video.width as i32,
+                    bottom: video.height as i32,
+                };
+                video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&target));
+                video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&target));
+                Conversion::Processor {
+                    video_device,
+                    context: video_context,
+                    enumerator,
+                    processor,
+                }
+            } else {
+                let shader = p010::Converter::new(&device, video.width, video.height)
+                    .inspect_err(|_| {
+                        log::warn!(target:crate::diagnostics::TARGET,"capture_p010 shader_init=failed");
+                    })
+                    .context(crate::config::EncoderIssue::TenBit)?;
+                log::info!(target:crate::diagnostics::TARGET,"capture_p010 conversion=shader_bt709 destination=encoder_planes");
+                Conversion::Sdr10(shader)
             };
-            video_context.VideoProcessorSetStreamDestRect(&processor, 0, true, Some(&target));
-            video_context.VideoProcessorSetOutputTargetRect(&processor, true, Some(&target));
             let allocator: IMFVideoSampleAllocatorEx = {
                 let mut raw = std::ptr::null_mut();
                 MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut raw)?;
@@ -1216,10 +1326,7 @@ impl Capture {
                 duplication,
                 output,
                 capture_bounds: [rect.left, rect.top, rect.right, rect.bottom],
-                video_device,
-                context: video_context,
-                enumerator,
-                processor,
+                conversion,
                 allocator,
                 video,
                 frames: 0,
@@ -1432,57 +1539,11 @@ impl Capture {
                         let mut raw = std::ptr::null_mut();
                         buffer.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
                         let texture = ID3D11Texture2D::from_raw(raw);
-                        let mut input = None;
-                        self.video_device
-                            .CreateVideoProcessorInputView(
-                                &desktop,
-                                &self.enumerator,
-                                &D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-                                    ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-                                    ..Default::default()
-                                },
-                                Some(&mut input),
-                            )
-                            .map_err(|error| {
-                                capture_error(error, "processor_input_view", || {
-                                    self._desktop.capture_changed(true)
-                                })
-                            })?;
-                        let mut output = None;
-                        let index = buffer.GetSubresourceIndex()?;
-                        ensure!(index == 0, "unexpected allocator texture subresource");
-                        self.video_device
-                            .CreateVideoProcessorOutputView(
-                                &texture,
-                                &self.enumerator,
-                                &D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                                    ..Default::default()
-                                },
-                                Some(&mut output),
-                            )
-                            .map_err(|error| {
-                                capture_error(error, "processor_output_view", || {
-                                    self._desktop.capture_changed(true)
-                                })
-                            })?;
-                        let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
-                            Enable: true.into(),
-                            pInputSurface: ManuallyDrop::new(input),
-                            ..Default::default()
-                        };
-                        let converted = self.context.VideoProcessorBlt(
-                            &self.processor,
-                            &output.context("conversion view missing")?,
-                            0,
-                            std::slice::from_ref(&stream),
+                        ensure!(
+                            buffer.GetSubresourceIndex()? == 0,
+                            "unexpected allocator texture subresource"
                         );
-                        drop(ManuallyDrop::take(&mut stream.pInputSurface));
-                        converted.map_err(|error| {
-                            capture_error(error, "processor_blit", || {
-                                self._desktop.capture_changed(true)
-                            })
-                        })?;
+                        self.convert_frame(&desktop, &texture)?;
                         let captured_at = if let Some(frame) = &cursorless_frame {
                             u64::try_from(frame.0.SystemRelativeTime()?.Duration)?
                         } else if info.LastPresentTime > 0 {
