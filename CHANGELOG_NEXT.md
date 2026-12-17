@@ -1,3 +1,7 @@
+EvoParseq Next — 1.0.0-next.30
+
+• Check desktop frame release before encoder submission. Recover once from a DXGI frame ownership error without disconnecting the session.
+
 EvoParseq Next — 1.0.0-next.29
 
 • Request Windows Advanced Color on the active Alluno virtual display even when HDR capability flags are initially empty. Retry failed requests up to 30 times total and verify PQ output.

@@ -541,13 +541,65 @@ impl Encoder {
     }
 }
 
-struct Acquired(IDXGIOutputDuplication);
-impl Drop for Acquired {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = self.0.ReleaseFrame();
+// Arm only after a successful AcquireNextFrame. Consume the release operation
+// before calling DXGI: even a failed release must not be repeated by Drop.
+struct Acquired<F: FnOnce() -> windows::core::Result<()>>(Option<F>);
+
+impl<F: FnOnce() -> windows::core::Result<()>> Acquired<F> {
+    fn finish(&mut self) -> Result<()> {
+        if let Some(release) = self.0.take() {
+            release().map_err(|error| capture_error(error, "release_frame", || Ok(false)))?;
         }
+        Ok(())
     }
+}
+
+impl<F: FnOnce() -> windows::core::Result<()>> Drop for Acquired<F> {
+    fn drop(&mut self) {
+        // Preserve the original conversion/setup error. finish logs any release error.
+        let _ = self.finish();
+    }
+}
+
+#[derive(Debug)]
+struct FrameStateLost;
+impl std::fmt::Display for FrameStateLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DXGI duplication frame state lost")
+    }
+}
+impl std::error::Error for FrameStateLost {}
+
+// A newly opened duplication can lose frame ownership just after its first key.
+// A key alone must not replenish the session budget for this specific error.
+#[cfg(feature = "devices")]
+pub(crate) fn take_frame_reset(error: &anyhow::Error, used: &mut bool) -> bool {
+    if *used || !error.is::<FrameStateLost>() {
+        return false;
+    }
+    *used = true;
+    true
+}
+
+#[cfg(all(test, feature = "devices"))]
+#[test]
+fn frame_reset_is_scoped_to_dxgi_ownership_and_bounded() {
+    let invalid = || windows::core::Error::from_hresult(DXGI_ERROR_INVALID_CALL);
+    let mut used = false;
+    let lost = windows::core::Error::from_hresult(DXGI_ERROR_ACCESS_LOST);
+    let first = capture_error(lost, "acquire_frame", || Ok(false));
+    assert!(topology_transition(&first));
+    assert!(!take_frame_reset(&first, &mut used));
+    let blit = capture_error(invalid(), "processor_blit", || Ok(false));
+    assert!(!take_frame_reset(&blit, &mut used));
+    assert!(!take_frame_reset(&invalid().into(), &mut used));
+    let changed = capture_error(invalid(), "acquire_frame", || Ok(true));
+    assert!(topology_transition(&changed));
+    assert!(!take_frame_reset(&changed, &mut used));
+    let second = capture_error(invalid(), "acquire_frame", || Ok(false));
+    assert!(!topology_transition(&second));
+    assert!(take_frame_reset(&second, &mut used));
+    assert!(!take_frame_reset(&second, &mut used));
 }
 
 fn pointer_only(present: i64, refresh: bool, pending: usize) -> bool {
@@ -587,10 +639,14 @@ fn capture_error(
     changed: impl FnOnce() -> Result<bool>,
 ) -> anyhow::Error {
     log::warn!(target: crate::diagnostics::TARGET, "capture_api={} hresult=0x{:08X}", stage, error.code().0 as u32);
-    // INVALID_CALL alone is a programming/API error, never a retry signal.
-    // Only desktop/graphics calls use this helper; encoder errors bypass it.
-    if error.code() == DXGI_ERROR_INVALID_CALL && matches!(changed(), Ok(true)) {
-        return anyhow::Error::from(error).context(DesktopChanged);
+    if error.code() == DXGI_ERROR_INVALID_CALL {
+        if matches!(changed(), Ok(true)) {
+            return anyhow::Error::from(error).context(DesktopChanged);
+        }
+        // Only these two ownership calls qualify for the separate one-shot reset.
+        if matches!(stage, "acquire_frame" | "release_frame") {
+            return anyhow::Error::from(error).context(FrameStateLost);
+        }
     }
     anyhow::Error::from(error).context(DesktopUnavailable)
 }
@@ -1445,7 +1501,7 @@ impl Capture {
                             Duration::from_nanos(1_000_000_000 / u64::from(self.video.fps)),
                         );
                         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-                        let mut acquired = None;
+                        let mut acquired = Acquired(None);
                         let mut cursorless_frame = None;
                         let captured = Instant::now();
                         let desktop = if let Some(source) = &self.cursorless {
@@ -1489,7 +1545,8 @@ impl Capture {
                                     })
                                 })?,
                             }
-                            acquired = Some(Acquired(duplication.clone()));
+                            let owner = duplication.clone();
+                            acquired.0 = Some(move || owner.ReleaseFrame());
                             let composition = self.cursor_composition.update(
                                 info.LastMouseUpdateTime != 0,
                                 info.PointerPosition.Visible.as_bool(),
@@ -1503,7 +1560,7 @@ impl Capture {
                                 if let Ok(source) =
                                     crate::cursorless_capture::Capture::open(&self._device, monitor)
                                 {
-                                    drop(acquired);
+                                    acquired.finish()?;
                                     self.duplication = None;
                                     self.cursorless = Some(source);
                                     self.meters.set_cursor_composition(2);
@@ -1517,14 +1574,13 @@ impl Capture {
                                 self.submitted.len(),
                             ) {
                                 self.next_frame = Instant::now();
-                                drop(acquired);
+                                acquired.finish()?;
                                 return self.recover_idle();
                             }
                             resource
                                 .context("desktop texture missing")?
                                 .cast::<ID3D11Texture2D>()?
                         };
-                        let _acquired = acquired;
                         if self.video.hdr {
                             let mut d = D3D11_TEXTURE2D_DESC::default();
                             desktop.GetDesc(&mut d);
@@ -1547,6 +1603,10 @@ impl Capture {
                             "unexpected allocator texture subresource"
                         );
                         self.convert_frame(&desktop, &texture)?;
+                        // Only the allocator texture is submitted to the encoder.
+                        // No more commands use the duplication surface after conversion.
+                        drop(desktop);
+                        acquired.finish()?;
                         let captured_at = if let Some(frame) = &cursorless_frame {
                             u64::try_from(frame.0.SystemRelativeTime()?.Duration)?
                         } else if info.LastPresentTime > 0 {
@@ -1635,6 +1695,38 @@ impl Capture {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn frame_release_is_once_only_on_success_and_early_exit() {
+        let calls = std::cell::Cell::new(0);
+        let release = || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        };
+        let mut frame = Acquired(None);
+        frame.finish().unwrap();
+        assert_eq!(calls.get(), 0);
+        frame.0 = Some(release);
+        frame.finish().unwrap();
+        assert_eq!(calls.get(), 1);
+        drop(frame);
+        assert_eq!(calls.get(), 1);
+        drop(Acquired(Some(release)));
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn failed_release_is_reported_without_double_release() {
+        let mut calls = 0;
+        let mut frame = Acquired(Some(|| {
+            calls += 1;
+            Err(windows::core::Error::from_hresult(DXGI_ERROR_INVALID_CALL))
+        }));
+        let error = frame.finish().unwrap_err();
+        assert!(error.is::<FrameStateLost>());
+        drop(frame);
+        assert_eq!(calls, 1);
+    }
+
     #[test]
     fn invalid_capture_calls_require_positive_desktop_switch_evidence() {
         let invalid = || windows::core::Error::from_hresult(DXGI_ERROR_INVALID_CALL);

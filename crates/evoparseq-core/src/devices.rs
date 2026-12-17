@@ -3,7 +3,7 @@ use crate::{
     config::Video,
     control::{State, ABSOLUTE},
     media::{Meters, Source},
-    windows::Capture,
+    windows::{take_frame_reset, Capture},
 };
 use alluno_input_core::{Host, Key, Keyboard, Mouse, MouseButton};
 use alluno_input_windows::{scan, Input};
@@ -501,6 +501,7 @@ pub struct Desktop {
     requested: u8,
     epoch: u32,
     recoveries: u8,
+    frame_reset_used: bool,
     // Last: retain display power through capture and owned-monitor cleanup.
     _power: crate::display_power::DisplayPower,
 }
@@ -518,6 +519,7 @@ impl Desktop {
             requested: 0,
             epoch: 0,
             recoveries: 0,
+            frame_reset_used: false,
             _power: power,
         };
         desktop.switch(mode)?;
@@ -915,6 +917,12 @@ impl Source for Desktop {
             }
         }
         match self.capture.as_mut().unwrap().poll() {
+            Err(error) if take_frame_reset(&error, &mut self.frame_reset_used) => {
+                log::warn!(target:crate::diagnostics::TARGET,"capture_recovery=started reason=dxgi_frame_state");
+                self.reopen()?;
+                log::info!(target:crate::diagnostics::TARGET,"capture_recovery=completed reason=dxgi_frame_state");
+                Ok(None)
+            }
             Err(error) if crate::windows::topology_transition(&error) => {
                 ensure!(
                     self.recoveries < 3,
