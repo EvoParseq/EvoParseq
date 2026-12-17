@@ -121,7 +121,12 @@ impl Package {
         ensure!(list != -1, "Cannot enumerate display/input devices");
         Ok(Devices(list))
     }
-    fn existing(self, list: &Devices) -> Result<Option<(SP_DEVINFO_DATA, bool)>> {
+    // Installation reuses any compatible device. Removal must match both
+    // the located devnode and our exact instance, regardless of enumeration order.
+    fn accepts(self, owner: Option<u32>, node: u32, instance: &[u16]) -> bool {
+        owner.is_none_or(|owned| owned == node && matches_id(instance, self.instance))
+    }
+    fn existing(self, list: &Devices, owner: Option<u32>) -> Result<Option<SP_DEVINFO_DATA>> {
         let mut index = 0;
         loop {
             let mut data = blank();
@@ -159,14 +164,16 @@ impl Package {
                         id.len() as u32,
                         null_mut(),
                     ))?;
-                    return Ok(Some((data, matches_id(&id, self.instance))));
+                    if self.accepts(owner, data.DevInst, &id) {
+                        return Ok(Some(data));
+                    }
                 }
             }
         }
     }
     fn install(self, folder: &Path) -> Result<bool> {
         let list = self.devices()?;
-        if self.existing(&list)?.is_some() {
+        if self.existing(&list, None)?.is_some() {
             return Ok(false);
         }
         verify(folder, self.inf)?;
@@ -228,7 +235,7 @@ pub(super) fn uninstall() -> Result<()> {
         }
         ensure!(state == CR_SUCCESS, "Cannot check virtual device ownership");
         let list = package.devices()?;
-        if let Some((data, true)) = package.existing(&list)? {
+        if let Some(data) = package.existing(&list, Some(node))? {
             let mut reboot = 0;
             unsafe {
                 check(DiUninstallDevice(null_mut(), list.0, &data, 0, &mut reboot))?;
@@ -263,6 +270,25 @@ fn verify(folder: &Path, inf: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn removal_finds_private_node_after_a_shared_hardware_match() {
+        for package in [DISPLAY, INPUT] {
+            let peers = [
+                (11, wide("ROOT\\OTHER\\0000")),
+                (22, wide(package.instance)),
+            ];
+            let select = |owner| {
+                peers
+                    .iter()
+                    .find(|(node, id)| package.accepts(owner, *node, id))
+                    .map(|pair| pair.0)
+            };
+            assert_eq!(select(None), Some(11));
+            assert_eq!(select(Some(22)), Some(22));
+            assert_eq!(select(Some(11)), None);
+            assert_eq!(select(Some(33)), None);
+        }
+    }
     #[test]
     fn explicit_selection_and_exact_hardware_only() {
         for (choice, n) in [("display", 1), ("input", 1), ("both", 2)] {
