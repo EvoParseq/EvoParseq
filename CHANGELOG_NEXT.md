@@ -1,7 +1,7 @@
 EvoParseq Next — 1.0.0-next.26
 
 • Prevent small capture wakeup delays from accumulating and report cumulative decoder work for interval measurements.
-• Accept fresh AV1 recovery requests after feedback covers the last key tile and bound duplicate suppression to 100 ms.
+• Accept fresh AV1 recovery requests after feedback covers the last key tile and retain RTT-based protection for in-flight responses.
 • Check AMD AV1 key headers before sending and wait for random access on each AV1 stream generation.
 • Present validated pairs of AV1 tile groups to Intel oneVPL as one group while preserving early tile delivery.
 

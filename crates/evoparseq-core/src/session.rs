@@ -545,12 +545,18 @@ impl KeyRequests {
             }
         }
     }
-    fn av1_request(&mut self, now: u64, ack: crate::recovery::Ack, urgent: bool) -> bool {
+    fn av1_request(
+        &mut self,
+        now: u64,
+        ack: crate::recovery::Ack,
+        rtt: Option<u64>,
+        urgent: bool,
+    ) -> bool {
         // A request covering a sent response is fresh, even if the decoder
         // rejected that picture. An ACK is not evidence of decode success.
         let fresh = self.sent_key.is_some_and(|seq| ack.contains(seq));
-        // Without proof of progress allow the normal receiver retry at 100 ms.
-        self.admit(now, None, urgent || fresh)
+        // While the response may still be in flight, keep the RTT guard.
+        self.admit(now, rtt, urgent || fresh)
     }
     // Receiver retries after 100 ms. Allow a round trip for the first
     // response, but never block local recovery after a missed send deadline.
@@ -568,27 +574,28 @@ impl KeyRequests {
 fn av1_request_tracks_complete_response_not_first_tile() {
     let mut requests = KeyRequests::default();
     let mut ack = crate::recovery::Ack::default();
-    assert!(requests.av1_request(0, ack, false));
+    assert!(requests.av1_request(0, ack, Some(120_000), false));
     requests.sent_av1(Some((0, false, true)), true, u32::MAX);
     ack.observe(u32::MAX);
-    assert!(!requests.av1_request(10, ack, false));
+    assert!(!requests.av1_request(10, ack, Some(120_000), false));
     requests.sent_av1(Some((1, true, false)), false, 0);
-    assert!(!requests.av1_request(11, ack, false));
+    assert!(!requests.av1_request(11, ack, Some(120_000), false));
     ack.observe(0);
-    assert!(requests.av1_request(12, ack, false));
-    assert!(!requests.av1_request(13, ack, false));
+    assert!(requests.av1_request(12, ack, Some(120_000), false));
+    assert!(!requests.av1_request(13, ack, Some(120_000), false));
     requests.sent_av1(None, false, 1);
     ack.observe(1);
-    assert!(!requests.av1_request(14, ack, false));
+    assert!(!requests.av1_request(14, ack, Some(120_000), false));
     requests.sent_av1(None, true, 2);
     ack.observe(2);
-    assert!(requests.av1_request(15, ack, false));
+    assert!(requests.av1_request(15, ack, Some(120_000), false));
     requests.sent_av1(Some((0, false, true)), true, 3);
     requests.sent_av1(Some((2, true, false)), false, 4);
     ack.observe(4);
-    assert!(!requests.av1_request(16, ack, false));
-    assert!(requests.av1_request(100_015, ack, false));
-    assert!(requests.av1_request(100_016, ack, true));
+    assert!(!requests.av1_request(16, ack, Some(120_000), false));
+    assert!(!requests.av1_request(100_015, ack, Some(120_000), false));
+    assert!(requests.av1_request(220_015, ack, Some(120_000), false));
+    assert!(requests.av1_request(220_016, ack, Some(120_000), true));
 }
 #[test]
 fn repeated_key_requests_do_not_restart_recovery() {
@@ -785,7 +792,7 @@ async fn send_worker(
                         log::warn!(target:crate::diagnostics::TARGET,"av1_recovery=full_frame_requested");
                     }
                     let now=start.elapsed().as_micros() as u64;
-                    let admitted=if video.codec==crate::config::VideoCodec::Av1 {key_requests.av1_request(now,Default::default(),urgent)}else{key_requests.admit(now,controller.rtt_us(),urgent)};
+                    let admitted=if video.codec==crate::config::VideoCodec::Av1 {key_requests.av1_request(now,Default::default(),controller.rtt_us(),urgent)}else{key_requests.admit(now,controller.rtt_us(),urgent)};
                     if admitted{worker.force.store(true,Ordering::Release);}
                     continue;
                 }
@@ -793,7 +800,7 @@ async fn send_worker(
                 controller.feedback(report,now).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=feedback_window"))?;repair.level(controller.parity_rows(),now);
                 if !report.request_idr {for _ in 0..4{if outbox.is_full() || !repair.retry_requested(pending.as_mut(),Request{ack:report.ack,missing:report.nacks(),now,rtt:controller.rtt_us().unwrap_or(50_000)},payload_limit,&mut extra)?{break;}outbox.push(&extra,repair.deadline(),Kind::Retry)?;wake=Instant::now();}}
                 if report.request_idr {
-                    let admitted=if video.codec==crate::config::VideoCodec::Av1 {key_requests.av1_request(now,report.ack,false)}else{key_requests.admit(now,controller.rtt_us(),false)};
+                    let admitted=if video.codec==crate::config::VideoCodec::Av1 {key_requests.av1_request(now,report.ack,controller.rtt_us(),false)}else{key_requests.admit(now,controller.rtt_us(),false)};
                     if admitted{worker.force.store(true,Ordering::Release);}
                 }
                 if old!=controller.bitrate(){worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);pacer.set_bitrate(controller.wire_budget())?;wake=Instant::now();}
