@@ -575,8 +575,8 @@ impl Desktop {
         self.capture.take();
         *self.meters.output.lock().unwrap() = None;
         let mut stage = "topology";
-        let mut hdr = crate::display_mode::HdrActivation::default();
-        let attempts = if self.video.hdr && self.monitor.is_some() {
+        let mut hdr = crate::display_mode::HdrActivation::for_stream(self.video.hdr);
+        let attempts = if self.monitor.is_some() {
             attempts.max(35)
         } else {
             attempts
@@ -602,9 +602,12 @@ impl Desktop {
                             return Ok(None);
                         }
                     }
-                    if self.video.hdr {
-                        stage = "hdr_target";
-                        hdr.request(&monitor.added)?;
+                    {
+                        stage = "color_target";
+                        if !hdr.request(&monitor.added)? {
+                            ensure!(polls < attempts, crate::config::EncoderIssue::Capture);
+                            return Ok(None);
+                        }
                         // Advanced Color can trigger a second display transition.
                         if let Some(mode) = monitor.pending_mode {
                             if !crate::display_mode::confirmed(&name, mode)? {
@@ -620,12 +623,24 @@ impl Desktop {
                     return Ok(None);
                 };
                 stage = "open_output";
-                match Capture::target(self.video, Some(&name), self.meters.clone()) {
+                match Capture::target(
+                    self.video,
+                    Some(&name),
+                    self.meters.clone(),
+                    self.monitor.is_some(),
+                ) {
                     Ok(capture) => {
-                        if self.monitor.is_some() && self.video.hdr {
-                            log::info!(target:crate::diagnostics::TARGET,"vdd_hdr capture=ready polls={polls}");
+                        if self.monitor.is_some() {
+                            log::info!(target:crate::diagnostics::TARGET,"vdd_hdr capture=ready polls={polls} active={} ten_bit={}",self.video.hdr,self.video.is_10bit());
                         }
                         Ok(Some(capture))
+                    }
+                    Err(error) if error.is::<crate::windows::SdrPending>() => {
+                        stage = "sdr_activation";
+                        if polls >= attempts {
+                            return Err(error.context(crate::config::EncoderIssue::Capture));
+                        }
+                        Ok(None)
                     }
                     Err(error)
                         if self.monitor.is_some()

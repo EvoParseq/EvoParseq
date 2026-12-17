@@ -474,3 +474,7 @@ behavior and bounds, not a measured live WAN/GPU performance improvement.
 Version and manual updates: the ordinary-user tray menu and Settings window display the product version, running service version and update status. Download opens the tested MSI on GitHub; installation is manual and preserves persistent state during upgrades. See [native update policy](../README.md#native-version-and-manual-updates) and [changelog](../CHANGELOG_NEXT.md).
 
 The compact tray menu contains Settings, the product version, connection status, Connect/Disconnect/Reconnect and service installation. Pairing keys, startup preference and update/changelog actions live in Settings. Install is enabled only when the Windows service manager confirms the service is absent; stopped or unqueryable services do not enable installation. Settings stays accessible when the service is offline, with pairing controls disabled until the authenticated local controller is available.
+
+### Virtual display color mode
+
+For each session-owned display, the host requests Windows HDR only for an HDR stream. SDR, including 10-bit SDR, turns HDR off on that target. The host checks the DXGI output color space before starting capture. Physical display settings are left unchanged. The signed Rubylight 7.9.6 driver always advertises HDR capability in its EDID, so Windows can still show the HDR switch when SDR is active.

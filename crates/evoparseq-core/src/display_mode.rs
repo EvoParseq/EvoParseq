@@ -174,11 +174,18 @@ const MAX_REQUESTS: u8 = 30;
 
 #[derive(Default)]
 pub(crate) struct HdrActivation {
+    requested: bool,
     attempts: u8,
     accepted: Option<(i64, u32)>,
 }
 
 impl HdrActivation {
+    pub(super) fn for_stream(requested: bool) -> Self {
+        Self {
+            requested,
+            ..Self::default()
+        }
+    }
     // The caller refreshes the session-owned target and paces retries at 100 ms.
     // Empty capability flags are common during virtual monitor arrival.
     fn submit(
@@ -186,46 +193,55 @@ impl HdrActivation {
         target: (i64, u32),
         flags: u32,
         active: bool,
-        enable: impl FnOnce() -> i32,
-    ) {
+        set: impl FnOnce(bool) -> i32,
+    ) -> bool {
         if self.accepted != Some(target) {
             self.accepted = None;
         }
-        if active || flags & 8 != 0 || self.accepted.is_some() || self.attempts >= MAX_REQUESTS {
-            return;
+        if active == self.requested {
+            self.accepted = None;
+            return true;
+        }
+        if flags & 8 != 0 || self.accepted.is_some() || self.attempts >= MAX_REQUESTS {
+            return false;
         }
         self.attempts += 1;
-        let rc = enable();
+        let rc = set(self.requested);
         log::info!(target:crate::diagnostics::TARGET,
-            "vdd_hdr enable=advanced_color attempt={} status={rc}", self.attempts);
+            "vdd_hdr requested={} attempt={} status={rc}",self.requested, self.attempts);
         if rc == 0 {
             self.accepted = Some(target);
         }
+        false
     }
 
-    pub(crate) fn request(&mut self, target: &crate::vdd::Target) -> Result<()> {
+    pub(crate) fn request(&mut self, target: &crate::vdd::Target) -> Result<bool> {
         let _desktop =
             crate::desktop_access::Binding::attach().context(crate::windows::DesktopUnavailable)?;
         let Some((flags, active)) = read_color(target) else {
-            return Ok(());
+            // A missing Windows sample is unknown. Require DXGI confirmation.
+            return Ok(true);
         };
-        let packet = dc::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE {
-            header: target_header(
-                target,
-                dc::DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE,
-                std::mem::size_of::<dc::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE>(),
-            ),
-            Anonymous: dc::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE_0 { value: 1 },
-        };
-        let enable = || {
+        let set = |requested: bool| {
+            let packet = dc::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE {
+                header: target_header(
+                    target,
+                    dc::DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE,
+                    std::mem::size_of::<dc::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE>(),
+                ),
+                Anonymous: dc::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE_0 {
+                    value: u32::from(requested),
+                },
+            };
+
             // SAFETY: packet starts with the SDK header and lives through this synchronous call.
             unsafe { dc::DisplayConfigSetDeviceInfo(std::ptr::from_ref(&packet).cast()) }
         };
         let key = (target.adapter_luid, target.target_id);
-        self.submit(key, flags, active, enable);
+        let matched = self.submit(key, flags, active, set);
         // Windows acknowledging the request does not establish HDR. Capture::target
         // checks DXGI PQ/BT.2020 on each poll, including the final attempt.
-        Ok(())
+        Ok(self.requested || matched)
     }
 }
 
@@ -267,29 +283,57 @@ fn read_color(target: &crate::vdd::Target) -> Option<(u32, bool)> {
 }
 
 #[test]
+fn sdr_requires_inactive_readback_and_never_enables_hdr() {
+    let mut sdr = HdrActivation::for_stream(false);
+    let id = (4, 9);
+    assert!(!sdr.submit(id, 0x73, true, |enable| {
+        assert!(!enable);
+        87
+    }));
+    assert!(!sdr.submit(id, 0x73, true, |enable| {
+        assert!(!enable);
+        0
+    }));
+    assert!(!sdr.submit(id, 0x73, true, |_| panic!("duplicate")));
+    assert!(sdr.submit(id, 0x51, false, |_| panic!("already SDR")));
+    assert!(sdr.submit(id, 0, false, |_| panic!("SDR only")));
+    assert!(!sdr.submit(id, 8, true, |_| panic!("policy")));
+    assert_eq!(sdr.attempts, 2);
+    assert!(!sdr.submit(id, 0x73, true, |_| 0));
+    assert!(sdr.submit(id, 0x51, false, |_| panic!()));
+    assert_eq!(sdr.attempts, 3);
+    let mut hdr = HdrActivation::for_stream(true);
+    assert!(!hdr.submit(id, 0x51, false, |enable| {
+        assert!(enable);
+        0
+    }));
+    assert!(hdr.submit(id, 0x73, true, |_| panic!()));
+}
+
+#[test]
 fn empty_flags_retry_failures_but_stop_on_acceptance() {
-    let mut hdr = HdrActivation::default();
+    let mut hdr = HdrActivation::for_stream(true);
     let target = (11, 2);
-    hdr.submit(target, 0, false, || 87);
-    hdr.submit(target, 0, false, || 0);
-    hdr.submit(target, 0, false, || panic!("duplicate request"));
+    hdr.submit(target, 0, false, |_| 87);
+    hdr.submit(target, 0, false, |_| 0);
+    hdr.submit(target, 0, false, |_| panic!("duplicate request"));
     assert_eq!(hdr.attempts, 2);
     assert_eq!(hdr.accepted, Some(target));
-    hdr.submit((11, 3), 17, false, || 0);
+    hdr.submit((11, 3), 17, false, |_| 0);
     assert_eq!(hdr.accepted, Some((11, 3)));
-    hdr.submit((12, 3), 1, false, || 0);
+    hdr.submit((12, 3), 1, false, |_| 0);
     assert_eq!(hdr.attempts, 4);
 }
 
 #[test]
 fn delayed_activation_can_succeed_on_the_last_attempt() {
-    let mut hdr = HdrActivation::default();
+    let mut hdr = HdrActivation::for_stream(true);
     let target = (11, 2);
     for _ in 1..30 {
-        hdr.submit(target, 0, false, || 31);
+        hdr.submit(target, 0, false, |_| 31);
     }
-    hdr.submit(target, 8, false, || panic!("policy"));
-    hdr.submit(target, 0, false, || 0);
+    hdr.submit(target, 8, false, |_| panic!("policy"));
+    hdr.submit(target, 0, false, |_| 0);
     assert_eq!(hdr.accepted, Some(target));
     assert_eq!(hdr.attempts, 30);
 }
@@ -297,14 +341,14 @@ fn delayed_activation_can_succeed_on_the_last_attempt() {
 #[test]
 fn hdr_budget_survives_target_changes_and_respects_policy() {
     assert_eq!(std::mem::size_of::<ColorInfo2>(), 36);
-    let mut hdr = HdrActivation::default();
+    let mut hdr = HdrActivation::for_stream(true);
     for flags in [8, 9, 17 | 8] {
-        hdr.submit((1, 0), flags, false, || panic!("policy"));
+        hdr.submit((1, 0), flags, false, |_| panic!("policy"));
     }
-    hdr.submit((1, 0), 17, true, || panic!("active"));
+    hdr.submit((1, 0), 17, true, |_| panic!("active"));
     assert_eq!(hdr.attempts, 0);
     for id in 0..50 {
-        hdr.submit((1, id), 0, false, || 50);
+        hdr.submit((1, id), 0, false, |_| 50);
     }
     assert_eq!(hdr.attempts, 30);
     assert_eq!(hdr.accepted, None);

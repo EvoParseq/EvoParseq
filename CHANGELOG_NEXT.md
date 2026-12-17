@@ -1,3 +1,7 @@
+EvoParseq Next — 1.0.0-next.34
+
+• Switch the session virtual monitor back to Windows SDR for both 8-bit and 10-bit SDR streams and confirm the output color space before capture.
+
 EvoParseq Next — 1.0.0-next.33
 
 • Add direct GPU conversion to NVIDIA encoder surfaces for HDR and HEVC 4:4:4 when video processor formats are unavailable.

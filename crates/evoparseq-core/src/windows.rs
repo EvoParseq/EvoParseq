@@ -607,6 +607,27 @@ fn pointer_only(present: i64, refresh: bool, pending: usize) -> bool {
 }
 
 #[derive(Debug)]
+pub(crate) struct SdrPending;
+impl std::fmt::Display for SdrPending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Virtual display has not switched to SDR")
+    }
+}
+impl std::error::Error for SdrPending {}
+fn sdr_space(space: DXGI_COLOR_SPACE_TYPE) -> bool {
+    matches!(
+        space,
+        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 | DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709
+    )
+}
+#[test]
+fn sdr_requires_a_known_sdr_output_regardless_of_bit_depth() {
+    assert!(sdr_space(DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709));
+    assert!(sdr_space(DXGI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709));
+    assert!(!sdr_space(DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020));
+    assert!(!sdr_space(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709));
+}
+#[derive(Debug)]
 pub(crate) struct OutputUnavailable;
 impl std::fmt::Display for OutputUnavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1023,12 +1044,13 @@ impl Capture {
     }
 
     pub fn open(video: Video) -> Result<Self> {
-        Self::target(video, None, Default::default())
+        Self::target(video, None, Default::default(), false)
     }
     pub(crate) fn target(
         video: Video,
         name: Option<&str>,
         meters: Arc<crate::media::Meters>,
+        session_vdd: bool,
     ) -> Result<Self> {
         let video = video.validate()?;
         meters.capture_progress.preparing();
@@ -1089,12 +1111,16 @@ impl Capture {
                 }
             }
             let (adapter, output, identity) = found.context(OutputUnavailable)?;
-            if video.hdr {
+            if video.hdr || session_vdd {
                 let hdr_output: IDXGIOutput6 = output.cast()?;
                 let desc = hdr_output.GetDesc1()?;
                 let pq = desc.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
-                log::info!(target:crate::diagnostics::TARGET,"capture_hdr pq2020={pq} bits_per_color={}",desc.BitsPerColor);
-                ensure!(pq, crate::config::EncoderIssue::HdrDisplay);
+                log::info!(target:crate::diagnostics::TARGET,"capture_hdr pq2020={pq} bits_per_color={} color_space={} requested_hdr={}",desc.BitsPerColor,desc.ColorSpace.0,video.hdr);
+                if video.hdr {
+                    ensure!(pq, crate::config::EncoderIssue::HdrDisplay);
+                } else {
+                    ensure!(sdr_space(desc.ColorSpace), SdrPending);
+                }
             }
             let adapter_desc = adapter.GetDesc1()?;
             log::info!(target:crate::diagnostics::TARGET,"capture_vendor=0x{:04X} application_adapter_transfer=none provider_internal_copies=unverified", identity.vendor_id);

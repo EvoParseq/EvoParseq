@@ -315,7 +315,7 @@ fn capture(stream: crate::config::Stream) -> Worker {
     );
     #[cfg(not(feature = "devices"))]
     let mut worker = Worker::spawn_config(
-        move || crate::windows::Capture::target(video, None, data),
+        move || crate::windows::Capture::target(video, None, data, false),
         Some(initial),
     );
     worker.meters = meters;
