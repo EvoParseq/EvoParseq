@@ -32,7 +32,13 @@ impl ModePoll {
         mut publish: impl FnMut() -> Result<()>,
     ) -> Result<bool> {
         match result {
-            Ok(true) => return Ok(true),
+            Ok(true) => {
+                // A color change can restore the arrival timing after Windows
+                // has already confirmed this mode. Allow another submission
+                // while keeping the original bounded retry budget.
+                self.submitted = false;
+                return Ok(true);
+            }
             Err(error) if !error.is::<ModeUnavailable>() => return Err(error),
             Err(_) | Ok(false) => {}
         }
@@ -388,6 +394,15 @@ mod tests {
         };
         assert!(!submitted.observe(Ok(false), || panic!()).unwrap());
         assert!(submitted.observe(Ok(true), || panic!()).unwrap());
+        assert!(!submitted.submitted);
+        assert_eq!(submitted.misses, 1);
+        // HDR switched 60 Hz back to the preferred 240 Hz. A second
+        // submission can now run and get its own readback.
+        submitted.submitted = true;
+        assert!(!submitted.observe(Ok(false), || panic!()).unwrap());
+        assert_eq!(submitted.misses, 2);
+        assert!(submitted.observe(Ok(true), || panic!()).unwrap());
+        assert!(!submitted.submitted);
         let mut stuck = ModePoll::default();
         for _ in 0..5 {
             assert!(!stuck
