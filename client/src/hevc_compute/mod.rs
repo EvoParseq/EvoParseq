@@ -44,7 +44,7 @@ const LABELS: [&str; 8] = [
 ];
 fn fixture_batch() -> Vec<u32> {
     let mut batch = vec![0; BATCH as usize * 64];
-    for (i, slot) in batch.chunks_exact_mut(64).enumerate() {
+    for (i, slot) in batch.as_chunks_mut::<64>().0.iter_mut().enumerate() {
         let bytes = VECTORS.get(i % 8).copied().unwrap_or(&VECTORS[0][..50]);
         slot[0] = bytes.len() as u32;
         for (n, byte) in bytes.iter().enumerate() {
