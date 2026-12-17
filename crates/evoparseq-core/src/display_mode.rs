@@ -150,7 +150,8 @@ impl HdrActivation {
             // SAFETY: packet starts with the SDK header and lives through this synchronous call.
             unsafe { dc::DisplayConfigSetDeviceInfo(std::ptr::from_ref(&packet).cast()) }
         };
-        self.submit((target.adapter_luid, target.target_id), flags, active, enable);
+        let key = (target.adapter_luid, target.target_id);
+        self.submit(key, flags, active, enable);
         // Windows acknowledging the request does not establish HDR. Capture::target
         // checks DXGI PQ/BT.2020 on each poll, including the final attempt.
         Ok(())
@@ -207,6 +208,19 @@ fn empty_flags_retry_failures_but_stop_on_acceptance() {
     assert_eq!(hdr.accepted, Some((11, 3)));
     hdr.submit((12, 3), 1, false, || 0);
     assert_eq!(hdr.attempts, 4);
+}
+
+#[test]
+fn delayed_activation_can_succeed_on_the_last_attempt() {
+    let mut hdr = HdrActivation::default();
+    let target = (11, 2);
+    for _ in 1..30 {
+        hdr.submit(target, 0, false, || 31);
+    }
+    hdr.submit(target, 8, false, || panic!("policy"));
+    hdr.submit(target, 0, false, || 0);
+    assert_eq!(hdr.accepted, Some(target));
+    assert_eq!(hdr.attempts, 30);
 }
 
 #[test]
