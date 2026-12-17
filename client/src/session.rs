@@ -105,7 +105,7 @@ fn decoder_sample(s: &crate::video_output::Snapshot) -> serde_json::Value {
     "audio_wait":sample(&t.audio_wait),"audio_wait_count":t.audio_wait.count,
     "service":timing(&t.decoder_service),"residence":timing(&t.decoder_residence),
     "handoff":timing(&t.surface_dispatch),"prepare":timing(&t.presentation_prepare),
-    "present":timing(&t.present_call)}
+    "present_interval":timing(&t.present_interval),"present":timing(&t.present_call)}
     })
 }
 fn decoder_diagnostics(s: &crate::video_output::Snapshot) {

@@ -95,6 +95,7 @@ pub struct Controller {
     baseline_at: u64,
     feedback_deadline: Option<u64>,
     last_update: u64,
+    last_loss_cut: Option<u64>,
     pressure: bool,
     inflight: u64,
     delivered_bytes: u64,
@@ -134,6 +135,7 @@ impl Controller {
             baseline_at: now,
             feedback_deadline: None,
             last_update: now,
+            last_loss_cut: None,
             pressure: false,
             inflight: 0,
             delivered_bytes: 0,
@@ -457,7 +459,17 @@ impl Controller {
                     .pacing_at
                     .is_some_and(|at| now.saturating_sub(at) <= 200_000);
             let constrained = standing_queue || send_pressure;
-            self.rate = if self.pressure {
+            // ACK bitmap holes can age out across adjacent windows. Charge a burst once;
+            // persistent queue or fresh socket pressure still takes precedence.
+            let repeat_loss = self.pressure
+                && !constrained
+                && self
+                    .last_loss_cut
+                    .is_some_and(|last| now.saturating_sub(last) < 700_000);
+            self.rate = if repeat_loss {
+                self.rate
+            } else if self.pressure {
+                self.last_loss_cut = Some(now);
                 (u64::from(self.rate) * 7 / 10) as u32
             } else if constrained {
                 (u64::from(self.rate) * 85 / 100) as u32
@@ -504,6 +516,7 @@ impl Controller {
             // an idle desktop would keep waking and halving the bitrate.
             self.feedback_deadline = None;
             self.rate = (self.rate / 2).max(self.min);
+            self.last_loss_cut = Some(now);
             self.last_update = now;
         }
     }
@@ -702,6 +715,27 @@ mod tests {
         assert!(c.feedback(report(1), 20_000).is_err());
         c.tick(2_000_000);
         assert_eq!(c.bitrate(), 100_000); // no in-flight data, no idle backoff
+    }
+    #[test]
+    fn loss_bursts_coalesce_but_persistent_loss_and_send_pressure_cut_again() {
+        let mut c = Controller::new(20_000_000, 0).unwrap();
+        for (i, now) in [200_000u64, 400_000, 600_000, 900_000, 1_100_000]
+            .into_iter()
+            .enumerate()
+        {
+            c.sent(i as u32, 1000, now - 10_000).unwrap();
+            let before = c.rate;
+            c.pressure = true;
+            if i == 4 {
+                c.queued(10_000, now);
+            }
+            c.feedback(report(i as u32), now).unwrap();
+            if matches!(i, 1 | 2) {
+                assert_eq!(c.rate, before)
+            } else {
+                assert!(c.rate < before)
+            }
+        }
     }
     #[test]
     fn ack_window_gaps_and_history_eviction_are_not_fabricated_pressure() {

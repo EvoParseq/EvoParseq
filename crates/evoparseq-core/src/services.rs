@@ -104,7 +104,9 @@ async fn send_tagged(
         budget_10ms: 0,
     }
     .encode(bytes, &mut packet)?;
-    conn.write(&packet, Some(Duration::from_secs(2))).await?;
+    conn.write(&packet, Some(Duration::from_secs(2)))
+        .await
+        .inspect_err(|e| crate::diagnostics::transport_error("side_write", e))?;
     Ok(())
 }
 pub async fn controls(conn: &DTLSConn, panel: Option<Arc<Panel>>) -> Result<()> {
@@ -219,7 +221,7 @@ pub async fn send_audio(
             tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;
             // Recheck/consume the reservation after waking, just like video.
         }
-        let sent = crate::deadline::send(conn, &packet, deadline).await?;
+        let sent = crate::deadline::host_send(conn, &packet, deadline).await?;
         *sequence = sequence.wrapping_add(1);
         if !sent {
             return Ok(());

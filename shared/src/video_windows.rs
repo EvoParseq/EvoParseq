@@ -354,10 +354,15 @@ impl WorkerWake {
     fn arm(&self) -> bool {
         unsafe { ResetEvent(self.0).is_ok() }
     }
-    unsafe fn wait(&self, display: HANDLE) -> windows::core::Result<DisplayWake> {
+    unsafe fn wait(
+        &self,
+        display: HANDLE,
+        budget: Option<Duration>,
+    ) -> windows::core::Result<DisplayWake> {
         // Queue first: if both are ready, service input and let poll_slot take
         // the DXGI signal later. Auto-reset DXGI signals must be consumed once.
-        let status = WaitForMultipleObjects(&[self.0, display], false, 100);
+        let timeout = budget.map_or(100, |d| d.as_nanos().div_ceil(1_000_000).min(100) as u32);
+        let status = WaitForMultipleObjects(&[self.0, display], false, timeout);
         if status == WAIT_OBJECT_0 {
             Ok(DisplayWake::Input)
         } else if status == WAIT_TIMEOUT {
@@ -822,32 +827,21 @@ fn run(
         let retry_display = session.as_ref().is_some_and(Session::has_pending_display);
         let (next_generation, next_stream, frame) = {
             let mut q = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-            while (q.report.queue_depth == 0 || q.decode_wait(Instant::now()).is_some())
-                && !q.stopped
+            while !q.stopped
                 && q.report.failure_stage.is_none()
                 && q.reset_generation == generation
                 && !window.closing.load(std::sync::atomic::Ordering::Acquire)
             {
-                if let Some(wait) = q.decode_wait(Instant::now()) {
-                    #[cfg(evoparseq_product)]
-                    let waited = crate::event_log::enabled().then(Instant::now);
-                    q = shared
-                        .1
-                        .wait_timeout(
-                            q,
-                            wait.min(Duration::from_millis(if retry_display { 2 } else { 100 })),
-                        )
-                        .unwrap_or_else(|e| e.into_inner())
-                        .0;
-                    #[cfg(evoparseq_product)]
-                    if let Some(at) = waited {
-                        q.report.local_timing.audio_wait.record(at.elapsed());
-                    }
-                    if retry_display {
-                        break;
-                    }
-                    continue;
+                // If audio delays the next decode, the last converted frame
+                // can still be displayed on the DXGI signal, without polling.
+                let audio_wait = q.decode_wait(Instant::now());
+                if q.report.queue_depth != 0 && audio_wait.is_none() {
+                    break;
                 }
+                #[cfg(evoparseq_product)]
+                let waited = audio_wait
+                    .filter(|_| crate::event_log::enabled())
+                    .map(|_| Instant::now());
                 let display_wait = session.as_ref().and_then(Session::pending_wait_handle);
                 if let (Some(display), Some(wake)) = (display_wait, &shared.2) {
                     // Reset while holding the queue lock, then release it before
@@ -855,7 +849,7 @@ fn run(
                     // an already queued frame bypasses this wait altogether.
                     if wake.arm() {
                         drop(q);
-                        let ready = unsafe { wake.wait(display) };
+                        let ready = unsafe { wake.wait(display, audio_wait) };
                         if let Some(renderer) = session.as_mut().and_then(|s| s.renderer.as_mut()) {
                             match ready {
                                 Ok(DisplayWake::Display) => renderer.latency_slot = true,
@@ -864,6 +858,10 @@ fn run(
                             }
                         }
                         q = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                        #[cfg(evoparseq_product)]
+                        if let Some(at) = waited {
+                            q.report.local_timing.audio_wait.record(at.elapsed());
+                        }
                         q.check_recovery(Instant::now());
                         break;
                     }
@@ -872,10 +870,16 @@ fn run(
                     .1
                     .wait_timeout(
                         q,
-                        Duration::from_millis(if retry_display { 2 } else { 100 }),
+                        audio_wait
+                            .unwrap_or(Duration::from_millis(100))
+                            .min(Duration::from_millis(if retry_display { 2 } else { 100 })),
                     )
                     .unwrap_or_else(|e| e.into_inner())
                     .0;
+                #[cfg(evoparseq_product)]
+                if let Some(at) = waited {
+                    q.report.local_timing.audio_wait.record(at.elapsed());
+                }
                 q.check_recovery(Instant::now());
                 if retry_display {
                     break;
@@ -1338,7 +1342,8 @@ fn run(
             {
                 q.recovered(feed_finished);
             }
-            retry_pending = q.reset_generation == generation
+            retry_pending = q.report.frames_decoded == decoded_before
+                && q.reset_generation == generation
                 && !q.stopped
                 && q.report.failure_stage.is_none()
                 && !q.should_skip_display();
@@ -1433,7 +1438,10 @@ fn run(
         // Offer fresh input first: never present an older pending backbuffer
         // ahead of a newer decoded output. Still service pending output when
         // this feed produced no picture, without waiting for an empty queue.
-        if presentation_mode.low_latency() && retry_pending {
+        if presentation_mode.low_latency()
+            && retry_pending
+            && session.as_ref().is_some_and(Session::has_pending_display)
+        {
             shared
                 .0
                 .lock()
@@ -4336,12 +4344,30 @@ mod tests {
         wake.notify();
         unsafe {
             SetEvent(display.0).unwrap();
-            assert_eq!(wake.wait(display.0).unwrap(), DisplayWake::Input);
+            assert_eq!(wake.wait(display.0, None).unwrap(), DisplayWake::Input);
             assert!(wake.arm());
-            assert_eq!(wake.wait(display.0).unwrap(), DisplayWake::Display);
+            assert_eq!(wake.wait(display.0, None).unwrap(), DisplayWake::Display);
             // The worker caches this consumed signal in latency_slot instead
             // of polling the auto-reset object a second time and losing it.
             assert_eq!(WaitForSingleObject(display.0, 0), WAIT_TIMEOUT);
+        }
+    }
+    #[test]
+    fn display_wait_respects_the_next_decode_deadline() {
+        let wake = WorkerWake::create().unwrap();
+        let display = LatencyEvent(unsafe { CreateEventW(None, false, false, None).unwrap() });
+        assert!(wake.arm());
+        unsafe {
+            assert_eq!(
+                wake.wait(display.0, Some(Duration::ZERO)).unwrap(),
+                DisplayWake::Timeout
+            );
+            SetEvent(display.0).unwrap();
+            assert_eq!(
+                wake.wait(display.0, Some(Duration::from_millis(32)))
+                    .unwrap(),
+                DisplayWake::Display
+            );
         }
     }
     #[test]
@@ -4352,7 +4378,10 @@ mod tests {
         let producer = wake.clone();
         let thread = std::thread::spawn(move || producer.notify());
         // The typed result distinguishes a queue wake from the safety timeout.
-        assert_eq!(unsafe { wake.wait(display.0).unwrap() }, DisplayWake::Input);
+        assert_eq!(
+            unsafe { wake.wait(display.0, None).unwrap() },
+            DisplayWake::Input
+        );
         thread.join().unwrap();
         assert_eq!(unsafe { WaitForSingleObject(display.0, 0) }, WAIT_TIMEOUT);
     }

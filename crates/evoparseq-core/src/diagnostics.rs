@@ -34,8 +34,46 @@ fn finish<T>(name: &'static str, start: Instant, result: Result<T>) -> Result<T>
     }
 }
 
+pub(crate) fn io_cause(error: &dtls::Error) -> Option<&std::io::Error> {
+    match error {
+        dtls::Error::Io(e) => Some(&e.0),
+        dtls::Error::Util(webrtc_util::Error::Io(e)) => Some(&e.0),
+        _ => None,
+    }
+}
+fn dtls_code(error: &dtls::Error) -> &'static str {
+    use dtls::Error::*;
+    match error {
+        ErrAlertFatalOrClose => "alert_or_close",
+        ErrConnClosed => "closed",
+        ErrDeadlineExceeded => "deadline",
+        ErrBufferTooSmall => "buffer_too_small",
+        ErrHandshakeInProgress => "handshake_pending",
+        ErrInvalidMac => "invalid_mac",
+        ErrInvalidPacketLength => "invalid_packet_length",
+        ErrSequenceNumberOverflow => "sequence_overflow",
+        ErrContextCanceled => "cancelled",
+        ErrCipherSuiteUnset => "cipher_unset",
+        MpscSend(_) => "writer_closed",
+        Io(_) => "io",
+        Util(webrtc_util::Error::Io(_)) => "carrier_io",
+        Util(webrtc_util::Error::ErrTimeout) => "carrier_timeout",
+        Util(
+            webrtc_util::Error::ErrUseClosedNetworkConn | webrtc_util::Error::ErrAlreadyClosed,
+        ) => "carrier_closed",
+        Util(_) => "carrier_other",
+        _ => "other",
+    }
+}
+pub(crate) fn transport_error(op: &'static str, error: &dtls::Error) {
+    let io = io_cause(error);
+    log::warn!(target:TARGET,"dtls_operation={op} code={} io_kind={:?} os_code={:?}",dtls_code(error),io.map(std::io::Error::kind),io.and_then(std::io::Error::raw_os_error));
+}
 /// Controlled error identities only; retain the complete original error for callers.
 pub(crate) fn observe_error(error: &anyhow::Error) {
+    if let Some(cause) = error.downcast_ref::<dtls::Error>() {
+        transport_error("session_end", cause);
+    }
     let kind = match error.downcast_ref::<dtls::Error>() {
         Some(dtls::Error::ErrAlertFatalOrClose) => "dtls_alert_or_close",
         Some(dtls::Error::ErrConnClosed) => "dtls_closed",
@@ -203,6 +241,43 @@ mod tests {
         assert!(messages.contains("subscription_closed reason_class=auth-required"));
         assert!(messages.contains("auth_response_supported=false"));
         assert!(!messages.contains("NEVER_LOG_PRIVATE_VALUE"));
+    }
+    #[test]
+    fn transport_codes_preserve_numbers_and_hide_free_text() {
+        use dtls::Error::*;
+        capture();
+        for (error, code) in [
+            (ErrInvalidMac, "invalid_mac"),
+            (ErrHandshakeInProgress, "handshake_pending"),
+            (ErrSequenceNumberOverflow, "sequence_overflow"),
+            (ErrContextCanceled, "cancelled"),
+            (ErrBufferTooSmall, "buffer_too_small"),
+            (ErrInvalidPacketLength, "invalid_packet_length"),
+            (Util(webrtc_util::Error::ErrTimeout), "carrier_timeout"),
+            (Util(webrtc_util::Error::ErrAlreadyClosed), "carrier_closed"),
+            (
+                Util(webrtc_util::Error::Other("PRIVATE".into())),
+                "carrier_other",
+            ),
+            (MpscSend("PRIVATE".into()), "writer_closed"),
+            (Other("PRIVATE".into()), "other"),
+            (
+                Util(webrtc_util::Error::from(std::io::Error::from_raw_os_error(
+                    10054,
+                ))),
+                "carrier_io",
+            ),
+            (
+                dtls::Error::from(std::io::Error::from_raw_os_error(10035)),
+                "io",
+            ),
+        ] {
+            assert_eq!(dtls_code(&error), code);
+            transport_error("test", &error);
+        }
+        let logs = RECORDS.with(|r| r.borrow_mut().take().unwrap().join("\n"));
+        assert!(logs.contains("os_code=Some(10054)") && logs.contains("os_code=Some(10035)"));
+        assert!(!logs.contains("PRIVATE"));
     }
     #[test]
     fn failure_observations_preserve_typed_causes_without_error_payloads() {

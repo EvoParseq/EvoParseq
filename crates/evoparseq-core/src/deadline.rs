@@ -25,6 +25,40 @@ pub fn after_capture(budget: u8, captured: Option<u64>, source_now: Option<u64>)
     };
     (remaining > 0).then_some(remaining.div_ceil(10_000) as u8)
 }
+// Only host media uses this path: its local ICE socket is UDP even when
+// the peer reaches TURN over a stream. Never retry a partial stream write.
+#[cfg(any(feature = "host-capture", test))]
+pub(crate) async fn host_send(conn: &DTLSConn, bytes: &[u8], deadline: Instant) -> Result<bool> {
+    retry_datagram(deadline, || send(conn, bytes, deadline)).await
+}
+#[cfg(any(feature = "host-capture", test))]
+async fn retry_datagram<F: std::future::Future<Output = Result<bool>>>(
+    deadline: Instant,
+    mut send: impl FnMut() -> F,
+) -> Result<bool> {
+    let first = send().await;
+    let transient = first
+        .as_ref()
+        .err()
+        .and_then(|e| e.downcast_ref::<dtls::Error>())
+        .and_then(crate::diagnostics::io_cause)
+        .is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::Interrupted | std::io::ErrorKind::WouldBlock
+            )
+        });
+    if !transient {
+        return first;
+    }
+    tokio::task::yield_now().await;
+    if Instant::now() >= deadline {
+        return Ok(false);
+    }
+    let result = send().await;
+    log::info!(target:crate::diagnostics::TARGET,"dtls_datagram_retry delivered={}",matches!(result,Ok(true)));
+    result
+}
 pub async fn send(conn: &DTLSConn, bytes: &[u8], deadline: Instant) -> Result<bool> {
     match conn
         .write_deadline(bytes, tokio::time::Instant::from_std(deadline))
@@ -32,7 +66,10 @@ pub async fn send(conn: &DTLSConn, bytes: &[u8], deadline: Instant) -> Result<bo
     {
         Ok(_) => Ok(true),
         Err(dtls::Error::ErrDeadlineExceeded) => Ok(false),
-        Err(error) => Err(error.into()),
+        Err(error) => {
+            crate::diagnostics::transport_error("deadline_write", &error);
+            Err(error.into())
+        }
     }
 }
 #[cfg(test)]
@@ -45,6 +82,39 @@ mod tests {
         assert_eq!(remaining(10, 10), None);
         assert_eq!(remaining(11, 10), None);
         assert_eq!(remaining(u64::MAX, u64::MAX), None);
+    }
+    #[tokio::test]
+    async fn udp_retry_is_bounded_and_preserves_terminal_errors() {
+        for (kind, expired, second_error, expected) in [
+            (std::io::ErrorKind::Interrupted, false, false, Some(true)),
+            (std::io::ErrorKind::WouldBlock, true, false, Some(false)),
+            (std::io::ErrorKind::WouldBlock, false, true, None),
+            (std::io::ErrorKind::ConnectionReset, false, false, None),
+        ] {
+            let mut calls = 0;
+            let deadline = Instant::now() + Duration::from_secs(u64::from(!expired));
+            let result = retry_datagram(deadline, || {
+                calls += 1;
+                std::future::ready(if calls == 1 || second_error {
+                    Err(
+                        dtls::Error::Util(webrtc_util::Error::from(std::io::Error::from(kind)))
+                            .into(),
+                    )
+                } else {
+                    Ok(true)
+                })
+            })
+            .await;
+            assert_eq!(result.ok(), expected);
+            assert_eq!(
+                calls,
+                if expired || kind == std::io::ErrorKind::ConnectionReset {
+                    1
+                } else {
+                    2
+                }
+            );
+        }
     }
     #[tokio::test]
     async fn encrypted_backpressure_discards_expired_queued_data_without_breaking_connection() {

@@ -1,3 +1,9 @@
+EvoParseq Next — 1.0.0-next.25
+
+• Report DTLS operation and typed transport failures. Retry transient host UDP sends once within their deadline.
+• Wake pending presentation on display readiness during audio sync and limit video scheduling delay.
+• Coalesce repeated keyframe requests and bitrate reductions during short bursts of missing acknowledgements.
+
 EvoParseq Next — 1.0.0-next.24
 
 • Write 10-bit SDR directly into the encoder's P010 planes when the GPU video processor declines BGRA conversion.

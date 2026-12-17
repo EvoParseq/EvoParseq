@@ -523,6 +523,32 @@ fn ice_failure(endpoint: &Endpoint) -> std::sync::Arc<tokio::sync::Notify> {
 }
 
 #[cfg(any(feature = "host-capture", test))]
+#[derive(Default)]
+struct KeyRequests(Option<u64>);
+#[cfg(any(feature = "host-capture", test))]
+impl KeyRequests {
+    // Receiver retries after 100 ms. Allow a round trip for the first
+    // response, but never block local recovery after a missed send deadline.
+    fn admit(&mut self, now: u64, rtt: Option<u64>, urgent: bool) -> bool {
+        let gap = rtt.unwrap_or(0).saturating_add(100_000).min(250_000);
+        if !urgent && self.0.is_some_and(|last| now.saturating_sub(last) < gap) {
+            return false;
+        }
+        self.0 = Some(now);
+        true
+    }
+}
+#[test]
+fn repeated_key_requests_do_not_restart_recovery() {
+    let mut requests = KeyRequests::default();
+    assert!(requests.admit(0, Some(15_000), false));
+    assert!(!requests.admit(100_000, Some(15_000), false));
+    assert!(requests.admit(115_000, Some(15_000), false));
+    assert!(requests.admit(116_000, None, true));
+    assert!(!requests.admit(116_001, None, false));
+    assert!(requests.admit(366_000, Some(u64::MAX), false));
+}
+#[cfg(any(feature = "host-capture", test))]
 async fn send_worker(
     connection: &DTLSConn,
     mut video: Video,
@@ -557,6 +583,7 @@ async fn send_worker(
     let mut pending: Option<Sending> = None;
     let mut wake = Instant::now();
     let mut need_idr = false;
+    let mut key_requests = KeyRequests::default();
     let mut generation = None;
     let mut first_encoded = true;
     let mut encoder_window = (0u64, 0u64, 0u64, 0u64);
@@ -604,7 +631,7 @@ async fn send_worker(
                     if configuration.video.bitrate!=video.bitrate{controller.set_cap(configuration.video.bitrate)?;worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);pacer.set_bitrate(controller.wire_budget())?;}
                     video=configuration.video;
                 }
-                if generation!=Some(encoded.generation){repair.clear();outbox.clear();generation=Some(encoded.generation);}
+                if generation!=Some(encoded.generation){repair.clear();outbox.clear();key_requests=KeyRequests::default();generation=Some(encoded.generation);}
                 let bytes=encoded.bytes;
                 let chunk=crate::subframe::flags(&bytes)?;
                 let (keyframe,ends)=if let Some((_,_,key))=chunk{(key,Vec::new())}else{crate::h264::video_layout(&bytes,payload_limit,video.codec)?};
@@ -645,7 +672,7 @@ async fn send_worker(
                     queued.update_budget(now);
                     if queued.kind==Kind::Retry{controller.retransmitted(queued.sequence);}
                     let began=Instant::now();
-                    let sent=crate::deadline::send(connection,queued.bytes(),start+Duration::from_micros(queued.expires)).await?;
+                    let sent=crate::deadline::host_send(connection,queued.bytes(),start+Duration::from_micros(queued.expires)).await?;
                     controller.queued(began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,start.elapsed().as_micros() as u64);
                     if sent{match queued.kind{Kind::Parity=>repair.parity+=1,Kind::Retry=>repair.retries+=1}}
                     outbox.pop();wake=Instant::now();continue;
@@ -654,7 +681,7 @@ async fn send_worker(
                     let offset=services.cursor_packet(datagram,&mut packet)?;
                     let at=pacer.schedule(now,packet.len()+64)?;
                     if at>now {wake=start+Duration::from_micros(at);continue;}
-                    let _=crate::deadline::send(connection,&packet,Instant::now()+Duration::from_millis(100)).await?;
+                    let _=crate::deadline::host_send(connection,&packet,Instant::now()+Duration::from_millis(100)).await?;
                     services.cursor_sent(offset);wake=Instant::now();continue;
                 }
                 let Some(sending)=pending.as_mut() else{continue;};
@@ -671,7 +698,7 @@ async fn send_worker(
                 // The peer can receive and ACK while the send future is still
                 // completing. Timestamp before that await, never after arrival.
                 let sent_at=start.elapsed().as_micros() as u64;
-                let sent=crate::deadline::send(connection,&packet,start+Duration::from_micros(sending.expires())).await?;
+                let sent=crate::deadline::host_send(connection,&packet,start+Duration::from_micros(sending.expires())).await?;
                 controller.queued(began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,start.elapsed().as_micros() as u64);
                 if sent{controller.sent(sequence,packet.len()+64,sent_at)?;}else{controller.abandoned(sequence)?;}
                 sequence=sequence.wrapping_add(1);
@@ -689,22 +716,22 @@ async fn send_worker(
             }
             _=tokio::time::sleep_until(tokio::time::Instant::from_std(start+Duration::from_micros(tick.unwrap_or(0)))),if tick.is_some()=>{}
             received=connection.read(&mut feedback,None)=>{
-                let length=received?;let (header,payload)=Header::decode(&feedback[..length])?;
+                let length=received.inspect_err(|e|crate::diagnostics::transport_error("host_read",e))?;let (header,payload)=Header::decode(&feedback[..length])?;
                 ensure!(length<=usize::from(datagram),"oversized feedback");
                 if header.channel==Channel::Clipboard{let _=clip_tx.try_send((header.sequence,payload.to_vec()));continue;}
                 if header.channel==Channel::Control{services.apply(&worker,header.sequence,payload,&audio_tx)?;if let Some((seq,report))=services.report(start.elapsed().as_micros() as u64,&worker,&controller,&repair){crate::services::send_status(connection,seq,&report).await?;}continue;}
                 ensure!(header.channel==Channel::Feedback,"unexpected session feedback channel");
                 if payload==[1] || (payload==[AV1_FULL_IDR] && video.codec==crate::config::VideoCodec::Av1){
-                    if payload==[AV1_FULL_IDR] && !worker.meters.av1_full.swap(true,Ordering::Release){
+                    let urgent=payload==[AV1_FULL_IDR] && !worker.meters.av1_full.swap(true,Ordering::Release);if urgent{
                         log::warn!(target:crate::diagnostics::TARGET,"av1_recovery=full_frame_requested");
                     }
-                    worker.force.store(true,Ordering::Release);
+                    if key_requests.admit(start.elapsed().as_micros() as u64,controller.rtt_us(),urgent){worker.force.store(true,Ordering::Release);}
                     continue;
                 }
                 let report=Feedback::decode(payload)?;let old=controller.bitrate();let now=start.elapsed().as_micros() as u64;
-                controller.feedback(report,now)?;repair.level(controller.parity_rows(),now);
+                controller.feedback(report,now).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=feedback_window"))?;repair.level(controller.parity_rows(),now);
                 if !report.request_idr {for _ in 0..4{if outbox.is_full() || !repair.retry_requested(pending.as_mut(),Request{ack:report.ack,missing:report.nacks(),now,rtt:controller.rtt_us().unwrap_or(50_000)},payload_limit,&mut extra)?{break;}outbox.push(&extra,repair.deadline(),Kind::Retry)?;wake=Instant::now();}}
-                if report.request_idr{worker.force.store(true,Ordering::Relaxed);}
+                if report.request_idr && key_requests.admit(now,controller.rtt_us(),false){worker.force.store(true,Ordering::Release);}
                 if old!=controller.bitrate(){worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);pacer.set_bitrate(controller.wire_budget())?;wake=Instant::now();}
             }
         }
@@ -936,17 +963,17 @@ async fn receive_frames(
             log::warn!(target:crate::diagnostics::TARGET,"av1_recovery=decoder_damage split={split} retry_split={}",recovery.retry_split);
         }
         _=&mut clipboard=>unreachable!(),
-        result=&mut controls=>return result,
+        result=&mut controls=>return result.inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=controls")),
         received=connection.read(&mut packet,None)=>{
-        let length = received?;
+        let length = received.inspect_err(|e|crate::diagnostics::transport_error("client_read",e))?;
         ensure!(
             length <= usize::from(datagram),
             "peer exceeded negotiated datagram limit"
         );
-        let (header, payload) = Header::decode(&packet[..length])?;
+        let (header, payload) = Header::decode(&packet[..length]).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=media_header"))?;
         let now=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
         if header.channel==Channel::Clipboard{let _=clip_tx.try_send((header.sequence,payload.to_vec()));continue;}
-        if matches!(header.channel,Channel::Control|Channel::Audio|Channel::Cursor){services.receive(header,payload)?;continue;}
+        if matches!(header.channel,Channel::Control|Channel::Audio|Channel::Cursor){services.receive(header,payload).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=side_channel channel={:?}",header.channel))?;continue;}
         ensure!(matches!(header.channel,Channel::Video|Channel::Parity),"unexpected video channel");
         if first_packet && header.channel==Channel::Video {
             log::info!(target:crate::diagnostics::TARGET,"first_video_datagram parts={} keyframe={} budget_ms={}",header.parts,header.keyframe,u64::from(header.budget_10ms)*10);first_packet=false;
@@ -956,7 +983,7 @@ async fn receive_frames(
             cadence.packet(now);
             if ack.previous&3==1 && header.part>=2{cadence.force(now);}
         }
-        assembly.push(header,payload,now)?;
+        assembly.push(header,payload,now).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=reassembly"))?;
         for sequence in assembly.take_recovered(){
             if ack.observe(sequence){if ack.newest==Some(sequence){newest_at=now;}cadence.force(now);}
             if let Some(panel)=&services.panel{panel.recovered.fetch_add(1,Ordering::Relaxed);}
@@ -969,7 +996,7 @@ async fn receive_frames(
             if generation.is_some_and(|previous|previous!=header.generation){sink.configuration_changed();}
             generation=Some(header.generation);
             let accepted=if recovery.skip(split,header.keyframe){false}else{
-                recovery.accept(sink.frame_timed(&complete.bytes,header.timestamp_us).await,split,header.keyframe)?
+                recovery.accept(sink.frame_timed(&complete.bytes,header.timestamp_us).await,split,header.keyframe).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=video_sink"))?
             };
             if first_frame{log::info!(target:crate::diagnostics::TARGET,"first_assembled_frame bytes={} keyframe={} sink_accepted={accepted}",complete.bytes.len(),header.keyframe);first_frame=false;}
             if accepted && header.keyframe{want_idr=false;}
