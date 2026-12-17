@@ -69,6 +69,116 @@ pub(crate) fn apply(device: &str, requested: (u32, u32, u32)) -> Result<bool> {
         },
     )
 }
+// WinGDI.h DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2. The pinned Windows
+// crate exposes the original packets but not the newer HDR-specific pair.
+use windows::Win32::Devices::Display as dc;
+#[repr(C)]
+#[derive(Default)]
+struct ColorInfo2 {
+    header: dc::DISPLAYCONFIG_DEVICE_INFO_HEADER,
+    flags: u32,
+    encoding: i32,
+    bits: u32,
+    mode: i32,
+}
+const GET_COLOR_2: dc::DISPLAYCONFIG_DEVICE_INFO_TYPE = dc::DISPLAYCONFIG_DEVICE_INFO_TYPE(15);
+const SET_HDR: dc::DISPLAYCONFIG_DEVICE_INFO_TYPE = dc::DISPLAYCONFIG_DEVICE_INFO_TYPE(16);
+
+fn hdr_action(
+    modern: bool,
+    flags: u32,
+    active: bool,
+) -> Option<dc::DISPLAYCONFIG_DEVICE_INFO_TYPE> {
+    let (supported, enabled, request) = if modern {
+        (1 << 4, 1 << 5, SET_HDR)
+    } else {
+        (1, 2, dc::DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE)
+    };
+    (!active && flags & supported != 0 && flags & (enabled | 8) == 0).then_some(request)
+}
+
+pub(crate) fn request_hdr(target: &alluno_vdd::AddResult) -> Result<bool> {
+    let _desktop =
+        crate::desktop_access::Binding::attach().context(crate::windows::DesktopUnavailable)?;
+    let header = |kind, size: usize| dc::DISPLAYCONFIG_DEVICE_INFO_HEADER {
+        r#type: kind,
+        size: size as u32,
+        id: target.target_id,
+        adapterId: windows::Win32::Foundation::LUID {
+            LowPart: target.adapter_luid as u32,
+            HighPart: (target.adapter_luid >> 32) as i32,
+        },
+    };
+    let mut info = ColorInfo2 {
+        header: header(GET_COLOR_2, std::mem::size_of::<ColorInfo2>()),
+        ..Default::default()
+    };
+    // SAFETY: each packet starts with the SDK header, uses its own exact
+    // size and stays live for the complete synchronous User32 call.
+    let status = unsafe { dc::DisplayConfigGetDeviceInfo(std::ptr::from_mut(&mut info).cast()) };
+    let (modern, flags, bits, active) = match status {
+        0 => (true, info.flags, info.bits, info.mode == 2),
+        50 | 87 | 120 => {
+            let mut legacy = dc::DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
+                header: header(
+                    dc::DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+                    std::mem::size_of::<dc::DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>(),
+                ),
+                ..Default::default()
+            };
+            let rc =
+                unsafe { dc::DisplayConfigGetDeviceInfo(std::ptr::from_mut(&mut legacy).cast()) };
+            if rc != 0 {
+                log::warn!(target:crate::diagnostics::TARGET,"vdd_hdr query=legacy status={rc}");
+                return Ok(false);
+            }
+            (
+                false,
+                unsafe { legacy.Anonymous.value },
+                legacy.bitsPerColorChannel,
+                false,
+            )
+        }
+        rc => {
+            log::warn!(target:crate::diagnostics::TARGET,"vdd_hdr query=modern status={rc}");
+            return Ok(false);
+        }
+    };
+    log::info!(target:crate::diagnostics::TARGET,"vdd_hdr modern={modern} flags={flags:#x} bits={bits} active={active}");
+    let Some(kind) = hdr_action(modern, flags, active) else {
+        return Ok(active || flags & (if modern { 32 } else { 2 }) != 0);
+    };
+    // SET_HDR_STATE and SET_ADVANCED_COLOR_STATE have identical layouts
+    // (target header followed by one DWORD with bit 0 set).
+    let packet = dc::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE {
+        header: header(
+            kind,
+            std::mem::size_of::<dc::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE>(),
+        ),
+        Anonymous: dc::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE_0 { value: 1 },
+    };
+    let rc = unsafe { dc::DisplayConfigSetDeviceInfo(std::ptr::from_ref(&packet).cast()) };
+    log::info!(target:crate::diagnostics::TARGET,"vdd_hdr enable=true modern={modern} status={rc}");
+    // Success only acknowledges the request. DXGI must still report PQ.
+    Ok(rc == 0)
+}
+
+#[test]
+fn hdr_is_not_wide_color_and_policy_is_respected() {
+    assert_eq!(std::mem::size_of::<ColorInfo2>(), 36);
+    assert_eq!(hdr_action(true, 17, false), Some(SET_HDR));
+    assert_eq!(
+        hdr_action(false, 1, false),
+        Some(dc::DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE)
+    );
+    for flags in [0, 1, 65, 17 | 8, 17 | 32] {
+        assert_eq!(hdr_action(true, flags, false), None);
+    }
+    assert_eq!(hdr_action(true, 17, true), None);
+    for flags in [0, 3, 9] {
+        assert_eq!(hdr_action(false, flags, false), None);
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

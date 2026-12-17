@@ -653,6 +653,42 @@ fn desktop_capture_only_falls_back_on_permitted_sdr_access_denial() {
     )
     .is_err());
 }
+// Probe descriptors only. No surfaces or frames are allocated for rejected usages.
+fn select_p010<T>(
+    mut probe: impl FnMut(D3D11_VIDEO_USAGE) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    for usage in [
+        D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+        D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
+    ] {
+        if let Some(value) = probe(usage)? {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
+}
+#[test]
+fn p010_tries_supported_usages_in_speed_order() {
+    let mut calls = Vec::new();
+    assert_eq!(
+        select_p010(|usage| {
+            calls.push(usage);
+            Ok((usage == D3D11_VIDEO_USAGE_PLAYBACK_NORMAL).then_some(7))
+        })
+        .unwrap(),
+        Some(7)
+    );
+    assert_eq!(
+        calls,
+        [
+            D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
+            D3D11_VIDEO_USAGE_PLAYBACK_NORMAL
+        ]
+    );
+    assert!(select_p010::<()>(|_| Ok(None)).unwrap().is_none());
+    assert!(select_p010::<()>(|_| Err(anyhow::anyhow!("device lost"))).is_err());
+}
 enum Backend {
     MediaFoundation(Encoder),
     #[cfg(feature = "nvenc")]
@@ -1006,63 +1042,61 @@ impl Capture {
                 OutputHeight: video.height,
                 Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
             };
-            let enumerator = video_device.CreateVideoProcessorEnumerator(&desc)?;
-            ensure!(
-                enumerator.CheckVideoProcessorFormat(if video.hdr {
-                    DXGI_FORMAT_R16G16B16A16_FLOAT
+            let enumerator = if video.is_10bit() {
+                let (input, source, destination, issue) = if video.hdr {
+                    (
+                        DXGI_FORMAT_R16G16B16A16_FLOAT,
+                        DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
+                        DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020,
+                        crate::config::EncoderIssue::HdrFormat,
+                    )
                 } else {
-                    DXGI_FORMAT_B8G8R8A8_UNORM
-                })? & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32
-                    != 0,
-                "BGRA video input unsupported"
-            );
-            ensure!(
-                enumerator.CheckVideoProcessorFormat(if video.is_10bit() {
-                    DXGI_FORMAT_P010
-                } else if video.full_chroma {
-                    DXGI_FORMAT_AYUV
-                } else {
-                    DXGI_FORMAT_NV12
-                })? & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32
-                    != 0,
-                if video.hdr {
-                    crate::config::EncoderIssue::HdrFormat
-                } else if video.ten_bit {
-                    crate::config::EncoderIssue::TenBit
-                } else if video.full_chroma {
-                    crate::config::EncoderIssue::Chroma
-                } else {
-                    crate::config::EncoderIssue::Capture
-                }
-            );
-            if video.hdr {
-                ensure!(
-                    enumerator
+                    (
+                        DXGI_FORMAT_B8G8R8A8_UNORM,
+                        DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+                        DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709,
+                        crate::config::EncoderIssue::TenBit,
+                    )
+                };
+                select_p010(|usage| {
+                    let profile = D3D11_VIDEO_PROCESSOR_CONTENT_DESC { Usage: usage, ..desc };
+                    let candidate = video_device.CreateVideoProcessorEnumerator(&profile)?;
+                    let read = candidate.CheckVideoProcessorFormat(input)?
+                        & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32 != 0;
+                    let write = candidate.CheckVideoProcessorFormat(DXGI_FORMAT_P010)?
+                        & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32 != 0;
+                    let convert = read && write && candidate
                         .cast::<ID3D11VideoProcessorEnumerator1>()?
                         .CheckVideoProcessorFormatConversion(
-                            DXGI_FORMAT_R16G16B16A16_FLOAT,
-                            DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709,
-                            DXGI_FORMAT_P010,
-                            DXGI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020
-                        )?
-                        .as_bool(),
-                    crate::config::EncoderIssue::HdrFormat
-                );
-            }
-            if video.ten_bit && !video.hdr {
+                            input, source, DXGI_FORMAT_P010, destination,
+                        )?.as_bool();
+                    log::info!(target:crate::diagnostics::TARGET,
+                        "capture_p010 usage={} input={read} output={write} conversion={convert}", usage.0);
+                    Ok(convert.then_some(candidate))
+                })?.context(issue)?
+            } else {
+                let candidate = video_device.CreateVideoProcessorEnumerator(&desc)?;
                 ensure!(
-                    enumerator
-                        .cast::<ID3D11VideoProcessorEnumerator1>()?
-                        .CheckVideoProcessorFormatConversion(
-                            DXGI_FORMAT_B8G8R8A8_UNORM,
-                            DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
-                            DXGI_FORMAT_P010,
-                            DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709
-                        )?
-                        .as_bool(),
-                    crate::config::EncoderIssue::TenBit
+                    candidate.CheckVideoProcessorFormat(DXGI_FORMAT_B8G8R8A8_UNORM)?
+                        & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32
+                        != 0,
+                    "BGRA video input unsupported"
                 );
-            }
+                ensure!(
+                    candidate.CheckVideoProcessorFormat(if video.full_chroma {
+                        DXGI_FORMAT_AYUV
+                    } else {
+                        DXGI_FORMAT_NV12
+                    })? & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32
+                        != 0,
+                    if video.full_chroma {
+                        crate::config::EncoderIssue::Chroma
+                    } else {
+                        crate::config::EncoderIssue::Capture
+                    }
+                );
+                candidate
+            };
             let processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
             let video_context: ID3D11VideoContext1 = context.cast()?;
             video_context.VideoProcessorSetStreamFrameFormat(
@@ -1141,6 +1175,9 @@ impl Capture {
             } else {
                 0
             };
+            if video.is_10bit() {
+                log::info!(target:crate::diagnostics::TARGET,"capture_p010 allocator=ready stage=encoder_open");
+            }
             let encoder = match identity.vendor_id {
                 #[cfg(feature = "nvenc")]
                 0x10de => crate::nvenc::Encoder::open(&device, video, rows)

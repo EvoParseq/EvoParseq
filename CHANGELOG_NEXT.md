@@ -1,3 +1,8 @@
+EvoParseq Next — 1.0.0-next.23
+
+• Enable Windows HDR on the session's Alluno virtual display when requested.
+• Check additional GPU video processor profiles for direct P010 conversion.
+
 EvoParseq Next — 1.0.0-next.22
 
 • Request 10-bit SDR video independently of HDR for AV1 and HEVC.

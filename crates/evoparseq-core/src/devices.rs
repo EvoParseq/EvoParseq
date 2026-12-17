@@ -563,6 +563,7 @@ impl Desktop {
         self.capture.take();
         *self.meters.output.lock().unwrap() = None;
         let mut stage = "topology";
+        let mut hdr_sent = false;
         let mut polls = 0;
         let capture = retry_capture(
             || {
@@ -577,6 +578,19 @@ impl Desktop {
                             return Ok(None);
                         }
                         monitor.pending_mode = None;
+                    }
+                    if self.video.hdr && name.is_some() && !hdr_sent {
+                        stage = "hdr_target";
+                        let target = &monitor.added;
+                        let owned = monitor.driver.list_displays()?.iter().any(|entry| {
+                            entry.monitor_guid == target.monitor_guid
+                                && entry.target_id == target.target_id
+                                && entry.adapter_luid == target.adapter_luid
+                        });
+                        if !owned {
+                            return Ok(None);
+                        }
+                        hdr_sent = crate::display_mode::request_hdr(target)?;
                     }
                     name
                 } else {
