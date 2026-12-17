@@ -1,3 +1,8 @@
+EvoParseq Next — 1.0.0-next.26
+
+• Check AMD AV1 key headers before sending and wait for random access on each AV1 stream generation.
+• Present validated pairs of AV1 tile groups to Intel oneVPL as one group while preserving early tile delivery.
+
 EvoParseq Next — 1.0.0-next.25
 
 • Report DTLS operation and typed transport failures. Retry transient host UDP sends once within their deadline.

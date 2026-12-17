@@ -339,6 +339,7 @@ pub(crate) struct Encoder {
     video: Video,
     rows: u32,
     idr: Cell<bool>,
+    missing_key: bool,
     split: bool,
     tuned: bool,
     pending: Option<(u64, u8)>,
@@ -426,6 +427,7 @@ impl Encoder {
                 refresh_at: None,
                 av1_tiles: Default::default(),
                 idr: Cell::new(true),
+                missing_key: false,
                 _library: Some(library),
             };
             encoder.initialize()?;
@@ -727,8 +729,17 @@ impl Encoder {
                 }
                 k @ (1 | 2) => {
                     let chunk = if self.video.codec == VideoCodec::Av1 {
+                        let verified = key && crate::h264::Av1Inspector::key_prefix(data_bytes);
+                        if key && !verified {
+                            log::warn!(target:crate::diagnostics::TARGET,"amf_av1_requested_key=missing_header");
+                            self.av1_tiles.ambiguous |= self.missing_key;
+                            self.idr.set(true);
+                        }
+                        if key {
+                            self.missing_key = !verified;
+                        }
                         self.av1_tiles
-                            .pack(data_bytes, index, k == 2, key, self.probe_av1)?
+                            .pack(data_bytes, index, k == 2, verified, self.probe_av1)?
                     } else {
                         crate::subframe::pack(data_bytes, index, k == 2, key)?
                     };
@@ -1091,6 +1102,7 @@ mod tests {
                 refresh_at: None,
                 av1_tiles: Default::default(),
                 idr: Cell::new(true),
+                missing_key: false,
                 _library: None,
             };
             let initialized = unsafe { encoder.initialize() };

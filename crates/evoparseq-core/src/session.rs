@@ -631,11 +631,17 @@ async fn send_worker(
                     if configuration.video.bitrate!=video.bitrate{controller.set_cap(configuration.video.bitrate)?;worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);pacer.set_bitrate(controller.wire_budget())?;}
                     video=configuration.video;
                 }
-                if generation!=Some(encoded.generation){repair.clear();outbox.clear();key_requests=KeyRequests::default();generation=Some(encoded.generation);}
+                let changed=generation!=Some(encoded.generation);
+                if changed{repair.clear();outbox.clear();key_requests=KeyRequests::default();generation=Some(encoded.generation);}
                 let bytes=encoded.bytes;
                 let chunk=crate::subframe::flags(&bytes)?;
                 let (keyframe,ends)=if let Some((_,_,key))=chunk{(key,Vec::new())}else{crate::h264::video_layout(&bytes,payload_limit,video.codec)?};
                 if first_encoded{log::info!(target:crate::diagnostics::TARGET,"video_output chunked={} codec={:?}",chunk.is_some(),video.codec);log::info!(target:crate::diagnostics::TARGET,"first_encoded_frame bytes={} keyframe={keyframe} slice_aligned={}",bytes.len(),!ends.is_empty());first_encoded=false;}
+                if changed && video.codec==crate::config::VideoCodec::Av1 && !keyframe {
+                    need_idr=true;
+                    worker.force.store(true,Ordering::Relaxed);
+                    log::warn!(target:crate::diagnostics::TARGET,"av1_startup=awaiting_key");
+                }
                 if need_idr&&!keyframe{continue;}else if keyframe{need_idr=false;}
                 let parts=if ends.is_empty(){bytes.len().div_ceil(payload_limit)}else{ends.len()};
                 ensure!(bytes.len()<=MAX_FRAME&&parts<=crate::protocol::MAX_PARTS,"encoded frame exceeds negotiated fragment budget");

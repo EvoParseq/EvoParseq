@@ -68,6 +68,8 @@ pub(super) struct Decoder {
     pending_pictures: u8,
     damaged: u8,
     buffer: Vec<Block>,
+    tiles: evoparseq_core::h264::TileInput,
+    group_reported: bool,
 }
 impl Drop for Decoder {
     fn drop(&mut self) {
@@ -124,6 +126,8 @@ impl Decoder {
             pending_pictures: 0,
             damaged: 0,
             buffer: Vec::new(),
+            tiles: Default::default(),
+            group_reported: false,
         };
 
         for (name, value) in [
@@ -167,16 +171,39 @@ impl Decoder {
         consume: impl FnOnce(&ID3D11Texture2D, u32, u32) -> Result<()>,
     ) -> Result<()> {
         ensure!(!bytes.is_empty(), "empty sample");
-        if self.buffer.len() < bytes.len().div_ceil(32) {
-            self.buffer
-                .resize(bytes.len().div_ceil(32), Block { _bytes: [0; 32] });
+        let capacity = bytes
+            .len()
+            .checked_add(8)
+            .context("oversized compressed input")?;
+        let blocks = capacity.div_ceil(32);
+        if self.buffer.len() < blocks {
+            self.buffer.resize(blocks, Block { _bytes: [0; 32] });
         }
         let ptr = self.buffer.as_mut_ptr().cast::<u8>();
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        // Each aligned block contains 32 initialized bytes. No resize until VPL returns.
+        let aligned = std::slice::from_raw_parts_mut(ptr, capacity);
+        let grouped = if matches!(self.codec, Codec::Av1) {
+            self.tiles.write_group(bytes, aligned)
+        } else {
+            None
+        };
+        let len = grouped.unwrap_or_else(|| {
+            aligned[..bytes.len()].copy_from_slice(bytes);
+            bytes.len()
+        });
+        if grouped.is_some() && !self.group_reported {
+            crate::event_log::record(
+                "INFO",
+                "av1_vpl_tile_group",
+                serde_json::json!({"input_groups":2,"decoder_groups":1}),
+            );
+            self.group_reported = true;
+        }
+        let len = u32::try_from(len)?;
         let mut bs = mfxBitstream {
             Data: ptr,
-            DataLength: bytes.len() as u32,
-            MaxLength: bytes.len() as u32,
+            DataLength: len,
+            MaxLength: len,
             DataFlag: MFX_BITSTREAM_COMPLETE_FRAME as u16,
             ..Default::default()
         };
@@ -202,7 +229,7 @@ impl Decoder {
             check((self.api.init)(self.session, &mut p), "initialize")?;
             self.initialized = true;
             bs.DataOffset = 0;
-            bs.DataLength = bytes.len() as u32;
+            bs.DataLength = len;
         }
         let mut frame = null_mut();
         let mut sync = null_mut();
@@ -373,6 +400,8 @@ mod tests {
                 loader: std::ptr::dangling_mut(),
                 codec,
                 buffer: vec![],
+                tiles: Default::default(),
+                group_reported: false,
                 initialized: false,
                 timings: None,
                 pending_pictures: 0,

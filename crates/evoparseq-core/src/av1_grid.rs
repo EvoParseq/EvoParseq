@@ -324,6 +324,101 @@ impl Grid {
         next == self.count
     }
 }
+/// Intel's complete-picture input can use one group covering both tiles.
+/// Only adapt the exact two-group form after validating the signalled grid.
+/// See AV1 section 5.11. The entropy payloads are never scanned or changed.
+#[derive(Default)]
+pub struct TileInput {
+    sequence: Option<Sequence>,
+}
+
+impl TileInput {
+    /// Write straight into the decoder's existing aligned compressed input.
+    /// None means the caller must use the original bytes without modification.
+    pub fn write_group(&mut self, picture: &[u8], dst: &mut [u8]) -> Option<usize> {
+        let mut data = picture;
+        let mut grid = None;
+        for _ in 0..256 {
+            let (&header, body) = data.split_first()?;
+            if header & 0x87 != 2 {
+                self.sequence = None;
+                return None;
+            }
+            let (payload, tail) = super::sized_obu(body).ok()?;
+            match header >> 3 {
+                1 => {
+                    self.sequence = Sequence::read(payload);
+                    grid = None;
+                }
+                3 => grid = self.sequence?.grid(payload),
+                4 => {
+                    let layout = grid?;
+                    if layout.count != 2 || layout.bits != 1 || layout.check(payload, 0).ok()? != 1
+                    {
+                        return None;
+                    }
+                    let (second, rest) = super::sized_obu(tail.strip_prefix(&[34])?).ok()?;
+                    if !rest.is_empty() || layout.check(second, 1).ok()? != 2 {
+                        return None;
+                    }
+                    // Both group headers occupy a single aligned byte.
+                    return join_tiles(
+                        &picture[..picture.len() - data.len()],
+                        &payload[1..],
+                        &second[1..],
+                        layout.size_bytes,
+                        dst,
+                    );
+                }
+                2 | 5 | 15 => {}
+                _ => return None,
+            }
+            data = tail;
+        }
+        None
+    }
+}
+
+fn join_tiles(prefix: &[u8], a: &[u8], b: &[u8], width: usize, dst: &mut [u8]) -> Option<usize> {
+    if !(1..=4).contains(&width) || b.is_empty() {
+        return None;
+    }
+    let size = u32::try_from(a.len().checked_sub(1)?).ok()?;
+    if u64::from(size) >= 1u64 << (width * 8) {
+        return None;
+    }
+    let payload = 1 + width + a.len() + b.len();
+    let mut remaining = payload;
+    let mut header = [0u8; 10];
+    header[0] = 34;
+    let mut n = 1;
+    loop {
+        let byte = (remaining & 127) as u8;
+        remaining >>= 7;
+        *header.get_mut(n)? = byte | if remaining == 0 { 0 } else { 128 };
+        n += 1;
+        if remaining == 0 {
+            break;
+        }
+    }
+    let total = prefix.len() + n + payload;
+    let mut out = dst.get_mut(..total)?;
+    // Zero group flag and alignment, then tile_size_minus_1 in little endian.
+    for part in [
+        prefix,
+        &header[..n],
+        &[0],
+        &size.to_le_bytes()[..width],
+        a,
+        b,
+    ] {
+        let (region, next) = out.split_at_mut(part.len());
+        region.copy_from_slice(part);
+        out = next;
+    }
+    Some(total)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -348,6 +443,43 @@ mod tests {
         out.extend(payload);
         out
     }
+    #[test]
+    fn intel_group_preserves_tiles_and_sequence_across_pictures() {
+        let mut input = TileInput::default();
+        let mut dst = [0u8; 512];
+        let mut check = Av1Inspector::default();
+        for prefix in [[obu(10, SEQ), obu(26, KEY)].concat(), obu(26, DELTA)] {
+            let pic = [prefix.as_slice(), &[34, 2, 128, 9, 34, 2, 224, 7]].concat();
+            let n = input.write_group(&pic, &mut dst).unwrap();
+            assert_eq!(&dst[..prefix.len()], prefix.as_slice());
+            assert_eq!(&dst[prefix.len()..n], &[34, 4, 0, 0, 9, 7]);
+            assert!(check.inspect(&dst[..n]).is_ok());
+            assert!(input.write_group(&pic, &mut [0; 2]).is_none());
+        }
+        for suffix in [
+            &[34, 2, 128, 1][..],
+            &[34, 2, 128, 1, 34, 2, 128, 2],
+            &[34, 2, 128, 1, 34, 2, 224, 7, 122, 0],
+            &[34, 4, 0, 0, 9, 7],
+            &[50, 1, 16],
+        ] {
+            let pic = [obu(26, DELTA).as_slice(), suffix].concat();
+            assert!(input.write_group(&pic, &mut dst).is_none());
+        }
+        assert!(input.write_group(&[14, 0, 1, 0], &mut dst).is_none());
+        assert!(input.write_group(&obu(26, DELTA), &mut dst).is_none());
+    }
+    #[test]
+    fn intel_group_respects_size_field_and_leb_boundaries() {
+        let mut dst = [0u8; 512];
+        assert_eq!(join_tiles(&[], &[9; 257], &[7], 1, &mut dst), None);
+        assert_eq!(join_tiles(&[], &[9; 257], &[7], 2, &mut dst), Some(264));
+        assert_eq!(&dst[..6], &[34, 133, 2, 0, 0, 1]);
+        assert_eq!(dst[263], 7);
+        assert!(join_tiles(&[], &[1], &[], 4, &mut dst).is_none());
+        assert!(join_tiles(&[], &[1], &[1], 0, &mut dst).is_none());
+    }
+
     #[test]
     fn inspect_grid_across_key_and_delta() {
         let seq = Sequence::read(&bits(SEQ)).unwrap();

@@ -25,7 +25,7 @@ pub fn video_layout(
         "invalid access unit length"
     );
     if codec == crate::config::VideoCodec::Av1 {
-        return Ok((av1_picture(bytes)?.0, ends));
+        return Ok((av1_picture(bytes)? == (true, true), ends));
     }
     let hevc = codec == crate::config::VideoCodec::Hevc;
     let mut found = false;
@@ -161,6 +161,7 @@ impl TileGroups {
 }
 #[path = "av1_grid.rs"]
 pub(crate) mod av1_grid;
+pub use av1_grid::TileInput;
 
 /// Startup hint for the hardware transform, never a substitute for the
 /// negotiated display aperture. Only inspect the leading sequence header.
@@ -218,7 +219,16 @@ pub fn av1_picture(data: &[u8]) -> Result<(bool, bool)> {
     Av1Inspector::default().inspect(data)
 }
 impl Av1Inspector {
-    pub fn inspect(&mut self, mut data: &[u8]) -> Result<(bool, bool)> {
+    pub fn inspect(&mut self, data: &[u8]) -> Result<(bool, bool)> {
+        self.parse(data, false)
+    }
+    /// The first AMF tile carries the frame header but not the complete grid.
+    /// The receiver still validates the entire picture before decoding.
+    #[cfg(any(all(windows, feature = "native-encoders"), test))]
+    pub(crate) fn key_prefix(data: &[u8]) -> bool {
+        matches!(Self::default().parse(data, true), Ok((true, true)))
+    }
+    fn parse(&mut self, mut data: &[u8], prefix_only: bool) -> Result<(bool, bool)> {
         let mut stream = self.sequence;
         let mut grid = None;
         let mut next = 0;
@@ -276,6 +286,9 @@ impl Av1Inspector {
                         picture.is_none() && !payload.is_empty(),
                         "invalid AV1 picture"
                     );
+                    if prefix_only {
+                        return Ok((payload[0] & 0xf0 == 0x10, sequence));
+                    }
                     needs_tiles = header >> 3 == 3 && payload[0] & 0x80 == 0;
                     if needs_tiles {
                         grid = stream.and_then(|seq| seq.grid(payload));
@@ -339,6 +352,13 @@ mod modern_tests {
         let key = [18, 0, 10, 1, 0, 50, 1, 16];
         assert_eq!(av1_picture(&key).unwrap(), (true, true));
         assert!(video_layout(&key, 50, Av1).unwrap().0);
+        assert!(!video_layout(&key[5..], 50, Av1).unwrap().0);
+        let mut first = [18, 0, 10, 1, 0, 26, 1, 16, 34, 2, 128, 9];
+        assert!(Av1Inspector::key_prefix(&first));
+        assert!(!Av1Inspector::key_prefix(&first[5..]));
+        assert!(!Av1Inspector::key_prefix(&first[..7]));
+        first[7] = 48;
+        assert!(!Av1Inspector::key_prefix(&first));
         assert_eq!(av1_picture(&[54, 0, 1, 48]).unwrap(), (false, false));
         for n in 0..key.len() {
             assert!(av1_picture(&key[..n]).is_err());
