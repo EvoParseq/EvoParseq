@@ -156,6 +156,24 @@ const SEQUENCES: &[Sequence] = &[
         chroma: 1,
         golden: [RED, RED, RED, RED],
     },
+    Sequence {
+        label: "vertical",
+        bytes: include_bytes!("fixtures/vertical.hevc"),
+        width: 256,
+        height: 128,
+        depth: 8,
+        chroma: 1,
+        golden: [RED, BLUE, RED, BLUE],
+    },
+    Sequence {
+        label: "qhd",
+        bytes: include_bytes!("fixtures/qhd.hevc"),
+        width: 2560,
+        height: 1440,
+        depth: 8,
+        chroma: 1,
+        golden: [yuv(126, 128, 128); 4],
+    },
 ];
 impl Sequence {
     fn upload(&self) -> Vec<u32> {
@@ -165,7 +183,7 @@ impl Sequence {
             self.bytes.len() as u32,
             self.width,
             self.height,
-            self.depth * 16 + self.chroma,
+            self.depth * 16 + self.chroma + if self.label == "vertical" { 256 } else { 0 },
         ];
         words.extend(self.golden);
         words.extend(self.bytes.chunks(4).map(|part| {
@@ -349,7 +367,12 @@ impl Gpu {
     ) -> Result<()> {
         let data = seq.map_or_else(fixture_batch, Sequence::upload);
         let input = self.buffer(data.len() as u32, Some(&data))?;
-        let jobs = self.buffer(seq.map_or(BATCH, |_| 4) * 11, None)?;
+        let jobs = self.buffer(
+            seq.map_or(BATCH * 11, |s| {
+                44 + s.width.div_ceil(32) * s.height.div_ceil(32)
+            }),
+            None,
+        )?;
         let picture = self.buffer(seq.map_or(BATCH * PIXELS, |s| 2 * s.width * s.height), None)?;
         let names: &[&str] = if seq.is_some() {
             &["idr_top", "idr_bottom", "p_top", "p_bottom"]

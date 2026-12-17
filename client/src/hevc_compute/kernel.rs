@@ -303,7 +303,7 @@ uint configNV(uint sp,uint pp){
         cropNV=ue()*(chromaNV==1?2:1);
     }
     // Output allocation bounds are supplied separately from slice metadata.
-    if(w!=stream[1] || h!=stream[2]+cropNV || cropNV>=32 || (w&31)!=0 || (h&63)!=0)return 36;
+    if(w!=stream[1] || h!=stream[2]+cropNV || cropNV>=32 || (w&31)!=0 || (h&31)!=0)return 36;
     cols=w>>5; rows=h>>5;
     depthNV=8+ue();
     if(depthNV!=8 && depthNV!=10)return 37;
@@ -350,7 +350,7 @@ uint headerNV(uint sl,uint lane){
     if(ue()!=0)return 43;
     if(first==0){
         uint n=cols*rows;
-        if(take(firstbithigh(n-1)+1)!=n/2)return 44;
+        if(take(firstbithigh(n-1)+1)!=cols*(rows/2))return 44;
     }
     if(ue()!=(inter?1:2))return 45;
     if(inter){
@@ -368,7 +368,7 @@ uint headerNV(uint sl,uint lane){
         if(ue()!=0)return 48;
     }
     qp=26+se();
-    if(qp<0 || qp>29 || max(qp+uOff,qp+vOff)>29)return 49;
+    if(qp<0 || qp>31 || max(qp+uOff,qp+vOff)>31)return 49;
     if(take(2)!=3)return 50;
     if(take(bitsLeft)!=0)return 50;
     span=510; offset=take(9);
@@ -391,9 +391,48 @@ bool endNV(){
     if(span<256){span*=2;offset=2*offset+bitIn();}
     return false;
 }
-// A slice of constant predictors is represented by its seed residual.
-// Every subsequent CU must preserve that predictor. A different mode,
-// nonzero SAO, motion or residual aborts instead of producing stale pixels.
+// Inverse quantization of a block with only its DC coefficient present.
+int3 flatResidual(int3 levels,int depth,int cf,int q,int cb,int cr){
+    int c=cf==1?4:5;
+    int u=q+cb,v=q+cr;
+    if(cf==1){
+        if(u>=30)u--;
+        if(v>=30)v--;
+    }
+    int3 dc=int3(inverseQ(levels.x,q,depth,5),inverseQ(levels.y,u,depth,c),
+                 inverseQ(levels.z,v,depth,c));
+    return ((((dc+1)>>1)*64)+(1<<(19-depth)))>>(20-depth);
+}
+int3 unpackNV(uint packedValue){
+    return int3(packedValue&1023,(packedValue>>10)&1023,(packedValue>>20)&1023);
+}
+// One word per flat CTU holds its predictor and mode. Mode codes
+// 0/1/2 denote planar, DC and vertical. Missing neighbours default to DC.
+uint predictNV(uint n,uint addr,uint mpmIdx,int3 delta){
+    uint l=0x40000000u,t=l;
+    bool left=n%cols!=0,up=n>=cols;
+    if(left)l=uint(jobs[addr-1]);
+    if(up)t=uint(jobs[addr-cols]);
+    uint a=l>>30,b=t>>30,mode=0;
+    if(a==b) {
+        if(a==2 && mpmIdx!=0)return 68;
+        mode=a==2?2:mpmIdx;
+    }else if(mpmIdx==0)mode=a;
+    else if(mpmIdx==1)mode=b;
+    else mode=(a!=0 && b!=0)?0:((a!=1 && b!=1)?1:2);
+    int3 pred=1<<(depthNV-1);
+    if(left)pred=unpackNV(l);
+    if(up) {
+        if(left && mode!=2 && any(pred!=unpackNV(t)))return 69;
+        pred=unpackNV(t);
+        if(mode==0 && (n+1)%cols!=0){
+            if(any(pred!=unpackNV(uint(jobs[addr-cols+1]))))return 70;
+        }
+    }
+    int3 p=clamp(pred+delta,0,int((1u<<depthNV)-1));
+    jobs[addr]=int(uint(p.x|(p.y<<10)|(p.z<<20))|(mode<<30));
+    return 0;
+}
 uint blocksNV(uint dst,bool inter){
     uint merge=initial(153),sao=initial(inter?185:200);
     uint split=initial(inter?107:139),transform=initial(inter?124:153);
@@ -405,7 +444,11 @@ uint blocksNV(uint dst,bool inter){
     uint yx=initial(inter?110:111),yy=yx,y1=initial(inter?196:92),y2=initial(inter?107:138);
     int3 seed=0;
     bool skipped=false,useRef=false;
-    uint total=cols*rows/2;
+    uint firstCount=cols*(rows/2);
+    bool bottom=dst==11 || dst==33;
+    uint total=bottom?cols*rows-firstCount:firstCount;
+    uint blockBase=44+(bottom?firstCount:0);
+    uint deltaCtx=initial(154);
     [loop] for(uint n=0;n<total;n++){
         bool left=n%cols!=0, up=n>=cols;
         uint inherited=0;
@@ -429,10 +472,13 @@ uint blocksNV(uint dst,bool inter){
             if(decision(mergeIdx)!=0)return 57;
         }else{
             bool intra=true;
+            uint idx=0;
+            int3 levels=0;
             if(inter)intra=decision(pred)!=0;
             if(intra){
                 if(decision(mpm)!=1)return 58;
-                if(bypass()!=0)return 58;
+                if(bypass()!=0)idx=1+bypass();
+                if(inter && idx!=0)return 58;
                 if(decision(color)!=0)return 59;
             }else{
                 if(n!=0)return 60;
@@ -447,11 +493,18 @@ uint blocksNV(uint dst,bool inter){
             uint y=1;
             if(intra || cb!=0 || cr!=0)y=decision(lumaFlag);
             if((cb|cr|y)!=0){
-                if(n!=0)return 62;
-                if(once(154)!=0)return 63;
-                if(y!=0)seed.x=dcNV(yx,yy,y1,y2);
-                if(cb!=0)seed.y=dcNV(cx,cy,one,two);
-                if(cr!=0)seed.z=dcNV(cx,cy,one,two);
+                if(inter && n!=0)return 62;
+                if(decision(deltaCtx)!=0)return 63;
+                if(y!=0)levels.x=dcNV(yx,yy,y1,y2);
+                if(cb!=0)levels.y=dcNV(cx,cy,one,two);
+                if(cr!=0)levels.z=dcNV(cx,cy,one,two);
+            }
+            if(inter){if(n==0)seed=levels;}
+            else {
+                int3 delta=0;
+                if(any(levels!=0))delta=flatResidual(levels,int(depthNV),int(chromaNV),qp,uOff,vOff);
+                uint rc=predictNV(n,blockBase+n,idx,delta);
+                if(rc!=0)return rc;
             }
         }
         if(failed!=0)return failed;
@@ -479,13 +532,7 @@ void nvEntropy(uint3 pos:SV_DispatchThreadID){
 }
 
 int3 residualNV(uint d){
-    int depth=jobs[d+1];
-    int q=jobs[d+3];
-    int c=jobs[d+2]==1?4:5;
-    int3 dc=int3(inverseQ(jobs[d+4],q,depth,5),
-                 inverseQ(jobs[d+5],q+jobs[d+7],depth,c),
-                 inverseQ(jobs[d+6],q+jobs[d+8],depth,c));
-    return ((((dc+1)>>1)*64)+(1<<(19-depth)))>>(20-depth);
+    return flatResidual(int3(jobs[d+4],jobs[d+5],jobs[d+6]),jobs[d+1],jobs[d+2],jobs[d+3],jobs[d+7],jobs[d+8]);
 }
 // One packed 10:10:10 diagnostic surface per distinct picture. A skip
 // slice reuses the IDR range without any pixel writes or blits.
@@ -493,13 +540,13 @@ int3 residualNV(uint d){
 void nvReconstruct(uint3 pos:SV_DispatchThreadID){
     uint w=stream[1],h=stream[2];
     if(pos.x>=w || pos.y>=h)return;
-    uint top=pos.y<((h+31)&~31u)/2?0:1;
+    uint top=pos.y<((h+31)/64)*32?0:1;
     uint first=top*11;
     uint d=first+22;
     uint index=pos.y*w+pos.x;
     if(jobs[first]!=0)return;
     int limit=(1<<jobs[first+1])-1;
-    int3 base=clamp(residualNV(first)+((limit+1)>>1),0,limit);
+    int3 base=unpackNV(uint(jobs[44+(pos.y/32)*(w/32)+pos.x/32]));
     picture[index]=uint(base.x|(base.y<<10)|(base.z<<20));
     if(jobs[d]!=0 || jobs[d+9]==2)return;
     int3 predictor=(limit+1)>>1;
@@ -510,21 +557,41 @@ void nvReconstruct(uint3 pos:SV_DispatchThreadID){
 [numthreads(64,1,1)]
 void nvVerify(uint3 pos:SV_DispatchThreadID){
     uint lane=pos.x%4,d=lane*11;
-    uint w=stream[1],h=stream[2],halfRows=((h+31)&~31u)/2;
+    uint w=stream[1],h=stream[2],halfRows=((h+31)/64)*32;
     uint code=uint(jobs[d]);
-    if(code==0 && uint(jobs[d+1]*16+jobs[d+2])!=stream[3]) code=65;
-    if(code==0 && uint(jobs[d+10])!=w*halfRows/1024)code=66;
+    if(code==0 && uint(jobs[d+1]*16+jobs[d+2])!=(stream[3]&255)) code=65;
+    if(code==0 && uint(jobs[d+10])!=w*((lane&1)==0?halfRows:((h+31)&~31u)-halfRows)/1024)code=66;
     if(lane>=2){if(jobs[d-22]!=0)code=67;}
+    // The pair is the unit of verification. Never sample an unwritten slice.
+    uint pair=lane>=2?22:0;
+    if(jobs[pair]!=0 || jobs[pair+11]!=0 || jobs[0]!=0 || jobs[11]!=0){
+        if(code==0)code=67;
+    }
     uint errors=0;
     if(code==0){
         uint first=(lane&1)*halfRows*w;
-        uint end=min(first+halfRows*w,h*w);
+        uint end=(lane&1)==0?halfRows*w:h*w;
         uint refStart=0;
         if(lane>=2 && jobs[d+9]!=2)refStart=w*h;
+        // No deblocking implementation yet. Only accept varied pixels at
+        // low QPs with zero filter offsets. At higher QPs the entire
+        // picture must be constant, including across the slice boundary.
+        bool uniformOnly=false;
+        for(uint i=pair;i<=pair+11;i+=11){
+            int q=jobs[i+3]+max(0,max(jobs[i+7],jobs[i+8]));
+            if(q>10)uniformOnly=true;
+        }
+        uint origin=0;
+        if(lane>=2 && jobs[31]!=2)origin=w*h;
+        uint anchor=picture[origin];
         [loop]for(uint j=first+pos.x/4;j<end;j+=16){
-            if(picture[refStart+j]!=stream[4+lane])errors++;
+            uint region=(stream[3]&256)!=0?uint((j%w)>=(w/2)):lane;
+            uint actual=picture[refStart+j];
+            if(uniformOnly && actual!=anchor)code=71;
+            if(actual!=stream[4+region])errors++;
         }
     }
     report[pos.x]=0x80000000u|(code<<16)|min(errors,65535u);
 }
+
 "#;
