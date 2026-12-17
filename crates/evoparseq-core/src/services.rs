@@ -332,7 +332,9 @@ impl Host {
     ) -> Option<(u32, Stats)> {
         self.last?;
         #[cfg(all(feature = "devices", windows))]
-        let native = (*worker.meters.output.lock().unwrap()).and_then(|bounds| {
+        let bounds = *worker.meters.output.lock().unwrap();
+        #[cfg(all(feature = "devices", windows))]
+        let native = bounds.and_then(|bounds| {
             worker
                 .meters
                 .driver_pointer

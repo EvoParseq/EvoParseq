@@ -83,11 +83,16 @@ pub(super) fn install(choice: &str) -> Result<()> {
     let folder = exe.parent().context("missing program directory")?;
     let _pin = platform::protected_directory(folder, super::installer::PROGRAM_ACL)?;
     for package in selected(choice)? {
-        match package.install(folder){
-Ok(true)=>message("Windows requires a restart to finish driver installation."),
-Ok(false)=>{},
-Err(e)=>message(&format!("{} was not installed. Windows must approve the signed driver. Check the publisher and device policy, then retry from setup. The host remains installed.\n\n{e:#}",package.name))
-}
+        match package.install(folder) {
+            Ok(true) => message("Windows requires a restart to finish driver installation."),
+            Ok(false) => {}
+            Err(error) => {
+                let name = package.name;
+                message(&format!(
+                    "{name} was not installed. Windows must approve the signed driver. Check the publisher and device policy, then retry from setup. The host remains installed.\n\n{error:#}"
+                ));
+            }
+        }
     }
     Ok(())
 }

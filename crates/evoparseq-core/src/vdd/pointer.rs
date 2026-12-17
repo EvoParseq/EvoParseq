@@ -81,20 +81,7 @@ impl Drop for Pointer {
     }
 }
 impl Pointer {
-    fn header(&self) -> Header<'_> {
-        // SAFETY: page-aligned view of SECTION_BYTES, header words are always initialized.
-        Header::new(unsafe {
-            std::slice::from_raw_parts(self.view.Value.cast::<AtomicU64>(), HEADER_WORDS)
-        })
-        .expect("fixed cursor header")
-    }
-    pub(super) fn attach(device: &Device, session_id: u64, pid: u32) -> Result<Self> {
-        ensure!(pid != 0, "missing driver process");
-        let generation = getrandom::u32()
-            .map_err(|_| anyhow::anyhow!("cursor generation"))?
-            .max(1);
-        // SAFETY: unnamed, non-inheritable objects; no access to driver memory requested.
-        let process = own(unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, pid) })?;
+    fn mapping(generation: u32) -> Result<(Self, OwnedHandle)> {
         let section = own(unsafe {
             CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
@@ -105,7 +92,7 @@ impl Pointer {
                 null(),
             )
         })?;
-        let event = own(unsafe { CreateEventW(null(), 0, 0, null()) })?;
+
         let view = unsafe {
             MapViewOfFile(
                 section.as_raw_handle(),
@@ -123,6 +110,25 @@ impl Pointer {
             image: None,
         };
         cursor.header().init_host(generation);
+
+        Ok((cursor, section))
+    }
+    fn header(&self) -> Header<'_> {
+        // SAFETY: page-aligned view of SECTION_BYTES, header words are always initialized.
+        Header::new(unsafe {
+            std::slice::from_raw_parts(self.view.Value.cast::<AtomicU64>(), HEADER_WORDS)
+        })
+        .expect("fixed cursor header")
+    }
+    pub(super) fn attach(device: &Device, session_id: u64, pid: u32) -> Result<Self> {
+        ensure!(pid != 0, "missing driver process");
+        let generation = getrandom::u32()
+            .map_err(|_| anyhow::anyhow!("cursor generation"))?
+            .max(1);
+        // SAFETY: unnamed, non-inheritable objects; no access to driver memory requested.
+        let process = own(unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, pid) })?;
+        let (cursor, section) = Self::mapping(generation)?;
+        let event = own(unsafe { CreateEventW(null(), 0, 0, null()) })?;
         let memory = Remote::copy(&process, &section)?;
         let notify = Remote::copy(&process, &event)?;
         let request = SetHardwareCursorRequest {
@@ -228,8 +234,8 @@ fn decode_shape(meta: ShapeMeta, data: &[u8]) -> Option<Image> {
             mask[..n].copy_from_slice(&row[..n]);
             continue;
         }
-        for (x, pixel) in row.chunks_exact(4).take(w).enumerate() {
-            let mut bgra = [pixel[0], pixel[1], pixel[2], pixel[3]];
+        for (x, &pixel) in row.as_chunks::<4>().0.iter().take(w).enumerate() {
+            let mut bgra = pixel;
             if meta.shape_type == ShapeType::MaskedColor {
                 if bgra[3] != 0 {
                     mask[x / 8] |= 128 >> (x % 8);
@@ -247,6 +253,45 @@ fn decode_shape(meta: ShapeMeta, data: &[u8]) -> Option<Image> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_cursor_follows_driver_visibility_shape_and_generation() {
+        let (mut p, _section) = Pointer::mapping(5).unwrap();
+        let bounds = [-1920, 80, 0, 1160];
+        assert!(!p.active());
+        p.header().set_state(State::Active);
+        assert!(p.sample(bounds).is_none());
+        p.header().publish_position(true, true, 6, 9, 1, 3, 80);
+        assert!(p.sample(bounds).is_none());
+        let h = p.header();
+        let seq = h.next_shape_seq();
+        let slot = h.begin_shape_write(seq);
+        let meta = ShapeMeta {
+            seq,
+            shape_id: 2,
+            shape_type: ShapeType::Alpha,
+            width: 2,
+            height: 1,
+            pitch: 8,
+            data_bytes: 8,
+            hotspot_x: 1,
+            hotspot_y: 0,
+        };
+        h.commit_shape_write(slot, meta);
+        let (sample, image) = p.sample(bounds).unwrap();
+        assert_eq!(sample.position, Some((-1913, 89)));
+        assert_eq!(sample.code, Some(15));
+        p.header().publish_position(true, false, 7, 9, 2, 3, 80);
+        let (next, again) = p.sample(bounds).unwrap();
+        assert!(next.position.is_none());
+        assert!(Arc::ptr_eq(&image.unwrap(), &again.unwrap()));
+        p.header().publish_position(false, false, 0, 0, 3, 3, 80);
+        assert_eq!(p.sample(bounds), Some((Sample::new(false, None), None)));
+        p.header().set_state(State::Failed(1));
+        assert!(p.sample(bounds).is_none());
+        p.header().init_host(6);
+        p.header().set_state(State::Active);
+        assert!(!p.active());
+    }
     #[test]
     fn padded_cursor_planes_and_monitor_offset() {
         let mut m = ShapeMeta {

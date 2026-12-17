@@ -204,16 +204,21 @@ Add-Button SetupDialog Install 205 166 'Install' Cancel
 Add-Button SetupDialog Cancel 285 166 'Cancel' DisplayOption
 Add-Event SetupDialog Install EndDialog Return 3
 Add-Event SetupDialog Cancel EndDialog Exit 1
-Add-Row Dialog @('MaintenanceDialog',50,50,370,170,3,'EvoParseq Host','Repair','Repair','Cancel')
+Add-Row Dialog @('MaintenanceDialog',50,50,370,219,3,'EvoParseq Host','Repair','Repair','Cancel')
 Add-Text MaintenanceDialog Title 15 20 'Maintain EvoParseq Host'
 Add-Text MaintenanceDialog Details 45 65 'Repair preserves pairing and settings. Remove deletes the host service, its firewall rule, program files, keys, settings and logs.'
-Add-Button MaintenanceDialog Repair 125 135 Repair Remove
-Add-Button MaintenanceDialog Remove 205 135 Remove Cancel
-Add-Button MaintenanceDialog Cancel 285 135 Cancel Repair
+Add-Row Control @('MaintenanceDialog','DisplayOption','CheckBox',20,97,330,16,3,'VDD','Install or retry Rubylight virtual display with Repair','InputOption',$null)
+Add-Row Control @('MaintenanceDialog','InputOption','CheckBox',20,116,330,16,3,'VHID','Install or retry Rubylight keyboard and mouse with Repair','Repair',$null)
+Add-Text MaintenanceDialog Approval 139 33 'If Windows requests approval, check the publisher before accepting. Removal preserves unrelated devices.'
+Add-Button MaintenanceDialog Repair 125 184 Repair Remove
+Add-Button MaintenanceDialog Remove 205 184 Remove Cancel
+Add-Button MaintenanceDialog Cancel 285 184 Cancel DisplayOption
 Add-Event MaintenanceDialog Repair '[REMOVE]' '{}' 1
 Add-Event MaintenanceDialog Repair '[REINSTALLMODE]' amus 2
-Add-Event MaintenanceDialog Repair '[REINSTALL]' ALL 3
-Add-Event MaintenanceDialog Repair EndDialog Return 4
+Add-Row ControlEvent @('MaintenanceDialog','Repair','[REINSTALL]','ALL','NOT VDD AND NOT VHID',3)
+Add-Row ControlEvent @('MaintenanceDialog','Repair','AddLocal','VDisplay','VDD',4)
+Add-Row ControlEvent @('MaintenanceDialog','Repair','AddLocal','VInput','VHID',5)
+Add-Event MaintenanceDialog Repair EndDialog Return 6
 Add-Event MaintenanceDialog Remove '[REMOVE]' ALL 1
 Add-Event MaintenanceDialog Remove EndDialog Return 2
 Add-Event MaintenanceDialog Cancel EndDialog Exit 1

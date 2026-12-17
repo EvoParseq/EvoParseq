@@ -186,7 +186,7 @@ additional backend/queue/network costs. Audio queues are bounded, without
 retransmission. Common capture timestamps support application A/V scheduling;
 they do not measure display scanout or speaker/DAC latency.
 
-**Windows absolute** is the default desktop input, with capture-origin and
+**HID absolute** is the default desktop input, with capture-origin and
 letterboxing-aware coordinates and cursor shapes. Focus loss and the input
 timeout release held keys/buttons. Failed devices are released and may reopen
 on fresh snapshots after a bounded retry delay. Short best-effort taps are not
@@ -353,7 +353,7 @@ HID absolute mode wakes the virtual mouse when the capture bounds become availab
 
 ### Cursor and failed-route observations
 
-Host cursor visibility and standard cursor shape are reported separately. Windows
+Host cursor visibility and standard cursor shape are reported separately. HID
 absolute desktop mode renders a local pointer even when a headless host reports
 its cursor hidden; known resize/text shapes still follow the host. HID/relative
 mode continues to honor explicit hiding. Unknown/custom shapes are not reported

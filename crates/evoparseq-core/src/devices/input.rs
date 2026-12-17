@@ -25,8 +25,10 @@ pub(super) trait Mouse {
     fn button(&mut self, b: MouseButton, down: bool) -> Result<()>;
     fn wheel(&mut self, steps: i32) -> Result<()>;
 }
-pub(super) struct Native(Device);
-pub(super) struct Endpoint(Rc<Native>);
+pub(super) struct Native {
+    device: Device,
+}
+struct Endpoint(Rc<Native>);
 impl Native {
     pub fn open() -> Result<(Box<dyn Keyboard>, Box<dyn Mouse>)> {
         let dev = Device::open(hid::DEVICE_INTERFACE_GUID)?;
@@ -49,7 +51,7 @@ impl Native {
             let _ = dev.send(hid::IOCTL_VHID_CLOSE_KEYBOARD, &open);
             return Err(err);
         }
-        let shared = Rc::new(Self(dev));
+        let shared = Rc::new(Self { device: dev });
         Ok((
             Box::new(Endpoint(shared.clone())),
             Box::new(Endpoint(shared)),
@@ -58,7 +60,7 @@ impl Native {
 }
 impl Drop for Native {
     fn drop(&mut self) {
-        let dev = &self.0;
+        let dev = &self.device;
         let close = VhidSimpleRequest::new().to_bytes();
         let _ = dev.send(
             hid::IOCTL_VHID_SUBMIT_KEYBOARD,
@@ -141,7 +143,7 @@ impl Keyboard for Endpoint {
     fn key(&mut self, key: usize, down: bool) -> Result<()> {
         if let Some(req) = key_packet(key, down) {
             self.0
-                 .0
+                .device
                 .send(hid::IOCTL_VHID_SUBMIT_KEYBOARD, &req.to_bytes())?
         }
         Ok(())
@@ -163,7 +165,7 @@ fn wheel(steps: i32) -> M {
 impl Endpoint {
     fn submit(&self, req: M) -> Result<()> {
         self.0
-             .0
+            .device
             .send(hid::IOCTL_VHID_SUBMIT_MOUSE, &req.to_bytes())
     }
 }

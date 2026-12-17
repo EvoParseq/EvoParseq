@@ -366,7 +366,7 @@ impl Monitor {
         meters: &Arc<Meters>,
         preferred: Option<&crate::connection_settings::GpuPreference>,
     ) -> Result<Self> {
-        let mut driver = Driver::open(video.hdr, meters.clone())?;
+        let mut driver = Driver::open(video.hdr, Arc::clone(meters))?;
         let adapters = crate::gpu_windows::enumerate()?;
         let identities: Vec<_> = adapters.iter().map(|a| a.preference.clone()).collect();
         let index = if let Some(preferred) = preferred {
@@ -531,10 +531,12 @@ impl Desktop {
                 stage = "resolve_output";
                 let name = if let Some(monitor) = &mut self.monitor {
                     monitor.driver.ping()?;
-                    let name = monitor.driver.output(&mut monitor.added)?;
-                    if let (Some(name), Some(requested)) = (&name, monitor.pending_mode) {
+                    let Some(name) = monitor.driver.output(&mut monitor.added)? else {
+                        return Ok(None);
+                    };
+                    if let Some(requested) = monitor.pending_mode {
                         stage = "apply_mode";
-                        if !crate::display_mode::apply(name, requested)? {
+                        if !crate::display_mode::apply(&name, requested)? {
                             return Ok(None);
                         }
                         monitor.pending_mode = None;
@@ -543,7 +545,7 @@ impl Desktop {
                         stage = "hdr_target";
                         hdr.request(&monitor.added)?;
                     }
-                    name
+                    Some(name)
                 } else {
                     physical_output(self.meters.encoder.as_ref())?
                 };
@@ -1116,7 +1118,7 @@ mod tests {
             }
         }
         let initial = Fake::default();
-        for mode in [0, 2] {
+        for mode in [0, crate::control::RELATIVE] {
             activate_mouse(mode, &mut initial.clone()).unwrap();
         }
         assert!(initial.0.borrow().is_empty());

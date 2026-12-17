@@ -441,7 +441,7 @@ async fn authenticated_session_repairs_one_missing_part_and_reports_denied_devic
         assert_eq!(assembly.push(h, p, 2)?.unwrap(), bytes);
         let request = State {
             display: 2,
-            input: 2,
+            input: crate::control::RELATIVE,
             audio: true,
             ..Default::default()
         };

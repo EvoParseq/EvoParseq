@@ -1548,13 +1548,18 @@ impl Capture {
                             let owner = duplication.clone();
                             acquired.0 = Some(move || owner.ReleaseFrame());
                             #[cfg(feature = "devices")]
-                            let separate = self
-                                .meters
-                                .driver_pointer
-                                .lock()
-                                .unwrap()
-                                .as_ref()
-                                .is_some_and(crate::vdd::Pointer::active);
+                            // Never block capture on the network worker reading a cursor bitmap.
+                            let separate = match self.meters.driver_pointer.try_lock() {
+                                Ok(pointer) => {
+                                    pointer.as_ref().is_some_and(crate::vdd::Pointer::active)
+                                }
+                                Err(_) => {
+                                    self.meters
+                                        .cursor_composition
+                                        .load(std::sync::atomic::Ordering::Acquire)
+                                        == 2
+                                }
+                            };
                             #[cfg(not(feature = "devices"))]
                             let separate = false;
                             let composition = if separate {

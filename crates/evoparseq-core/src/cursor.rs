@@ -173,12 +173,18 @@ mod tests {
         let hidden = Sample::new(false, Some(8));
         assert_eq!(hidden.code, Some(0));
         assert_eq!(for_input(3, hidden.code, hidden.shape), Some(32644));
-        assert_eq!(for_input(2, hidden.code, hidden.shape), None);
+        assert_eq!(
+            for_input(crate::control::RELATIVE, hidden.code, hidden.shape),
+            None
+        );
         assert_eq!(for_input(3, Some(0), None), Some(32512));
         assert_eq!(for_input(3, None, None), Some(32512));
         assert_eq!(for_input(3, Some(0), Some(255)), Some(32512));
         assert_eq!(for_input(0, Some(0), Some(8)), Some(32512));
-        assert_eq!(for_input(2, Some(8), None), Some(32644));
+        assert_eq!(
+            for_input(crate::control::RELATIVE, Some(8), None),
+            Some(32644)
+        );
         assert_eq!(resource(Some(0)), None);
         for (i, id) in RESOURCES.iter().enumerate() {
             assert_eq!(resource(Some(i as u8 + 1)), Some(*id));
