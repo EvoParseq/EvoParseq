@@ -1,3 +1,7 @@
+EvoParseq Next — 1.0.0-next.36
+
+• Exercise the EvoHEVC compute probe with NVIDIA-encoded, two-slice IDR/P sequences. Normal live HEVC decoding is unchanged.
+
 EvoParseq Next — 1.0.0-next.35
 
 • Add the isolated EvoHEVC compute probe for Intel and AMD with synthetic intra pictures. Live decoder selection is unchanged.

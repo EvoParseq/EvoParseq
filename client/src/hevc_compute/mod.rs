@@ -86,6 +86,101 @@ fn layouts(vendor: u32) -> [Layout; 2] {
         ]
     }
 }
+struct Sequence {
+    label: &'static str,
+    bytes: &'static [u8],
+    width: u32,
+    height: u32,
+    depth: u32,
+    chroma: u32,
+    golden: [u32; 4],
+}
+const fn yuv(y: u32, u: u32, v: u32) -> u32 {
+    y | (u << 10) | (v << 20)
+}
+const RED: u32 = yuv(81, 90, 240);
+const BLUE: u32 = yuv(41, 240, 110);
+const PQ_RED: u32 = yuv(327, 362, 963);
+const SEQUENCES: &[Sequence] = &[
+    Sequence {
+        label: "main",
+        bytes: include_bytes!("fixtures/main.hevc"),
+        width: 256,
+        height: 128,
+        depth: 8,
+        chroma: 1,
+        golden: [RED, BLUE, RED, BLUE],
+    },
+    Sequence {
+        label: "main10-pq",
+        bytes: include_bytes!("fixtures/main10-pq.hevc"),
+        width: 256,
+        height: 128,
+        depth: 10,
+        chroma: 1,
+        golden: [PQ_RED, PQ_RED, PQ_RED, PQ_RED],
+    },
+    Sequence {
+        label: "rext444",
+        bytes: include_bytes!("fixtures/rext444.hevc"),
+        width: 256,
+        height: 128,
+        depth: 8,
+        chroma: 3,
+        golden: [RED, BLUE, RED, BLUE],
+    },
+    Sequence {
+        label: "change",
+        bytes: include_bytes!("fixtures/change.hevc"),
+        width: 256,
+        height: 128,
+        depth: 8,
+        chroma: 1,
+        golden: [RED, RED, BLUE, BLUE],
+    },
+    Sequence {
+        label: "change444",
+        bytes: include_bytes!("fixtures/change444.hevc"),
+        width: 256,
+        height: 128,
+        depth: 8,
+        chroma: 3,
+        golden: [RED, RED, BLUE, BLUE],
+    },
+    Sequence {
+        label: "fhd",
+        bytes: include_bytes!("fixtures/fhd.hevc"),
+        width: 1920,
+        height: 1080,
+        depth: 8,
+        chroma: 1,
+        golden: [RED, RED, RED, RED],
+    },
+];
+impl Sequence {
+    fn upload(&self) -> Vec<u32> {
+        // Only container bounds and test oracles. All NAL and CABAC work
+        // belongs to the entropy shader. Only the verifier uses golden values.
+        let mut words = vec![
+            self.bytes.len() as u32,
+            self.width,
+            self.height,
+            self.depth * 16 + self.chroma,
+        ];
+        words.extend(self.golden);
+        words.extend(self.bytes.chunks(4).map(|part| {
+            let mut word = [0; 4];
+            word[..part.len()].copy_from_slice(part);
+            u32::from_le_bytes(word)
+        }));
+        words
+    }
+}
+struct Kernels {
+    entropy: ID3D11ComputeShader,
+    reconstruct: ID3D11ComputeShader,
+    verifier: ID3D11ComputeShader,
+}
 struct Gpu {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -212,18 +307,55 @@ impl Gpu {
         out.context("query")
     }
     fn verify(&self, layout: Layout, log: &mut dyn Write) -> Result<()> {
-        let entropy = self
-            .shader(layout, s!("entropy"))
-            .context("compile entropy")?;
-        let reconstruct = self
-            .shader(layout, s!("reconstruct"))
-            .context("compile reconstruction")?;
-        let input = self.buffer(BATCH * 64, Some(&fixture_batch()))?;
-        let jobs = self.buffer(BATCH * 11, None)?;
-        let picture = self.buffer(BATCH * PIXELS, None)?;
-        let verifier = self
-            .shader(layout, s!("verify"))
-            .context("compile verification")?;
+        let baseline = Kernels {
+            entropy: self.shader(layout, s!("entropy"))?,
+            reconstruct: self.shader(layout, s!("reconstruct"))?,
+            verifier: self.shader(layout, s!("verify"))?,
+        };
+        self.dispatch(layout, &baseline, None, log)?;
+        let nv = Kernels {
+            entropy: self.shader(layout, s!("nvEntropy")).context("nv entropy")?,
+            reconstruct: self
+                .shader(layout, s!("nvReconstruct"))
+                .context("nv reconstruction")?,
+            verifier: self
+                .shader(layout, s!("nvVerify"))
+                .context("nv verification")?,
+        };
+        let mut failures = 0;
+        for seq in SEQUENCES {
+            writeln!(
+                log,
+                "{}",
+                json!({"nvenc_pair":seq.label,"width":seq.width,"height":seq.height,"depth":seq.depth,"chroma":seq.chroma,"slices_per_picture":2})
+            )?;
+            if let Err(e) = self.dispatch(layout, &nv, Some(seq), log) {
+                failures += 1;
+                let hr = e
+                    .downcast_ref::<windows::core::Error>()
+                    .map(|error| error.code().0);
+                writeln!(log, "{}", json!({"nvenc_failed":seq.label,"hresult":hr}))?;
+            }
+        }
+        ensure!(failures == 0, "NVENC sequence verification failed");
+        Ok(())
+    }
+    fn dispatch(
+        &self,
+        layout: Layout,
+        program: &Kernels,
+        seq: Option<&Sequence>,
+        log: &mut dyn Write,
+    ) -> Result<()> {
+        let data = seq.map_or_else(fixture_batch, Sequence::upload);
+        let input = self.buffer(data.len() as u32, Some(&data))?;
+        let jobs = self.buffer(seq.map_or(BATCH, |_| 4) * 11, None)?;
+        let picture = self.buffer(seq.map_or(BATCH * PIXELS, |s| 2 * s.width * s.height), None)?;
+        let names: &[&str] = if seq.is_some() {
+            &["idr_top", "idr_bottom", "p_top", "p_bottom"]
+        } else {
+            &LABELS
+        };
         let report = self.buffer(BATCH, None)?;
         let views = [
             Some(self.view(&jobs)?),
@@ -261,15 +393,27 @@ impl Gpu {
             c.CSSetUnorderedAccessViews(0, 3, Some(views.as_ptr()), None);
             c.Begin(&timer);
             c.End(&start);
-            c.CSSetShader(&entropy, None);
-            c.Dispatch(BATCH / layout.lanes, 1, 1);
+            c.CSSetShader(&program.entropy, None);
+            c.Dispatch(
+                if seq.is_some() {
+                    1
+                } else {
+                    BATCH / layout.lanes
+                },
+                1,
+                1,
+            );
             c.End(&middle);
-            c.CSSetShader(&reconstruct, None);
-            c.Dispatch(32 / layout.x, 32 / layout.y, BATCH);
+            c.CSSetShader(&program.reconstruct, None);
+            if let Some(s) = seq {
+                c.Dispatch(s.width.div_ceil(layout.x), s.height.div_ceil(layout.y), 1);
+            } else {
+                c.Dispatch(32 / layout.x, 32 / layout.y, BATCH);
+            }
             c.End(&end);
             c.End(&timer);
-            c.CSSetShader(&verifier, None);
-            c.Dispatch(BATCH / 32, 1, 1);
+            c.CSSetShader(&program.verifier, None);
+            c.Dispatch(if seq.is_some() { 1 } else { BATCH / 32 }, 1, 1);
             c.ClearState();
             c.CopyResource(&stage, &report);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -277,7 +421,7 @@ impl Gpu {
             let records = std::slice::from_raw_parts(mapped.pData.cast::<u32>(), BATCH as usize);
             let mut summary = [(0usize, 0u32); 8];
             for (i, &record) in records.iter().enumerate() {
-                let entry = &mut summary[i % 8];
+                let entry = &mut summary[i % names.len()];
                 entry.1 |= (record >> 16) & 0x7fff;
                 entry.0 += if record >> 31 == 0 {
                     PIXELS as usize
@@ -286,12 +430,12 @@ impl Gpu {
                 };
             }
             c.Unmap(&stage, 0);
-            for (i, (errors, status)) in summary.into_iter().enumerate() {
-                failures += errors;
+            for (i, (errors, status)) in summary.into_iter().take(names.len()).enumerate() {
+                failures += errors + usize::from(seq.is_some() && status != 0);
                 writeln!(
                     log,
                     "{}",
-                    json!({"case":LABELS[i],"stage_code":status,"mismatches":errors})
+                    json!({"case":names[i],"stage_code":status,"mismatches":errors})
                 )?;
             }
             // Staging synchronization above follows all timestamp writes.
@@ -312,7 +456,7 @@ impl Gpu {
         writeln!(
             log,
             "{}",
-            json!({"batch":BATCH,"entropy_us":micros(stamps[0],stamps[1]),"reconstruct_us":micros(stamps[1],stamps[2]),"mismatches":failures})
+            json!({"batch":if seq.is_some(){2}else{BATCH},"entropy_us":micros(stamps[0],stamps[1]),"reconstruct_us":micros(stamps[1],stamps[2]),"mismatches":failures})
         )?;
         ensure!(failures == 0, "HEVC synthetic pixel mismatch");
         Ok(())
@@ -340,7 +484,7 @@ fn run_probe(log: &mut dyn Write, requested: &str) -> Result<()> {
         writeln!(
             log,
             "{}",
-            json!({"backend":"d3d11-compute","vendor":vendor,"adapter_index":found,"synthetic":true,"resolution":"32x32"})
+            json!({"backend":"d3d11-compute","vendor":vendor,"adapter_index":found,"synthetic":true})
         )?;
         let a: IDXGIAdapter = gpu.handle.cast()?;
         let gpu = Gpu::new(Some(&a), D3D_DRIVER_TYPE_UNKNOWN)?;
