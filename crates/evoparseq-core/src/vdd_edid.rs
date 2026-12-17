@@ -27,8 +27,9 @@ fn inspect(bytes: &[u8]) -> Option<Capabilities> {
         || bytes[18] != 1
         || !matches!(bytes[19], 3 | 4)
         || bytes[20] & 128 == 0
-        || bytes[126..129] != [1, 2, 3]
-        || bytes.chunks_exact(128).any(|b| checksum(b) != 0)
+        || bytes[126] != 1
+        || bytes[128..130] != [2, 3]
+        || bytes.as_chunks::<128>().0.iter().any(|b| checksum(b) != 0)
     {
         return None;
     }
@@ -142,7 +143,7 @@ pub(crate) fn probe(target: &alluno_vdd::AddResult) -> Option<[u8; 256]> {
 mod tests {
     use super::*;
     fn seal(data: &mut [u8]) {
-        for b in data.chunks_exact_mut(128) {
+        for b in data.as_chunks_mut::<128>().0 {
             b[127] = checksum(&b[..127]).wrapping_neg();
         }
     }
@@ -155,6 +156,18 @@ mod tests {
             .copy_from_slice(&[1, 0, 2, 3, 14, 0, 0x41, 16, 0xe3, 5, 224, 1, 0xe3, 6, 15, 1]);
         seal(&mut b);
         b
+    }
+    #[test]
+    fn cta_header_is_independent_of_base_checksum() {
+        let mut b = fixture();
+        for serial in 0..=u8::MAX {
+            b[12] = serial;
+            seal(&mut b);
+            let caps = inspect(&b).unwrap();
+            let updated = corrected(&b, &caps).unwrap();
+            assert_eq!(updated[12], serial);
+            assert!(inspect(&updated).is_some());
+        }
     }
     #[test]
     fn repairs_only_empty_virtual_chromaticities() {
@@ -182,7 +195,6 @@ mod tests {
             let mut b = src;
             b[index] ^= match index {
                 19 => 7,
-                25 => 1,
                 136 => 128,
                 140 => 4,
                 _ => 1,
