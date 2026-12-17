@@ -303,7 +303,7 @@ uint configNV(uint sp,uint pp){
         cropNV=ue()*(chromaNV==1?2:1);
     }
     // Output allocation bounds are supplied separately from slice metadata.
-    if(w!=stream[1] || h!=stream[2]+cropNV || cropNV>=32 || (w&31)!=0 || (h&31)!=0)return 36;
+    if(w<32 || h<64 || w!=stream[1] || h!=stream[2]+cropNV || cropNV>=32 || (w&31)!=0 || (h&31)!=0)return 36;
     cols=w>>5; rows=h>>5;
     depthNV=8+ue();
     if(depthNV!=8 && depthNV!=10)return 37;
@@ -408,24 +408,26 @@ int3 unpackNV(uint packedValue){
 }
 // One word per flat CTU holds its predictor and mode. Mode codes
 // 0/1/2 denote planar, DC and vertical. Missing neighbours default to DC.
-uint predictNV(uint n,uint addr,uint mpmIdx,int3 delta){
+uint predictNV(uint n,uint columnIndex,uint addr,uint mpmIdx,int3 delta){
     uint l=0x40000000u,t=l;
-    bool left=n%cols!=0,up=n>=cols;
+    bool left=columnIndex!=0,up=n>=cols;
     if(left)l=uint(jobs[addr-1]);
     if(up)t=uint(jobs[addr-cols]);
-    uint a=l>>30,b=t>>30,mode=0;
-    if(a==b) {
-        if(a==2 && mpmIdx!=0)return 68;
-        mode=a==2?2:mpmIdx;
-    }else if(mpmIdx==0)mode=a;
-    else if(mpmIdx==1)mode=b;
-    else mode=(a!=0 && b!=0)?0:((a!=1 && b!=1)?1:2);
+    // Each prediction unit spans one CTU. H.265 8.4.2 substitutes DC
+    // for the above mode across that boundary, but keeps its samples.
+    // Left planar or DC yields {planar, DC, vertical}. A vertical left
+    // neighbour reverses this list.
+    uint mode=(l>>30)==2 ? 2-mpmIdx : mpmIdx;
     int3 pred=1<<(depthNV-1);
     if(left)pred=unpackNV(l);
     if(up) {
         if(left && mode!=2 && any(pred!=unpackNV(t)))return 69;
         pred=unpackNV(t);
-        if(mode==0 && (n+1)%cols!=0){
+        if(mode==0 && left){
+            // A different corner changes the filtered planar references.
+            if(any(pred!=unpackNV(uint(jobs[addr-cols-1]))))return 72;
+        }
+        if(mode==0 && columnIndex+1<cols){
             if(any(pred!=unpackNV(uint(jobs[addr-cols+1]))))return 70;
         }
     }
@@ -449,8 +451,9 @@ uint blocksNV(uint dst,bool inter){
     uint total=bottom?cols*rows-firstCount:firstCount;
     uint blockBase=44+(bottom?firstCount:0);
     uint deltaCtx=initial(154);
+    uint columnIndex=0;
     [loop] for(uint n=0;n<total;n++){
-        bool left=n%cols!=0, up=n>=cols;
+        bool left=columnIndex!=0, up=n>=cols;
         uint inherited=0;
         if(left)inherited=decision(merge);
         if(inherited==0 && up)inherited=decision(merge);
@@ -503,12 +506,13 @@ uint blocksNV(uint dst,bool inter){
             else {
                 int3 delta=0;
                 if(any(levels!=0))delta=flatResidual(levels,int(depthNV),int(chromaNV),qp,uOff,vOff);
-                uint rc=predictNV(n,blockBase+n,idx,delta);
+                uint rc=predictNV(n,columnIndex,blockBase+n,idx,delta);
                 if(rc!=0)return rc;
             }
         }
         if(failed!=0)return failed;
         if(endNV()!=(n+1==total))return 64;
+        columnIndex=columnIndex+1==cols?0:columnIndex+1;
     }
     jobs[dst+1]=int(depthNV);
     jobs[dst+2]=int(chromaNV);
