@@ -146,10 +146,11 @@ impl HdrActivation {
             ),
             Anonymous: dc::DISPLAYCONFIG_SET_ADVANCED_COLOR_STATE_0 { value: 1 },
         };
-        self.submit((target.adapter_luid, target.target_id), flags, active, || {
+        let enable = || {
             // SAFETY: packet starts with the SDK header and lives through this synchronous call.
             unsafe { dc::DisplayConfigSetDeviceInfo(std::ptr::from_ref(&packet).cast()) }
-        });
+        };
+        self.submit((target.adapter_luid, target.target_id), flags, active, enable);
         // Windows acknowledging the request does not establish HDR. Capture::target
         // checks DXGI PQ/BT.2020 on each poll, including the final attempt.
         Ok(())
