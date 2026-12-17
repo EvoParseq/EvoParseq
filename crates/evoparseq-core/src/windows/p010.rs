@@ -17,7 +17,7 @@ const SOURCE: &str = r#"
 Texture2D<float4> image : register(t0);
 SamplerState linearClamp : register(s0);
 struct Vertex { float4 pos : SV_Position; float2 uv : TEXCOORD0; };
-Vertex triangle(uint id : SV_VertexID) {
+Vertex fullscreenVS(uint id : SV_VertexID) {
     Vertex v;
     v.uv = float2((id << 1) & 2, id & 2);
     v.pos = float4(v.uv * float2(2,-2) + float2(-1,1), 0, 1);
@@ -44,7 +44,8 @@ fn compile<T>(entry: PCSTR, profile: PCSTR, create: impl FnOnce(&[u8]) -> Result
     // SAFETY: immutable built-in source, no include handler. The blob
     // outlives the synchronous shader creation and contains only bytecode.
     unsafe {
-        D3DCompile(
+        let mut diagnostic = None;
+        let result = D3DCompile(
             SOURCE.as_ptr().cast(),
             SOURCE.len(),
             PCSTR::null(),
@@ -55,8 +56,17 @@ fn compile<T>(entry: PCSTR, profile: PCSTR, create: impl FnOnce(&[u8]) -> Result
             0,
             0,
             &mut blob,
-            None,
-        )?;
+            Some(&mut diagnostic),
+        );
+        #[cfg(test)]
+        if let (Err(_), Some(message)) = (&result, diagnostic) {
+            let bytes = std::slice::from_raw_parts(
+                message.GetBufferPointer().cast::<u8>(),
+                message.GetBufferSize(),
+            );
+            eprintln!("{}", String::from_utf8_lossy(bytes));
+        }
+        result.context("P010 shader compilation")?;
         let blob = blob.context("missing P010 shader bytecode")?;
         create(std::slice::from_raw_parts(
             blob.GetBufferPointer().cast(),
@@ -97,7 +107,7 @@ impl Converter {
     pub(super) fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
         // SAFETY: all output slots are initialized and belong to this device.
         unsafe {
-            let triangle = compile(s!("triangle"), s!("vs_5_0"), |bytes| {
+            let triangle = compile(s!("fullscreenVS"), s!("vs_5_0"), |bytes| {
                 let mut out = None;
                 device.CreateVertexShader(bytes, None, Some(&mut out))?;
                 out.context("missing P010 vertex shader")
@@ -247,7 +257,7 @@ mod tests {
     #[test]
     fn studio_range_and_left_sited_uv_are_packed_into_high_bits() -> Result<()> {
         let (device, _) = crate::encoder_test::texture();
-        let shader = Converter::new(&device, 4, 2)?;
+        let shader = Converter::new(&device, 4, 2).context("WARP converter creation")?;
         let ctx = &shader.context;
         unsafe {
             let make = |width, height, format, flags| {
