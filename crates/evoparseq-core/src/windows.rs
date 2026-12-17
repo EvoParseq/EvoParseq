@@ -753,7 +753,7 @@ enum Conversion {
         enumerator: ID3D11VideoProcessorEnumerator,
         processor: ID3D11VideoProcessor,
     },
-    Sdr10(p010::Converter),
+    Shader(p010::Converter),
 }
 enum Backend {
     MediaFoundation(Encoder),
@@ -954,12 +954,12 @@ impl Capture {
         texture: &ID3D11Texture2D,
     ) -> Result<()> {
         match &self.conversion {
-            Conversion::Sdr10(shader) => {
+            Conversion::Shader(shader) => {
                 shader.convert(&self._device, desktop, texture)
                     .inspect_err(|_| {
-                        log::warn!(target:crate::diagnostics::TARGET,"capture_p010 shader_view=failed");
+                        log::warn!(target:crate::diagnostics::TARGET,"capture_shader view=failed path={:?}",shader.path);
                     })
-                    .context(crate::config::EncoderIssue::TenBit)?;
+                    .context(shader.path.issue())?;
             }
             Conversion::Processor {
                 video_device,
@@ -1179,6 +1179,7 @@ impl Capture {
                 OutputHeight: video.height,
                 Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
             };
+            let nvidia = cfg!(feature = "nvenc") && identity.vendor_id == 0x10de;
             let enumerator = if video.is_10bit() {
                 let (input, source, destination, issue) = if video.hdr {
                     (
@@ -1222,7 +1223,7 @@ impl Capture {
                         "capture_p010 usage={} input={read} output={write} conversion={convert}", usage.0);
                     Ok(convert.then_some(candidate))
                 })?;
-                ensure!(!video.hdr || selected.is_some(), issue);
+                ensure!(!video.hdr || selected.is_some() || nvidia, issue);
                 selected
             } else {
                 let candidate = video_device.CreateVideoProcessorEnumerator(&desc)?;
@@ -1232,20 +1233,22 @@ impl Capture {
                         != 0,
                     "BGRA video input unsupported"
                 );
-                ensure!(
-                    candidate.CheckVideoProcessorFormat(if video.full_chroma {
-                        DXGI_FORMAT_AYUV
-                    } else {
-                        DXGI_FORMAT_NV12
-                    })? & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32
-                        != 0,
-                    if video.full_chroma {
-                        crate::config::EncoderIssue::Chroma
-                    } else {
+                if video.full_chroma {
+                    let ayuv = candidate.CheckVideoProcessorFormat(DXGI_FORMAT_AYUV)?
+                        & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32
+                        != 0;
+                    log::info!(target:crate::diagnostics::TARGET,"capture_444 ayuv_processor={ayuv}");
+                    ensure!(ayuv || nvidia, crate::config::EncoderIssue::Chroma);
+                    ayuv.then_some(candidate)
+                } else {
+                    ensure!(
+                        candidate.CheckVideoProcessorFormat(DXGI_FORMAT_NV12)?
+                            & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32
+                            != 0,
                         crate::config::EncoderIssue::Capture
-                    }
-                );
-                Some(candidate)
+                    );
+                    Some(candidate)
+                }
             };
             let conversion = if let Some(enumerator) = enumerator {
                 let processor = video_device.CreateVideoProcessor(&enumerator, 0)?;
@@ -1288,13 +1291,18 @@ impl Capture {
                     processor,
                 }
             } else {
-                let shader = p010::Converter::new(&device, video.width, video.height)
-                    .inspect_err(|_| {
-                        log::warn!(target:crate::diagnostics::TARGET,"capture_p010 shader_init=failed");
-                    })
-                    .context(crate::config::EncoderIssue::TenBit)?;
-                log::info!(target:crate::diagnostics::TARGET,"capture_p010 conversion=shader_bt709 destination=encoder_planes");
-                Conversion::Sdr10(shader)
+                let path = if video.hdr {
+                    p010::Path::Hdr
+                } else if video.full_chroma {
+                    p010::Path::Ayuv
+                } else {
+                    p010::Path::Sdr
+                };
+                let shader=p010::Converter::new(&device,video.width,video.height,path)
+                    .inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"capture_shader init=failed path={path:?}"))
+                    .context(path.issue())?;
+                log::info!(target:crate::diagnostics::TARGET,"capture_shader path={path:?} destination=encoder_planes");
+                Conversion::Shader(shader)
             };
             let allocator: IMFVideoSampleAllocatorEx = {
                 let mut raw = std::ptr::null_mut();

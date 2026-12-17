@@ -1,4 +1,4 @@
-//! NVIDIA's documented NVENC driver ABI, with D3D11 NV12 texture registration.
+//! NVIDIA's documented NVENC driver ABI, with D3D11 texture registration.
 //! No CUDA context, C/C++ helper, CPU pixel upload, or uncompressed-frame copy.
 use crate::config::{Video, VideoCodec};
 use anyhow::{ensure, Context, Result};
@@ -378,6 +378,53 @@ impl Encoder {
                     let supported = codecs[..written as usize].contains(&codec_guid(codec));
                     log::info!(target:crate::diagnostics::TARGET,"nvenc_codec={codec:?} supported={supported}");
                     ensure!(supported, EncoderIssue::Unsupported(codec));
+                }
+            }
+        }
+        if codec == VideoCodec::Hevc {
+            // One capability query per session. A positive capability is not
+            // proof of early delivery. The current lock returns a whole picture.
+            let supported = table.nvEncGetEncodeCaps.and_then(|query| {
+                let mut param = NV_ENC_CAPS_PARAM {
+                    version: VERSION.caps_param_ver(),
+                    capsToQuery: NV_ENC_CAPS::SUPPORT_SUBFRAME_READBACK,
+                    ..pod()
+                };
+                let mut value = 0;
+                let rc = query(self.session, codec_guid(codec), &mut param, &mut value);
+                (rc == NVENCSTATUS::SUCCESS).then_some(value != 0)
+            });
+            log::info!(target:crate::diagnostics::TARGET,"nvenc_hevc subframe_readback={supported:?} early_output=false lock=picture");
+            if self.video.is_10bit() || self.video.full_chroma {
+                if let (Some(count), Some(list)) =
+                    (table.nvEncGetInputFormatCount, table.nvEncGetInputFormats)
+                {
+                    let mut n = 0;
+                    let guid = codec_guid(codec);
+                    if count(self.session, guid, &mut n) == NVENCSTATUS::SUCCESS
+                        && (1..=128).contains(&n)
+                    {
+                        let mut formats = [NV_ENC_BUFFER_FORMAT::NV12; 128];
+                        let mut written = 0;
+                        if list(self.session, guid, formats.as_mut_ptr(), n, &mut written)
+                            == NVENCSTATUS::SUCCESS
+                            && (1..=n).contains(&written)
+                        {
+                            let wanted = surface(self.video).1;
+                            let available = formats[..written as usize].contains(&wanted);
+                            log::info!(target:crate::diagnostics::TARGET,"nvenc_hevc input_format={} available={available}",wanted.0);
+                            ensure!(
+                                available,
+                                if self.video.full_chroma {
+                                    EncoderIssue::Chroma
+                                } else if self.video.hdr {
+                                    EncoderIssue::HdrFormat
+                                } else {
+                                    EncoderIssue::TenBit
+                                }
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1075,6 +1122,64 @@ mod tests {
             Some(&crate::config::EncoderIssue::Unsupported(video.codec))
         );
         assert!(!calls().contains(&"preset"));
+    }
+    #[test]
+    fn hevc_caps_do_not_imply_early_output_or_input_support() {
+        unsafe extern "C" fn count(_: *mut c_void, _: GUID, n: *mut u32) -> NVENCSTATUS {
+            *n = 1;
+            call("formats")
+        }
+        unsafe extern "C" fn formats(
+            _: *mut c_void,
+            _: GUID,
+            list: *mut NV_ENC_BUFFER_FORMAT,
+            _: u32,
+            n: *mut u32,
+        ) -> NVENCSTATUS {
+            *n = 1;
+            *list = NV_ENC_BUFFER_FORMAT::NV12;
+            call("list")
+        }
+        unsafe extern "C" fn caps(
+            _: *mut c_void,
+            _: GUID,
+            p: *mut NV_ENC_CAPS_PARAM,
+            v: *mut i32,
+        ) -> NVENCSTATUS {
+            *v = 1;
+            if (*p).capsToQuery == NV_ENC_CAPS::SUPPORT_SUBFRAME_READBACK {
+                call("early")
+            } else {
+                call("format_cap")
+            }
+        }
+        let d = device();
+        use crate::config::EncoderIssue;
+        for (hdr, ten_bit, full_chroma, issue) in [
+            (true, true, false, EncoderIssue::HdrFormat),
+            (false, true, false, EncoderIssue::TenBit),
+            (false, false, true, EncoderIssue::Chroma),
+        ] {
+            reset(None);
+            let mut a = api();
+            a.table.nvEncGetEncodeCaps = Some(caps);
+            a.table.nvEncGetInputFormatCount = Some(count);
+            a.table.nvEncGetInputFormats = Some(formats);
+            let video = Video {
+                codec: VideoCodec::Hevc,
+                hdr,
+                ten_bit,
+                full_chroma,
+                ..Default::default()
+            };
+            let result = Encoder::with_api(a, &d, video, 0);
+            let Err(error) = result else {
+                panic!("unsupported input was accepted")
+            };
+            assert_eq!(error.downcast_ref::<EncoderIssue>(), Some(&issue));
+            assert!(calls().contains(&"early"));
+            assert!(!calls().contains(&"init"));
+        }
     }
     #[test]
     fn reports_completed_split_without_reusing_driver_memory() {

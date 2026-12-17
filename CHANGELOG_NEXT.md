@@ -1,3 +1,8 @@
+EvoParseq Next — 1.0.0-next.33
+
+• Add direct GPU conversion to NVIDIA encoder surfaces for HDR and HEVC 4:4:4 when video processor formats are unavailable.
+• Log NVENC HEVC input support and early slice readback capability independently of split transport.
+
 EvoParseq Next — 1.0.0-next.32
 
 • Verify live virtual display modes, retry Windows mode changes and recreate only the session display when necessary.

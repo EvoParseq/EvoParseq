@@ -1,4 +1,4 @@
-//! Direct SDR conversion into the two planes of an encoder-owned P010
+//! Direct conversion into the planes of an encoder-owned P010 or AYUV
 //! texture. Separate draws avoid overlapping video views. No staging images.
 use anyhow::{ensure, Context, Result};
 use windows::{
@@ -37,6 +37,33 @@ uint2 uvPlane(Vertex v) : SV_Target {
     float2 cbcr = (rgb.br - luma(rgb)) / float2(1.8556,1.5748);
     return uint2(round(512.0 + 896.0*cbcr)) << 6;
 }
+// DXGI FP16 is linear scRGB, where 1.0 corresponds to 80 cd/m^2.
+// Convert primaries before the ST 2084 transfer and BT.2020 NCL matrix.
+float3 pq2020(float2 uv) {
+    float3 c = image.SampleLevel(linearClamp,uv,0).rgb;
+    float3 rgb = float3(dot(c,float3(0.627404,0.329283,0.043313)),
+                        dot(c,float3(0.069097,0.919540,0.011363)),
+                        dot(c,float3(0.016391,0.088013,0.895596)));
+    float3 p = pow(saturate(rgb * 0.008), 2610.0/16384.0);
+    return pow((3424.0 + 2413.0*32.0*p)/(4096.0 + 2392.0*32.0*p),2523.0/32.0);
+}
+float luma2020(float3 rgb) { return dot(rgb,float3(0.2627,0.6780,0.0593)); }
+uint hdrY(Vertex v) : SV_Target {
+    return uint(round(64.0 + 876.0*luma2020(pq2020(v.uv)))) << 6;
+}
+uint2 hdrUV(Vertex v) : SV_Target {
+    float2 left = v.uv - 0.5*ddx(v.uv);
+    float3 rgb = 0.5*(pq2020(left)+pq2020(v.uv));
+    float2 cbcr = (rgb.br - luma2020(rgb)) / float2(1.8814,1.4746);
+    return uint2(round(512.0 + 896.0*cbcr)) << 6;
+}
+// DXGI AYUV as R8G8B8A8_UINT maps V, U, Y, A in that order.
+uint4 packed444(Vertex v) : SV_Target {
+    float3 rgb=image.SampleLevel(linearClamp,v.uv,0).rgb;
+    float y=luma(rgb);
+    float2 crcb=(rgb.rb-y)/float2(1.5748,1.8556);
+    return uint4(round(128.0+224.0*crcb),round(16.0+219.0*y),255);
+}
 "#;
 
 fn compile<T>(entry: PCSTR, profile: PCSTR, create: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
@@ -66,8 +93,8 @@ fn compile<T>(entry: PCSTR, profile: PCSTR, create: impl FnOnce(&[u8]) -> Result
             );
             eprintln!("{}", String::from_utf8_lossy(bytes));
         }
-        result.context("P010 shader compilation")?;
-        let blob = blob.context("missing P010 shader bytecode")?;
+        result.context("video shader compilation")?;
+        let blob = blob.context("missing video shader bytecode")?;
         create(std::slice::from_raw_parts(
             blob.GetBufferPointer().cast(),
             blob.GetBufferSize(),
@@ -75,13 +102,30 @@ fn compile<T>(entry: PCSTR, profile: PCSTR, create: impl FnOnce(&[u8]) -> Result
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Path {
+    Sdr,
+    Hdr,
+    Ayuv,
+}
+impl Path {
+    pub(super) fn issue(self) -> crate::config::EncoderIssue {
+        use crate::config::EncoderIssue::*;
+        match self {
+            Self::Sdr => TenBit,
+            Self::Hdr => HdrFormat,
+            Self::Ayuv => Chroma,
+        }
+    }
+}
 pub(super) struct Converter {
+    pub(super) path: Path,
     context: ID3D11DeviceContext1,
     lock: ID3D10Multithread,
     state: ID3DDeviceContextState,
     triangle: ID3D11VertexShader,
     y: ID3D11PixelShader,
-    uv: ID3D11PixelShader,
+    uv: Option<ID3D11PixelShader>,
     sampler: ID3D11SamplerState,
     width: u32,
     height: u32,
@@ -104,21 +148,28 @@ impl Drop for Restore<'_> {
 }
 
 impl Converter {
-    pub(super) fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
+    pub(super) fn new(device: &ID3D11Device, width: u32, height: u32, path: Path) -> Result<Self> {
         // SAFETY: all output slots are initialized and belong to this device.
         unsafe {
             let triangle = compile(s!("fullscreenVS"), s!("vs_5_0"), |bytes| {
                 let mut out = None;
                 device.CreateVertexShader(bytes, None, Some(&mut out))?;
-                out.context("missing P010 vertex shader")
+                out.context("missing video vertex shader")
             })?;
             let pixel = |bytes: &[u8]| {
                 let mut out = None;
                 device.CreatePixelShader(bytes, None, Some(&mut out))?;
-                out.context("missing P010 pixel shader")
+                out.context("missing video pixel shader")
             };
-            let y = compile(s!("yPlane"), s!("ps_5_0"), pixel)?;
-            let uv = compile(s!("uvPlane"), s!("ps_5_0"), pixel)?;
+            let (first, second) = match path {
+                Path::Sdr => (s!("yPlane"), Some(s!("uvPlane"))),
+                Path::Hdr => (s!("hdrY"), Some(s!("hdrUV"))),
+                Path::Ayuv => (s!("packed444"), None),
+            };
+            let y = compile(first, s!("ps_5_0"), pixel)?;
+            let uv = second
+                .map(|entry| compile(entry, s!("ps_5_0"), pixel))
+                .transpose()?;
             let mut sampler = None;
             device.CreateSamplerState(
                 &D3D11_SAMPLER_DESC {
@@ -144,6 +195,7 @@ impl Converter {
                 Some(&mut state),
             )?;
             Ok(Self {
+                path,
                 context,
                 lock,
                 state: state.context("missing P010 context state")?,
@@ -172,7 +224,7 @@ impl Converter {
         unsafe {
             device.CreateRenderTargetView(texture, Some(&desc), Some(&mut view))?;
         }
-        view.context("missing P010 plane")
+        view.context("missing encoder render target")
     }
 
     pub(super) fn convert(
@@ -188,20 +240,38 @@ impl Converter {
             dest.GetDesc(&mut output);
         }
         ensure!(
-            input.Format == DXGI_FORMAT_B8G8R8A8_UNORM
+            input.Format
+                == (if self.path == Path::Hdr {
+                    DXGI_FORMAT_R16G16B16A16_FLOAT
+                } else {
+                    DXGI_FORMAT_B8G8R8A8_UNORM
+                })
                 && input.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 != 0,
             "capture surface cannot be sampled directly"
         );
         ensure!(
-            output.Format == DXGI_FORMAT_P010
+            output.Format
+                == (if self.path == Path::Ayuv {
+                    DXGI_FORMAT_AYUV
+                } else {
+                    DXGI_FORMAT_P010
+                })
                 && output.Width >= self.width
                 && output.Height >= self.height
                 && output.ArraySize == 1,
-            "unexpected P010 surface"
+            "unexpected encoder surface"
         );
+        if self.path == Path::Ayuv {
+            return self.draw(
+                device,
+                source,
+                Self::target(device, dest, DXGI_FORMAT_R8G8B8A8_UINT)?,
+                None,
+            );
+        }
         let y = Self::target(device, dest, DXGI_FORMAT_R16_UINT)?;
         let uv = Self::target(device, dest, DXGI_FORMAT_R16G16_UINT)?;
-        self.draw(device, source, y, uv)
+        self.draw(device, source, y, Some(uv))
     }
 
     fn draw(
@@ -209,7 +279,7 @@ impl Converter {
         device: &ID3D11Device,
         source: &ID3D11Texture2D,
         y: ID3D11RenderTargetView,
-        uv: ID3D11RenderTargetView,
+        uv: Option<ID3D11RenderTargetView>,
     ) -> Result<()> {
         let ctx = &self.context;
         let mut srv = None;
@@ -228,7 +298,10 @@ impl Converter {
             ctx.VSSetShader(&self.triangle, None);
             ctx.PSSetShaderResources(0, Some(&[srv]));
             ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            for (plane, shader, scale) in [(y, &self.y, 1), (uv, &self.uv, 2)] {
+            let chroma = uv
+                .zip(self.uv.as_ref())
+                .map(|(plane, shader)| (plane, shader, 2));
+            for (plane, shader, scale) in std::iter::once((y, &self.y, 1)).chain(chroma) {
                 ctx.RSSetViewports(Some(&[D3D11_VIEWPORT {
                     Width: (self.width / scale) as f32,
                     Height: (self.height / scale) as f32,
@@ -257,7 +330,7 @@ mod tests {
     #[test]
     fn studio_range_and_left_sited_uv_are_packed_into_high_bits() -> Result<()> {
         let (device, _) = crate::encoder_test::texture();
-        let shader = Converter::new(&device, 4, 2).context("WARP converter creation")?;
+        let shader = Converter::new(&device, 4, 2, Path::Sdr).context("WARP converter creation")?;
         let ctx = &shader.context;
         unsafe {
             let make = |width, height, format, flags| {
@@ -336,7 +409,7 @@ mod tests {
                     &device,
                     &source,
                     Converter::target(&device, &y, DXGI_FORMAT_R16_UINT)?,
-                    Converter::target(&device, &uv, DXGI_FORMAT_R16G16_UINT)?,
+                    Some(Converter::target(&device, &uv, DXGI_FORMAT_R16G16_UINT)?),
                 )?;
                 assert_eq!(
                     ctx.IAGetPrimitiveTopology(),
@@ -345,6 +418,51 @@ mod tests {
                 assert_eq!(read(&y)?, expected_y.map(|v: u16| v << 6));
                 assert_eq!(read(&uv)?, expected_uv.map(|v: u16| v << 6));
             }
+            // Linear FP16 scRGB from desktop duplication. Test black, SDR
+            // reference white, 1000 nits and the 10000-nit PQ endpoint.
+            let hdr = Converter::new(&device, 4, 2, Path::Hdr)?;
+            let fp = make(
+                4,
+                2,
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+                D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            )?;
+            assert!(hdr.convert(&device, &source, &y).is_err());
+            for (half, code) in [(0u16, 64u16), (0x3c00, 490), (0x4a40, 723), (0x57d0, 940)] {
+                let pixels = [[half; 4]; 8];
+                ctx.UpdateSubresource(&fp, 0, None, pixels.as_ptr().cast(), 32, 0);
+                hdr.draw(
+                    &device,
+                    &fp,
+                    Converter::target(&device, &y, DXGI_FORMAT_R16_UINT)?,
+                    Some(Converter::target(&device, &uv, DXGI_FORMAT_R16G16_UINT)?),
+                )?;
+                for value in read(&y)? {
+                    assert_eq!(value & 63, 0);
+                    assert!((value >> 6).abs_diff(code) <= 1);
+                }
+                assert_eq!(read(&uv)?, [512 << 6; 4]);
+            }
+            let packed = Converter::new(&device, 4, 2, Path::Ayuv)?;
+            let output = make(
+                4,
+                2,
+                DXGI_FORMAT_R8G8B8A8_UINT,
+                D3D11_BIND_RENDER_TARGET.0 as u32,
+            )?;
+            let pixels = [[0xff0000u32, 0xff, 0, 0xffffff]; 2];
+            ctx.UpdateSubresource(&source, 0, None, pixels.as_ptr().cast(), 16, 0);
+            packed.draw(
+                &device,
+                &source,
+                Converter::target(&device, &output, DXGI_FORMAT_R8G8B8A8_UINT)?,
+                None,
+            )?;
+            // Red followed immediately by blue. Chroma is independent per pixel.
+            assert_eq!(read(&output)?, [0x66f0, 0xff3f, 0xf076, 0xff20]);
+            assert_eq!(Path::Ayuv.issue(), crate::config::EncoderIssue::Chroma);
+            assert_eq!(Path::Hdr.issue(), crate::config::EncoderIssue::HdrFormat);
+            assert_eq!(Path::Sdr.issue(), crate::config::EncoderIssue::TenBit);
         }
         Ok(())
     }
