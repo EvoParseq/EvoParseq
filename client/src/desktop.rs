@@ -171,15 +171,38 @@ pub struct VideoDraft {
 }
 impl VideoDraft {
     pub fn new(book: &Book) -> Self {
+        Self::from_video(book.video)
+    }
+    pub fn from_video(video: evoparseq_core::config::Video) -> Self {
         Self {
-            codec: book.video.codec,
-            hdr: book.video.hdr,
-            ten_bit: book.video.ten_bit,
-            full_chroma: book.video.full_chroma,
-            width: book.video.width.to_string(),
-            height: book.video.height.to_string(),
-            fps: book.video.fps.to_string(),
-            bitrate: (book.video.bitrate / 1_000_000).to_string(),
+            codec: video.codec,
+            hdr: video.hdr,
+            ten_bit: video.ten_bit,
+            full_chroma: video.full_chroma,
+            width: video.width.to_string(),
+            height: video.height.to_string(),
+            fps: video.fps.to_string(),
+            bitrate: (video.bitrate / 1_000_000).to_string(),
+        }
+    }
+
+    pub fn reconcile(&mut self, rows: &mut u32, panel: &evoparseq_core::control::Panel) {
+        let Some(status) = panel.stats.lock().unwrap().as_ref().and_then(|s| s.video) else {
+            return;
+        };
+        if !status.rejected || status.pending {
+            return;
+        }
+        let (Some(request), Some(kept)) = (status.requested, status.applied) else {
+            return;
+        };
+        if request == kept || *panel.video.lock().unwrap() != Some(request) {
+            return;
+        }
+        // Retire this rejected request so that the same selection can be tried again.
+        if panel.configure(kept).is_ok() {
+            *self = Self::from_video(kept.video);
+            *rows = kept.slice_rows;
         }
     }
     pub fn resolution(&self) -> String {

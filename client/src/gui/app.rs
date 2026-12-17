@@ -385,6 +385,8 @@ impl App {
             self.save_size();
         }
         if let Some(active) = &mut self.active {
+            self.live_video
+                .reconcile(&mut self.live_slice_rows, &active.window.panel);
             if let Some(report) = active.window.video_report.lock().unwrap().as_ref() {
                 if let Some(rate) = self.rate_sampler.sample(std::time::Instant::now(), report) {
                     self.throughput = Some(rate);
@@ -1270,6 +1272,29 @@ mod tests {
         let _ = app.update(Message::LiveFps("invalid".into()));
         assert_eq!(*window.panel.video.lock().unwrap(), Some(live));
         assert!(app.edit.error.is_some());
+        let retained = evoparseq_core::control::LiveVideo {
+            video: saved.video,
+            slice_rows: 2,
+        };
+        let mut ack = evoparseq_core::control::VideoStatus {
+            requested: Some(retained),
+            applied: Some(retained),
+            rejected: true,
+            pending: false,
+        };
+        let mut check = |ack| {
+            window.panel.stats.lock().unwrap().as_mut().unwrap().video = Some(ack);
+            let _ = app.update(Message::Tick);
+            *window.panel.video.lock().unwrap()
+        };
+        assert_eq!(check(ack), Some(live));
+        ack.requested = Some(live);
+        ack.pending = true;
+        assert_eq!(check(ack), Some(live));
+        ack.pending = false;
+        assert_eq!(check(ack), Some(retained));
+        assert_eq!(app.live_video.video().unwrap(), saved.video);
+        assert_eq!(app.live_slice_rows, 2);
         window.close();
         drop(app);
         std::fs::remove_dir_all(dir).unwrap();

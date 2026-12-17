@@ -1016,6 +1016,12 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
         if let Some(panel) = app.panel() {
             let state = panel.state();
             let stats = panel.stats.lock().unwrap().clone();
+            let status = stats.as_ref().and_then(|s| s.video);
+            let applied = status.and_then(|s| s.applied);
+            let confirmed = applied.map(|v| desktop::VideoDraft::from_video(v.video));
+            let waiting =
+                status.is_some_and(|s| s.pending || s.requested != *panel.video.lock().unwrap());
+            let mode_label = crate::presentation::mode_label(stats.as_ref(), waiting);
             let permissions = stats.as_ref().map_or([false; 3], |s| s.permissions);
             let input = desktop::INPUTS
                 .iter()
@@ -1073,7 +1079,7 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
                                 .width(Length::Fill),
                                 subtitle(crate::session_controls::RELEASE_HINT, p),
                                 video_settings(
-                                    &app.live_video,
+                                    confirmed.as_ref().unwrap_or(&app.live_video),
                                     app.live_slice_rows,
                                     [
                                         Message::LiveResolution,
@@ -1081,9 +1087,10 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
                                         Message::LiveBitrate,
                                         Message::LiveSliceRows
                                     ],
-                                    true,
+                                    !waiting,
                                     p
                                 ),
+                                subtitle(mode_label, p),
                                 device("Keyboard and mouse", input_control),
                                 device("Host audio", audio.into()),
                                 choice(

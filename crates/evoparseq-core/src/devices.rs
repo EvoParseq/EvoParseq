@@ -365,6 +365,7 @@ impl Monitor {
         mode: u8,
         meters: &Arc<Meters>,
         preferred: Option<&crate::connection_settings::GpuPreference>,
+        broaden: bool,
     ) -> Result<Self> {
         let mut driver = Driver::open(video.hdr, Arc::clone(meters))?;
         let adapters = crate::gpu_windows::enumerate()?;
@@ -380,7 +381,20 @@ impl Monitor {
             .get(index)
             .ok_or_else(|| anyhow::anyhow!("no hardware render GPU"))?;
         let (w, h, hz) = dimensions(video, mode);
-        let added = driver.add(gpu.luid, w, h, hz)?;
+        let initial = if broaden {
+            crate::display_mode::arrival_hz((w, h, hz))
+        } else {
+            hz
+        };
+        log::info!(target:crate::diagnostics::TARGET,"vdd_mode_arrival width={w} height={h} preferred_hz={initial} requested_hz={hz}");
+        let added = match driver.add(gpu.luid, w, h, initial) {
+            Err(_) if initial != hz => {
+                drop(driver);
+                driver = Driver::open(video.hdr, Arc::clone(meters))?;
+                driver.add(gpu.luid, w, h, hz)?
+            }
+            result => result?,
+        };
         Ok(Self {
             driver,
             added,
@@ -487,12 +501,15 @@ impl Desktop {
                 effective,
                 &self.meters,
                 self.meters.encoder.as_ref(),
+                true,
             )?);
         }
         log::info!(target:crate::diagnostics::TARGET,"capture_select requested={mode} effective={effective} hdr={}",self.video.hdr);
         let mut effective = effective;
         if let Err(error) = self.reopen() {
-            if !recover_missing_output(mode, self.monitor.is_some(), &error) {
+            if !(recover_missing_output(mode, self.monitor.is_some(), &error)
+                || (self.monitor.is_some() && error.is::<crate::display_mode::ModeUnavailable>()))
+            {
                 return Err(error);
             }
             log::warn!(target:crate::diagnostics::TARGET,"capture_recovery action=provision_virtual previous_virtual={}",self.monitor.is_some());
@@ -505,11 +522,51 @@ impl Desktop {
                 effective,
                 &self.meters,
                 self.meters.encoder.as_ref(),
+                false,
             )?);
             self.reopen_with_attempts(30)?;
         }
         self.meters.active.store(effective, Ordering::Relaxed);
         Ok(())
+    }
+    fn replace_virtual(&mut self, mode: u8) -> Result<()> {
+        // Release only this session's target and cursor mapping. The input
+        // endpoints, transport, selected GPU and negotiated format survive.
+        self.capture.take();
+        *self.meters.output.lock().unwrap() = None;
+        self.monitor.take();
+        log::info!(target:crate::diagnostics::TARGET,"vdd_mode_recreate requested={:?} hdr={}",dimensions(self.video,mode),self.video.hdr);
+        self.monitor = Some(Monitor::open(
+            self.video,
+            mode,
+            &self.meters,
+            self.meters.encoder.as_ref(),
+            false,
+        )?);
+        self.reopen_with_attempts(30)
+    }
+    fn configure_capture(
+        &mut self,
+        value: crate::control::LiveVideo,
+        mode: u8,
+        virtual_output: bool,
+    ) -> Result<()> {
+        self.video = value.video;
+        self.meters
+            .slice_rows
+            .store(value.slice_rows, Ordering::Relaxed);
+        if !virtual_output {
+            return self.reopen();
+        }
+        let Some(monitor) = &mut self.monitor else {
+            // Previous recreation failed before it could acquire a target.
+            return self.replace_virtual(mode);
+        };
+        monitor.pending_mode = Some(dimensions(value.video, mode));
+        match self.reopen() {
+            Err(e) if e.is::<crate::display_mode::ModeUnavailable>() => self.replace_virtual(mode),
+            result => result,
+        }
     }
     fn reopen(&mut self) -> Result<()> {
         self.reopen_with_attempts(20)
@@ -525,6 +582,7 @@ impl Desktop {
             attempts
         };
         let mut polls = 0;
+        let mut mode_poll = crate::display_mode::ModePoll::default();
         let capture = retry_capture(
             || {
                 polls += 1;
@@ -536,14 +594,23 @@ impl Desktop {
                     };
                     if let Some(requested) = monitor.pending_mode {
                         stage = "apply_mode";
-                        if !crate::display_mode::apply(&name, requested)? {
+                        if !crate::display_mode::apply(&name, requested, &mut mode_poll, || {
+                            let (w, h, hz) = requested;
+                            log::info!(target:crate::diagnostics::TARGET,"vdd_mode_publish width={w} height={h} hz={hz}");
+                            monitor.driver.update(w, h, hz)
+                        })? {
                             return Ok(None);
                         }
-                        monitor.pending_mode = None;
                     }
                     if self.video.hdr {
                         stage = "hdr_target";
                         hdr.request(&monitor.added)?;
+                        // Advanced Color can trigger a second display transition.
+                        if let Some(mode) = monitor.pending_mode {
+                            if !crate::display_mode::confirmed(&name, mode)? {
+                                return Ok(None);
+                            }
+                        }
                     }
                     Some(name)
                 } else {
@@ -580,6 +647,11 @@ impl Desktop {
             log::warn!(target:crate::diagnostics::TARGET,
                 "capture_start_failed stage={stage} polls={polls} virtual={}",self.monitor.is_some());
         })?;
+        if let Some(monitor) = &mut self.monitor {
+            if let Some(actual) = monitor.pending_mode.take() {
+                log::info!(target:crate::diagnostics::TARGET,"vdd_mode_confirmed mode={actual:?} hdr={}",self.video.hdr);
+            }
+        }
         self.capture = Some(capture);
         self.epoch = self.epoch.wrapping_add(1);
         Ok(())
@@ -791,23 +863,14 @@ impl Source for Desktop {
             return self.set_bitrate(next.video.bitrate);
         }
         self.capture.take();
-        let mut reopen = |value: crate::control::LiveVideo| -> Result<()> {
-            self.video = value.video;
-            self.meters
-                .slice_rows
-                .store(value.slice_rows, Ordering::Relaxed);
-            if let Some(monitor) = &mut self.monitor {
-                let mode = self.meters.active.load(Ordering::Relaxed);
-                let (w, h, hz) = dimensions(value.video, mode);
-                monitor.driver.ping()?;
-                monitor.driver.update(w, h, hz)?;
-                monitor.last_ping = Instant::now();
-                monitor.pending_mode = Some((w, h, hz));
-            }
-            self.reopen()
-        };
-        if let Err(error) = reopen(next) {
-            if reopen(previous).is_err() {
+        let mode = self.meters.active.load(Ordering::Relaxed);
+        let virtual_output = self.monitor.is_some();
+        if let Err(error) = self.configure_capture(next, mode, virtual_output) {
+            log::warn!(target:crate::diagnostics::TARGET,"video_mode_rollback requested={:?} previous={:?}",dimensions(next.video,mode),dimensions(previous.video,mode));
+            if self
+                .configure_capture(previous, mode, virtual_output)
+                .is_err()
+            {
                 return Err(crate::media::ReconfigurationLost.into());
             }
             return Err(error);

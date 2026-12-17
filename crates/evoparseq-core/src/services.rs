@@ -496,6 +496,18 @@ impl Receiver {
                             .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
                     {
                         self.last_sample = Some(std::time::Instant::now());
+                        if let Some(video) = report.video {
+                            let mode = |v: crate::control::LiveVideo| {
+                                (
+                                    v.video.width,
+                                    v.video.height,
+                                    v.video.fps,
+                                    v.video.hdr,
+                                    v.video.is_10bit(),
+                                )
+                            };
+                            log::info!(target:crate::diagnostics::TARGET,"host_mode fields=width,height,fps,hdr,ten_bit requested={:?} applied={:?} pending={} rejected={}",video.requested.map(mode),video.applied.map(mode),video.pending,video.rejected);
+                        }
                         log::info!(target:crate::diagnostics::TARGET,"host_stats bitrate={} capture_us={:?} encode_us={:?} rtt_us={:?} jitter_us={:?} retries={} parity={} input={} audio={} display={} requested_input={} input_allowed={} input_failures={:?} input_recoveries={:?} capture_health={:?} cursor={:?} cursor_shape={:?} cursor_embedded={:?} host_selected_predicted={:?}",report.bitrate,report.capture_us,report.encode_us,report.rtt_us,report.jitter_us,report.retries,report.parity,report.input,report.audio,report.display,panel.state().input,report.permissions[0],report.input_health.map(|h|h.failures),report.input_health.map(|h|h.recoveries),report.capture_health,report.cursor,report.cursor_shape,report.cursor_embedded,report.host_probe);
                     }
                     panel.playback.store(

@@ -1,6 +1,51 @@
 //! Apply only the session-owned VDD's advertised mode, then verify readback.
 use anyhow::{ensure, Context, Result};
 use windows::Win32::Graphics::Gdi::*;
+// The driver can publish a single preferred rate at arrival. Only broaden
+// the list when the requested timing is one of its documented lower rates.
+pub(super) fn arrival_hz((w, h, hz): (u32, u32, u32)) -> u32 {
+    if w <= 2560 && h <= 1440 && matches!(hz, 60 | 120) {
+        crate::config::Video::MAXIMUM.fps
+    } else {
+        hz
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct ModeUnavailable;
+impl std::fmt::Display for ModeUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Windows did not activate the advertised virtual display mode")
+    }
+}
+impl std::error::Error for ModeUnavailable {}
+
+#[derive(Default)]
+pub(super) struct ModePoll {
+    misses: u8,
+    submitted: bool,
+}
+impl ModePoll {
+    fn observe(
+        &mut self,
+        result: Result<bool>,
+        mut publish: impl FnMut() -> Result<()>,
+    ) -> Result<bool> {
+        match result {
+            Ok(true) => return Ok(true),
+            Err(error) if !error.is::<ModeUnavailable>() => return Err(error),
+            Err(_) | Ok(false) => {}
+        }
+        self.misses += 1;
+        if self.misses >= 6 {
+            return Err(ModeUnavailable.into());
+        }
+        if self.misses == 1 && !self.submitted {
+            publish()?;
+        }
+        Ok(false)
+    }
+}
 fn values(mode: &DEVMODEW) -> (u32, u32, u32) {
     (mode.dmPelsWidth, mode.dmPelsHeight, mode.dmDisplayFrequency)
 }
@@ -26,6 +71,9 @@ fn select_apply(
         for flags in [CDS_TEST, CDS_FULLSCREEN] {
             let result = apply(&mode, flags);
             log::info!(target:crate::diagnostics::TARGET,"vdd_mode_change width={} height={} hz={} test={} result={}",requested.0,requested.1,requested.2,flags==CDS_TEST,result.0);
+            if result == DISP_CHANGE_BADMODE {
+                return Err(ModeUnavailable.into());
+            }
             ensure!(
                 result == DISP_CHANGE_SUCCESSFUL,
                 "virtual display mode change rejected ({})",
@@ -36,29 +84,49 @@ fn select_apply(
     }
     Ok(false) // Driver reconnect/mode advertisement may still be in flight.
 }
-pub(crate) fn apply(device: &str, requested: (u32, u32, u32)) -> Result<bool> {
+fn read(name: &[u16], index: ENUM_DISPLAY_SETTINGS_MODE) -> Option<DEVMODEW> {
+    let mut mode = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    unsafe {
+        EnumDisplaySettingsW(windows::core::PCWSTR(name.as_ptr()), index, &mut mode)
+            .as_bool()
+            .then_some(mode)
+    }
+}
+pub(super) fn confirmed(device: &str, requested: (u32, u32, u32)) -> Result<bool> {
     let _desktop =
         crate::desktop_access::Binding::attach().context(crate::windows::DesktopUnavailable)?;
     let name: Vec<u16> = device.encode_utf16().chain(Some(0)).collect();
-    let read = |index| {
-        let mut mode = DEVMODEW {
-            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-            ..Default::default()
-        };
-        unsafe {
-            EnumDisplaySettingsW(windows::core::PCWSTR(name.as_ptr()), index, &mut mode)
-                .as_bool()
-                .then_some(mode)
-        }
-    };
+    Ok(read(&name, ENUM_CURRENT_SETTINGS).is_some_and(|mode| values(&mode) == requested))
+}
+
+pub(crate) fn apply(
+    device: &str,
+    requested: (u32, u32, u32),
+    poll: &mut ModePoll,
+    publish: impl FnMut() -> Result<()>,
+) -> Result<bool> {
+    let _desktop =
+        crate::desktop_access::Binding::attach().context(crate::windows::DesktopUnavailable)?;
+    let name: Vec<u16> = device.encode_utf16().chain(Some(0)).collect();
+    let read = |index| read(&name, index);
     let Some(current) = read(ENUM_CURRENT_SETTINGS) else {
         return Ok(false);
     };
-    select_apply(
-        values(&current),
+    let actual = values(&current);
+    log::info!(target:crate::diagnostics::TARGET,"vdd_mode_readback requested={requested:?} actual={actual:?} attempt={}",poll.misses+1);
+    if poll.submitted {
+        return poll.observe(Ok(actual == requested), publish);
+    }
+    let mut advertised = false;
+    let result = select_apply(
+        actual,
         requested,
         |index| read(ENUM_DISPLAY_SETTINGS_MODE(index)),
         |mode, flags| unsafe {
+            advertised = true;
             ChangeDisplaySettingsExW(
                 windows::core::PCWSTR(name.as_ptr()),
                 Some(mode as *const DEVMODEW),
@@ -67,7 +135,10 @@ pub(crate) fn apply(device: &str, requested: (u32, u32, u32)) -> Result<bool> {
                 None,
             )
         },
-    )
+    );
+    poll.submitted = advertised && matches!(result, Ok(false));
+    log::info!(target:crate::diagnostics::TARGET,"vdd_mode_check requested={requested:?} match_or_current={} submitted={}", advertised || actual==requested,poll.submitted);
+    poll.observe(result, publish)
 }
 // WinGDI.h DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2. The pinned Windows
 // crate exposes the original packets but not the newer HDR-specific pair.
@@ -241,6 +312,63 @@ fn hdr_budget_survives_target_changes_and_respects_policy() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn arrival_preserves_nonstandard_rates_and_exact_large_modes() {
+        for hz in [60, 120] {
+            assert_eq!(arrival_hz((1920, 1080, hz)), 240);
+            assert_eq!(arrival_hz((2560, 1440, hz)), 240);
+            assert_eq!(arrival_hz((3840, 2160, hz)), hz);
+        }
+        for hz in [24, 30, 90, 144, 165, 240] {
+            assert_eq!(arrival_hz((1920, 1080, hz)), hz);
+        }
+    }
+
+    #[test]
+    fn live_mode_waits_for_windows_and_limits_republication() {
+        let mut poll = ModePoll::default();
+        let mut publishes = 0;
+        for result in [Ok(false), Err(ModeUnavailable.into()), Ok(false)] {
+            assert!(!poll
+                .observe(result, || {
+                    publishes += 1;
+                    Ok(())
+                })
+                .unwrap());
+        }
+        assert_eq!(publishes, 1);
+        assert!(poll.observe(Ok(true), || panic!()).unwrap());
+        let mut submitted = ModePoll {
+            submitted: true,
+            ..Default::default()
+        };
+        assert!(!submitted.observe(Ok(false), || panic!()).unwrap());
+        assert!(submitted.observe(Ok(true), || panic!()).unwrap());
+        let mut stuck = ModePoll::default();
+        for _ in 0..5 {
+            assert!(!stuck
+                .observe(Err(ModeUnavailable.into()), || Ok(()))
+                .unwrap());
+        }
+        assert!(stuck
+            .observe(Ok(false), || panic!())
+            .unwrap_err()
+            .is::<ModeUnavailable>());
+        assert_eq!(
+            ModePoll::default()
+                .observe(Err(anyhow::anyhow!("permission")), || panic!())
+                .unwrap_err()
+                .to_string(),
+            "permission"
+        );
+        assert_eq!(
+            ModePoll::default()
+                .observe(Ok(false), || anyhow::bail!("driver"))
+                .unwrap_err()
+                .to_string(),
+            "driver"
+        );
+    }
     fn mode(w: u32, h: u32, hz: u32) -> DEVMODEW {
         DEVMODEW {
             dmPelsWidth: w,

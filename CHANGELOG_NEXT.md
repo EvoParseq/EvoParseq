@@ -1,3 +1,8 @@
+EvoParseq Next — 1.0.0-next.32
+
+• Verify live virtual display modes, retry Windows mode changes and recreate only the session display when necessary.
+• Show confirmed host HDR and bit depth separately and restore the active controls after a rejected change.
+
 EvoParseq Next — 1.0.0-next.31
 
 • Select signed Rubylight display and HID drivers independently during Windows setup. Keyboard and mouse require the HID component.

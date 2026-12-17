@@ -102,6 +102,35 @@ pub struct MetricGroup {
     pub title: &'static str,
     pub values: Vec<Metric>,
 }
+// The capture backend admits HDR only after DXGI confirms PQ/BT.2020.
+// Never infer HDR from the decoder surface depth or the requested format.
+pub fn mode_label(host: Option<&evoparseq_core::control::Stats>, waiting: bool) -> String {
+    let Some(status) = host.and_then(|s| s.video) else {
+        return "Host mode · N/A".into();
+    };
+    let Some(applied) = status.applied else {
+        return "Host mode · N/A".into();
+    };
+    let video = applied.video;
+    let unit = if host.is_some_and(|s| s.display == 2) {
+        "Hz"
+    } else {
+        "FPS"
+    };
+    let depth = if video.is_10bit() { 10 } else { 8 };
+    let range = if video.hdr { "HDR active" } else { "SDR" };
+    let state = if status.rejected {
+        " · Rejected"
+    } else if waiting {
+        " · Switching…"
+    } else {
+        ""
+    };
+    format!(
+        "{} × {} · {} {unit} · {depth} bit · {range}{state}",
+        video.width, video.height, video.fps
+    )
+}
 pub fn stats_groups(
     panel: &evoparseq_core::control::Panel,
     host: Option<&evoparseq_core::control::Stats>,
@@ -180,6 +209,28 @@ fn stats_groups_at(
             title: "Host video",
             values: vec![
                 metric("Encoder GPU", gpu, ""),
+                metric(
+                    "HDR",
+                    applied.map(|v| {
+                        if v.video.hdr {
+                            "Active".into()
+                        } else {
+                            "Off".into()
+                        }
+                    }),
+                    "",
+                ),
+                metric(
+                    "Stream depth",
+                    applied.map(|v| {
+                        if v.video.is_10bit() {
+                            "10".into()
+                        } else {
+                            "8".into()
+                        }
+                    }),
+                    "bit",
+                ),
                 metric(
                     "Video codec",
                     applied.map(|v| v.video.codec.label().into()),
@@ -514,6 +565,26 @@ mod tests {
             applied: Some(live),
             rejected: false,
             pending: false,
+        });
+        assert_eq!(mode_label(None, false), "Host mode · N/A");
+        assert!(mode_label(Some(&host), false).contains("FPS · 8 bit · SDR"));
+        host.display = 2;
+        let mut ten = live;
+        ten.video.codec = evoparseq_core::config::VideoCodec::Av1;
+        ten.video.ten_bit = true;
+        host.video.as_mut().unwrap().applied = Some(ten);
+        ten.video.hdr = true;
+        host.video.as_mut().unwrap().requested = Some(ten);
+        assert!(mode_label(Some(&host), true).contains("Hz · 10 bit · SDR · Switching"));
+        host.video.as_mut().unwrap().applied = Some(ten);
+        assert!(mode_label(Some(&host), false).contains("10 bit · HDR active"));
+        host.video.as_mut().unwrap().rejected = true;
+        assert!(mode_label(Some(&host), false).ends_with("Rejected"));
+        host.display = 0;
+        host.video = Some(evoparseq_core::control::VideoStatus {
+            requested: Some(live),
+            applied: Some(live),
+            ..Default::default()
         });
         let metric = |groups: Vec<MetricGroup>, label| {
             groups
