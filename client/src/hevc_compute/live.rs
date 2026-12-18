@@ -189,6 +189,20 @@ pub(crate) struct Decoder {
     sequence: Option<u32>,
 }
 
+fn initialize_destination(last: Option<u32>, idr: bool) -> bool {
+    idr || last == Some(0)
+}
+
+#[test]
+fn reset_both_destinations_once_per_reference_chain() {
+    assert!(initialize_destination(None, true));
+    assert!(initialize_destination(Some(0), false));
+    for seq in 1..=256 {
+        assert!(!initialize_destination(Some(seq), false));
+        assert!(initialize_destination(Some(seq), true));
+    }
+}
+
 fn sequence_after(last: Option<u32>, idr: bool) -> Result<u32> {
     if idr {
         return Ok(0);
@@ -437,7 +451,12 @@ impl Decoder {
             ctx.CSSetShaderResources(0, Some(std::slice::from_ref(&self.input)));
             ctx.CSSetUnorderedAccessViews(0, 5, Some(self.views.as_ptr()), None);
             ctx.ClearUnorderedAccessViewUint(self.views[0].as_ref().unwrap(), &[0; 4]);
-            ctx.ClearUnorderedAccessViewUint(self.views[1].as_ref().unwrap(), &[0; 4]);
+            // The IDR and first P overwrite both destinations after any
+            // malformed chain. Further valid pictures consume signed high
+            // halves and leave reconstructed 8-bit samples in every slot.
+            if initialize_destination(self.sequence, idr) {
+                ctx.ClearUnorderedAccessViewUint(self.views[1].as_ref().unwrap(), &[0; 4]);
+            }
         }
         stamp(1);
         self.dispatch(0, header[0].div_ceil(128), 1, 1);

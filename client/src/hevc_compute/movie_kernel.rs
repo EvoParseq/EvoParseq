@@ -134,7 +134,7 @@ static const uint initP[147]={
 };
 #endif
 groupshared uint states[147];
-groupshared uint nzAt[16];
+groupshared uint nzAt[16],magnitudes[16],cg[64];
 groupshared uint puMode[16],chromaFlags[5];
 static uint rowId,blockCount;
 #ifdef EVO_LIVE
@@ -144,15 +144,6 @@ RWBuffer<uint> workSize:register(u5);
 uint chunkBase(){return edgeBase()+32*ctuCount();}
 cbuffer WorkLimits:register(b0){uint4 limits;}
 #endif
-// The entropy lane advances monotonically. Fetch each aligned input
-// word once, including across emulation-prevention byte boundaries.
-static uint inputWord;
-uint entropyByte(){
-    if(cursor>=lengthBytes){failed=1;return 0;}
-    uint byteIndex=cursor++;
-    if((byteIndex&3)==0)inputWord=stream[5+(byteIndex>>2)];
-    return (inputWord>>(8*(byteIndex&3)))&255;
-}
 // Hold the nine CABAC offset bits above a 16-bit lookahead. A regular
 // decision consumes at most seven bits. Keep 7..14 buffered between
 // decisions so the common path only shifts, without a per-bit reader.
@@ -161,9 +152,9 @@ void movieAdvance(uint n){
     if(bitsLeft<n){failed=1;bitsLeft=0;return;}
     bitsLeft-=n;
     if(bitsLeft<7 && cursor<lengthBytes){
-        uint v=entropyByte();
+        uint v=octet(cursor++);
         if(zeros==2 && v==3){
-            v=entropyByte();
+            v=octet(cursor++);
             if(v>3)failed=1;
             zeros=0;
         }
@@ -208,12 +199,7 @@ uint bypassBits(uint n){
     [loop]while(n!=0){
         uint bits=min(7u,n);
         movieAdvance(bits);
-        // The numerator is below 65536. A float estimate plus an exact
-        // integer correction avoids a variable integer divide per batch.
-        uint numerator=offset>>16;
-        uint quotient=uint(float(numerator)/float(span));
-        quotient-=uint(quotient*span>numerator);
-        quotient+=uint((quotient+1)*span<=numerator);
+        uint quotient=(offset>>16)/span;
         offset-=(quotient*span)<<16;
         value=(value<<bits)|quotient;
         n-=bits;
@@ -280,6 +266,11 @@ uint sigIndex(uint L,bool chroma,uint order,uint g,uint mask,uint2 p){
 uint sampleOffset(uint x,uint y,uint c){
     return c==0?y*wide()+x:wide()*highY()+(c-1)*(wide()*highY()/4)+y*(wide()/2)+x;
 }
+// A reconstructed Main sample occupies only the low byte. Pending signed
+// coefficients and residuals occupy the upper half instead, so a previously
+// reconstructed surface already contains a zero residual at every pixel.
+// Both ping-pong destinations are initialized at each IDR boundary.
+int residualAt(uint index){return int(picture[index])>>16;}
 // Decode signed residual levels directly into their output slots.
 // The reconstruction group consumes each slot before replacing it.
 void residual(uint L,uint c,uint mode,uint addr){
@@ -295,21 +286,18 @@ void residual(uint L,uint c,uint mode,uint addr){
     uint high=scanRank(x>>2,y>>2,side,order);
     uint tail=scanRank(x&3,y&3,4,order);
     uint one=1;
-    // At most 8x8 coefficient groups. Keep significance in registers
-    // instead of clearing a shared array before every transform.
-    uint2 significant=0;
+    [loop]for(uint h=0;h<side*side;h++)cg[h]=0;
     [loop]for(int gi=int(high);gi>=0;gi--){
         uint g=uint(gi);
         uint2 groupXY=scanCoord(g,side,order);
         uint k=groupXY.y*side+groupXY.x;
         uint mask=0;
-        if(groupXY.x+1<side)mask=((k+1<32?significant.x:significant.y)>>((k+1)&31))&1;
-        if(groupXY.y+1<side)mask|=2*(((k+side<32?significant.x:significant.y)>>((k+side)&31))&1);
+        if(groupXY.x+1<side)mask=cg[k+1];
+        if(groupXY.y+1<side)mask+=2*cg[k+side];
         if(g!=0 && g!=high){
             if(ctxBin(56+(chroma?2:0)+uint(mask!=0))==0)continue;
         }
-        uint flag=1u<<(k&31);
-        if(k<32)significant.x|=flag;else significant.y|=flag;
+        cg[k]=1;
         uint nz=0;
         [loop]for(int si=(g==high?int(tail):15);si>=0;si--){
             uint2 p=scanCoord(uint(si),4,order);
@@ -317,34 +305,32 @@ void residual(uint L,uint c,uint mode,uint addr){
             if(!infer){if(ctxBin(60+sigIndex(L,chroma,order,g,mask,p))==0)continue;}
             p+=groupXY*4;
             nzAt[nz]=addr+p.x+p.y*(wide()>>uint(chroma));
+            magnitudes[nz]=1;
             nz++;
         }
         if(failed!=0)return;
         if(nz==0)continue;
         uint setId=uint(one==0)+((g>0&&!chroma)?2:0);
         uint firstBig=16;
-        // Only the first eight nonzero levels carry greater-than-one flags.
-        uint greater=0;
         one=1;
         [loop]for(uint j=0;j<min(8u,nz);j++){
             if(ctxBin(102+(chroma?16:0)+4*setId+one)!=0){
-                greater|=1u<<j;
+                magnitudes[j]=2;
                 firstBig=min(firstBig,j);
                 one=0;
             }else if(one!=0)one=min(one+1,3u);
         }
-        uint extra=0;
-        if(firstBig<8)extra=ctxBin(126+(chroma?4:0)+setId);
+        if(firstBig<8)magnitudes[firstBig]+=ctxBin(126+(chroma?4:0)+setId);
         uint signs=bypassBits(nz);
         uint rice=0;
         [loop]for(uint j=0;j<nz;j++){
-            uint value=1+((greater>>j)&1)+(j==firstBig?extra:0);
+            uint value=magnitudes[j];
             if(value==(j>=8?1:(j==firstBig?3:2))){
                 value+=movieRice(rice);
                 if(value>(3u<<rice))rice=min(4u,rice+1);
             }
             if(value>(MOVIE_QUANTIZED?32767:255)){failed=91;return;}
-            picture[nzAt[j]]=(signs&(1u<<(nz-1-j)))!=0?0u-value:value;
+            picture[nzAt[j]]=((signs&(1u<<(nz-1-j)))!=0?0u-value:value)<<16;
         }
     }
 }
@@ -644,8 +630,6 @@ uint movieRow(){
     if(offset>=span || failed!=0)return 84;
     // take(9) leaves the low seven bits of the second RBSP byte.
     offset=(offset<<16)|((cached&127)<<9);
-    inputWord=0;
-    if((cursor&3)!=0 && cursor<lengthBytes)inputWord=stream[5+(cursor>>2)];
     qp=int(unpackQ(rowId));
 #if MOVIE_IP
     if(predictive()){
@@ -762,7 +746,7 @@ int tap(uint c,uint phase,uint i){
 groupshared int refTile[323];
 groupshared int horizontalTap[176];
 void reconstructMotion(uint index,int pred){
-    picture[index]=uint(clamp(pred+int(picture[index]),0,255));
+    picture[index]=uint(clamp(pred+residualAt(index),0,255));
 }
 [numthreads(8,8,1)]
 void movieMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
@@ -921,7 +905,7 @@ void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
             uint dx=t&(n-1),dy=t>>L;
             uint loc=sampleOffset(x+dx,y+dy,c);
             int sampleYuv=predictSample(mode,int(dx),int(dy),int(n),L,c);
-            picture[loc]=uint(clamp(sampleYuv+int(picture[loc]),0,255));
+            picture[loc]=uint(clamp(sampleYuv+residualAt(loc),0,255));
         }
         AllMemoryBarrierWithGroupSync();
     }
@@ -997,15 +981,16 @@ void movieInverse(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){
     // Each coefficient is fetched and dequantized once for the whole column.
     [loop]for(uint j=lane;j<end;j+=64){
         uint p=sampleOffset(x+(j&(n-1)),y+(j>>L),c);
-        dequantized[j]=inverseQ(int(picture[p]),q,8,L);
+        dequantized[j]=inverseQ(residualAt(p),q,8,L);
     }
-    GroupMemoryBarrierWithGroupSync();
+    // Order original UAV coefficient reads before overwriting residuals.
+    AllMemoryBarrierWithGroupSync();
     [loop]for(uint t=lane;t<end;t+=64){
         uint u=t&(n-1),v=t>>L;
         int sum=64;
         if(skip){
             uint p=sampleOffset(x+u,y+v,c);
-            picture[p]=uint((dequantized[t]+16)>>5);
+            picture[p]=uint((dequantized[t]+16)>>5)<<16;
         }else{
             [loop]for(uint k=0;k<n;k++){
                 sum+=weight(k,v,L,sine)*dequantized[k*n+u];
@@ -1013,13 +998,14 @@ void movieInverse(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){
             verticalStage[t]=clamp(sum>>7,-32768,32767);
         }
     }
-    // A group sync alone does not order UAV reads before UAV writes.
-    AllMemoryBarrierWithGroupSync();
+    // All coefficient loads preceded the first barrier. The horizontal
+    // transform only consumes the shared vertical results.
+    GroupMemoryBarrierWithGroupSync();
     [loop]for(uint t=lane;t<(skip?0:end);t+=64){
         uint u=t&(n-1),v=t>>L;
         int sum=2048;
         [loop]for(uint k=0;k<n;k++)sum+=weight(k,u,L,sine)*verticalStage[v*n+k];
-        picture[sampleOffset(x+u,y+v,c)]=uint(clamp(sum>>12,-32768,32767));
+        picture[sampleOffset(x+u,y+v,c)]=uint(clamp(sum>>12,-32768,32767))<<16;
     }
 }
 // Intra-only pictures have bS=2 on aligned TU edges. Each lane
