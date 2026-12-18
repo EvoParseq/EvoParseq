@@ -66,6 +66,7 @@ struct Reader<'a> {
     mv_pos: usize,
     intra: usize,
     coded: usize,
+    delta_seen: bool,
     modes: [usize; 16],
     skip: [bool; 16],
 }
@@ -85,6 +86,7 @@ impl<'a> Reader<'a> {
             mv_pos: 0,
             intra: 0,
             coded: 0,
+            delta_seen: false,
             modes: [0; 16],
             skip: [false; 16],
         }
@@ -359,7 +361,6 @@ impl<'a> Reader<'a> {
         let mut l = root;
         let mut z = 0usize;
         let total = 1 << (2 * (root - 2));
-        let mut seen = false;
         let mut cb = [3; 5];
         while z < total {
             let depth = root - l;
@@ -385,11 +386,11 @@ impl<'a> Reader<'a> {
             } else {
                 1
             };
-            if !seen && bits | lum != 0 {
+            if !self.delta_seen && (bits | lum) != 0 {
                 if self.bin(19)? != 0 {
                     return None;
                 }
-                seen = true;
+                self.delta_seen = true;
             }
             let compact = |v: usize| (v & 1) | ((v >> 1) & 2) | ((v >> 2) & 4);
             let x = origin.0 + 4 * compact(z);
@@ -620,6 +621,8 @@ impl<'a> Reader<'a> {
                 self.emit(v)?;
                 self.emit(v >> 16)?;
             }
+            // One QP delta per 32x32 quantization group, even after CU splits.
+            self.delta_seen = false;
             split = self.bin(2 + split)?;
             for j in 0..if split == 0 { 1 } else { 4 } {
                 let (x, y) = ((j & 1) * 2, (j >> 1) * 2);
@@ -882,9 +885,14 @@ fn decode(
                 for (j, (slice, buf)) in slices.iter().zip(dst.chunks_mut(stride)).enumerate() {
                     let row = i * chunk + j;
                     let mut r = Reader::new(slice, buf);
-                    bins += r
-                        .row(cols, count, row, !key)
-                        .with_context(|| format!("invalid entropy row {row}"))?;
+                    bins += r.row(cols, count, row, !key).with_context(|| {
+                        format!(
+                            "invalid entropy row {row} key={key} bins={} bytes_left={} words={}",
+                            r.bins,
+                            r.buf.len(),
+                            r.used
+                        )
+                    })?;
                     written += r.used;
                 }
                 Ok::<_, anyhow::Error>((bins, written))
