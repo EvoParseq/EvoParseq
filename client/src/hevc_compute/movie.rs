@@ -21,7 +21,10 @@ fn size(input: &mut dyn Read) -> Result<(u32, u32, u8)> {
     ensure!(
         &header[..3] == b"EVH"
             && matches!(header[3], b'2'..=b'5')
-            && matches!((w, h), (256, 128) | (512, 288) | (1024, 576) | (1920, 1080)),
+            && matches!(
+                (w, h),
+                (256, 128) | (512, 288) | (1024, 576) | (1280, 720) | (1920, 1080)
+            ),
         "unsupported video probe dimensions"
     );
     Ok((w, h, header[3]))
@@ -453,6 +456,7 @@ mod tests {
             (256u32, 128u32),
             (512, 288),
             (1024, 576),
+            (1280, 720),
             (1920, 1080),
             (1920, 1088),
         ] {

@@ -178,12 +178,38 @@ pub fn compute_decoder(vendor: u32) -> Option<&'static str> {
         _ => None,
     }
 }
+pub fn compute_adapter_index(candidates: impl IntoIterator<Item = (u32, bool)>) -> Option<usize> {
+    let mut first = None;
+    for (index, (vendor, drives_monitor)) in candidates.into_iter().enumerate() {
+        if compute_decoder(vendor).is_none() {
+            continue;
+        }
+        if drives_monitor {
+            return Some(index);
+        }
+        first.get_or_insert(index);
+    }
+    first
+}
 #[test]
 fn compute_adapter_labels_match_the_device() {
     assert_eq!(compute_decoder(0x8086), Some("EvoHEVC · Intel compute"));
     assert_eq!(compute_decoder(0x1002), Some("EvoHEVC · AMD compute"));
     assert_eq!(compute_decoder(0x10de), None);
     assert_eq!(compute_decoder(0), None);
+    assert_eq!(
+        compute_adapter_index([(0x8086, false), (0x1002, true)]),
+        Some(1)
+    );
+    assert_eq!(
+        compute_adapter_index([(0x1002, false), (0x8086, true)]),
+        Some(1)
+    );
+    assert_eq!(
+        compute_adapter_index([(0x10de, true), (0x8086, false), (0x1002, false)]),
+        Some(1)
+    );
+    assert_eq!(compute_adapter_index([(0x10de, true)]), None);
 }
 impl VideoDraft {
     pub fn codec_label(&self) -> &'static str {

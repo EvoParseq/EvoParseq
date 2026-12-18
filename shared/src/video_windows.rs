@@ -2011,13 +2011,21 @@ impl Session {
         let compute = false;
         #[cfg(evoparseq_product)]
         let automatic = if compute && preferred_gpu.is_none() {
-            Some(
-                api("video-gpu-enumeration", crate::gpu_windows::enumerate())?
-                    .into_iter()
-                    .find(|a| crate::desktop::compute_decoder(a.preference.vendor_id).is_some())
-                    .ok_or_else(|| unavailable("video-evohevc-adapter"))?
-                    .preference,
-            )
+            use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut adapters = api("video-gpu-enumeration", crate::gpu_windows::enumerate())?;
+            let candidates = adapters.iter().map(|a| {
+                let drives_monitor = (0..64)
+                    .map_while(|i| a.handle.EnumOutputs(i).ok())
+                    .any(|o| {
+                        o.GetDesc()
+                            .is_ok_and(|d| d.AttachedToDesktop.as_bool() && d.Monitor == monitor)
+                    });
+                (a.preference.vendor_id, drives_monitor)
+            });
+            let index = crate::desktop::compute_adapter_index(candidates)
+                .ok_or_else(|| unavailable("video-evohevc-adapter"))?;
+            Some(adapters.swap_remove(index).preference)
         } else {
             None
         };
