@@ -239,9 +239,9 @@ impl<'a> Reader<'a> {
         let mut order = 0;
         if l <= if chroma { 2 } else { 3 } {
             if (6..=14).contains(&mode) {
-                order = 1;
-            } else if (22..=30).contains(&mode) {
                 order = 2;
+            } else if (22..=30).contains(&mode) {
+                order = 1;
             }
         }
         let x = self.prefix(l, chroma, 20)?;
