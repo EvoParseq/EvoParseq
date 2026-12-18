@@ -41,11 +41,10 @@ impl Drop for Completion {
     }
 }
 
-const STAGES: [&str; 14] = [
+const STAGES: [&str; 13] = [
     "bind",
     "reset_metadata",
     "clear_picture",
-    "index",
     "unpack",
     "inverse",
     "motion",
@@ -189,7 +188,7 @@ pub(crate) struct Decoder {
     slot: Option<usize>,
     timing: Option<Timing>,
     gpu: Gpu,
-    shaders: [ID3D11ComputeShader; 13],
+    shaders: [ID3D11ComputeShader; 12],
     cpu: super::cpu_probe::Upload,
     data: ID3D11Buffer,
     args: ID3D11Buffer,
@@ -276,7 +275,7 @@ impl Decoder {
             }};
         }
         let shaders = [
-            kernel!("movieIndex"),
+            kernel!("resetFrame"),
             kernel!("cpuRows"),
             kernel!("movieInverse"),
             kernel!("movieMotion"),
@@ -288,13 +287,11 @@ impl Decoder {
             kernel!("liveFinish"),
             kernel!("liveDisplay"),
             kernel!("cpuBlocks"),
-            kernel!("resetFrame"),
         ];
         let rows = height.div_ceil(32);
         let cpu = super::cpu_probe::Upload::new(&gpu, (width / 32 * rows * 2048) as usize)?;
         let pixels = rows * 32 * width;
-        let words = 5 + MAX / 4;
-        let data = gpu.buffer(words as u32, Some(&vec![0; words]))?;
+        let data = gpu.buffer(5, Some(&[0; 5]))?;
         let mut input = None;
         // SAFETY: the structured upload buffer is owned for the entire session.
         unsafe {
@@ -377,30 +374,6 @@ impl Decoder {
             self.timing = Timing::new(&self.gpu).ok();
         }
     }
-    fn upload(&self, offset: u32, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        let region = D3D11_BOX {
-            left: offset,
-            top: 0,
-            front: 0,
-            right: offset + bytes.len() as u32,
-            bottom: 1,
-            back: 1,
-        };
-        // SAFETY: bounded word-aligned range in a default-usage buffer.
-        unsafe {
-            self.gpu.ctx.UpdateSubresource(
-                &self.data,
-                0,
-                Some(&region),
-                bytes.as_ptr().cast(),
-                0,
-                0,
-            );
-        }
-    }
     fn dispatch(&self, stage: usize, x: u32, y: u32, z: u32) {
         // SAFETY: all stages share the same device, resource layout and owner thread.
         unsafe {
@@ -430,7 +403,7 @@ impl Decoder {
         let start = Instant::now();
         let (packed, workers) =
             self.cpu
-                .prepare(&self.gpu, bytes, idr, (w / 32) as usize, rows as usize)?;
+                .prepare(&self.gpu, bytes, seq, w as usize, self.height as usize)?;
         let elapsed = start.elapsed();
         let slot = self.slot.context("EvoHEVC completion queue lost")?;
         let reset_picture = initialize_destination(self.sequence, idr);
@@ -449,13 +422,9 @@ impl Decoder {
         // Never reuse an unsignalled slot after a device/queue failure.
         self.slot = None;
 
-        self.upload(0, header.map(u32::to_le_bytes).as_flattened());
-        let aligned = bytes.len() & !3;
-        self.upload(20, &bytes[..aligned]);
-        if aligned != bytes.len() {
-            let mut end = [0; 4];
-            end[..bytes.len() - aligned].copy_from_slice(&bytes[aligned..]);
-            self.upload(20 + aligned as u32, &end);
+        // SAFETY: the five-word metadata buffer exactly matches this header.
+        unsafe {
+            ctx.UpdateSubresource(&self.data, 0, None, header.as_ptr().cast(), 0, 0);
         }
         let measure = self
             .timing
@@ -479,7 +448,7 @@ impl Decoder {
             ctx.CSSetUnorderedAccessViews(0, 4, Some(self.views.as_ptr()), None);
             ctx.CSSetUnorderedAccessViews(5, 1, Some(std::ptr::from_ref(&self.work)), None);
             stamp(1);
-            self.dispatch(12, (rows * (w / 32) * 16).max(256).div_ceil(128), 1, 1);
+            self.dispatch(0, (rows * (w / 32) * 16).div_ceil(128), 1, 1);
             stamp(2);
             // The IDR and first P overwrite both destinations after any
             // malformed chain. Further valid pictures consume signed high
@@ -489,8 +458,6 @@ impl Decoder {
             }
         }
         stamp(3);
-        self.dispatch(0, header[0].div_ceil(128), 1, 1);
-        stamp(4);
         // SAFETY: the work UAV is unbound before indirect dispatch.
         // Only 16 bytes of scheduling metadata are copied on the GPU.
         unsafe {
@@ -498,7 +465,7 @@ impl Decoder {
             self.dispatch(1, rows, 1, 1);
             self.dispatch(11, w.div_ceil(1024), rows, 1);
             ctx.CSSetShaderResources(1, Some(&[None]));
-            stamp(5);
+            stamp(4);
             ctx.CSSetUnorderedAccessViews(5, 1, Some([None].as_ptr()), None);
             ctx.CopyResource(self.limits.as_ref().unwrap(), &self.args);
             ctx.CSSetConstantBuffers(0, Some(std::slice::from_ref(&self.limits)));
@@ -506,24 +473,24 @@ impl Decoder {
             // X spans 64 TUs, Y enumerates only occupied chunks across all slices.
             ctx.CSSetShader(&self.shaders[2], None);
             ctx.DispatchIndirect(&self.args, 0);
-            stamp(6);
+            stamp(5);
         }
         if !idr {
             self.dispatch(3, w / 8, rows * 4, 1);
         }
-        stamp(7);
+        stamp(6);
         self.dispatch(4, rows, 1, 1);
-        stamp(8);
+        stamp(7);
         self.dispatch(5, w.div_ceil(64), rows, 3);
-        stamp(9);
+        stamp(8);
         self.dispatch(6, w / 32, rows.div_ceil(2), 3);
-        stamp(10);
+        stamp(9);
         self.dispatch(7, w.div_ceil(64), 4 * rows, 3);
-        stamp(11);
+        stamp(10);
         self.dispatch(8, (area * 3 / 2).div_ceil(1024), 1, 1);
-        stamp(12);
+        stamp(11);
         self.dispatch(9, 1, 1, 1);
-        stamp(13);
+        stamp(12);
         if let Some((_, (width, height))) = output {
             // Bind the swap-chain buffer only at final conversion.
             unsafe {
@@ -531,7 +498,7 @@ impl Decoder {
             }
             self.dispatch(10, width.div_ceil(16), height.div_ceil(8), 1);
         }
-        stamp(14);
+        stamp(13);
         if measure {
             // SAFETY: matches the single Begin for this batch.
             unsafe {

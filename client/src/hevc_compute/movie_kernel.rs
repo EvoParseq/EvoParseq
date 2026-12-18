@@ -1,7 +1,6 @@
 pub(super) const SOURCE: &str = r#"
 // NVENC Main 4:2:0, one independent slice per CTU row.
-// Width and visible height come from the bounded diagnostic envelope.
-// The SPS must agree before the first CABAC bin can be decoded.
+// CPU validation covers parameter sets, POC, row addresses and CABAC termination.
 uint wide(){return stream[3];}
 uint highY(){return (stream[4]+31)&~31u;}
 uint columns(){return wide()/32;}
@@ -26,82 +25,8 @@ void markEdge(uint x,uint y,uint flag){
     jobs[edgeAt(x,y)]|=int(flag<<edgeShift(x,y));
 }
 uint unpackQ(uint row){return uint(jobs[208+row]);}
-// jobs: 40 slots each for slice offsets, counts, status and TU counts,
-// then SPS, PPS and error counters. Each CTU can describe 96 4x4 blocks.
+// Each CTU can describe 96 4x4 blocks.
 bool predictive(){return stream[2]!=0;}
-[numthreads(128,1,1)]
-void movieIndex(uint3 tid:SV_DispatchThreadID){
-    baseWord=5;lengthBytes=stream[0];failed=0;
-    uint j=tid.x;
-    if(j+8>=lengthBytes)return;
-    if(octet(j)!=0 || octet(j+1)!=0 || octet(j+2)!=1)return;
-    uint typeByte=octet(j+3);
-    if(octet(j+4)!=1){InterlockedAdd(jobs[162],1);return;}
-    uint a=j+5;
-    if(typeByte==(predictive()?2:38)){
-        start(a);
-        uint first=bitIn();
-        if(!predictive())bitIn();
-        if(ue()!=0){InterlockedAdd(jobs[162],1);return;}
-        uint address=0;
-        if(first==0)address=take(firstbithigh(columns()*slices()-1)+1);
-        uint r=address/columns();
-        if(r>=slices() || address!=r*columns() || (r==0)!=(first==1)){InterlockedAdd(jobs[162],1);return;}
-        if(ue()!=(predictive()?1:2)){InterlockedAdd(jobs[162],1);return;}
-        if(predictive()){
-            if(take(8)!=(stream[2]&255)){InterlockedAdd(jobs[162],1);return;}
-            // One short-term SPS reference, SAO, no list or CABAC override.
-            if(take(6)!=57){InterlockedAdd(jobs[162],1);return;}
-        }else if(take(2)!=3){InterlockedAdd(jobs[162],1);return;}
-        int q=26+se();
-        // The negotiated fixed-QP profile stays below the nonlinear 4:2:0 chroma table.
-        if(q<0 || q>29){InterlockedAdd(jobs[162],1);return;}
-        InterlockedAdd(jobs[168+r],int(j));
-        InterlockedAdd(jobs[208+r],q);
-        if(take(2)!=3){InterlockedAdd(jobs[162],1);return;}
-        if(take(bitsLeft)!=0 || failed!=0){InterlockedAdd(jobs[162],1);return;}
-        InterlockedAdd(jobs[r],int(cursor));
-        InterlockedAdd(jobs[40+r],1);
-    }else if(typeByte==66){
-        // Fixed profile through the coding-tool flags. VUI is not consumed.
-        start(a);
-        if(take(8)!=1){InterlockedAdd(jobs[162],1);return;}
-        take(32);take(32);take(32);
-        if(ue()!=0){InterlockedAdd(jobs[162],1);return;}
-        if(ue()!=1){InterlockedAdd(jobs[162],1);return;}
-        if(ue()!=wide()){InterlockedAdd(jobs[162],1);return;}
-        if(ue()!=highY()){InterlockedAdd(jobs[162],1);return;}
-        uint crop=0;
-        if(bitIn()!=0){
-            [loop]for(uint side=0;side<3;side++){
-                if(ue()!=0){InterlockedAdd(jobs[162],1);return;}
-            }
-            crop=2*ue();
-        }
-        if(crop!=highY()-stream[4]){InterlockedAdd(jobs[162],1);return;}
-        if(take(2)!=3){InterlockedAdd(jobs[162],1);return;}
-        if(ue()!=4){InterlockedAdd(jobs[162],1);return;}
-        bitIn();ue();ue();ue();
-        if(take(6)!=18){InterlockedAdd(jobs[162],1);return;}
-        if(ue()!=0){InterlockedAdd(jobs[162],1);return;}
-        if(ue()!=3){InterlockedAdd(jobs[162],1);return;}
-        if(ue()!=3){InterlockedAdd(jobs[162],1);return;}
-        if(ue()!=3){InterlockedAdd(jobs[162],1);return;}
-        if(take(4)!=6){InterlockedAdd(jobs[162],1);return;}
-        if(ue()!=1){InterlockedAdd(jobs[162],1);return;}
-        if(ue()!=1){InterlockedAdd(jobs[162],1);return;}
-        if(ue()!=0){InterlockedAdd(jobs[162],1);return;}
-        uint flags=take(5);
-        if(flags!=24 || failed!=0){InterlockedAdd(jobs[162],1);return;}
-        InterlockedAdd(jobs[160],1);
-    }else if(typeByte==68){
-        start(a);
-        if(take(32)!=0xc0f7c0ccu){InterlockedAdd(jobs[162],1);return;}
-        if(take(8)!=0x90 || failed!=0){InterlockedAdd(jobs[162],1);return;}
-        InterlockedAdd(jobs[161],1);
-    }else if(typeByte<64)InterlockedAdd(jobs[162],1);
-}
-
 static uint rowId,blockCount;
 // One bounded pair of lists per independent slice. No atomics per TU.
 static uint codedCount;
@@ -112,7 +37,7 @@ cbuffer WorkLimits:register(b0){uint4 limits;}
 // Descriptors, SAO parameters and vectors are overwritten by the producer.
 [numthreads(128,1,1)]
 void resetFrame(uint3 id:SV_DispatchThreadID){
-    if(id.x<256)jobs[id.x]=0;
+
     if(id.x<16*ctuCount())jobs[edgeBase()+id.x]=0;
     if(id.x<4)workSize[id.x]=0;
 }
@@ -225,7 +150,8 @@ void reconstructMotion(uint index,int pred){
 [numthreads(8,8,1)]
 void movieMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
     uint2 base=gid.xy*8;
-    bool activeCell=jobs[80+(base.y>>5)]==0 && jobs[edgeAt(base.x,base.y)]>=4096;
+    int tag=jobs[edgeAt(base.x,base.y)]>>12;
+    bool activeCell=jobs[80+(base.y>>5)]==0 && tag!=0;
     int2 mv=unpackVector(uint(jobs[vectorAt(base.x,base.y)]));
     [unroll]for(uint c=0;c<3;c++){
         uint shift=uint(c!=0),bits=2+shift;
@@ -257,6 +183,9 @@ void movieMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
         if(activeCell && lane<n*n){
             uint2 xy=uint2(lane%n,lane/n);
             uint index=sampleOffset(pos.x+xy.x,pos.y+xy.y,c);
+            // A skipped PU has no residual. The zero-vector case also needs no filter.
+            if(tag==2 && all(mv==0)){picture[index]=priorFrame[index];}
+            else{
             int pred;
             if(useTaps){
                 int acc=0;
@@ -269,6 +198,7 @@ void movieMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
                 pred=int(priorFrame[sampleOffset(src.x,src.y,c)]);
             }
             reconstructMotion(index,pred);
+            }
         }
     }
 }
@@ -434,6 +364,7 @@ void movieInverse(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){
     uint end=coded?n*n:0;
     uint freqLog=skip?L:min(L,(d>>24)&7);
     uint freq=1u<<freqLog;
+    bool dcOnly=coded && freqLog==0 && !sine && !skip;
     // Unoccupied coefficients multiply by zero in both passes. Preserve
     // the complete output and the original integer rounding after each axis.
     [loop]for(uint j=lane;j<(coded?freq*freq:0);j+=64){
@@ -445,7 +376,9 @@ void movieInverse(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){
     [loop]for(uint t=lane;t<(coded?n*freq:0);t+=64){
         uint u=t&(freq-1),v=t>>freqLog;
         int sum=64;
-        if(skip){
+        if(dcOnly){
+            if(t==0)verticalStage[0]=clamp((64+64*dequantized[0])>>7,-32768,32767);
+        }else if(skip){
             uint p=sampleOffset(x+u,y+v,c);
             picture[p]=uint((dequantized[t]+16)>>5)<<16;
         }else{
@@ -461,7 +394,8 @@ void movieInverse(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){
     [loop]for(uint t=lane;t<(skip?0:end);t+=64){
         uint u=t&(n-1),v=t>>L;
         int sum=2048;
-        [loop]for(uint j=0;j<freq;j++)sum+=weight(j,u,L,sine)*verticalStage[v*freq+j];
+        if(dcOnly)sum+=64*verticalStage[0];
+        else{[loop]for(uint j=0;j<freq;j++)sum+=weight(j,u,L,sine)*verticalStage[v*freq+j];}
         picture[sampleOffset(x+u,y+v,c)]=uint(clamp(sum>>12,-32768,32767))<<16;
     }
 }
@@ -615,13 +549,12 @@ void movieApply(uint3 tid:SV_DispatchThreadID){
 Buffer<uint> syntaxWords:register(t1);
 uint slab(uint row){return row*columns()*2048;}
 uint motionInfo(){
-    if(jobs[160]!=(predictive()?0:1)||jobs[161]!=jobs[160]||jobs[162]!=0||jobs[40+rowId]!=1)return 81;
     if(predictive()&&report[stream[1]]!=0x80000000u)return 100;
     uint root=slab(rowId);
     blockCount=syntaxWords[root];codedCount=syntaxWords[root+1];
     if(max(blockCount,codedCount)>maxBlocks())return 93;
     if(!predictive())return 0;
-    uint p=root+2+columns()*4;
+    uint p=root+3+columns()*4;
     [loop]for(uint col=0;col<columns();col++){
         [loop]for(uint j=0;j<=16;j++){
             uint token=syntaxWords[p++];
@@ -650,6 +583,7 @@ uint motionInfo(){
 [numthreads(1,1,1)]
 void cpuRows(uint3 id:SV_GroupID){
     rowId=id.x;blockCount=0;codedCount=0;
+    jobs[208+rowId]=int(syntaxWords[slab(rowId)+2]);
     uint code=motionInfo();
     scheduleRow(code);
 }
@@ -657,7 +591,7 @@ void cpuRows(uint3 id:SV_GroupID){
 void cpuBlocks(uint3 id:SV_DispatchThreadID){
     uint col=id.x,r=id.y;
     if(col>=columns()||jobs[80+r]!=0)return;
-    uint root=slab(r),entry=root+2+4*col;
+    uint root=slab(r),entry=root+3+4*col;
     uint p=root+syntaxWords[entry]+(syntaxWords[entry+1]<<16);
     uint intraIndex=syntaxWords[entry+2],transformIndex=syntaxWords[entry+3];
     [unroll]for(uint plane=0;plane<3;plane++){

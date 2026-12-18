@@ -1,4 +1,4 @@
-//! Opt-in entropy path: consume the NVENC EVH5 syntax through the CABAC termination
+//! Hybrid entropy path: consume the NVENC EVH5 syntax through the CABAC termination
 //! bit. Writes compact syntax into a dynamic D3D11 buffer, never pixels.
 use anyhow::{ensure, Context, Result};
 use std::io::{Read, Write};
@@ -563,7 +563,8 @@ impl<'a> Reader<'a> {
         }
         Some(params)
     }
-    fn row(&mut self, cols: usize, rows: usize, row: usize, p: bool) -> Option<usize> {
+    fn row(&mut self, cols: usize, rows: usize, row: usize, poc: Option<u8>) -> Option<usize> {
+        let p = poc.is_some();
         if self.take(1)? != usize::from(row == 0) {
             return None;
         }
@@ -579,8 +580,10 @@ impl<'a> Reader<'a> {
         if self.ue()? != if p { 1 } else { 2 } {
             return None;
         }
-        if p {
-            self.take(8)?;
+        if let Some(expected) = poc {
+            if self.take(8)? != usize::from(expected) {
+                return None;
+            }
             if self.take(6)? != 57 {
                 return None;
             }
@@ -606,10 +609,11 @@ impl<'a> Reader<'a> {
         }
         let mut split = 0;
         let mut sao = [0; 3];
-        self.mv_pos = 2 + cols * 4;
+        self.out.get_mut(2)?.write(qp as u16);
+        self.mv_pos = 3 + cols * 4;
         self.used = self.mv_pos + 49 * cols;
         for col in 0..cols {
-            let at = 2 + 4 * col;
+            let at = 3 + 4 * col;
             for (dst, value) in self.out.get_mut(at..at + 4)?.iter_mut().zip([
                 self.used,
                 self.used >> 16,
@@ -666,7 +670,7 @@ impl<'a> Reader<'a> {
         }
         self.out[0].write(self.intra as u16);
         self.out[1].write(self.coded as u16);
-        self.used -= 2 + cols * 53 - self.mv_pos;
+        self.used -= 3 + cols * 53 - self.mv_pos;
         Some(self.bins)
     }
 }
@@ -733,32 +737,93 @@ fn cpu_ticks() -> Result<u64> {
     let ticks = |t: &FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
     Ok(ticks(c) + ticks(d))
 }
-fn slices(bytes: &[u8], rows: usize) -> Result<(bool, Vec<&[u8]>)> {
+// Validate the NVENC subset with the same bounded RBSP reader as the slices.
+fn sps(bytes: &[u8], width: usize, height: usize) -> Option<()> {
+    let r = &mut Reader::new(bytes, &mut []);
+    if r.take(8)? != 1 {
+        return None;
+    }
+    for _ in 0..6 {
+        r.take(16)?;
+    }
+    let padded = height.next_multiple_of(32);
+    if r.ue()? != 0 || r.ue()? != 1 || r.ue()? != width || r.ue()? != padded {
+        return None;
+    }
+    let crop = if r.take(1)? != 0 {
+        if r.ue()? != 0 || r.ue()? != 0 || r.ue()? != 0 {
+            return None;
+        }
+        2 * r.ue()?
+    } else {
+        0
+    };
+    if crop != padded - height || r.take(2)? != 3 || r.ue()? != 4 {
+        return None;
+    }
+    r.take(1)?;
+    for _ in 0..3 {
+        r.ue()?;
+    }
+    if r.take(6)? != 18 {
+        return None;
+    }
+    for expected in [0, 3, 3, 3] {
+        if r.ue()? != expected {
+            return None;
+        }
+    }
+    if r.take(4)? != 6 || r.ue()? != 1 || r.ue()? != 1 || r.ue()? != 0 || r.take(5)? != 24 {
+        return None;
+    }
+    Some(())
+}
+fn slices(bytes: &[u8], width: usize, height: usize) -> Result<(bool, Vec<&[u8]>)> {
+    let rows = height.div_ceil(32);
     let mut out = Vec::with_capacity(rows);
     let mut key = None;
-    let mut start = None;
-    for (i, w) in bytes.windows(5).enumerate() {
-        if w[..3] != [0, 0, 1] {
-            continue;
+    let mut seen_sps = false;
+    let mut seen_pps = false;
+    let mut starts = bytes
+        .windows(3)
+        .enumerate()
+        .filter_map(|(i, w)| (w == [0, 0, 1]).then_some(i))
+        .peekable();
+    while let Some(i) = starts.next() {
+        let end = starts.peek().copied().unwrap_or(bytes.len());
+        let [kind, 1, payload @ ..] = &bytes[i + 3..end] else {
+            anyhow::bail!("invalid HEVC NAL header")
+        };
+        let kind = *kind;
+        ensure!(kind & 128 == 0, "forbidden HEVC bit");
+        match kind {
+            2 | 38 => {
+                ensure!(out.len() < rows, "too many slices");
+                let idr = kind == 38;
+                ensure!(*key.get_or_insert(idr) == idr, "mixed slices");
+                out.push(payload);
+            }
+            66 => {
+                ensure!(
+                    !seen_sps && sps(payload, width, height).is_some(),
+                    "unsupported EvoHEVC SPS"
+                );
+                seen_sps = true;
+            }
+            68 => {
+                ensure!(
+                    !seen_pps && payload.starts_with(&[0xc0, 0xf7, 0xc0, 0xcc, 0x90]),
+                    "unsupported EvoHEVC PPS"
+                );
+                seen_pps = true;
+            }
+            _ => ensure!(kind >= 64, "unsupported VCL"),
         }
-        if let Some(a) = start.take() {
-            out.push(&bytes[a..i]);
-        }
-        if w[3] & 0x7e < 64 {
-            ensure!(
-                matches!(w[3], 2 | 38) && w[4] == 1 && out.len() < rows,
-                "unsupported VCL"
-            );
-            let idr = w[3] == 38;
-            ensure!(*key.get_or_insert(idr) == idr, "mixed slices");
-            start = Some(i + 5);
-        }
-    }
-    if let Some(a) = start {
-        out.push(&bytes[a..]);
     }
     ensure!(out.len() == rows, "missing slices");
-    Ok((key.context("no picture")?, out))
+    let key = key.context("no picture")?;
+    ensure!(seen_sps == key && seen_pps == key, "EvoHEVC parameter sets");
+    Ok((key, out))
 }
 use std::mem::MaybeUninit;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -776,7 +841,7 @@ pub(super) struct Upload {
     buf: ID3D11Buffer,
     words: usize,
     uma: Option<bool>,
-    parallelism: usize,
+    pool: Vec<Worker>,
 }
 fn live_workers(bytes: usize, parallelism: usize) -> usize {
     // At most one worker per 8 KiB of compressed data. This is a work
@@ -843,22 +908,34 @@ impl Upload {
             buf,
             words,
             uma,
-            parallelism: std::thread::available_parallelism().map_or(1, usize::from),
+            pool: (1..std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(4))
+                .filter_map(|_| Worker::new())
+                .collect(),
         })
     }
     pub(super) fn prepare(
         &mut self,
         gpu: &super::Gpu,
         bytes: &[u8],
-        idr: bool,
-        cols: usize,
-        rows: usize,
+        sequence: u32,
+        width: usize,
+        height: usize,
     ) -> Result<(usize, usize)> {
-        let (key, parts) = slices(bytes, rows)?;
-        ensure!(key == idr, "EvoHEVC IDR mismatch");
-        let workers = live_workers(bytes.len(), self.parallelism);
-        let (_, words) = self.fill(gpu, |out| {
-            decode(&parts, key, cols, workers, cols * 2048, out)
+        let (key, parts) = slices(bytes, width, height)?;
+        let cols = width / 32;
+        ensure!(key == (sequence == 0), "EvoHEVC IDR mismatch");
+        let workers = live_workers(bytes.len(), self.pool.len() + 1);
+        let (_, words) = self.fill(gpu, |out, pool| {
+            decode(
+                &parts,
+                (!key).then_some(sequence as u8),
+                cols,
+                &mut pool[..workers - 1],
+                cols * 2048,
+                out,
+            )
         })?;
         Ok((words * 2, workers))
     }
@@ -868,7 +945,7 @@ impl Upload {
     fn fill(
         &mut self,
         gpu: &super::Gpu,
-        write: impl FnOnce(&mut [MaybeUninit<u16>]) -> Result<(usize, usize)>,
+        write: impl FnOnce(&mut [MaybeUninit<u16>], &mut [Worker]) -> Result<(usize, usize)>,
     ) -> Result<(usize, usize)> {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: discard map is write-only. Workers receive disjoint slices,
@@ -877,105 +954,170 @@ impl Upload {
             gpu.ctx
                 .Map(&self.buf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
             let _mapping = Mapped(gpu, &self.buf);
-            write(std::slice::from_raw_parts_mut(
-                mapped.pData.cast(),
-                self.words,
-            ))
+            write(
+                std::slice::from_raw_parts_mut(mapped.pData.cast(), self.words),
+                &mut self.pool,
+            )
         }
     }
 }
 type Counts = Result<(usize, usize)>;
-fn collect_partitions(
-    tasks: Vec<std::thread::ScopedJoinHandle<'_, Counts>>,
-    last: Counts,
-) -> Counts {
-    // The loop consumes every join even after the first error. This also keeps
-    // a later worker panic from escaping the scope during unwinding.
-    let mut total = (0, 0);
-    let mut failure = None;
-    for result in tasks
-        .into_iter()
-        .map(|t| {
-            t.join()
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("CABAC worker panicked")))
-        })
-        .chain(std::iter::once(last))
-    {
-        match result {
-            Ok((n, w)) => {
-                total.0 += n;
-                total.1 += w;
-            }
-            Err(e) => {
-                failure.get_or_insert(e);
-            }
+struct Partition<'a> {
+    slices: &'a [&'a [u8]],
+    dst: &'a mut [MaybeUninit<u16>],
+    first: usize,
+    count: usize,
+    cols: usize,
+    stride: usize,
+    poc: Option<u8>,
+    result: Option<Counts>,
+}
+impl Partition<'_> {
+    fn execute(&mut self) -> Counts {
+        let mut bins = 0;
+        let mut written = 0;
+        for (j, (slice, buf)) in self
+            .slices
+            .iter()
+            .zip(self.dst.chunks_mut(self.stride))
+            .enumerate()
+        {
+            let row = self.first + j;
+            let mut r = Reader::new(slice, buf);
+            bins += r
+                .row(self.cols, self.count, row, self.poc)
+                .with_context(|| {
+                    format!(
+                        "invalid entropy row {row} bins={} bytes_left={} words={}",
+                        r.bins,
+                        r.buf.len(),
+                        r.used
+                    )
+                })?;
+            written += r.used;
+        }
+        Ok((bins, written))
+    }
+}
+use std::sync::atomic::{AtomicPtr, Ordering};
+use windows_sys::Win32::System::Threading::{
+    CloseThreadpoolWork, CreateThreadpoolWork, SubmitThreadpoolWork,
+    WaitForThreadpoolWorkCallbacks, PTP_CALLBACK_INSTANCE, PTP_WORK,
+};
+struct Worker {
+    handle: PTP_WORK,
+    slot: Box<AtomicPtr<()>>,
+}
+unsafe extern "system" fn entropy_callback(
+    _: PTP_CALLBACK_INSTANCE,
+    ctx: *mut std::ffi::c_void,
+    _: PTP_WORK,
+) {
+    // SAFETY: the owner keeps the boxed slot alive until CloseThreadpoolWork.
+    // Each invocation has exclusive access to one partition until the join.
+    let slot = unsafe { &*ctx.cast::<AtomicPtr<()>>() };
+    let ptr = slot.load(Ordering::Acquire);
+    // SAFETY: decode publishes a unique, stable element before submitting,
+    // then drains every submitted callback before releasing any borrowed data.
+    let part = unsafe { &mut *ptr.cast::<Partition<'_>>() };
+    part.result = Some(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| part.execute()))
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("CABAC worker panicked"))),
+    );
+    slot.store(std::ptr::null_mut(), Ordering::Release);
+}
+impl Worker {
+    fn new() -> Option<Self> {
+        let slot = Box::new(AtomicPtr::<()>::new(std::ptr::null_mut()));
+        // SAFETY: stable boxed callback context, default Windows thread pool.
+        let handle = unsafe {
+            CreateThreadpoolWork(
+                Some(entropy_callback),
+                std::ptr::from_ref(&*slot).cast_mut().cast(),
+                std::ptr::null(),
+            )
+        };
+        if handle == 0 {
+            return None;
+        }
+        Some(Self { handle, slot })
+    }
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        // SAFETY: a worker is never released until its batch has drained.
+        unsafe { CloseThreadpoolWork(self.handle) }
+    }
+}
+struct Batch<'a>(&'a [Worker]);
+impl Drop for Batch<'_> {
+    fn drop(&mut self) {
+        for worker in self.0 {
+            // SAFETY: wait even during unwinding. No callback disassociates.
+            unsafe { WaitForThreadpoolWorkCallbacks(worker.handle, 0) }
         }
     }
-    failure.map_or(Ok(total), Err)
-}
-#[test]
-fn collect_all_partitions_in_slice_order() {
-    std::thread::scope(|s| {
-        let first = s.spawn(|| Err(anyhow::anyhow!("first row")));
-        let later = s.spawn(|| panic!("worker failure"));
-        let err =
-            collect_partitions(vec![first, later], Err(anyhow::anyhow!("last row"))).unwrap_err();
-        assert_eq!(err.to_string(), "first row");
-        let done = s.spawn(|| Ok((1, 2)));
-        assert_eq!(collect_partitions(vec![done], Ok((3, 4))).unwrap(), (4, 6));
-        assert!(collect_partitions(Vec::new(), Err(anyhow::anyhow!("inline"))).is_err());
-    });
 }
 fn decode(
     rows: &[&[u8]],
-    key: bool,
+    poc: Option<u8>,
     cols: usize,
-    workers: usize,
+    pool: &mut [Worker],
     stride: usize,
     out: &mut [MaybeUninit<u16>],
-) -> Result<(usize, usize)> {
+) -> Counts {
     let count = rows.len();
-    let chunk = count.div_ceil(workers);
-    std::thread::scope(|scope| {
-        let mut tasks = Vec::new();
-        let mut last = Ok((0, 0));
-        for (i, (slices, dst)) in rows
-            .chunks(chunk)
-            .zip(out.chunks_mut(chunk * stride))
-            .enumerate()
-        {
-            let mut work = move || {
-                let mut bins = 0;
-                let mut written = 0;
-                for (j, (slice, buf)) in slices.iter().zip(dst.chunks_mut(stride)).enumerate() {
-                    let row = i * chunk + j;
-                    let mut r = Reader::new(slice, buf);
-                    bins += r.row(cols, count, row, !key).with_context(|| {
-                        format!(
-                            "invalid entropy row {row} key={key} bins={} bytes_left={} words={}",
-                            r.bins,
-                            r.buf.len(),
-                            r.used
-                        )
-                    })?;
-                    written += r.used;
-                }
-                Ok::<_, anyhow::Error>((bins, written))
-            };
-            // The last partition runs on the existing decode worker.
-            if (i + 1) * chunk >= count {
-                last = work();
-            } else {
-                match std::thread::Builder::new().spawn_scoped(scope, work) {
-                    Ok(handle) => tasks.push(handle),
-                    Err(error) => {
-                        last = Err(error.into());
-                        break;
-                    }
-                }
-            }
+    ensure!(
+        count > 0 && stride > 0 && out.len() / stride >= count,
+        "invalid CABAC partition"
+    );
+    let chunk = count.div_ceil(pool.len() + 1);
+    if pool.is_empty() {
+        return Partition {
+            slices: rows,
+            dst: out,
+            first: 0,
+            count,
+            cols,
+            stride,
+            poc,
+            result: None,
         }
-        collect_partitions(tasks, last)
+        .execute();
+    }
+    let mut parts: Vec<_> = rows
+        .chunks(chunk)
+        .zip(out.chunks_mut(chunk * stride))
+        .enumerate()
+        .map(|(i, (slices, dst))| Partition {
+            slices,
+            dst,
+            first: i * chunk,
+            count,
+            cols,
+            stride,
+            poc,
+            result: None,
+        })
+        .collect();
+    let (last, parallel) = parts.split_last_mut().context("missing CABAC partition")?;
+    let batch = Batch(&pool[..parallel.len()]);
+    for (worker, part) in batch.0.iter().zip(parallel.iter_mut()) {
+        worker
+            .slot
+            .store(std::ptr::from_mut(part).cast(), Ordering::Release);
+        // SAFETY: the private batch guard always joins before parts is used
+        // again or dropped. Each partition owns a separate mapped output slab.
+        unsafe { SubmitThreadpoolWork(worker.handle) }
+    }
+    last.result = Some(last.execute());
+    drop(batch);
+    debug_assert!(pool
+        .iter()
+        .all(|w| w.slot.load(Ordering::Acquire).is_null()));
+    parts.into_iter().try_fold((0, 0), |(n, w), part| {
+        let (bins, words) = part.result.context("missing CABAC result")??;
+        Ok((n + bins, w + words))
     })
 }
 pub(super) fn run(gpu: &super::Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
@@ -1001,16 +1143,28 @@ pub(super) fn run(gpu: &super::Gpu, input: &mut dyn Read, log: &mut dyn Write) -
     }
     ensure!(!frames.is_empty(), "empty sample");
     let logical = std::thread::available_parallelism()?.get();
-    for workers in [1, 2, 4] {
+    for requested in [1, 2, 4] {
+        let workers = requested.min(upload.pool.len() + 1);
         let mut p = Vec::new();
         let mut keys = Vec::new();
         let mut bins = 0;
         let mut bytes = 0;
         let cpu = cpu_ticks()?;
+        let mut poc = 0u8;
         for frame in &frames {
             let start = Instant::now();
-            let (key, s) = slices(frame, rows)?;
-            let (n, w) = upload.fill(gpu, |out| decode(&s, key, cols, workers, stride, out))?;
+            let (key, s) = slices(frame, w as usize, h as usize)?;
+            poc = if key { 0 } else { poc.wrapping_add(1) };
+            let (n, w) = upload.fill(gpu, |out, pool| {
+                decode(
+                    &s,
+                    (!key).then_some(poc),
+                    cols,
+                    &mut pool[..workers - 1],
+                    stride,
+                    out,
+                )
+            })?;
             bins += n;
             bytes += 2 * w;
             let elapsed = start.elapsed().as_secs_f64() * 1e6;
@@ -1042,6 +1196,7 @@ mod tests {
                 }
             }
         }
+        let mut pool = [Worker::new().context("test worker")?];
         let mut input = &include_bytes!("fixtures/motion_qp.evh")[..];
         let (w, h, profile) = super::super::movie::size(&mut input)?;
         assert_eq!((w, h, profile), (256, 128, b'5'));
@@ -1059,15 +1214,77 @@ mod tests {
                 .flat_map(|x| x.to_le_bytes())
                 .take(payload[0] as usize)
                 .collect();
-            let (key, s) = slices(&b, 4)?;
+            let (key, s) = slices(&b, 256, 128)?;
             assert_eq!(key, index == 0);
-            let serial = decode(&s, key, 8, 1, stride, &mut out)?;
+            let serial = decode(
+                &s,
+                (!key).then_some(index as u8),
+                8,
+                &mut [],
+                stride,
+                &mut out,
+            )?;
             assert!(serial.0 > 0);
-            assert_eq!(serial, decode(&s, key, 8, 2, stride, &mut out)?);
-            assert!(slices(&b[..8], 4).is_err());
+            assert_eq!(
+                serial,
+                decode(
+                    &s,
+                    (!key).then_some(index as u8),
+                    8,
+                    &mut pool,
+                    stride,
+                    &mut out
+                )?
+            );
+            assert!(slices(&b[..8], 256, 128).is_err());
             assert!(Reader::new(&s[0][..2], &mut out)
-                .row(8, 4, 0, !key)
+                .row(8, 4, 0, (!key).then_some(index as u8))
                 .is_none());
+        }
+        Ok(())
+    }
+    #[test]
+    fn rejects_bad_parameter_sets_and_drains_failed_workers() -> Result<()> {
+        let mut input = &include_bytes!("fixtures/motion_qp.evh")[12..];
+        let mut payload = vec![0; 65536];
+        let mut pool = [Worker::new().context("test worker")?];
+        let stride = 8 * 2048;
+        let mut out = vec![MaybeUninit::uninit(); 4 * stride];
+        for i in 0..2 {
+            assert!(super::super::movie::packet(&mut input, &mut payload, i)?);
+            let b: Vec<_> = payload[5..]
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .take(payload[0] as usize)
+                .collect();
+            if i == 0 {
+                assert!(slices(&b, 512, 128).is_err());
+                assert!(slices(&b, 256, 127).is_err());
+                for kind in [66, 68] {
+                    let mut bad = b.clone();
+                    let offset = bad
+                        .windows(5)
+                        .position(|w| w == [0, 0, 1, kind, 1])
+                        .unwrap();
+                    bad[offset + 5] ^= 1;
+                    assert!(slices(&bad, 256, 128).is_err());
+                    bad[offset + 4] = 0;
+                    assert!(slices(&bad, 256, 128).is_err());
+                    bad[offset + 3] = kind | 128;
+                    bad[offset + 4] = 1;
+                    assert!(slices(&bad, 256, 128).is_err());
+                }
+            }
+            let (_, mut parts) = slices(&b, 256, 128)?;
+            let poc = (i == 1).then_some(1);
+            if i == 1 {
+                assert!(decode(&parts, Some(2), 8, &mut pool, stride, &mut out).is_err());
+            }
+            parts.swap(0, 1);
+            assert!(decode(&parts, poc, 8, &mut pool, stride, &mut out).is_err());
+            parts.swap(0, 1);
+            assert!(decode(&parts, poc, 8, &mut pool, stride, &mut out).is_ok());
+            assert!(decode(&parts, poc, 8, &mut pool, stride, &mut out[..stride]).is_err());
         }
         Ok(())
     }

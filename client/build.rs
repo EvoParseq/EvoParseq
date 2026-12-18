@@ -28,7 +28,6 @@ fn compile_evohevc() {
     for entry in [
         "cpuRows",
         "cpuBlocks",
-        "movieIndex",
         "resetFrame",
         "movieInverse",
         "movieMotion",
