@@ -629,6 +629,7 @@ uint motionInfo(){
     if(blockCount.x>64*columns() || blockCount.y>16*columns() ||
        codedCount.x+codedCount.y+codedCount.z+codedCount.w>maxBlocks())return 93;
     if(!predictive())return 0;
+    uint emitted=0;
     uint p=root+7+columns()*8;
     [loop]for(uint col=0;col<columns();col++){
         [loop]for(uint j=0;j<=16;j++){
@@ -637,6 +638,7 @@ uint motionInfo(){
             if(j==16)return 102;
             uint x=col*32+(token&3)*8,y=rowId*32+((token>>2)&3)*8;
             uint w=8+((token>>4)&3)*8,h=8+((token>>6)&3)*8;
+            if(x+w>32*(col+1)||y+h>32*(rowId+1))return 102;
             bool merge=(token&8192)!=0;
             uint idx=(token>>8)&7,excluded=(token>>11)&3;
             int2 diff=0;
@@ -650,7 +652,11 @@ uint motionInfo(){
             bool filtered=all((uint2(unpackVector(mv))&7)!=0);
             uint dst=0;
             if(filtered){
-                InterlockedAdd(workSize[17],(w*h)>>6,dst);
+                uint cells=(w*h)>>6;
+                emitted+=cells;
+                if(emitted>16*columns())return 102;
+                InterlockedAdd(workSize[17],cells,dst);
+                if(dst+cells>16*ctuCount())return 102;
             }
             [loop]for(uint py=y;py<y+h;py+=8){
                 [loop]for(uint px=x;px<x+w;px+=8){

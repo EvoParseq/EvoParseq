@@ -139,12 +139,13 @@ fn paced(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
         frames += 1;
     }
     ensure!(frames > 0, "empty replay");
+    let reference_bits = decoder.reference_bits;
     decoder.finish_probe()?;
     let elapsed = start.elapsed().as_secs_f64();
     writeln!(
         log,
         "{}",
-        json!({"offline_process_load":load.sample(),"frames":frames,"reference_bits":decoder.reference_bits,"target_fps":60,"elapsed_s":elapsed,"presented":false,"verified":false})
+        json!({"offline_process_load":load.sample(),"frames":frames,"reference_bits":reference_bits,"target_fps":60,"elapsed_s":elapsed,"presented":false,"verified":false})
     )?;
     Ok(())
 }

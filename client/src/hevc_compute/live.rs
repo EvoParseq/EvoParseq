@@ -121,18 +121,19 @@ impl Tail {
         }
     }
     fn push(&mut self, value: Option<f64>) -> Option<serde_json::Value> {
-        let Some(us) = value.filter(|v| v.is_finite() && *v > 0.) else {
+        if let Some(us) = value.filter(|v| v.is_finite() && *v > 0.) {
+            self.times[self.count] = us.round() as u32;
+            self.count += 1;
+        } else {
             self.missing += 1;
-            return None;
-        };
-        self.times[self.count] = us.round() as u32;
-        self.count += 1;
-        if self.count < WINDOW {
+        }
+        if self.count + self.missing < WINDOW {
             return None;
         }
-        self.times.sort_unstable();
-        let at = |p: usize| self.times[(WINDOW * p).div_ceil(100) - 1];
-        let result = serde_json::json!({"samples":WINDOW,"missing":self.missing,"p50_us":at(50),"p95_us":at(95),"p99_us":at(99),"max_us":at(100)});
+        self.times[..self.count].sort_unstable();
+        let at =
+            |p: usize| (self.count != 0).then(|| self.times[(self.count * p).div_ceil(100) - 1]);
+        let result = serde_json::json!({"samples":self.count,"missing":self.missing,"p50_us":at(50),"p95_us":at(95),"p99_us":at(99),"max_us":at(100)});
         self.count = 0;
         self.missing = 0;
         Some(result)
@@ -141,7 +142,6 @@ impl Tail {
 #[test]
 fn tails_keep_stalls_and_exclude_missing() {
     let mut t = Tail::new();
-    assert!(t.push(None).is_none());
     for v in (2..=WINDOW).rev() {
         assert!(t.push(Some(v as f64)).is_none());
     }
@@ -150,7 +150,19 @@ fn tails_keep_stalls_and_exclude_missing() {
     assert_eq!(r["p95_us"], 114);
     assert_eq!(r["p99_us"], 119);
     assert_eq!(r["max_us"], 120);
-    assert_eq!(r["missing"], 1);
+    assert_eq!(r["missing"], 0);
+    for _ in 1..WINDOW {
+        assert!(t.push(None).is_none())
+    }
+    let missing = t.push(None).unwrap();
+    assert_eq!(missing["missing"], WINDOW);
+    assert!(missing["p99_us"].is_null());
+    for _ in 1..WINDOW {
+        assert!(t.push(None).is_none())
+    }
+    let partial = t.push(Some(87.)).unwrap();
+    assert_eq!(partial["samples"], 1);
+    assert_eq!(partial["p95_us"], 87);
     assert_eq!((t.count, t.missing), (0, 0));
 }
 struct Timing {
