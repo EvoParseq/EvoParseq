@@ -1,11 +1,17 @@
 //! Lazy access to the existing process-wide bounded logger. The GUI owns the
 //! initialization flag, so no additional logger, writer or global is introduced.
+#[cfg(windows)]
+#[path = "load_windows.rs"]
+pub(crate) mod load;
 pub fn configure(
     path: &std::path::Path,
     enable: bool,
     initialized: &mut bool,
 ) -> anyhow::Result<()> {
     if enable && !*initialized {
+        #[cfg(windows)]
+        crate::event_log::initialize_with(path.to_path_buf(), true, load::enrich)?;
+        #[cfg(not(windows))]
         crate::event_log::initialize(path.to_path_buf(), true)?;
         *initialized = true;
         Ok(())

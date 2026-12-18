@@ -3567,15 +3567,23 @@ impl Renderer {
         frame: &Frame,
         shared: &Shared,
     ) -> Result<Presentation> {
-        let skip = {
-            let mut queue = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-            let skip = (self.pending_present && queue.compute_display_backlog(Instant::now()))
-                || queue.should_skip_display();
-            if skip {
-                queue.report.display_updates_skipped += 1;
-            }
-            skip
+        // Never block the decode worker on DXGI. A single due successor can
+        // supersede this conversion only when the output is already occupied.
+        let (backlog, due) = {
+            let queue = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                queue.should_skip_display(),
+                queue.compute_display_backlog(Instant::now()),
+            )
         };
+        if backlog || (due && (self.pending_present || !self.poll_slot(shared))) {
+            self.pending_present = false;
+            decoder
+                .submit(&frame.bytes, frame.idr, None)
+                .map_err(|_| unavailable("video-evohevc-input"))?;
+            update(shared, |s| s.display_updates_skipped += 1);
+            return Ok(Presentation::Busy);
+        }
         let mut rect = windows_sys::Win32::Foundation::RECT::default();
         if windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(self.hwnd.0, &mut rect) == 0 {
             return Err(unavailable("video-surface-size"));
@@ -3584,16 +3592,12 @@ impl Renderer {
             (rect.right - rect.left).max(0) as u32,
             (rect.bottom - rect.top).max(0) as u32,
         );
-        if skip || size.0 == 0 || size.1 == 0 {
+        if size.0 == 0 || size.1 == 0 {
             self.pending_present = false;
             decoder
                 .submit(&frame.bytes, frame.idr, None)
                 .map_err(|_| unavailable("video-evohevc-input"))?;
-            return Ok(if skip {
-                Presentation::Busy
-            } else {
-                Presentation::NotVisible
-            });
+            return Ok(Presentation::NotVisible);
         }
         if size != self.size {
             self.cleanup.0.ClearState();

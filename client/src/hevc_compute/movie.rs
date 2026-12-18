@@ -78,7 +78,10 @@ pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Re
     if matches!(target, "amd-cpu" | "intel-cpu") {
         return super::cpu_probe::run(&gpu, input, log);
     }
-    replay(&gpu, input, log)
+    let mut usage = crate::logging::load::Sampler::new();
+    replay(&gpu, input, log)?;
+    writeln!(log, "{}", json!({"offline_process_load":usage.sample()}))?;
+    Ok(())
 }
 // Offline EVH5 replay through the actual live decoder and RGBA output.
 // Only a separate array of pass/fail words is staged after all frames.

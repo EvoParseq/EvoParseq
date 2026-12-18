@@ -64,8 +64,8 @@ struct Reader<'a> {
     ctx: [u8; 147],
     bins: usize,
     mv_pos: usize,
-    intra: usize,
-    coded: usize,
+    intra: [usize; 2],
+    coded: [usize; 4],
     delta_seen: bool,
     modes: [usize; 16],
     skip: [bool; 16],
@@ -84,8 +84,8 @@ impl<'a> Reader<'a> {
             ctx: [0; 147],
             bins: 0,
             mv_pos: 0,
-            intra: 0,
-            coded: 0,
+            intra: [0; 2],
+            coded: [0; 4],
             delta_seen: false,
             modes: [0; 16],
             skip: [false; 16],
@@ -420,8 +420,11 @@ impl<'a> Reader<'a> {
                 // Slice-local 32-bit TU descriptor: position, component, log size,
                 // intra mode (35 means inter), transform skip and coded flag.
                 self.emit(x + (y << 5))?;
-                self.intra += usize::from(!inter);
-                self.coded += usize::from(coded);
+                // The two chroma planes have identical intra partitions.
+                if !inter && c < 2 {
+                    self.intra[c] += 1;
+                }
+                self.coded[log - 2] += usize::from(coded);
                 self.emit(
                     c | ((log - 2) << 2)
                         | ((if inter { 35 } else { mode }) << 4)
@@ -610,15 +613,20 @@ impl<'a> Reader<'a> {
         let mut split = 0;
         let mut sao = [0; 3];
         self.out.get_mut(2)?.write(qp as u16);
-        self.mv_pos = 3 + cols * 4;
+        // Row header: Y/UV intra counts, QP, four transform counts.
+        self.mv_pos = 7 + cols * 8;
         self.used = self.mv_pos + 49 * cols;
         for col in 0..cols {
-            let at = 3 + 4 * col;
-            for (dst, value) in self.out.get_mut(at..at + 4)?.iter_mut().zip([
+            let at = 7 + 8 * col;
+            for (dst, value) in self.out.get_mut(at..at + 8)?.iter_mut().zip([
                 self.used,
                 self.used >> 16,
-                self.intra,
-                self.coded,
+                self.intra[0],
+                self.intra[1],
+                self.coded[0],
+                self.coded[1],
+                self.coded[2],
+                self.coded[3],
             ]) {
                 dst.write(value as u16);
             }
@@ -668,9 +676,18 @@ impl<'a> Reader<'a> {
                 self.offset = self.offset * 2 + self.take(1)?;
             }
         }
-        self.out[0].write(self.intra as u16);
-        self.out[1].write(self.coded as u16);
-        self.used -= 3 + cols * 53 - self.mv_pos;
+        if self.intra[0] > 64 * cols
+            || self.intra[1] > 16 * cols
+            || self.coded.iter().sum::<usize>() > 96 * cols
+        {
+            return None;
+        }
+        self.out[0].write(self.intra[0] as u16);
+        self.out[1].write(self.intra[1] as u16);
+        for (dst, n) in self.out[3..7].iter_mut().zip(self.coded) {
+            dst.write(n as u16);
+        }
+        self.used -= 7 + cols * 57 - self.mv_pos;
         Some(self.bins)
     }
 }
@@ -1237,6 +1254,19 @@ mod tests {
                 &mut out,
             )?;
             assert!(serial.0 > 0);
+            for row in out.chunks_exact(stride) {
+                // SAFETY: successful row termination initialized the seven
+                // header words and all eight CTU prefix records.
+                let word = |i: usize| unsafe { row[i].assume_init() } as usize;
+                assert!(word(0) <= 64 * 8 && word(1) <= 16 * 8);
+                assert!((3..7).map(word).sum::<usize>() <= 96 * 8);
+                for (field, total) in [0, 1, 3, 4, 5, 6].into_iter().enumerate() {
+                    let prefix = |col: usize| word(7 + 8 * col + 2 + field);
+                    assert_eq!(prefix(0), 0);
+                    assert!((0..8).map(prefix).is_sorted());
+                    assert!(prefix(7) <= word(total));
+                }
+            }
             assert_eq!(
                 serial,
                 decode(

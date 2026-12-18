@@ -188,7 +188,7 @@ pub(crate) struct Decoder {
     slot: Option<usize>,
     timing: Option<Timing>,
     gpu: Gpu,
-    shaders: [ID3D11ComputeShader; 12],
+    shaders: [ID3D11ComputeShader; 16],
     cpu: super::cpu_probe::Upload,
     data: ID3D11Buffer,
     args: ID3D11Buffer,
@@ -274,10 +274,14 @@ impl Decoder {
                 }
             }};
         }
+        let dxgi: IDXGIDevice2 = device.cast()?;
+        // SAFETY: query only the adapter belonging to this decoder device.
+        let vendor =
+            unsafe { dxgi.GetAdapter().and_then(|a| a.GetDesc()) }.map_or(0, |d| d.VendorId);
         let shaders = [
             kernel!("resetFrame"),
             kernel!("cpuRows"),
-            kernel!("movieInverse"),
+            kernel!("inverse4"),
             kernel!("movieMotion"),
             kernel!("moviePredict"),
             kernel!("movieVertical"),
@@ -287,6 +291,14 @@ impl Decoder {
             kernel!("liveFinish"),
             kernel!("liveDisplay"),
             kernel!("cpuBlocks"),
+            kernel!("inverse8"),
+            kernel!("inverse16"),
+            if vendor == super::INTEL {
+                kernel!("inverse32Xe")
+            } else {
+                kernel!("inverse32")
+            },
+            kernel!("nativeDisplay"),
         ];
         let rows = height.div_ceil(32);
         let cpu = super::cpu_probe::Upload::new(&gpu, (width / 32 * rows * 2048) as usize)?;
@@ -299,12 +311,12 @@ impl Decoder {
         }
         let mut args = None;
         let mut limits = None;
-        // SAFETY: the four GPU-generated words are DispatchIndirect XYZ
+        // SAFETY: the four GPU-generated records are DispatchIndirect XYZ
         // and a uniform loop bound. Neither buffer is CPU accessible.
         unsafe {
             device.CreateBuffer(
                 &D3D11_BUFFER_DESC {
-                    ByteWidth: 16,
+                    ByteWidth: 64,
                     BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
                     MiscFlags: D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS.0 as u32,
                     ..Default::default()
@@ -314,7 +326,7 @@ impl Decoder {
             )?;
             device.CreateBuffer(
                 &D3D11_BUFFER_DESC {
-                    ByteWidth: 16,
+                    ByteWidth: 64,
                     BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
                     ..Default::default()
                 },
@@ -324,7 +336,7 @@ impl Decoder {
         }
         let args = args.context("EvoHEVC dispatch arguments")?;
         let mut work = None;
-        // SAFETY: four typed u32 entries span both ordinary 16-byte buffers.
+        // SAFETY: sixteen typed u32 entries span both 64-byte buffers.
         unsafe {
             device.CreateUnorderedAccessView(
                 &args,
@@ -333,7 +345,7 @@ impl Decoder {
                     ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
                     Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
                         Buffer: D3D11_BUFFER_UAV {
-                            NumElements: 4,
+                            NumElements: 16,
                             ..Default::default()
                         },
                     },
@@ -345,13 +357,13 @@ impl Decoder {
         let chunks = (96 * columns).div_ceil(64);
         let view = |n| gpu.view(&gpu.buffer(n, None)?).map(Some);
         let views = [
-            view(256 + rows * ((3 + 192 + 32) * columns + chunks))?,
+            view(256 + rows * ((3 + 192 + 32) * columns + 4 * chunks))?,
             view(pixels * 3 / 2)?,
             view(257)?,
             view(pixels * 3 / 2)?,
         ];
         Ok(Self {
-            dxgi: device.cast()?,
+            dxgi,
             done: [Completion::new()?, Completion::new()?],
             slot: Some(0),
             timing: None,
@@ -459,7 +471,7 @@ impl Decoder {
         }
         stamp(3);
         // SAFETY: the work UAV is unbound before indirect dispatch.
-        // Only 16 bytes of scheduling metadata are copied on the GPU.
+        // Only 64 bytes of scheduling metadata are copied on the GPU.
         unsafe {
             ctx.CSSetShaderResources(1, Some(std::slice::from_ref(&self.cpu.view)));
             self.dispatch(1, rows, 1, 1);
@@ -470,16 +482,18 @@ impl Decoder {
             ctx.CopyResource(self.limits.as_ref().unwrap(), &self.args);
             ctx.CSSetConstantBuffers(0, Some(std::slice::from_ref(&self.limits)));
             // The same input SRV and frame UAVs stay bound across all stages.
-            // X spans 64 TUs, Y enumerates only occupied chunks across all slices.
-            ctx.CSSetShader(&self.shaders[2], None);
-            ctx.DispatchIndirect(&self.args, 0);
+            // Each X grid spans 64 TUs. Y covers occupied chunks of this size.
+            for (size, stage) in [2, 12, 13, 14].into_iter().enumerate() {
+                ctx.CSSetShader(&self.shaders[stage], None);
+                ctx.DispatchIndirect(&self.args, (size * 16) as u32);
+            }
             stamp(5);
         }
         if !idr {
             self.dispatch(3, w / 8, rows * 4, 1);
         }
         stamp(6);
-        self.dispatch(4, rows, 1, 1);
+        self.dispatch(4, rows, 3, 1);
         stamp(7);
         self.dispatch(5, w.div_ceil(64), rows, 3);
         stamp(8);
@@ -496,7 +510,12 @@ impl Decoder {
             unsafe {
                 ctx.CSSetUnorderedAccessViews(4, 1, Some(std::ptr::from_ref(&target)), None);
             }
-            self.dispatch(10, width.div_ceil(16), height.div_ceil(8), 1);
+            let stage = if width == w && height == self.height {
+                15
+            } else {
+                10
+            };
+            self.dispatch(stage, width.div_ceil(16), height.div_ceil(8), 1);
         }
         stamp(13);
         if measure {
@@ -527,7 +546,7 @@ impl Decoder {
             crate::event_log::record(
                 "INFO",
                 "evohevc_cpu_cabac",
-                serde_json::json!({"uma":self.cpu.uma(),"workers":workers,"packed_bytes":packed,"elapsed_us":elapsed.as_micros(),"gpu_slot_wait_us":wait_us,"picture_cleared":reset_picture,"idr":idr}),
+                serde_json::json!({"uma":self.cpu.uma(),"workers":workers,"packed_bytes":packed,"elapsed_us":elapsed.as_micros(),"gpu_slot_wait_us":wait_us,"picture_cleared":reset_picture,"native_output":output.map(|(_,size)|size==(w,self.height)),"idr":idr}),
             );
         }
         self.slot = Some(slot ^ 1);

@@ -35,6 +35,9 @@ enum Command {
 }
 
 pub fn initialize(path: PathBuf, enable: bool) -> anyhow::Result<()> {
+    initialize_with(path, enable, |_| {})
+}
+pub fn initialize_with(path: PathBuf, enable: bool, enrich: fn(&mut Value)) -> anyhow::Result<()> {
     if enable {
         OpenOptions::new().create(true).append(true).open(&path)?;
     }
@@ -46,7 +49,8 @@ pub fn initialize(path: PathBuf, enable: bool) -> anyhow::Result<()> {
             let mut output: Option<File> = None;
             while let Ok(command) = receiver.recv() {
                 match command {
-                    Command::Entry(entry) => {
+                    Command::Entry(mut entry) => {
+                        enrich(&mut entry);
                         if write_entry(&destination, &mut output, &entry).is_err() {
                             output = None;
                             if let Some(log) = LOG.get() {

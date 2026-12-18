@@ -97,7 +97,7 @@ fn decoder_sample(s: &crate::video_output::Snapshot) -> serde_json::Value {
     "fallback":s.decoder_fallback.is_some(),"width":s.width,"height":s.height,
     "bit_depth":s.decoded_bit_depth,"matrix":s.color_matrix,"range":s.nominal_range,
     "throughput":s.throughput,"submitted":s.frames_submitted,"decoded":s.frames_decoded,
-    "presented":s.frames_presented,"dropped":s.frames_dropped,"queue_depth":s.queue_depth,
+    "presented":s.frames_presented,"display_updates_skipped":s.display_updates_skipped,"dropped":s.frames_dropped,"queue_depth":s.queue_depth,
     "queue_peak":s.queue_peak_depth,"queue_bytes":s.queue_bytes,"waiting_for_idr":s.waiting_for_idr,
     "recovering":s.recovering,"busy":s.presentations_busy,"not_visible":s.presentations_not_visible,
     "timing_ms":{"setup":timing(&t.decoder_setup),"queue":timing(&t.compressed_wait),
