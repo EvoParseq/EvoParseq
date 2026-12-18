@@ -103,6 +103,9 @@ fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
     let mut packet_buf = vec![0u32; 5 + crate::video_output::MAX_BYTES / 4];
     let mut frames = 0usize;
     let mut keys = 0usize;
+    let timer = gpu.query(D3D11_QUERY_TIMESTAMP_DISJOINT)?;
+    let mut stamps = Vec::new();
+    let mut clock = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
     let mut status = [0u32; MAX_FRAMES];
     let ctx = &gpu.ctx;
     // SAFETY: local device, matching buffer sizes, independent verification
@@ -130,6 +133,7 @@ fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
             Some(&mut texture),
         )?;
         let texture = texture.context("output")?;
+        ctx.Begin(&timer);
         while packet(input, &mut packet_buf, frames)? {
             let bytes = std::slice::from_raw_parts(
                 packet_buf[5..].as_ptr().cast::<u8>(),
@@ -137,7 +141,13 @@ fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
             );
             let key = crate::video_stream::hevc_configuration(bytes).is_some();
             keys += usize::from(key);
-            decoder.submit(bytes, key, Some((&texture, (w, h))))?;
+            let start = gpu.query(D3D11_QUERY_TIMESTAMP)?;
+            let finish = gpu.query(D3D11_QUERY_TIMESTAMP)?;
+            ctx.End(&start);
+            let submitted = decoder.submit(bytes, key, Some((&texture, (w, h))));
+            ctx.End(&finish);
+            submitted?;
+            stamps.push((start, finish, key));
             packet_buf[3] = w;
             packet_buf[4] = h;
             ctx.UpdateSubresource(&data, 0, None, packet_buf.as_ptr().cast(), 0, 0);
@@ -149,6 +159,7 @@ fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
             ctx.Dispatch(1, 1, 1);
             frames += 1;
         }
+        ctx.End(&timer);
         ctx.ClearState();
         ensure!(frames > 0, "empty replay");
         let mut staging = None;
@@ -171,12 +182,35 @@ fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
             MAX_FRAMES,
         ));
         ctx.Unmap(&staging, 0);
+        ctx.GetData(
+            &timer,
+            Some(std::ptr::from_mut(&mut clock).cast()),
+            std::mem::size_of_val(&clock) as u32,
+            0,
+        )?;
+    }
+    let mut delta = Vec::new();
+    let mut intra = Vec::new();
+    if clock.Frequency > 0 && !clock.Disjoint.as_bool() {
+        for (start, finish, key) in stamps {
+            let mut a = 0u64;
+            let mut b = 0u64;
+            // SAFETY: replay-only timestamps after the verification fence.
+            unsafe {
+                ctx.GetData(&start, Some(std::ptr::from_mut(&mut a).cast()), 8, 0)?;
+                ctx.GetData(&finish, Some(std::ptr::from_mut(&mut b).cast()), 8, 0)?;
+            }
+            if a > 0 && b > a {
+                let target = if key { &mut intra } else { &mut delta };
+                target.push((b - a) as f64 * 1e6 / clock.Frequency as f64);
+            }
+        }
     }
     let first = status[..frames].iter().position(|v| *v != 0x80000000);
     writeln!(
         log,
         "{}",
-        json!({"frames":frames,"keys":keys,"verified":status[..frames].iter().filter(|v|**v==0x80000000).count(),"first_failed":first,"code":first.map(|i|status[i]&0x7fff_ffff)})
+        json!({"frames":frames,"keys":keys,"p_gpu":distribution(delta),"idr_gpu":distribution(intra),"verified":status[..frames].iter().filter(|v|**v==0x80000000).count(),"first_failed":first,"code":first.map(|i|status[i]&0x7fff_ffff)})
     )?;
     ensure!(first.is_none(), "live decoder mismatch");
     Ok(())
@@ -507,6 +541,8 @@ mod tests {
         let report: serde_json::Value = serde_json::from_slice(&log)?;
         assert_eq!(report["verified"], 6);
         assert_eq!(report["keys"], 1);
+        assert_eq!(report["first_failed"], serde_json::Value::Null);
+        assert_eq!(report["frames"], 6);
         Ok(())
     }
     #[test]

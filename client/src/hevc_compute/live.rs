@@ -9,6 +9,9 @@ pub(crate) struct Decoder {
     gpu: Gpu,
     shaders: [ID3D11ComputeShader; 11],
     data: ID3D11Buffer,
+    args: ID3D11Buffer,
+    work: View,
+    limits: Option<ID3D11Buffer>,
     input: Option<ID3D11ShaderResourceView>,
     pub(super) views: [View; 5],
     width: u32,
@@ -95,6 +98,36 @@ impl Decoder {
         unsafe {
             device.CreateShaderResourceView(&data, None, Some(&mut input))?;
         }
+        let mut args = None;
+        let mut limits = None;
+        // SAFETY: the four GPU-generated words are DispatchIndirect XYZ
+        // and a uniform loop bound. Neither buffer is CPU accessible.
+        unsafe {
+            device.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: 16,
+                    BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+                    MiscFlags: (D3D11_RESOURCE_MISC_BUFFER_STRUCTURED.0
+                        | D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS.0)
+                        as u32,
+                    StructureByteStride: 4,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut args),
+            )?;
+            device.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: 16,
+                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut limits),
+            )?;
+        }
+        let args = args.context("EvoHEVC dispatch arguments")?;
+        let work = Some(gpu.view(&args)?);
         let view = |n| gpu.view(&gpu.buffer(n, None)?).map(Some);
         let views = [
             view(256 + rows * (3 + 192 + 128) * (width / 32))?,
@@ -106,6 +139,9 @@ impl Decoder {
         Ok(Self {
             gpu,
             shaders,
+            args,
+            work,
+            limits,
             data,
             input,
             views,
@@ -191,8 +227,18 @@ impl Decoder {
             ctx.ClearUnorderedAccessViewUint(self.views[1].as_ref().unwrap(), &[0; 4]);
         }
         self.dispatch(0, header[0].div_ceil(128), 1, 1);
-        self.dispatch(1, rows, 1, 1);
-        self.dispatch(2, 96 * (w / 32), rows, 1);
+        // SAFETY: the work UAV is unbound before indirect dispatch.
+        // Only 16 bytes of scheduling metadata are copied on the GPU.
+        unsafe {
+            ctx.ClearUnorderedAccessViewUint(self.work.as_ref().unwrap(), &[0; 4]);
+            ctx.CSSetUnorderedAccessViews(5, 1, Some(std::ptr::from_ref(&self.work)), None);
+            self.dispatch(1, rows, 1, 1);
+            ctx.CSSetUnorderedAccessViews(5, 1, Some([None].as_ptr()), None);
+            ctx.CopyResource(self.limits.as_ref().unwrap(), &self.args);
+            ctx.CSSetConstantBuffers(0, Some(std::slice::from_ref(&self.limits)));
+            ctx.CSSetShader(&self.shaders[2], None);
+            ctx.DispatchIndirect(&self.args, 0);
+        }
         if !idr {
             self.dispatch(3, w / 16, rows * 4, 3);
         }
@@ -210,6 +256,7 @@ impl Decoder {
         unsafe {
             ctx.CSSetUnorderedAccessViews(0, 5, Some(empty.as_ptr()), None);
             ctx.CSSetShaderResources(0, Some(&[None]));
+            ctx.CSSetConstantBuffers(0, Some(&[None]));
             ctx.CSSetShader(None, None);
         }
         self.views[4] = None;

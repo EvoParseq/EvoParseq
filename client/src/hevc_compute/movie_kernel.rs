@@ -127,6 +127,12 @@ groupshared uint states[147];
 groupshared uint nzAt[16],magnitudes[16],cg[64];
 groupshared uint puMode[16],chromaFlags[5];
 static uint rowId,blockCount;
+#ifdef EVO_LIVE
+// One bounded pair of lists per independent slice. No atomics per TU.
+static uint codedCount;
+RWStructuredBuffer<uint> workSize:register(u5);
+cbuffer WorkLimits:register(b0){uint4 limits;}
+#endif
 // Hold the nine CABAC offset bits above a 16-bit lookahead. A regular
 // decision consumes at most seven bits. Keep 7..14 buffered between
 // decisions so the common path only shifts, without a per-bit reader.
@@ -425,11 +431,19 @@ void tree(uint ox,uint oy,uint rootL,bool nx,uint chromaMode){
             uint sx=((x>>scale)>>logN)<<logN,sy=((y>>scale)>>logN)<<logN;
             uint pred=c==0?mode:chromaMode;
             if(blockCount>=maxBlocks()){failed=93;return;}
+#ifdef EVO_LIVE
+            uint blockPos=sx|(sy<<11)|((logN-2)<<28)|(c<<30);
+            if(!interCU){
+                jobs[blockIndex(rowId,blockCount)]=int(blockPos|(pred<<22));
+                blockCount++;
+            }
+#else
             if(!interCU || MOVIE_QUANTIZED){
                 uint prediction=interCU?35:pred;
                 jobs[blockIndex(rowId,blockCount)]=int(sx|(sy<<11)|(prediction<<22)|((logN-2)<<28)|(c<<30));
                 blockCount++;
             }
+#endif
             uint coded=c==0?luma:(bits>>(c-1))&1;
 #if MOVIE_QUANTIZED
             if(c==0){
@@ -443,7 +457,15 @@ void tree(uint ox,uint oy,uint rootL,bool nx,uint chromaMode){
             if(coded!=0){
                 uint skipTransform=0;
                 if(logN==2)skipTransform=ctxBin(c==0?132:133);
+#ifdef EVO_LIVE
+                if(codedCount>=maxBlocks()){failed=93;return;}
+                // Bits 22 and 23 replace the prediction mode in the inverse list.
+                uint flags=skipTransform|(uint(interCU)<<1);
+                jobs[metaBase()+rowId*maxBlocks()+codedCount]=int(blockPos|(flags<<22));
+                codedCount++;
+#else
                 jobs[metaBase()+rowId*maxBlocks()+blockCount-1]=int(1+skipTransform);
+#endif
             }
 #endif
             if(coded!=0)residual(logN,c,pred,sampleOffset(sx,sy,c));
@@ -663,9 +685,23 @@ uint movieRow(){
 [numthreads(1,1,1)]
 void movieEntropy(uint3 tid:SV_DispatchThreadID){
     rowId=tid.x;blockCount=0;failed=0;
+#ifdef EVO_LIVE
+    codedCount=0;
+#endif
     uint code=movieRow();
+#ifdef EVO_LIVE
+    if(rowId==0){workSize[1]=slices();workSize[2]=1;}
+    if(code==0){
+        InterlockedMax(workSize[0],codedCount);
+        InterlockedMax(workSize[3],blockCount);
+    }
+#endif
     jobs[80+rowId]=int(code);
+#ifdef EVO_LIVE
+    jobs[120+rowId]=int(blockCount|(codedCount<<16));
+#else
     jobs[120+rowId]=int(blockCount);
+#endif
 }
 #if MOVIE_IP
 RWStructuredBuffer<uint> priorFrame : register(u3);
@@ -777,10 +813,15 @@ int predictSample(uint mode,int i,int j,int n,uint L,uint c){
 [numthreads(64,1,1)]
 void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
     uint row=groupId.x;
-    uint count=jobs[80+row]==0?min(maxBlocks(),uint(jobs[120+row])):0;
+    uint count=jobs[80+row]==0?min(maxBlocks(),uint(jobs[120+row])&65535u):0;
+#ifdef EVO_LIVE
+    // A constant-buffer bound keeps all lanes at the same barriers.
+    [loop]for(uint block=0;block<limits.w;block++){
+#else
     // FXC cannot prove a UAV count is uniform. Every lane visits
     // the same compile-time number of barriers, even on failed rows.
     [loop]for(uint block=0;block<MOVIE_COLUMNS*96;block++){
+#endif
         bool validBlock=block<count;
         uint d=uint(jobs[blockIndex(row,min(block,maxBlocks()-1))]);
         uint x=d&2047,y=(d>>11)&2047,mode=(d>>22)&63,L=2+((d>>28)&3),c=d>>30;
@@ -869,12 +910,24 @@ int weight(uint k,uint pos,uint L,bool sine){
 [numthreads(64,1,1)]
 void movieInverse(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){
     uint r=id.y,i=id.x;
+#ifdef EVO_LIVE
+    // Cleared padding has no descriptor. A real top-left 4x4 intra TU
+    // may also be zero, so use the row count instead of a sentinel.
+    uint d=uint(jobs[metaBase()+r*maxBlocks()+i]);
+    bool coded=jobs[80+r]==0 && i<(uint(jobs[120+r])>>16);
+    bool skip=(d&(1u<<22))!=0;
+#else
     uint d=uint(jobs[blockIndex(r,i)]);
     uint flags=uint(jobs[metaBase()+r*maxBlocks()+i]);
-    uint x=d&2047,y=(d>>11)&2047,L=2+((d>>28)&3),c=d>>30,n=1u<<L;
     bool coded=jobs[80+r]==0 && i<uint(jobs[120+r]) && flags!=0;
     bool skip=flags==2;
+#endif
+    uint x=d&2047,y=(d>>11)&2047,L=2+((d>>28)&3),c=d>>30,n=1u<<L;
+#ifdef EVO_LIVE
+    bool sine=c==0 && L==2 && (d&(1u<<23))==0;
+#else
     bool sine=c==0 && L==2 && ((d>>22)&63)!=35;
+#endif
     int q=int(unpackQ(r));
     uint end=coded?n*n:0;
     [loop]for(uint t=lane;t<end;t+=64){
