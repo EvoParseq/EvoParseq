@@ -558,8 +558,16 @@ impl Pipeline {
         let surface_generation = window.begin_video();
         let surface_window = window.clone();
         let presentation_mode = window.presentation_mode();
-        let wake = presentation_mode
-            .low_latency()
+        #[cfg(evoparseq_product)]
+        let compute = window
+            .panel
+            .video
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|live| live.video.evohevc);
+        #[cfg(not(evoparseq_product))]
+        let compute = false;
+        let wake = (presentation_mode.low_latency() || compute)
             .then(WorkerWake::create)
             .flatten();
         let mut queue = Queue::with_display_policy(policy);
@@ -1777,6 +1785,10 @@ impl Session {
             let renderer = self.renderer.as_mut().unwrap();
             renderer.processor = None;
             renderer.pending_present = false;
+            #[cfg(evoparseq_product)]
+            {
+                renderer.deferred_compute = None;
+            }
             renderer.latency_slot = false;
             renderer.rotation = rotation;
             if let Some(decoder) = &self.decoder {
@@ -1815,7 +1827,14 @@ impl Session {
     }
     fn pending_wait_handle(&self) -> Option<HANDLE> {
         let renderer = self.renderer.as_ref()?;
-        if !renderer.mode.low_latency() || !renderer.pending_present || renderer.latency_slot {
+        #[cfg(evoparseq_product)]
+        let compute = matches!(self.hardware, Some(Hardware::Evo(..)));
+        #[cfg(not(evoparseq_product))]
+        let compute = false;
+        if !(renderer.mode.low_latency() || compute)
+            || !renderer.pending_present
+            || renderer.latency_slot
+        {
             return None;
         }
         renderer.latency_event.as_ref().map(|event| event.0)
@@ -1833,6 +1852,38 @@ impl Session {
         };
         if !renderer.pending_present {
             return Ok(false);
+        }
+        #[cfg(evoparseq_product)]
+        if let Some(start) = renderer.deferred_compute {
+            if !renderer.poll_slot(shared) {
+                return Ok(false);
+            }
+            let Some(Hardware::Evo(decoder, _)) = &self.hardware else {
+                return Err(unavailable("video-evohevc-deferred"));
+            };
+            renderer.deferred_compute = None;
+            let size = renderer.compute_size()?;
+            if size.0 == 0 || size.1 == 0 {
+                renderer.pending_present = false;
+                update(shared, |s| s.presentations_not_visible += 1);
+                return Ok(true);
+            }
+            let back = renderer.compute_target(size)?;
+            decoder
+                .display_latest(&back, size)
+                .map_err(|_| unavailable("video-evohevc-output"))?;
+            if crate::event_log::enabled()
+                && renderer
+                    .compute_log
+                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+            {
+                renderer.compute_log = Some(Instant::now());
+                crate::event_log::record(
+                    "INFO",
+                    "evohevc_deferred_display",
+                    serde_json::json!({"defer_to_submit_us":start.elapsed().as_micros(),"output_width":size.0,"output_height":size.1,"fullscreen":window.is_fullscreen()}),
+                );
+            }
         }
         let refreshed = match renderer.try_present(shared)? {
             Some(Presentation::Presented) => {
@@ -3150,6 +3201,37 @@ fn timing_present(
     }
 }
 
+#[cfg(evoparseq_product)]
+#[derive(Debug, PartialEq, Eq)]
+enum ComputeOutput {
+    Draw,
+    Defer,
+    Skip,
+    Hidden,
+}
+#[cfg(evoparseq_product)]
+fn compute_output(visible: bool, backlog: bool, due: bool, ready: bool) -> ComputeOutput {
+    if !visible {
+        ComputeOutput::Hidden
+    } else if backlog || (due && !ready) {
+        ComputeOutput::Skip
+    } else if ready {
+        ComputeOutput::Draw
+    } else {
+        ComputeOutput::Defer
+    }
+}
+#[cfg(all(test, evoparseq_product))]
+#[test]
+fn compute_never_waits_for_a_busy_target_or_loses_the_last_picture() {
+    use ComputeOutput::*;
+    assert_eq!(compute_output(false, false, false, true), Hidden);
+    assert_eq!(compute_output(true, true, false, true), Skip);
+    assert_eq!(compute_output(true, false, true, false), Skip);
+    assert_eq!(compute_output(true, false, true, true), Draw);
+    assert_eq!(compute_output(true, false, false, true), Draw);
+    assert_eq!(compute_output(true, false, false, false), Defer);
+}
 struct Renderer {
     vsr: Option<crate::video_upscale::Effect>,
     vsr_status: Option<&'static str>,
@@ -3162,6 +3244,10 @@ struct Renderer {
     latency_event: Option<LatencyEvent>,
     latency_slot: bool,
     pending_present: bool,
+    #[cfg(evoparseq_product)]
+    deferred_compute: Option<Instant>,
+    #[cfg(evoparseq_product)]
+    compute_log: Option<Instant>,
     last_present: Option<Instant>,
     device: ID3D11Device,
     video_device: ID3D11VideoDevice,
@@ -3382,7 +3468,7 @@ impl Renderer {
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-            Flags: (if mode == PresentationMode::Automatic {
+            Flags: (if mode == PresentationMode::Automatic && !compute {
                 0
             } else {
                 DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32
@@ -3432,6 +3518,13 @@ impl Renderer {
                 }),
             );
         }
+        if compute {
+            crate::event_log::record(
+                "INFO",
+                "evohevc_output_config",
+                serde_json::json!({"mode":mode,"waitable":latency_event.is_some()}),
+            );
+        }
         if fallback {
             crate::event_log::record(
                 "WARN",
@@ -3455,6 +3548,10 @@ impl Renderer {
             latency_event,
             latency_slot: false,
             pending_present: false,
+            #[cfg(evoparseq_product)]
+            deferred_compute: None,
+            #[cfg(evoparseq_product)]
+            compute_log: None,
             last_present: None,
             device,
             video_device,
@@ -3578,14 +3675,49 @@ impl Renderer {
                 queue.compute_display_backlog(Instant::now()),
             )
         };
-        if backlog || (due && (self.pending_present || !self.poll_slot(shared))) {
-            self.pending_present = false;
-            decoder
-                .submit(&frame.bytes, frame.idr, None, Some(fullscreen))
-                .map_err(|_| unavailable("video-evohevc-input"))?;
+        // New input supersedes any pending conversion. The decoder still
+        // reconstructs every reference, even if its output would be obsolete.
+        let pending = std::mem::take(&mut self.pending_present);
+        self.deferred_compute = None;
+        if pending {
             update(shared, |s| s.display_updates_skipped += 1);
-            return Ok(Presentation::Busy);
         }
+        let size = self.compute_size()?;
+        let visible = size.0 != 0 && size.1 != 0;
+        let ready = visible && !backlog && self.poll_slot(shared);
+        match compute_output(visible, backlog, due, ready) {
+            ComputeOutput::Draw => {
+                let back = self.compute_target(size)?;
+                decoder
+                    .submit(
+                        &frame.bytes,
+                        frame.idr,
+                        Some((&back, size)),
+                        Some(fullscreen),
+                    )
+                    .map_err(|_| unavailable("video-evohevc-output"))?;
+                self.pending_present = true;
+                Ok(self.try_present(shared)?.unwrap_or(Presentation::Busy))
+            }
+            action => {
+                decoder
+                    .submit(&frame.bytes, frame.idr, None, Some(fullscreen))
+                    .map_err(|_| unavailable("video-evohevc-input"))?;
+                if action == ComputeOutput::Hidden {
+                    return Ok(Presentation::NotVisible);
+                }
+                if action == ComputeOutput::Defer {
+                    self.deferred_compute = Some(Instant::now());
+                    self.pending_present = true;
+                } else {
+                    update(shared, |s| s.display_updates_skipped += 1);
+                }
+                Ok(Presentation::Busy)
+            }
+        }
+    }
+    #[cfg(evoparseq_product)]
+    unsafe fn compute_size(&self) -> Result<(u32, u32)> {
         let mut rect = windows_sys::Win32::Foundation::RECT::default();
         if windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(self.hwnd.0, &mut rect) == 0 {
             return Err(unavailable("video-surface-size"));
@@ -3594,13 +3726,10 @@ impl Renderer {
             (rect.right - rect.left).max(0) as u32,
             (rect.bottom - rect.top).max(0) as u32,
         );
-        if size.0 == 0 || size.1 == 0 {
-            self.pending_present = false;
-            decoder
-                .submit(&frame.bytes, frame.idr, None, Some(fullscreen))
-                .map_err(|_| unavailable("video-evohevc-input"))?;
-            return Ok(Presentation::NotVisible);
-        }
+        Ok(size)
+    }
+    #[cfg(evoparseq_product)]
+    unsafe fn compute_target(&mut self, size: (u32, u32)) -> Result<ID3D11Texture2D> {
         if size != self.size {
             self.cleanup.0.ClearState();
             api(
@@ -3611,16 +3740,7 @@ impl Renderer {
             self.size = size;
         }
         let back: ID3D11Texture2D = api("video-swapchain-buffer", self.swap.GetBuffer(0))?;
-        decoder
-            .submit(
-                &frame.bytes,
-                frame.idr,
-                Some((&back, size)),
-                Some(fullscreen),
-            )
-            .map_err(|_| unavailable("video-evohevc-output"))?;
-        self.pending_present = true;
-        Ok(self.try_present(shared)?.unwrap_or(Presentation::Busy))
+        Ok(back)
     }
     #[allow(clippy::too_many_arguments)] // GPU surface and its observed CPU-ready boundary.
     unsafe fn present_ready(

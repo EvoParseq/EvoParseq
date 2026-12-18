@@ -792,19 +792,39 @@ void nativeDisplay(uint3 id:SV_DispatchThreadID,uint3 localId:SV_GroupThreadID,u
     float2 uv=lerp(lerp(uvTile[k],uvTile[k+1],t.x),lerp(uvTile[k+10],uvTile[k+11],t.x),t.y);
     outputRgb[id.xy]=report[stream[2]]!=0?bt709(float(picture[id.y*wide()+id.x]),uv):float4(0,0,0,1);
 }
+// At scale >= 5/8 the 16x8 group spans at most 12x5.6 chroma
+// intervals. Include both interpolation neighbours, even at padded edges.
+groupshared float2 scaledUV[14*8];
 [numthreads(16,8,1)]
-void liveDisplay(uint3 id:SV_DispatchThreadID){
+void liveDisplay(uint3 id:SV_DispatchThreadID,uint3 localId:SV_GroupThreadID,uint lane:SV_GroupIndex){
     uint w,h;
     outputRgb.GetDimensions(w,h);
-    if(id.x>=w || id.y>=h)return;
     float2 src=float2(wide(),stream[4]);
     float2 dst=float2(w,h);
     float scale=min(dst.x/src.x,dst.y/src.y);
     float2 pixel=(float2(id.xy)+0.5-(dst-scale*src)*0.5)/scale;
+    bool tiled=scale>=0.625;
+    float2 first=(float2(id.xy-localId.xy)+0.5-(dst-scale*src)*0.5)/scale;
+    int2 origin=int2(floor(first*0.5-0.5));
+    if(tiled && lane<112){
+        int2 xy=clamp(origin+int2(lane%14,lane/14),0,int2(wide()/2,stream[4]/2)-1);
+        scaledUV[lane]=float2(picture[sampleOffset(xy.x,xy.y,1)],picture[sampleOffset(xy.x,xy.y,2)]);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if(id.x>=w || id.y>=h)return;
     float4 rgba=float4(0,0,0,1);
     if(all(pixel>=0) && all(pixel<src) && report[stream[2]]!=0){
         float2 uv=pixel*0.5-0.5;
-        rgba=bt709(planeValue(pixel-0.5,0),float2(planeValue(uv,1),planeValue(uv,2)));
+        int2 delta=int2(floor(uv))-origin;
+        float2 chroma;
+        [branch]if(tiled && all(delta>=0) && all(delta<int2(13,7))){
+            uint k=uint(delta.y*14+delta.x);
+            float2 t=frac(uv);
+            chroma=lerp(lerp(scaledUV[k],scaledUV[k+1],t.x),lerp(scaledUV[k+14],scaledUV[k+15],t.x),t.y);
+        } else {
+            chroma=float2(planeValue(uv,1),planeValue(uv,2));
+        }
+        rgba=bt709(planeValue(pixel-0.5,0),chroma);
     }
     outputRgb[id.xy]=rgba;
 }

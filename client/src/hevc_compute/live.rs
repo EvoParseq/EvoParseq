@@ -672,6 +672,37 @@ impl Decoder {
             self.gpu.ctx.Dispatch(x, y, z);
         }
     }
+    fn convert(&self, width: u32, height: u32) {
+        let stage = if (width, height) == (self.width, self.height) {
+            15
+        } else {
+            10
+        };
+        self.dispatch(stage, width.div_ceil(16), height.div_ceil(8), 1);
+    }
+    // Same immediate context, ordered after reconstruction and before any
+    // further reference rotation. No saved texture or extra picture queue.
+    pub(crate) fn display_latest(&self, back: &ID3D11Texture2D, size: (u32, u32)) -> Result<()> {
+        ensure!(self.sequence.is_some(), "missing reconstructed picture");
+        let ctx = &self.gpu.ctx;
+        let mut target = None;
+        // SAFETY: the decoder owns t0 and u1/u2 and the caller owns the
+        // current output buffer. Release every binding before Present.
+        unsafe {
+            self.gpu
+                .device
+                .CreateUnorderedAccessView(back, None, Some(&mut target))?;
+            ctx.CSSetShaderResources(0, Some(std::slice::from_ref(&self.input)));
+            ctx.CSSetUnorderedAccessViews(1, 2, Some(self.views[1..3].as_ptr()), None);
+            ctx.CSSetUnorderedAccessViews(4, 1, Some(std::ptr::from_ref(&target)), None);
+            self.convert(size.0, size.1);
+            let empty: [View; 4] = Default::default();
+            ctx.CSSetUnorderedAccessViews(1, 4, Some(empty.as_ptr()), None);
+            ctx.CSSetShaderResources(0, Some(&[None]));
+            ctx.CSSetShader(None, None);
+        }
+        Ok(())
+    }
     pub(crate) fn submit(
         &mut self,
         bytes: &[u8],
@@ -805,12 +836,7 @@ impl Decoder {
             unsafe {
                 ctx.CSSetUnorderedAccessViews(4, 1, Some(std::ptr::from_ref(&target)), None);
             }
-            let stage = if width == w && height == self.height {
-                15
-            } else {
-                10
-            };
-            self.dispatch(stage, width.div_ceil(16), height.div_ceil(8), 1);
+            self.convert(width, height);
         }
         stamp(13);
         if brief {

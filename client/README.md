@@ -266,6 +266,8 @@ Rust reads the slice syntax and writes packed transform, SAO and motion data int
 
 With logging enabled, compare `evohevc_cpu_cabac` (elapsed microseconds, worker count, bytes written and reported UMA capability) with `evohevc_gpu_us` (sampled GPU stages). These stages can overlap across pictures. Neither counter measures scanout.
 
+EvoHEVC requests a waitable DXGI flip chain with one queued presentation, including Automatic mode. If unavailable, it retains nonblocking Present. When the slot is busy, reconstruction continues and only the latest reference needs conversion on the next readiness signal. No separate display texture is retained. The evohevc_output_config event identifies waitable support. A sampled evohevc_deferred_display interval covers the time from reconstruction submission to the delayed conversion submission, including scheduling and binding. It does not measure scanout. Deferred conversions are outside the GPU picture timing window. Compare timings only alongside output counts and display skips.
+
 The live evohevc_cpu_cabac sample records the client stream window fullscreen state and output_width/output_height in pixels. A skipped output has null dimensions. Native output means matching dimensions regardless of window mode.
 
 For offline storage checks run `--evohevc-probe intel-ref16` and `--evohevc-probe intel-ref32` (or amd-ref16 and amd-ref32). Append the same EVH6 path to both for per-sample YUV verification. The built-in EVH5 sample verifies checksums only. A forced 16-bit run fails if unavailable. Live sessions still negotiate storage automatically.

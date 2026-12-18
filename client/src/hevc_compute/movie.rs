@@ -398,6 +398,27 @@ mod tests {
         assert_eq!(report["keys"], 1);
         assert_eq!(report["first_failed"], serde_json::Value::Null);
         assert_eq!(report["frames"], 6);
+        // Exercise a delayed final conversion on a non-native partial group.
+        {
+            let mut input = &include_bytes!("fixtures/motion_qp.evh")[..];
+            let (w, h, _) = size(&mut input)?;
+            let mut decoder = super::Decoder::create(&gpu.device, &gpu.ctx, w, h, None)?;
+            let target = output_texture(&gpu, 193, 101)?;
+            assert!(decoder.display_latest(&target, (193, 101)).is_err());
+            let mut buf = vec![0u32; 5 + crate::video_output::MAX_BYTES / 4];
+            for index in 0..3 {
+                assert!(packet(&mut input, &mut buf, index)?);
+                // SAFETY: packet initialized the bounded payload.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(buf[5..].as_ptr().cast::<u8>(), buf[0] as usize)
+                };
+                decoder.submit(bytes, index == 0, None, None)?;
+                if index != 1 {
+                    decoder.display_latest(&target, (193, 101))?;
+                }
+            }
+            decoder.finish_probe()?;
+        }
         let mut wide_log = Vec::new();
         replay(
             &gpu,
