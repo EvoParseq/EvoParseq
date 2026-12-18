@@ -882,6 +882,48 @@ impl Upload {
         }
     }
 }
+type Counts = Result<(usize, usize)>;
+fn collect_partitions(
+    tasks: Vec<std::thread::ScopedJoinHandle<'_, Counts>>,
+    last: Counts,
+) -> Counts {
+    // The loop consumes every join even after the first error. This also keeps
+    // a later worker panic from escaping the scope during unwinding.
+    let mut total = (0, 0);
+    let mut failure = None;
+    for result in tasks
+        .into_iter()
+        .map(|t| {
+            t.join()
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("CABAC worker panicked")))
+        })
+        .chain(std::iter::once(last))
+    {
+        match result {
+            Ok((n, w)) => {
+                total.0 += n;
+                total.1 += w;
+            }
+            Err(e) => {
+                failure.get_or_insert(e);
+            }
+        }
+    }
+    failure.map_or(Ok(total), Err)
+}
+#[test]
+fn collect_all_partitions_in_slice_order() {
+    std::thread::scope(|s| {
+        let first = s.spawn(|| Err(anyhow::anyhow!("first row")));
+        let later = s.spawn(|| panic!("worker failure"));
+        let err =
+            collect_partitions(vec![first, later], Err(anyhow::anyhow!("last row"))).unwrap_err();
+        assert_eq!(err.to_string(), "first row");
+        let done = s.spawn(|| Ok((1, 2)));
+        assert_eq!(collect_partitions(vec![done], Ok((3, 4))).unwrap(), (4, 6));
+        assert!(collect_partitions(Vec::new(), Err(anyhow::anyhow!("inline"))).is_err());
+    });
+}
 fn decode(
     rows: &[&[u8]],
     key: bool,
@@ -894,7 +936,7 @@ fn decode(
     let chunk = count.div_ceil(workers);
     std::thread::scope(|scope| {
         let mut tasks = Vec::new();
-        let mut total = (0, 0);
+        let mut last = Ok((0, 0));
         for (i, (slices, dst)) in rows
             .chunks(chunk)
             .zip(out.chunks_mut(chunk * stride))
@@ -920,17 +962,18 @@ fn decode(
             };
             // The last partition runs on the existing decode worker.
             if (i + 1) * chunk >= count {
-                total = work()?;
+                last = work();
             } else {
-                tasks.push(std::thread::Builder::new().spawn_scoped(scope, work)?);
+                match std::thread::Builder::new().spawn_scoped(scope, work) {
+                    Ok(handle) => tasks.push(handle),
+                    Err(error) => {
+                        last = Err(error.into());
+                        break;
+                    }
+                }
             }
         }
-        for task in tasks {
-            let (n, w) = task.join().map_err(|_| anyhow::anyhow!("CABAC worker"))??;
-            total.0 += n;
-            total.1 += w;
-        }
-        Ok(total)
+        collect_partitions(tasks, last)
     })
 }
 pub(super) fn run(gpu: &super::Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
