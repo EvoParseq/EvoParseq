@@ -629,15 +629,24 @@ uint movieRow(){
                     }
                     bool coded=motionCU(sx,sy,size*8,skipped);
                     if(failed!=0)return failed;
-                    if(coded)tree(sx,sy,5-leftSplit,false,1);
-                    if(failed!=0)return failed;
-                    continue;
+                    if(!coded){
+#if MOVIE_QUANTIZED
+                        // A skipped or zero-residual CU still has a boundary.
+                        // Its neighbour may carry nonzero luma coefficients
+                        // even when both motion vectors are identical.
+                        tagEdges(sx,sy,5-leftSplit);
+#endif
+                        continue;
+                    }
                 }
             }
 #endif
             bool nx=false;
-            if(leftSplit!=0)nx=ctxBin(6)==0;
-            uint mc=intraModes(ox,oy,4>>leftSplit,nx,col);
+            uint mc=1;
+            if(!interCU){
+                if(leftSplit!=0)nx=ctxBin(6)==0;
+                mc=intraModes(ox,oy,4>>leftSplit,nx,col);
+            }
             tree(col*32+ox*8,rowId*32+oy*8,5-leftSplit,nx,mc);
             if(failed!=0)return failed;
         }
