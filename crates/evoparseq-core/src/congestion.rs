@@ -517,20 +517,24 @@ impl Controller {
     // Without an admitted picture there are no new ACKs to resume growth.
     // Probe only after repeated local rejection, with the normal pacer, FEC
     // and deadline still in force. Never exceed the configured rate.
-    pub fn key_budget(&mut self, rejected: bool, now: u64) -> bool {
-        if !rejected {
-            self.rejected_key_since = None;
-            return false;
-        }
+    pub fn key_admitted(&mut self) {
+        self.rejected_key_since = None;
+    }
+    pub fn key_rejected(&mut self, now: u64, pace: impl FnOnce(u64) -> Result<()>) -> bool {
         let since = self.rejected_key_since.get_or_insert(now);
         if now.saturating_sub(*since) < 250_000 || self.rate == self.cap {
             return false;
         }
-        *since = now;
         if self.feedback_deadline.is_some() {
             return false;
         }
-        self.rate = self.rate.saturating_mul(2).min(self.cap);
+        let next = self.rate.saturating_mul(2).min(self.cap);
+        if pace(u64::from(next) * 12 / 10).is_err() {
+            log::warn!(target:crate::diagnostics::TARGET,"idr_budget_probe_pacer_failed");
+            return false;
+        }
+        *since = now;
+        self.rate = next;
         self.delivery_bps = None;
         self.delivered_bytes = 0;
         self.queue_since = None;
@@ -969,20 +973,25 @@ mod tests {
         let fits =
             |c: &Controller| frame_budget_10ms(270_000, 1068, c.wire_budget(), 17_152).is_ok();
         assert!(!fits(&c));
-        assert!(!c.key_budget(true, 0));
-        assert!(!c.key_budget(true, 249_999));
+        assert!(!c.key_rejected(0, |_| Ok(())));
+        assert!(!c.key_rejected(249_999, |_| Ok(())));
         c.feedback_deadline = Some(300_000);
-        assert!(!c.key_budget(true, 250_000));
+        assert!(!c.key_rejected(250_000, |_| Ok(())));
         c.feedback_deadline = None;
         c.pressure = true; // stale loss flags cannot require an ACK when no picture fits
-        assert!(c.key_budget(true, 500_000));
+        assert!(!c.key_rejected(250_001, |_| anyhow::bail!("pacer")));
+        assert_eq!(c.rate, 1_500_000);
+        assert!(c.key_rejected(250_002, |rate| {
+            assert_eq!(rate, 3_600_000);
+            Ok(())
+        }));
         assert!(fits(&c));
-        assert!(!c.key_budget(false, 550_000));
-        assert!(!c.key_budget(true, 900_000));
+        c.key_admitted();
+        assert!(!c.key_rejected(900_000, |_| Ok(())));
         c.rate = 24_000_000;
-        assert!(c.key_budget(true, 1_150_000));
+        assert!(c.key_rejected(1_150_000, |_| Ok(())));
         assert_eq!(c.rate, c.cap);
-        assert!(!c.key_budget(true, 1_400_000));
+        assert!(!c.key_rejected(1_400_000, |_| Ok(())));
     }
     #[test]
     fn sustained_delivery_still_limits_real_queue_pressure() {
