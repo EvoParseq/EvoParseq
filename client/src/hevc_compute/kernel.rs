@@ -445,11 +445,7 @@ int3 unpackNV(uint packedValue){
 }
 // One word per flat CTU holds its predictor and mode. Mode codes
 // 0/1/2 denote planar, DC and vertical. Missing neighbours default to DC.
-uint modeNV(uint leftMode,uint mpmIdx){
-    return leftMode==2 ? 2-mpmIdx : mpmIdx;
-}
-uint predictNV(uint n,uint columnIndex,uint addr,uint mpmIdx,int3 delta,out uint result){
-    result=0;
+uint predictNV(uint n,uint columnIndex,uint addr,uint mpmIdx,int3 delta){
     uint l=0x40000000u,t=l;
     bool left=columnIndex!=0,up=n>=cols;
     if(left)l=uint(jobs[addr-1]);
@@ -458,7 +454,7 @@ uint predictNV(uint n,uint columnIndex,uint addr,uint mpmIdx,int3 delta,out uint
     // for the above mode across that boundary, but keeps its samples.
     // Left planar or DC yields {planar, DC, vertical}. A vertical left
     // neighbour reverses this list.
-    uint mode=modeNV(l>>30,mpmIdx);
+    uint mode=(l>>30)==2 ? 2-mpmIdx : mpmIdx;
     int3 pred=1<<(depthNV-1);
     if(left)pred=unpackNV(l);
     if(up) {
@@ -473,7 +469,7 @@ uint predictNV(uint n,uint columnIndex,uint addr,uint mpmIdx,int3 delta,out uint
         }
     }
     int3 p=clamp(pred+delta,0,int((1u<<depthNV)-1));
-    result=uint(p.x|(p.y<<10)|(p.z<<20))|(mode<<30);
+    jobs[addr]=int(uint(p.x|(p.y<<10)|(p.z<<20))|(mode<<30));
     return 0;
 }
 // Per-CTU reference map for integer motion. Each coordinate has two
@@ -547,8 +543,7 @@ uint blocksNV(uint dst,uint frameNo){
     uint deltaCtx=initial(154);
     uint columnIndex=0;
     uint firstColor=0;
-    bool varied=false,mixedSkip=false;
-    uint lastMode=1;
+    bool varied=false;
     [loop] for(uint n=0;n<total;n++){
         bool left=columnIndex!=0, up=n>=cols;
         uint inherited=0;
@@ -563,13 +558,8 @@ uint blocksNV(uint dst,uint frameNo){
         bool skip=false;
         if(inter){
             uint neighbours=0;
-            // Until the first mixed skip flag, all available neighbours
-            // have the same flag as the first CU in the slice.
-            if(!mixedSkip)neighbours=skipped?uint(left)+uint(up):0;
-            else{
-                if(left)neighbours+=uint(jobs[addr-1])>>31;
-                if(up)neighbours+=uint(jobs[addr-cols])>>31;
-            }
+            if(left)neighbours+=uint(jobs[addr-1])>>31;
+            if(up)neighbours+=uint(jobs[addr-cols])>>31;
             uint flag=0;
             if(neighbours==0)flag=decision(skip0);
             else if(neighbours==1)flag=decision(skip1);
@@ -577,7 +567,6 @@ uint blocksNV(uint dst,uint frameNo){
             skip=flag!=0;
             if(n==0)skipped=skip;
             if(!skipped && skip)return 56;
-            if(skipped && !skip)mixedSkip=true;
         }
         if(skipped){
             int2 mv=0;
@@ -648,22 +637,11 @@ uint blocksNV(uint dst,uint frameNo){
                 jobs[addr]=int(packMotion(int2(0,0),oldSlot,false,true));
             }
             else {
-                uint packedBlock=0;
-                if(n!=0 && !varied && all(levels==0)){
-                    // The decoded prefix is uniform, so planar, vertical
-                    // and DC all reproduce it. Keep the actual mode for
-                    // the first block after a change of colour.
-                    uint mode=modeNV(left?lastMode:1,idx);
-                    packedBlock=firstColor|(mode<<30);
-                }else{
-                    int3 delta=0;
-                    if(any(levels!=0))delta=flatResidual(levels,int(depthNV),int(chromaNV),qp,uOff,vOff);
-                    uint rc=predictNV(n,columnIndex,addr,idx,delta,packedBlock);
-                    if(rc!=0)return rc;
-                }
-                jobs[addr]=int(packedBlock);
-                lastMode=packedBlock>>30;
-                uint value=packedBlock&0x3fffffffu;
+                int3 delta=0;
+                if(any(levels!=0))delta=flatResidual(levels,int(depthNV),int(chromaNV),qp,uOff,vOff);
+                uint rc=predictNV(n,columnIndex,blockBase+n,idx,delta);
+                if(rc!=0)return rc;
+                uint value=uint(jobs[addr])&0x3fffffffu;
                 if(n==0)firstColor=value;
                 else if(value!=firstColor)varied=true;
             }
