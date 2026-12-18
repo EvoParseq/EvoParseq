@@ -248,7 +248,7 @@ void movieMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
                 uint addr=sampleOffset(first.x,first.y,c);
                 [loop]for(uint k=beginTap;k<endTap;k++)sum+=int(priorFrame[addr+k*stepSize])*tap(c,phaseId,k);
             }else{
-                [loop]for(uint k=0;k<n;k++){
+                [loop]for(uint k=beginTap;k<endTap;k++){
                     int2 src=clamp(first+int(k)*axis,0,limit);
                     sum+=int(priorFrame[sampleOffset(src.x,src.y,c)])*tap(c,phaseId,k);
                 }
@@ -351,14 +351,14 @@ int predictSample(uint mode,int i,int j,int n,uint L,uint c,int dc){
             value=clamp(value+((neighbor(-directionSign*(across+1))-neighbor(0))>>1),0,255);
         return value;
     }
+    int dist=min(abs(int(mode)-10),abs(int(mode)-26));
+    bool filtered=c==0 && n>4 && dist>(n==8?7:(n==16?1:0));
     // The diagonal modes have integer projections. Adjacent lanes
     // use the same staged edge samples without slope or inverse lookup.
     if(mode==18 || mode==2 || mode==34){
         int refIndex=mode==18?i-j:((mode==2?-1:1)*(i+j+2));
-        return refValue(refIndex,n,c==0 && n>4);
+        return refValue(refIndex,n,filtered);
     }
-    int dist=min(abs(int(mode)-10),abs(int(mode)-26));
-    bool filtered=c==0 && n>4 && dist>(n==8?7:(n==16?1:0));
     if(mode==0){
         int h=(n-1-i)*refValue(-1-j,n,filtered)+(1+i)*refValue(n+1,n,filtered);
         int v=(n-1-j)*refValue(1+i,n,filtered)+(1+j)*refValue(-n-1,n,filtered);

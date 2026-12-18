@@ -481,12 +481,20 @@ mod tests {
         assert_eq!(report["first_failed"], 0);
         assert_eq!(report["code"], 95);
         assert_eq!(report["verified"], 5);
-        // Keep the correct IDR checksum but provide a wrong independent image.
+        // Keep the IDR checksum and test both matching and corrupted images.
         let mut exact = include_bytes!("fixtures/motion_qp.evh").to_vec();
         exact[3] = b'6';
         let size = u32::from_le_bytes(exact[12..16].try_into()?) as usize;
         exact.truncate(20 + size);
-        exact.resize(20 + size + 256 * 128 * 3 / 2, 0);
+        // Independent FFmpeg yuv420p8 decode of the first motion_qp IDR.
+        // Compare every reconstructed sample on WARP before the negative test.
+        exact.extend_from_slice(include_bytes!("fixtures/motion_qp_idr.yuv"));
+        log.clear();
+        replay(&gpu, &mut exact.as_slice(), &mut log, None)?;
+        let matching: serde_json::Value = serde_json::from_slice(&log)?;
+        assert_eq!(matching["exact_samples"], 49152);
+        assert_eq!(matching["verified"], 1);
+        exact[20 + size..].fill(0);
         log.clear();
         assert!(replay(&gpu, &mut exact.as_slice(), &mut log, None).is_err());
         let report: serde_json::Value = serde_json::from_slice(&log)?;

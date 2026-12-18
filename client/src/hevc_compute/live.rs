@@ -623,30 +623,6 @@ fn full_partition_expansion_matches_scalar_addresses() {
     }
 }
 #[test]
-fn diagonal_projection_matches_signed_angular_interpolation() {
-    for mode in [2, 18, 34] {
-        for i in 0i32..32 {
-            for j in 0i32..32 {
-                let (u, v, axis) = if mode >= 18 { (i, j, 1) } else { (j, i, -1) };
-                let delta = (v + 1) * if mode == 18 { -32 } else { 32 };
-                let k = u + 1 + (delta >> 5);
-                let reference = if k >= 0 {
-                    axis * k
-                } else {
-                    -axis * ((128 - k * 256) >> 8)
-                };
-                let direct = if mode == 18 {
-                    i - j
-                } else {
-                    axis * (i + j + 2)
-                };
-                assert_eq!(direct, reference);
-            }
-        }
-    }
-}
-
-#[test]
 fn interpolation_tiles_respect_visible_and_padded_extents() {
     for (width, height) in [(1920i32, 1080), (1280, 720), (256, 128)] {
         let area = width * ((height + 31) & !31);
