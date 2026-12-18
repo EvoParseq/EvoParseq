@@ -103,19 +103,14 @@ groupshared uint states[134];
 groupshared uint nzAt[16],magnitudes[16],cg[64];
 groupshared uint puMode[16],chromaFlags[5];
 static uint rowId,blockCount;
-uint ctxBin(uint k){
-    uint st=states[k];
-    uint flag=decision(st);
-    states[k]=st;
-    return flag;
-}
-// For consecutive bypass bins the interval is constant. Dividing the
-// extended offset once yields the same bins and the next offset. The
-// largest call is 16 signs (or 19 Rice suffix bits), so offset fits u32.
-uint bypassBits(uint n){
-    if(n==0)return 0;
-    if(n==1)return bypass();
-    [loop]while(bitsLeft<n){
+// Hold the nine CABAC offset bits above a 16-bit lookahead. A regular
+// decision consumes at most seven bits. Keep 7..14 buffered between
+// decisions so the common path only shifts, without a per-bit reader.
+void movieAdvance(uint n){
+    offset<<=n;
+    if(bitsLeft<n){failed=1;bitsLeft=0;return;}
+    bitsLeft-=n;
+    if(bitsLeft<7 && cursor<lengthBytes){
         uint v=octet(cursor++);
         if(zeros==2 && v==3){
             v=octet(cursor++);
@@ -123,18 +118,56 @@ uint bypassBits(uint n){
             zeros=0;
         }
         zeros=v==0?zeros+1:0;
-        cached=(cached<<8)|v;
+        offset|=v<<(8-bitsLeft);
         bitsLeft+=8;
     }
-    bitsLeft-=n;
-    uint combined=(offset<<n)|((cached>>bitsLeft)&((1u<<n)-1));
-    uint quotient=combined/span;
-    offset=combined-quotient*span;
-    return quotient;
+}
+uint ctxBin(uint k){
+    uint st=states[k];
+    uint state=st&63;
+    uint rare=(lps[state]>>((span>>3)&24))&255;
+    uint common=span-rare;
+    bool useRare=offset>=(common<<16);
+    uint nextCommon=(st&64)|min(state+1,62u);
+    uint nextRare=((st&64)^(state==0?64u:0u))|nextLps[state];
+    states[k]=useRare?nextRare:nextCommon;
+    offset-=useRare?(common<<16):0;
+    span=useRare?rare:common;
+    uint shift=8-firstbithigh(span);
+    span<<=shift;
+    if(shift!=0)movieAdvance(shift);
+    return (st>>6)^uint(useRare);
+}
+bool movieEnd(){
+    span-=2;
+    if(offset>=(span<<16))return true;
+    if(span<256){span*=2;movieAdvance(1);}
+    return false;
+}
+uint movieBypass(){
+    movieAdvance(1);
+    uint bin=uint(offset>=(span<<16));
+    offset-=bin*(span<<16);
+    return bin;
+}
+// Each batch extends the offset by at most seven bits, leaving the
+// integer part within 16 bits even at the maximum range of 510.
+uint bypassBits(uint n){
+    if(n==1)return movieBypass();
+    uint value=0;
+    [loop]while(n!=0){
+        uint bits=min(7u,n);
+        movieAdvance(bits);
+        uint quotient=(offset>>16)/span;
+        offset-=(quotient*span)<<16;
+        value=(value<<bits)|quotient;
+        n-=bits;
+    }
+    return value;
 }
 uint movieRice(uint rice){
     uint prefix=0;
-    [loop]while(prefix<18){if(bypass()==0)break;prefix++;}
+    [loop]while(prefix<18){if(movieBypass()==0)break;prefix++;}
     if(prefix==18){failed=2;return 0;}
     uint extra=prefix>3?prefix-3:0;
     uint base=prefix<3?prefix:2+(1u<<extra);
@@ -274,7 +307,7 @@ uint intraModes(uint ox,uint oy,uint size,bool nx,uint col){
         uint mode=0;
         if((flags&(1u<<j))!=0){
             mode=m0;
-            if(bypass()!=0)mode=bypass()!=0?m2:m1;
+            if(movieBypass()!=0)mode=movieBypass()!=0?m2:m1;
         }else{
             mode=bypassBits(5);
             uint lo=min(m0,min(m1,m2)),hi=max(m0,max(m1,m2));
@@ -302,19 +335,19 @@ void saoParameters(uint address,bool inherited){
     }
     [loop]for(uint plane=0;plane<2;plane++){
         if(ctxBin(1)==0)continue;
-        bool edge=bypass()!=0;
+        bool edge=movieBypass()!=0;
         uint kind=0;
         [loop]for(uint j=0;j<=plane;j++){
             uint offsets=0;
             [loop]for(uint k=0;k<4;k++){
                 uint magnitude=0;
-                [loop]while(magnitude<7){if(bypass()==0)break;magnitude++;}
+                [loop]while(magnitude<7){if(movieBypass()==0)break;magnitude++;}
                 offsets|=magnitude<<(k*4);
             }
             [loop]for(uint k=0;k<4;k++){
                 if(((offsets>>(4*k))&7)!=0){
                     bool negative=k>=2;
-                    if(!edge)negative=bypass()!=0;
+                    if(!edge)negative=movieBypass()!=0;
                     if(negative)offsets|=8u<<(k*4);
                 }
             }
@@ -398,7 +431,9 @@ uint movieRow(){
     }
     start(uint(jobs[rowId]));
     span=510; offset=take(9);
-    if(offset>=span)return 84;
+    if(offset>=span || failed!=0)return 84;
+    // take(9) leaves the low seven bits of the second RBSP byte.
+    offset=(offset<<16)|((cached&127)<<9);
     qp=int(unpackQ(rowId));
     [loop]for(uint i=0;i<134;i++)states[i]=initial(int(initI[i]));
     uint leftSplit=0;
@@ -426,7 +461,7 @@ uint movieRow(){
             tree(col*32+ox*8,rowId*32+oy*8,5-leftSplit,nx,mc);
             if(failed!=0)return failed;
         }
-        if(endNV()!=(col+1==columns()))return 87;
+        if(movieEnd()!=(col+1==columns()))return 87;
     }
     return failed;
 }
@@ -572,7 +607,7 @@ void movieCheck(uint lane:SV_GroupIndex){
 #if MOVIE_QUANTIZED
 // Separable HEVC integer transforms. The vertical result is confined to
 // this group. The second pass writes the residual back into its own slot.
-groupshared int levels[1024],verticalStage[1024];
+groupshared int verticalStage[1024];
 static const int basis[33]={90,90,90,90,89,88,87,85,83,82,80,78,75,73,70,67,64,61,57,54,50,46,43,38,36,31,25,22,18,13,9,4,0};
 static const int dst4[16]={29,55,74,84,74,74,0,-74,84,-29,-74,55,55,-84,74,-29};
 int weight(uint k,uint pos,uint L,bool sine){
@@ -593,28 +628,27 @@ void movieInverse(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){
     bool sine=c==0 && L==2;
     int q=int(unpackQ(r));
     uint end=coded?n*n:0;
-    // Dequantize each coefficient once. The shared tile is private
-    // to this transform, never a second frame or a new GPU surface.
-    [loop]for(uint p=lane;p<end;p+=64){
-        uint addr=sampleOffset(x+(p&(n-1)),y+(p>>L),c);
-        int level=inverseQ(int(picture[addr]),q,8,L);
-        if(skip)picture[addr]=uint((level+16)>>5);
-        else levels[p]=level;
-    }
-    GroupMemoryBarrierWithGroupSync();
-    uint samples=skip?0:end;
-    [loop]for(uint t=lane;t<samples;t+=64){
+    [loop]for(uint t=lane;t<end;t+=64){
         uint u=t&(n-1),v=t>>L;
         int sum=64;
-        [loop]for(uint k=0;k<n;k++)sum+=weight(k,v,L,sine)*levels[u+k*n];
-        verticalStage[t]=clamp(sum>>7,-32768,32767);
+        if(skip){
+            uint p=sampleOffset(x+u,y+v,c);
+            picture[p]=uint((inverseQ(int(picture[p]),q,8,L)+16)>>5);
+        }else{
+            [loop]for(uint k=0;k<n;k++){
+                int level=int(picture[sampleOffset(x+u,y+k,c)]);
+                sum+=weight(k,v,L,sine)*inverseQ(level,q,8,L);
+            }
+            verticalStage[t]=clamp(sum>>7,-32768,32767);
+        }
     }
+    // A group sync alone does not order UAV reads before UAV writes.
     AllMemoryBarrierWithGroupSync();
-    [loop]for(uint pos=lane;pos<samples;pos+=64){
-        uint col=pos&(n-1),lineY=pos>>L;
-        int result=2048;
-        [loop]for(uint j=0;j<n;j++)result+=weight(j,col,L,sine)*verticalStage[lineY*n+j];
-        picture[sampleOffset(x+col,y+lineY,c)]=uint(clamp(result>>12,-32768,32767));
+    [loop]for(uint t=lane;t<(skip?0:end);t+=64){
+        uint u=t&(n-1),v=t>>L;
+        int sum=2048;
+        [loop]for(uint k=0;k<n;k++)sum+=weight(k,u,L,sine)*verticalStage[v*n+k];
+        picture[sampleOffset(x+u,y+v,c)]=uint(clamp(sum>>12,-32768,32767));
     }
 }
 // Intra-only pictures have bS=2 on aligned TU edges. Each lane
