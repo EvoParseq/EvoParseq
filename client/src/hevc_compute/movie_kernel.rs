@@ -18,6 +18,7 @@ uint edgeAt(uint x,uint y){return edgeBase()+(y/4)*(wide()/4)+x/4;}
 uint unpackQ(uint row){return uint(jobs[208+row]);}
 // jobs: 40 slots each for slice offsets, counts, status and TU counts,
 // then SPS, PPS and error counters. Each CTU can describe 96 4x4 blocks.
+bool predictive(){return MOVIE_IP!=0 && stream[2]!=0;}
 [numthreads(128,1,1)]
 void movieIndex(uint3 tid:SV_DispatchThreadID){
     baseWord=5;lengthBytes=stream[0];failed=0;
@@ -27,17 +28,21 @@ void movieIndex(uint3 tid:SV_DispatchThreadID){
     uint typeByte=octet(j+3);
     if(octet(j+4)!=1){InterlockedAdd(jobs[162],1);return;}
     uint a=j+5;
-    if(typeByte==38){
+    if(typeByte==(predictive()?2:38)){
         start(a);
         uint first=bitIn();
-        bitIn();
+        if(!predictive())bitIn();
         if(ue()!=0){InterlockedAdd(jobs[162],1);return;}
         uint address=0;
         if(first==0)address=take(firstbithigh(columns()*slices()-1)+1);
         uint r=address/columns();
         if(r>=slices() || address!=r*columns() || (r==0)!=(first==1)){InterlockedAdd(jobs[162],1);return;}
-        if(ue()!=2){InterlockedAdd(jobs[162],1);return;}
-        if(take(2)!=3){InterlockedAdd(jobs[162],1);return;}
+        if(ue()!=(predictive()?1:2)){InterlockedAdd(jobs[162],1);return;}
+        if(predictive()){
+            if(take(8)!=(stream[2]&255)){InterlockedAdd(jobs[162],1);return;}
+            // One short-term SPS reference, SAO, no list or CABAC override.
+            if(take(6)!=57){InterlockedAdd(jobs[162],1);return;}
+        }else if(take(2)!=3){InterlockedAdd(jobs[162],1);return;}
         int q=26+se();
         if(q<0 || q>29 || (!MOVIE_QUANTIZED && q!=0)){InterlockedAdd(jobs[162],1);return;}
         InterlockedAdd(jobs[168+r],int(j));
@@ -73,14 +78,15 @@ void movieIndex(uint3 tid:SV_DispatchThreadID){
         if(ue()!=3){InterlockedAdd(jobs[162],1);return;}
         if(take(4)!=6){InterlockedAdd(jobs[162],1);return;}
         if(ue()!=1){InterlockedAdd(jobs[162],1);return;}
-        if(ue()!=4){InterlockedAdd(jobs[162],1);return;}
+        if(ue()!=(MOVIE_IP?1:4)){InterlockedAdd(jobs[162],1);return;}
         if(ue()!=0){InterlockedAdd(jobs[162],1);return;}
-        if(take(11)!=(MOVIE_QUANTIZED?2040:2000) || failed!=0){InterlockedAdd(jobs[162],1);return;}
+        uint flags=take(MOVIE_IP?5:11);
+        if(flags!=(MOVIE_IP?24:(MOVIE_QUANTIZED?2040:2000)) || failed!=0){InterlockedAdd(jobs[162],1);return;}
         InterlockedAdd(jobs[160],1);
     }else if(typeByte==68){
         start(a);
-        if(take(32)!=(MOVIE_QUANTIZED?0xc0937c0cu:0xc0adf133u)){InterlockedAdd(jobs[162],1);return;}
-        if(take(8)!=(MOVIE_QUANTIZED?0xc9:0x24) || failed!=0){InterlockedAdd(jobs[162],1);return;}
+        if(take(32)!=(MOVIE_IP?0xc0f7c4ccu:(MOVIE_QUANTIZED?0xc0937c0cu:0xc0adf133u))){InterlockedAdd(jobs[162],1);return;}
+        if(take(8)!=(MOVIE_IP?0x90:(MOVIE_QUANTIZED?0xc9:0x24)) || failed!=0){InterlockedAdd(jobs[162],1);return;}
         InterlockedAdd(jobs[161],1);
     }else if(typeByte<64)InterlockedAdd(jobs[162],1);
 }
@@ -99,7 +105,25 @@ static const uint initI[134]={
     138,139,153,74,149,92,139,107,122,152,140,179,
     166,182,140,227,122,197,138,153,136,167,152,152,139,139
 };
-groupshared uint states[134];
+#if MOVIE_IP
+// H.265 section 9.3, P slice with cabac_init_flag equal to zero.
+static const uint initP[147]={
+    153,185,107,139,126,154,154,154,152,124,138,94,
+    149,107,167,154,154,153,111,154,125,110,94,110,
+    95,79,125,111,110,78,110,111,111,95,94,108,
+    123,108,125,110,94,110,95,79,125,111,110,78,
+    110,111,111,95,94,108,123,108,121,140,61,154,
+    155,154,139,153,139,123,123,63,153,166,183,140,
+    136,153,154,166,183,140,136,153,154,166,183,140,
+    136,153,154,170,153,123,123,107,121,107,121,167,
+    151,183,140,151,183,140,154,196,196,167,154,152,
+    167,182,182,134,149,136,153,121,136,137,169,194,
+    166,167,154,167,137,182,107,167,91,122,107,167,
+    139,139,197,185,201,149,139,154,154,110,122,140,
+    198,168,79
+};
+#endif
+groupshared uint states[147];
 groupshared uint nzAt[16],magnitudes[16],cg[64];
 groupshared uint puMode[16],chromaFlags[5];
 static uint rowId,blockCount;
@@ -364,7 +388,7 @@ void tagEdges(uint x,uint y,uint logN){
         jobs[edgeAt(x+i,y)]|=2;
     }
 }
-static bool deltaSeen;
+static bool interCU,deltaSeen;
 // Iterative depth-first traversal of the HEVC transform quadtree.
 // z counts 4x4 leaves within the coding unit.
 void tree(uint ox,uint oy,uint rootL,bool nx,uint chromaMode){
@@ -385,7 +409,8 @@ void tree(uint ox,uint oy,uint rootL,bool nx,uint chromaMode){
         }
         chromaFlags[depth]=bits;
         if(split){L--;continue;}
-        uint luma=ctxBin(depth==0?18:17);
+        uint luma=1;
+        if(!interCU || depth!=0 || bits!=0)luma=ctxBin(depth==0?18:17);
         if(!deltaSeen && (bits|luma)!=0){
             if(ctxBin(19)!=0){failed=92;return;}
             deltaSeen=true;
@@ -400,8 +425,10 @@ void tree(uint ox,uint oy,uint rootL,bool nx,uint chromaMode){
             uint sx=((x>>scale)>>logN)<<logN,sy=((y>>scale)>>logN)<<logN;
             uint pred=c==0?mode:chromaMode;
             if(blockCount>=maxBlocks()){failed=93;return;}
-            jobs[blockIndex(rowId,blockCount)]=int(sx|(sy<<11)|(pred<<22)|((logN-2)<<28)|(c<<30));
-            blockCount++;
+            if(!interCU){
+                jobs[blockIndex(rowId,blockCount)]=int(sx|(sy<<11)|(pred<<22)|((logN-2)<<28)|(c<<30));
+                blockCount++;
+            }
             uint coded=c==0?luma:(bits>>(c-1))&1;
 #if MOVIE_QUANTIZED
             if(c==0)tagEdges(sx,sy,logN);
@@ -419,8 +446,125 @@ void tree(uint ox,uint oy,uint rootL,bool nx,uint chromaMode){
     }
     if(z!=total)failed=94;
 }
+#if MOVIE_IP
+// An independent slice spans one CTU row. A zero tag indicates an
+// unavailable neighbour (including intra). The cleared map also
+// excludes future partitions. Skip flags are separate from vectors.
+uint motionTag(uint x,uint y){return metaBase()+edgeAt(x,y)-edgeBase();}
+uint tagAt(int x,int y){
+    if(x<0 || x>=int(wide()) || (y>>5)!=int(rowId))return 0;
+    return uint(jobs[motionTag(x,y)]);
+}
+int2 unpackVector(uint v){return int2(int(v<<16)>>16,int(v)>>16);}
+uint packVector(int2 mv){return (uint(mv.x)&65535u)|(uint(mv.y)<<16);}
+uint candidate(int x,int y){
+    if(tagAt(x,y)==0)return 0x80008000u;
+    return uint(jobs[edgeAt(x,y)]);
+}
+uint spatialVector(int x,int y,int w,int h,uint idx,bool mergeMode,uint excluded){
+    const uint none=0x80008000u;
+    uint a1=candidate(x-1,y+h-1),a0=candidate(x-1,y+h);
+    uint b1=candidate(x+w-1,y-1),b0=candidate(x+w,y-1);
+    if(!mergeMode){
+        // Single L0 reference. Select A0/A1 then B0/B1/B2 for AMVP.
+        uint a=a0!=none?a0:a1;
+        uint b=b0!=none?b0:b1;
+        if(b==none)b=candidate(x-1,y-1);
+        if(a!=none){
+            if(idx==0)return a;
+            idx--;
+        }
+        if(b!=none && b!=a && idx==0)return b;
+        return 0;
+    }
+    uint count=0;
+    if(a1!=none && excluded!=2){if(count==idx)return a1;count++;}
+    if(b1!=none && excluded!=1 && (excluded==2 || b1!=a1)){if(count==idx)return b1;count++;}
+    if(b0!=none && (excluded==1 || b0!=b1)){if(count==idx)return b0;count++;}
+    if(a0!=none && (excluded==2 || a0!=a1)){if(count==idx)return a0;count++;}
+    if(count==idx && count<4){
+        uint corner=candidate(x-1,y-1);
+        if(corner!=none && (excluded==2 || corner!=a1) && (excluded==1 || corner!=b1))return corner;
+    }
+    return 0;
+}
+int vectorDelta(uint magnitude){
+    if(magnitude==0)return 0;
+    if(magnitude==2){
+        uint k=1;
+        [loop]while(k<16){
+            if(movieBypass()==0)break;
+            magnitude+=1u<<k;
+            k++;
+        }
+        if(k>=16){failed=101;return 0;}
+        magnitude+=bypassBits(k);
+    }
+    return movieBypass()!=0?-int(magnitude):int(magnitude);
+}
+void motionUnit(uint x,uint y,uint w,uint h,bool mergeMode,uint excluded,bool skipped){
+    uint idx=0;
+    int2 diff=0;
+    if(mergeMode){
+        idx=ctxBin(142);
+        if(idx!=0){
+            [loop]while(idx<4){if(movieBypass()==0)break;idx++;}
+        }
+    }else{
+        uint dx=ctxBin(143);
+        uint dy=ctxBin(143);
+        if(dx!=0)dx+=ctxBin(144);
+        if(dy!=0)dy+=ctxBin(144);
+        diff.x=vectorDelta(dx);
+        diff.y=vectorDelta(dy);
+        idx=ctxBin(145);
+    }
+    uint mv=packVector(unpackVector(spatialVector(x,y,w,h,idx,mergeMode,excluded))+diff);
+    if(mv==0x80008000u){failed=102;return;}
+    [loop]for(uint py=y;py<y+h;py+=4){
+        [loop]for(uint px=x;px<x+w;px+=4){
+            jobs[edgeAt(px,py)]=int(mv);
+            jobs[motionTag(px,py)]=skipped?2:1;
+        }
+    }
+}
+bool motionCU(uint x,uint y,uint n,bool skipped){
+    uint parts=1;
+    bool horizontal=false;
+    uint first=n;
+    if(!skipped){
+        if(ctxBin(6)==0){
+            parts=2;first=n/2;
+            horizontal=ctxBin(138)!=0;
+            if(n==16){
+                if(!horizontal){if(ctxBin(139)==0)parts=4;}
+            }else if(ctxBin(140)==0)first=movieBypass()==0?n/4:3*n/4;
+        }
+    }
+    bool merged=false;
+    [loop]for(uint part=0;part<parts;part++){
+        uint ox=0,oy=0,w=n,h=n,excluded=0;
+        if(parts==4){
+            ox=(part&1)*first;oy=(part>>1)*first;w=first;h=first;
+        }else if(parts==2){
+            uint size=part==0?first:n-first;
+            if(horizontal){oy=part*first;h=size;}
+            else{ox=part*first;w=size;}
+            if(part==1)excluded=horizontal?1:2;
+        }
+        merged=skipped;
+        if(!skipped)merged=ctxBin(141)!=0;
+        motionUnit(x+ox,y+oy,w,h,merged,excluded,skipped);
+    }
+    if(skipped)return false;
+    if(parts==1 && merged)return true;
+    return ctxBin(146)!=0;
+}
+#endif
 uint movieRow(){
-    if(jobs[160]!=1 || jobs[161]!=1 || jobs[162]!=0)return 81;
+    int expected=predictive()?0:1;
+    if(jobs[160]!=expected || jobs[161]!=expected || jobs[162]!=0)return 81;
+    if(predictive()){if(report[stream[2]-1]!=0x80000000u)return 100;}
     [loop]for(uint i=0;i<slices();i++){if(jobs[40+i]!=1)return 82;}
     baseWord=5;
     lengthBytes=stream[0];
@@ -435,7 +579,14 @@ uint movieRow(){
     // take(9) leaves the low seven bits of the second RBSP byte.
     offset=(offset<<16)|((cached&127)<<9);
     qp=int(unpackQ(rowId));
-    [loop]for(uint i=0;i<134;i++)states[i]=initial(int(initI[i]));
+#if MOVIE_IP
+    if(predictive()){
+        [loop]for(uint k=0;k<147;k++)states[k]=initial(int(initP[k]));
+    }else
+#endif
+    {
+        [loop]for(uint j=0;j<134;j++)states[j]=initial(int(initI[j]));
+    }
     uint leftSplit=0;
     [loop]for(uint col=0;col<columns();col++){
         uint inherit=0;
@@ -454,9 +605,30 @@ uint movieRow(){
 #if !MOVIE_QUANTIZED
             if(ctxBin(5)==0)return 86;
 #endif
+            uint ox=(j&1)*2,oy=(j>>1)*2;
+            interCU=false;
+#if MOVIE_IP
+            if(predictive()){
+                int sx=int(col*32+ox*8),sy=int(rowId*32+oy*8);
+                uint adjacent=uint(tagAt(sx-1,sy)==2)+uint(tagAt(sx,sy-1)==2);
+                bool skipped=ctxBin(134+adjacent)!=0;
+                interCU=skipped;
+                if(!skipped)interCU=ctxBin(137)==0;
+                if(interCU){
+                    uint size=4u>>leftSplit;
+                    [loop]for(uint yy=oy;yy<oy+size;yy++){
+                        [loop]for(uint xx=ox;xx<ox+size;xx++)puMode[yy*4+xx]=1;
+                    }
+                    bool coded=motionCU(sx,sy,size*8,skipped);
+                    if(failed!=0)return failed;
+                    if(coded)tree(sx,sy,5-leftSplit,false,1);
+                    if(failed!=0)return failed;
+                    continue;
+                }
+            }
+#endif
             bool nx=false;
             if(leftSplit!=0)nx=ctxBin(6)==0;
-            uint ox=(j&1)*2,oy=(j>>1)*2;
             uint mc=intraModes(ox,oy,4>>leftSplit,nx,col);
             tree(col*32+ox*8,rowId*32+oy*8,5-leftSplit,nx,mc);
             if(failed!=0)return failed;
@@ -472,6 +644,58 @@ void movieEntropy(uint3 tid:SV_DispatchThreadID){
     jobs[80+rowId]=int(code);
     jobs[120+rowId]=int(blockCount);
 }
+#if MOVIE_IP
+RWStructuredBuffer<uint> priorFrame : register(u3);
+// H.265 8.5.3. Eight-tap quarter luma and four-tap eighth chroma.
+// Keep both axes at full precision until the final rounding step.
+static const int lumaFilter[32]={
+    0,0,0,64,0,0,0,0, -1,4,-10,58,17,-5,1,0,
+    -1,4,-11,40,40,-11,4,-1, 0,1,-5,17,58,-10,4,-1
+};
+static const int chromaFilter[32]={
+    0,64,0,0, -2,58,10,-2, -4,54,16,-2, -6,46,28,-4,
+    -4,36,36,-4, -4,28,46,-6, -2,16,54,-4, -2,10,58,-2
+};
+int tap(uint c,uint phase,uint i){
+    return c==0?lumaFilter[8*phase+i]:chromaFilter[4*phase+i];
+}
+int compensate(int2 pos,int2 mv,uint c){
+    uint shift=uint(c!=0);
+    uint precisionBits=2+shift;
+    int2 origin=pos+(mv>>precisionBits);
+    uint2 frac=uint2(mv)&((1u<<precisionBits)-1);
+    int2 limit=int2(wide()>>shift,highY()>>shift)-1;
+    if((frac.x|frac.y)==0){
+        int2 xy=clamp(origin,0,limit);
+        return int(priorFrame[sampleOffset(xy.x,xy.y,c)]);
+    }
+    uint lengthTap=8>>shift;
+    int bias=int(lengthTap/2)-1;
+    int acc=0;
+    [loop]for(uint j=0;j<(frac.y==0?1:lengthTap);j++){
+        int y=clamp(origin.y+(frac.y==0?0:int(j)-bias),0,limit.y);
+        int sum=0;
+        [loop]for(uint i=0;i<(frac.x==0?1:lengthTap);i++){
+            int x=clamp(origin.x+(frac.x==0?0:int(i)-bias),0,limit.x);
+            int value=int(priorFrame[sampleOffset(x,y,c)]);
+            sum+=value*(frac.x==0?64:tap(c,frac.x,i));
+        }
+        acc+=sum*(frac.y==0?64:tap(c,frac.y,j));
+    }
+    return clamp((acc+2048)>>12,0,255);
+}
+[numthreads(16,8,1)]
+void movieMotion(uint3 id:SV_DispatchThreadID){
+    uint c=id.z,shift=uint(c!=0);
+    if(id.x>=(wide()>>shift) || id.y>=(highY()>>shift))return;
+    uint2 luma=id.xy<<shift;
+    if(jobs[80+(luma.y>>5)]!=0 || jobs[motionTag(luma.x,luma.y)]==0)return;
+    int2 mv=unpackVector(uint(jobs[edgeAt(luma.x,luma.y)]));
+    uint index=sampleOffset(id.x,id.y,c);
+    int pred=compensate(int2(id.xy),mv,c);
+    picture[index]=uint(clamp(pred+int(picture[index]),0,255));
+}
+#endif
 // The row is an independent slice. Samples from a later transform
 // block in Z order are unavailable even if they are in the same row.
 uint spread(uint v){return (v&1)|((v&2)<<1)|((v&4)<<2);}
