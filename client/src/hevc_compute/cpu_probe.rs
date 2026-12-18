@@ -400,7 +400,9 @@ impl<'a> Reader<'a> {
                     break;
                 }
                 let coded = (lum | (bits << 1)) & (1 << c) != 0;
-                if inter && !coded {
+                // Uncoded luma TUs still delimit deblocking segments when a
+                // neighbouring inter block carries a nonzero residual.
+                if inter && !coded && c != 0 {
                     continue;
                 }
                 let chroma = c != 0;
