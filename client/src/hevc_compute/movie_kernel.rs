@@ -191,17 +191,21 @@ void movieMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
     int tag=jobs[edgeAt(base.x,base.y)]>>12;
     if(jobs[80+(base.y>>5)]!=0 || tag==0)return;
     uint vectorBits=uint(jobs[vectorAt(base.x,base.y)]);
-    // Truly skipped, stationary cells have no residual in any plane.
-    [branch]if(vectorBits==0 && tag==2){
+    // Integer vectors in both planes use a single linear displacement
+    // per plane. Border cells retain per-sample clamping below.
+    int2 mv=unpackVector(vectorBits);
+    int2 moved=int2(base)+(mv>>2);
+    [branch]if(all((uint2(mv)&7)==0) && all(moved>=0) && all(moved+8<=int2(wide(),highY()))){
         uint yIndex=(base.y+(lane>>3))*wide()+base.x+(lane&7);
-        picture[yIndex]=priorFrame[yIndex];
+        int displacement=(mv.y>>2)*int(wide())+(mv.x>>2);
+        reconstructMotion(yIndex,int(priorFrame[int(yIndex)+displacement]),tag==2);
         if(lane<32){
             uint uv=sampleOffset((base.x>>1)+(lane&3),(base.y>>1)+((lane>>2)&3),1+(lane>>4));
-            picture[uv]=priorFrame[uv];
+            int delta=(mv.y>>3)*int(wide()/2)+(mv.x>>3);
+            reconstructMotion(uv,int(priorFrame[int(uv)+delta]),tag==2);
         }
         return;
     }
-    int2 mv=unpackVector(vectorBits);
     // When both luma phases are fractional the separate tiled kernel
     // also handles both chroma planes.
     if(all((uint2(mv)&3)!=0))return;
@@ -299,9 +303,10 @@ uint zOrder(uint x,uint y,uint c){
     uint bx=x<<scale,by=y<<scale;
     return (bx>>5)*64+spread(bx>>2)+2*spread(by>>2);
 }
-groupshared int edgeData[129];
-groupshared int dcPairs[32];
-int neighbor(int k){return edgeData[64+k];}
+groupshared int edgeData[258];
+static uint edgeOffset;
+groupshared int dcPairs[64];
+int neighbor(int k){return edgeData[edgeOffset+64+k];}
 int refValue(int k,uint n,bool smoothRef){
     int v=neighbor(k);
     if(!smoothRef || abs(k)==int(2*n))return v;
@@ -366,10 +371,16 @@ uint availableEdges(uint x,uint y,uint c,uint n,uint row,uint mode){
 [numthreads(64,1,1)]
 void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
     uint row=groupId.x;
-    // Planes are independent. Retain the original Z order within each.
-    uint plane=groupId.y;
+    // Chroma descriptors are emitted in Cb/Cr pairs. Each half-group
+    // owns one independent block and its own edges at the same Z index.
+    uint halfId=groupId.y==0?0:lane>>5;
+    uint plane=groupId.y+halfId;
+    uint lanes=groupId.y==0?64:32;
+    lane&=lanes-1;
+    edgeOffset=halfId*129;
+    uint dcOffset=halfId*32;
     uint base=plane==0?0:(48+16*plane)*columns();
-    uint count=(limits[5+(row>>2)][row&3]>>(plane==0?0:16))&65535u;
+    uint count=(limits[5+(row>>2)][row&3]>>(groupId.y==0?0:16))&65535u;
     // A constant-buffer bound keeps all lanes at the same barriers.
     [loop]for(uint block=0;block<count;block++){
         uint d=uint(jobs[blockIndex(row,base+block)]);
@@ -395,12 +406,12 @@ void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
             bool origin=x==0u && y==firstY;
             int topValue=origin?128:int(picture[a]);
             int leftValue=origin?128:int(picture[b]);
-            edgeData[65+lane]=topValue;
-            edgeData[63-lane]=leftValue;
+            edgeData[edgeOffset+65+lane]=topValue;
+            edgeData[edgeOffset+63-lane]=leftValue;
             // Each participating lane folds one independent DC term
             // while loading its edges, before the existing barrier.
-            if(mode==1)dcPairs[lane]=topValue+leftValue;
-            if(lane==0)edgeData[64]=origin?128:int(picture[sampleOffset(lastX,lastY,c)]);
+            if(mode==1)dcPairs[dcOffset+lane]=topValue+leftValue;
+            if(lane==0)edgeData[edgeOffset+64]=origin?128:int(picture[sampleOffset(lastX,lastY,c)]);
         }
         GroupMemoryBarrierWithGroupSync();
         // Uniform shared-memory reads let each lane form the same DC
@@ -409,11 +420,11 @@ void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
         if(mode==1){
             int sum=int(n);
             [loop]for(uint r=0;r<n;r+=4){
-                [unroll]for(uint j=0;j<4;j++)sum+=dcPairs[r+j];
+                [unroll]for(uint j=0;j<4;j++)sum+=dcPairs[dcOffset+r+j];
             }
             dc=sum>>(L+1);
         }
-        [loop]for(uint t=lane;t<n*n;t+=64){
+        [loop]for(uint t=lane;t<n*n;t+=lanes){
             uint dx=t&(n-1),dy=t>>L;
             uint loc=sampleOffset(x+dx,y+dy,c);
             int sampleYuv=predictSample(mode,int(dx),int(dy),int(n),L,c,dc);
@@ -500,6 +511,24 @@ void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
         DEQUANT[off+j]=value; \
     } \
     AllMemoryBarrierWithGroupSync(); \
+    /* Expand the nested even transforms from size 2 through N/2. */ \
+    /* Mirrored outputs share the unrounded even term. */ \
+    [unroll]for(uint level=1;level<(L>=3?L:1);level++){ \
+        uint halfSize=1u<<(level-1),stride=n>>level; \
+        uint lines=freq; \
+        [loop]for(uint q=lane;q<((coded && !dcOnly && !skip)?lines*halfSize:0);q+=stepSize){ \
+            uint pos=q/lines,lineId=q%lines; \
+            uint start=lineId,pitch=freq; \
+            uint outBase=lineId,outPitch=freq; \
+            int evenPart=level==1?64+64*DEQUANT[start]:VSTAGE[outBase+pos*outPitch]; \
+            int oddPart=0; \
+            [loop]for(uint k=stride;k<freq;k+=2*stride) \
+                oddPart+=weight(k,pos,L,false)*DEQUANT[start+k*pitch]; \
+            VSTAGE[outBase+pos*outPitch]=evenPart+oddPart; \
+            VSTAGE[outBase+(2*halfSize-1-pos)*outPitch]=evenPart-oddPart; \
+        } \
+        GroupMemoryBarrierWithGroupSync(); \
+    } \
     uint paired=uint(L>=3 && !skip); \
     [loop]for(uint t=lane;t<((coded && !dcOnly)?((n*freq)>>paired):0);t+=stepSize){ \
         uint u=t&(freq-1),v=t>>freqLog; \
@@ -507,10 +536,9 @@ void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
             uint p=sampleOffset(x+u,y+v,c); \
             picture[p]=pendingValue((DEQUANT[off+t]+16)>>5); \
         }else if(L>=3){ \
-            int evenV=64,oddV=0; \
-            [loop]for(uint k=0;k<freq;k+=2){ \
-                evenV+=weight(k,v,L,false)*DEQUANT[off+k*freq+u]; \
-                oddV+=weight(k+1,v,L,false)*DEQUANT[off+(k+1)*freq+u]; \
+            int evenV=VSTAGE[off+t],oddV=0; \
+            [loop]for(uint k=1;k<freq;k+=2){ \
+                oddV+=weight(k,v,L,false)*DEQUANT[off+k*freq+u]; \
             } \
             VSTAGE[off+t]=clamp((evenV+oddV)>>7,-32768,32767); \
             VSTAGE[off+(n-1-v)*freq+u]=clamp((evenV-oddV)>>7,-32768,32767); \
@@ -521,15 +549,33 @@ void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
         } \
     } \
     GroupMemoryBarrierWithGroupSync(); \
+    /* Expand the nested even transforms from size 2 through N/2. */ \
+    /* Mirrored outputs share the unrounded even term. */ \
+    [unroll]for(uint level=1;level<(L>=3?L:1);level++){ \
+        uint halfSize=1u<<(level-1),stride=n>>level; \
+        uint lines=n; \
+        [loop]for(uint q=lane;q<((coded && !dcOnly && !skip)?lines*halfSize:0);q+=stepSize){ \
+            uint pos=q/lines,lineId=q%lines; \
+            uint start=lineId*freq,pitch=1; \
+            uint outBase=lineId*n,outPitch=1; \
+            int evenPart=level==1?2048+64*VSTAGE[start]:DEQUANT[outBase+pos*outPitch]; \
+            int oddPart=0; \
+            [loop]for(uint k=stride;k<freq;k+=2*stride) \
+                oddPart+=weight(k,pos,L,false)*VSTAGE[start+k*pitch]; \
+            DEQUANT[outBase+pos*outPitch]=evenPart+oddPart; \
+            DEQUANT[outBase+(2*halfSize-1-pos)*outPitch]=evenPart-oddPart; \
+        } \
+        GroupMemoryBarrierWithGroupSync(); \
+    } \
     uint pairShift=uint(L>=3); \
     [loop]for(uint t=lane;t<(skip?0:(end>>pairShift));t+=stepSize){ \
         uint u=t&((n>>pairShift)-1),v=t>>(L-pairShift); \
         int evenSum=2048,oddSum=0; \
         if(dcOnly)evenSum=DEQUANT[off]; \
         else if(L>=3){ \
-            [loop]for(uint j=0;j<freq;j+=2){ \
-                evenSum+=weight(j,u,L,false)*VSTAGE[off+v*freq+j]; \
-                oddSum+=weight(j+1,u,L,false)*VSTAGE[off+v*freq+j+1]; \
+            evenSum=DEQUANT[off+v*n+u]; \
+            [loop]for(uint j=1;j<freq;j+=2){ \
+                oddSum+=weight(j,u,L,false)*VSTAGE[off+v*freq+j]; \
             } \
         }else{[loop]for(uint j=0;j<freq;j++)evenSum+=weight(j,u,L,sine)*VSTAGE[off+v*freq+j];} \
         picture[sampleOffset(x+u,y+v,c)]=pendingValue(dcOnly?evenSum:((evenSum+oddSum)>>12)); \
@@ -729,6 +775,7 @@ uint motionInfo(){
     if(!predictive())return 0;
     uint emitted=0;
     uint p=root+7+columns()*8;
+    uint previousRight=0x80008000u;
     [loop]for(uint col=0;col<columns();col++){
         [loop]for(uint j=0;j<=16;j++){
             uint token=syntaxWords[p++];
@@ -748,7 +795,7 @@ uint motionInfo(){
             bool whole=j==0 && w==32 && h==32;
             uint predictor;
             [branch]if(h==32){
-                uint left=candidate(int(x)-1,int(y)+31);
+                uint left=x==col*32?previousRight:candidate(int(x)-1,int(y)+31);
                 predictor=idx==0 && left!=0x80008000u && (!merge || excluded!=2)?left:0;
             }else predictor=spatialVector(x,y,w,h,idx,merge,excluded);
             uint mv=merge?predictor:packVector(unpackVector(predictor)+diff);
@@ -762,6 +809,7 @@ uint motionInfo(){
                 // Expand all 16 cells cooperatively after the row barrier.
                 uint right=col*4+3;
                 [unroll]for(uint k=0;k<4;k++)rowVectors[right+k*(wide()>>3)]=mv;
+                previousRight=mv;
                 fullTags[col]=tag|(filtered?emitted+1:0);
                 if(filtered)emitted+=16;
                 break;
@@ -775,6 +823,7 @@ uint motionInfo(){
                 }
             }
         }
+        if(fullTags[col]==0)previousRight=rowVectors[3*(wide()>>3)+4*col+3];
     }
     // Reserve all two-axis interpolation records with one atomic per row.
     uint offset=0;

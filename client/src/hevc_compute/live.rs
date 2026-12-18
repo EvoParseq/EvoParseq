@@ -623,6 +623,53 @@ fn full_partition_expansion_matches_scalar_addresses() {
     }
 }
 #[test]
+fn nested_even_stages_preserve_sparse_integer_dot_products() {
+    fn weight(k: usize, p: usize, n: usize) -> i32 {
+        if k == 0 {
+            return 64;
+        }
+        let basis = [
+            90, 90, 90, 90, 89, 88, 87, 85, 83, 82, 80, 78, 75, 73, 70, 67, 64, 61, 57, 54, 50, 46,
+            43, 38, 36, 31, 25, 22, 18, 13, 9, 4, 0,
+        ];
+        let angle = (k * (2 * p + 1) * (32 / n)) % 128;
+        let a = angle.min(128 - angle);
+        if a > 32 {
+            -basis[64 - a]
+        } else {
+            basis[a]
+        }
+    }
+    for n in [8usize, 16, 32] {
+        for freq in [2, 4, 8, 16, 32].into_iter().filter(|v| *v <= n) {
+            for bias in [64, 2048] {
+                let term = |k: usize, p: usize| {
+                    weight(k, p, n) * (if k % 3 == 0 { -32768 } else { 32767 })
+                };
+                let mut out = [0; 32];
+                out[0] = bias + term(0, 0);
+                let mut width = 2;
+                while width <= n {
+                    let step = n / width;
+                    for p in 0..width / 2 {
+                        let odd = (step..freq)
+                            .step_by(2 * step)
+                            .map(|k| term(k, p))
+                            .sum::<i32>();
+                        out[width - 1 - p] = out[p] - odd;
+                        out[p] += odd;
+                    }
+                    width *= 2;
+                }
+                for (p, value) in out[..n].iter().enumerate() {
+                    assert_eq!(*value, bias + (0..freq).map(|k| term(k, p)).sum::<i32>());
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn gains_and_dc_match_both_integer_rounding_steps() {
     let table = super::kernel::SOURCE
         .split_once("inverseGain[30]={")
@@ -1082,7 +1129,7 @@ impl Decoder {
             }
         }
         stamp(7);
-        self.dispatch(4, rows, 3, 1);
+        self.dispatch(4, rows, 2, 1);
         stamp(8);
         // Every supported width aligns the stacked chroma column to whole groups.
         let filter_width = w + w / 2;

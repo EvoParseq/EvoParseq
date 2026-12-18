@@ -196,6 +196,18 @@ impl Pacer {
     fn capacity(&self) -> u128 {
         (u128::from(self.bitrate) * 20_000).max(1500 * 8_000_000)
     }
+    // Estimate without spending the tokens the packet loop will reserve.
+    pub fn serialization_us(&self, now: u64, bytes: usize) -> u64 {
+        let rate = u128::from(self.bitrate);
+        let available = self
+            .credit
+            .saturating_add(u128::from(now.saturating_sub(self.last_us)) * rate)
+            .min(self.capacity());
+        (bytes as u128 * 8_000_000)
+            .saturating_sub(available)
+            .div_ceil(rate)
+            .min(u128::from(u64::MAX)) as u64
+    }
     pub fn schedule(&mut self, now_us: u64, wire_bytes: usize) -> Result<u64> {
         ensure!(
             wire_bytes > 0 && wire_bytes <= 1500,
@@ -222,6 +234,15 @@ impl Pacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prediction_preserves_tokens_and_caps_idle_credit() {
+        let mut p = Pacer::new(8_000_000).unwrap();
+        assert_eq!(p.serialization_us(0, 30_000), 10_000);
+        assert_eq!(p.schedule(0, 1000).unwrap(), 0);
+        assert_eq!(p.serialization_us(0, 30_000), 11_000);
+        assert_eq!(p.serialization_us(500, 30_000), 10_500);
+        assert_eq!(p.serialization_us(500_000, 30_000), 10_000);
+    }
     #[test]
     fn ack_cadence_bounds_both_idle_delay_and_high_rate_bitmap_coverage() {
         let mut cadence = AckCadence::default();

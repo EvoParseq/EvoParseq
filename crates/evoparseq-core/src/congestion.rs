@@ -113,6 +113,8 @@ pub struct Controller {
     pacing_at: Option<u64>,
     queue_since: Option<u64>,
     rejected_key_since: Option<u64>,
+    ramp_until: u64,
+    ramp_bytes: u64,
     audio_bps: u64,
     audio_sample: u64,
     audio_updated: u64,
@@ -154,6 +156,8 @@ impl Controller {
             pacing_at: None,
             queue_since: None,
             rejected_key_since: None,
+            ramp_until: 0,
+            ramp_bytes: 0,
             audio_bps: 0,
             audio_sample: 0,
             audio_updated: 0,
@@ -247,6 +251,21 @@ impl Controller {
         self.min = (cap / 20).max(100_000);
         self.rate = self.rate.clamp(self.min, self.cap);
         Ok(())
+    }
+    pub fn start_fixed_qp(&mut self, now: u64) {
+        self.ramp_until = now.saturating_add(8_000_000);
+    }
+    fn growth(&self, now: u64, sample: Option<u64>) -> u32 {
+        // Require a substantial acknowledged portion of this 200ms window.
+        let exercised = self.ramp_bytes >= u64::from(self.rate) / 80;
+        let clean = sample
+            .zip(self.min_rtt)
+            .is_some_and(|(r, b)| r <= b.saturating_add(3000));
+        if now < self.ramp_until && exercised && clean {
+            self.rate / 3
+        } else {
+            (self.rate / 10).max(100_000)
+        }
     }
     pub fn wire_budget(&self) -> u64 {
         u64::from(self.rate) * 12 / 10
@@ -401,6 +420,9 @@ impl Controller {
             .filter(|packet| newer(packet.sequence, sequence))
             .map(|_| now.saturating_add(500_000));
         self.pressure |= pressure;
+        if now < self.ramp_until {
+            self.ramp_bytes = self.ramp_bytes.saturating_add(delivered_bytes);
+        }
         if let Some(sample) = sample {
             if self.min_rtt.is_none() || now.saturating_sub(self.baseline_at) > 10_000_000 {
                 self.min_rtt = Some(sample);
@@ -461,6 +483,9 @@ impl Controller {
                     .pacing_at
                     .is_some_and(|at| now.saturating_sub(at) <= 200_000);
             let constrained = standing_queue || send_pressure;
+            if self.pressure || constrained {
+                self.ramp_until = 0;
+            }
             // ACK bitmap holes can age out across adjacent windows. Charge a burst once;
             // persistent queue or fresh socket pressure still takes precedence.
             let repeat_loss = self.pressure
@@ -478,7 +503,7 @@ impl Controller {
             } else if queued || (smoothed_queue && sample.is_none()) {
                 self.rate
             } else {
-                self.rate.saturating_add((self.rate / 10).max(100_000))
+                self.rate.saturating_add(self.growth(now, sample))
             };
             if constrained && saturated {
                 if let Some(delivered) = self.delivery_bps {
@@ -507,6 +532,7 @@ impl Controller {
                 log::info!(target:crate::diagnostics::TARGET,"congestion_rate_reduced previous_bps={} target_bps={} loss_pressure={} standing_queue={} send_delay_us={} window_send_delay_us={} fresh_send_pressure={} baseline_rtt_us={:?} sample_rtt_us={:?} measured_capacity_used={}",previous_rate,self.rate,self.pressure,standing_queue,self.pacing_delay,send_mean,send_pressure,self.min_rtt,sample,constrained&&saturated&&self.delivery_bps.is_some());
             }
             self.last_update = now;
+            self.ramp_bytes = 0;
             self.pressure = false;
             self.pacing_sum = 0;
             self.pacing_sends = 0;
@@ -552,6 +578,7 @@ impl Controller {
             // Only a new transmission can arm another timeout. Otherwise
             // an idle desktop would keep waking and halving the bitrate.
             self.feedback_deadline = None;
+            self.ramp_until = 0;
             self.rate = (self.rate / 2).max(self.min);
             self.last_loss_cut = Some(now);
             self.last_update = now;
@@ -965,6 +992,21 @@ mod tests {
         c.sent(65, 1000, 450_000).unwrap();
         c.feedback(report(65), 460_000).unwrap();
         assert_eq!(c.delivery_bps, None);
+    }
+    #[test]
+    fn fixed_qp_startup_uses_clean_delivered_windows_only() {
+        let mut c = Controller::new(30_000_000, 0).unwrap();
+        c.min_rtt = Some(2000);
+        c.ramp_bytes = 100_000;
+        assert_eq!(c.growth(1, Some(3000)), 500_000);
+        c.start_fixed_qp(0);
+        assert_eq!(c.growth(1, Some(3000)), 1_666_666);
+        for sample in [None, Some(6000)] {
+            assert_eq!(c.growth(1, sample), 500_000);
+        }
+        assert_eq!(c.growth(8_000_000, Some(3000)), 500_000);
+        c.ramp_bytes = 100;
+        assert_eq!(c.growth(1, Some(3000)), 500_000);
     }
     #[test]
     fn rejected_keys_reopen_a_paced_path_without_new_acks() {
