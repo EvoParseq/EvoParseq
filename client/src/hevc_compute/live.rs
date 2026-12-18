@@ -285,7 +285,8 @@ impl Timing {
         }
         if let Some(us) = intervals(&ticks, clock.Frequency) {
             let us_total = us.iter().sum::<f64>();
-            let mut fields = serde_json::json!({"idr":self.key,"output":self.output,"total_us":us_total,"queue_waits":self.waits,"picture_cleared":self.picture_cleared});
+            let reconstruction_us = us[..STAGES.len() - 1].iter().sum::<f64>();
+            let mut fields = serde_json::json!({"reconstruction_us":reconstruction_us,"idr":self.key,"output":self.output,"total_us":us_total,"queue_waits":self.waits,"picture_cleared":self.picture_cleared});
             for (name, t) in STAGES.iter().zip(&us) {
                 if (*name != "clear_picture" || self.picture_cleared)
                     && (*name != "motion" || !self.key)
@@ -428,6 +429,23 @@ fn references(
     Ok((pair(DXGI_FORMAT_R32_UINT)?, 32))
 }
 #[test]
+fn full_partition_expansion_matches_scalar_addresses() {
+    for width in [256usize, 512, 1024, 1280, 1920] {
+        let stride = width / 8;
+        let mut visited = vec![false; stride * 4];
+        for i in 0..stride * 4 {
+            let col = (i % stride) >> 2;
+            let local = 4 * (i / stride) + (i & 3);
+            let record = 16 * col + local;
+            assert_eq!(record / 16, col);
+            assert_eq!(4 * col + local % 4 + stride * (local / 4), i);
+            assert!(!std::mem::replace(&mut visited[record], true));
+            assert!(record + 1 < 4096);
+        }
+        assert!(visited.into_iter().all(|v| v));
+    }
+}
+#[test]
 fn gains_and_dc_match_both_integer_rounding_steps() {
     let table = super::kernel::SOURCE
         .split_once("inverseGain[30]={")
@@ -568,7 +586,11 @@ impl Decoder {
             kernel!("cpuRows"),
             kernel!("inverse4"),
             kernel!("movieMotion"),
-            kernel!("moviePredict"),
+            if vendor == super::INTEL || (cfg!(test) && vendor == 0x1414) {
+                kernel!("moviePredictXe")
+            } else {
+                kernel!("moviePredict")
+            },
             kernel!("movieVertical"),
             kernel!("movieHorizontal"),
             kernel!("movieClassify"),
@@ -744,7 +766,6 @@ impl Decoder {
         let seq = sequence_after(self.sequence, idr)?;
         let w = self.width;
         let rows = self.height.div_ceil(32);
-        let area = w * rows * 32;
         let ctx = &self.gpu.ctx;
         let header = [
             bytes.len() as u32,
@@ -858,7 +879,7 @@ impl Decoder {
         stamp(10);
         self.dispatch(7, w.div_ceil(64), 4 * rows, 2);
         stamp(11);
-        self.dispatch(8, (area * 3 / 2).div_ceil(1024), 1, 1);
+        self.dispatch(8, w.div_ceil(64), 4 * rows, 2);
         stamp(12);
         self.dispatch(9, 1, 1, 1);
         stamp(13);

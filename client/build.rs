@@ -39,6 +39,7 @@ fn compile_evohevc() {
         "movieMotion",
         "fractionalMotion",
         "moviePredict",
+        "moviePredictXe",
         "movieVertical",
         "movieHorizontal",
         "movieClassify",

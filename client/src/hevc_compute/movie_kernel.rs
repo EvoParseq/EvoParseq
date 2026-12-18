@@ -82,6 +82,8 @@ uint vectorAt(uint x,uint y){return edgeAt(x,y)+16*ctuCount();}
 // Never resolve a candidate through a previous picture's device memory.
 groupshared uint rowVectors[4*240];
 groupshared uint rowTags[4*240];
+// Nonzero only for a single motion partition spanning a complete CTU.
+groupshared uint fullTags[60];
 groupshared uint fractionStart;
 groupshared uint rowValid;
 uint rowCell(uint x,uint y){return ((y>>3)&3)*(wide()>>3)+(x>>3);}
@@ -179,34 +181,51 @@ void movieMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
     uint2 base=gid.xy*8;
     int tag=jobs[edgeAt(base.x,base.y)]>>12;
     if(jobs[80+(base.y>>5)]!=0 || tag==0)return;
-    int2 mv=unpackVector(uint(jobs[vectorAt(base.x,base.y)]));
-    [unroll]for(uint c=0;c<3;c++){
-        uint shift=uint(c!=0),bits=2+shift,n=8>>shift;
-        uint2 pos=base>>shift;
+    uint vectorBits=uint(jobs[vectorAt(base.x,base.y)]);
+    // Truly skipped, stationary cells have no residual in any plane.
+    [branch]if(vectorBits==0 && tag==2){
+        uint yIndex=(base.y+(lane>>3))*wide()+base.x+(lane&7);
+        picture[yIndex]=priorFrame[yIndex];
+        if(lane<32){
+            uint uv=sampleOffset((base.x>>1)+(lane&3),(base.y>>1)+((lane>>2)&3),1+(lane>>4));
+            picture[uv]=priorFrame[uv];
+        }
+        return;
+    }
+    int2 mv=unpackVector(vectorBits);
+    // When both luma phases are fractional the separate tiled kernel
+    // also handles both chroma planes.
+    if(all((uint2(mv)&3)!=0))return;
+    [unroll]for(uint shift=0;shift<2;shift++){
+        uint bits=2+shift,n=8>>shift;
         uint2 phase=uint2(mv)&((1u<<bits)-1);
-        int2 origin=int2(pos)+(mv>>bits);
+        if(all(phase!=0) || (shift==1 && lane>=32))continue;
+        // U and V share phases. Run the two 4x4 blocks side by side.
+        uint c=shift==0?0:1+(lane>>4);
+        uint2 xy=(base>>shift)+uint2(lane&(n-1),(lane>>(3-shift))&(n-1));
+        uint index=sampleOffset(xy.x,xy.y,c);
+        int2 at=int2(xy)+(mv>>bits);
         int2 limit=int2(wide()>>shift,highY()>>shift)-1;
-        int bias=int(n/2)-1;
-        if(!all(phase!=0) && lane<n*n){
-
-            uint2 xy=uint2(lane%n,lane/n);
-            uint index=sampleOffset(pos.x+xy.x,pos.y+xy.y,c);
-            int2 at=origin+int2(xy);
-            if(all(mv==0)){
-                if(tag==2)picture[index]=priorFrame[index];
-                else reconstructMotion(index,int(priorFrame[index]));
-            }else if((phase.x|phase.y)==0){
-                int2 src=clamp(at,0,limit);
-                reconstructMotion(index,int(priorFrame[sampleOffset(src.x,src.y,c)]));
+        if((phase.x|phase.y)==0){
+            int2 src=clamp(at,0,limit);
+            reconstructMotion(index,int(priorFrame[sampleOffset(src.x,src.y,c)]));
+        }else{
+            int2 axis=phase.x!=0?int2(1,0):int2(0,1);
+            int2 first=at-(int(n/2)-1)*axis;
+            int2 last=first+(int(n)-1)*axis;
+            uint stepSize=phase.x!=0?1:wide()>>shift;
+            uint phaseId=phase.x|phase.y;
+            int sum=32;
+            [branch]if(all(first>=0) && all(last<=limit)){
+                uint addr=sampleOffset(first.x,first.y,c);
+                [loop]for(uint k=0;k<n;k++)sum+=int(priorFrame[addr+k*stepSize])*tap(c,phaseId,k);
             }else{
-                int2 axis=phase.x!=0?int2(1,0):int2(0,1);
-                int sum=32;
                 [loop]for(uint k=0;k<n;k++){
-                    int2 src=clamp(at+(int(k)-bias)*axis,0,limit);
-                    sum+=int(priorFrame[sampleOffset(src.x,src.y,c)])*tap(c,phase.x|phase.y,k);
+                    int2 src=clamp(first+int(k)*axis,0,limit);
+                    sum+=int(priorFrame[sampleOffset(src.x,src.y,c)])*tap(c,phaseId,k);
                 }
-                reconstructMotion(index,clamp(sum>>6,0,255));
             }
+            reconstructMotion(index,clamp(sum>>6,0,255));
         }
     }
 }
@@ -322,8 +341,7 @@ int predictSample(uint mode,int i,int j,int n,uint L,uint c,int dc){
     }
     return p;
 }
-[numthreads(64,1,1)]
-void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
+void predictRow(uint3 groupId,uint lane,uint lanes){
     uint row=groupId.x;
     // Planes are independent. Retain the original Z order within each.
     uint plane=groupId.y;
@@ -340,22 +358,25 @@ void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
         uint shift=c==0?0u:1u;
         uint firstY=(row*32u)>>shift;
         uint endY=((row+1u)*32u)>>shift;
-        uint startZ=zOrder(x,y,c);
+        bool shortEdge=mode==1 || mode==10 || mode==26;
         uint availTop=n,availLeft=n;
-        if(x+n<(wide()>>shift) && zOrder(x+n,y-1,c)<startZ)availTop=2*n;
-        if(y+n<endY && zOrder(x-1,y+n,c)<startZ)availLeft=2*n;
-        if(lane<((mode==1 || mode==10 || mode==26)?n:2*n)){
+        if(!shortEdge){
+            uint startZ=zOrder(x,y,c);
+            if(x+n<(wide()>>shift) && zOrder(x+n,y-1,c)<startZ)availTop=2*n;
+            if(y+n<endY && zOrder(x-1,y+n,c)<startZ)availLeft=2*n;
+        }
+        [loop]for(uint edgeLane=lane;edgeLane<(shortEdge?n:2*n);edgeLane+=lanes){
             uint lastX=x-uint(x>0u);
             uint lastY=y-uint(y>firstY);
-            uint topX=x+min(lane,availTop-1u);
-            uint leftY=y+min(lane,availLeft-1u);
+            uint topX=x+min(edgeLane,availTop-1u);
+            uint leftY=y+min(edgeLane,availLeft-1u);
             // Edge substitution uses the nearest available sample.
             uint a=sampleOffset(y>firstY?topX:lastX,lastY,c);
             uint b=sampleOffset(lastX,x>0u?leftY:lastY,c);
             bool origin=x==0u && y==firstY;
-            edgeData[65+lane]=origin?128:int(picture[a]);
-            edgeData[63-lane]=origin?128:int(picture[b]);
-            if(lane==0)edgeData[64]=origin?128:int(picture[sampleOffset(lastX,lastY,c)]);
+            edgeData[65+edgeLane]=origin?128:int(picture[a]);
+            edgeData[63-edgeLane]=origin?128:int(picture[b]);
+            if(edgeLane==0)edgeData[64]=origin?128:int(picture[sampleOffset(lastX,lastY,c)]);
         }
         GroupMemoryBarrierWithGroupSync();
         // Uniform shared-memory reads let each lane form the same DC
@@ -363,10 +384,12 @@ void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
         int dc=0;
         if(mode==1){
             int sum=int(n);
-            [loop]for(uint r=1;r<=n;r++)sum+=edgeData[64+r]+edgeData[64-r];
+            [loop]for(uint r=1;r<=n;r+=4){
+                [unroll]for(uint j=0;j<4;j++)sum+=edgeData[64+r+j]+edgeData[64-r-j];
+            }
             dc=sum>>(L+1);
         }
-        [loop]for(uint t=lane;t<n*n;t+=64){
+        [loop]for(uint t=lane;t<n*n;t+=lanes){
             uint dx=t&(n-1),dy=t>>L;
             uint loc=sampleOffset(x+dx,y+dy,c);
             int sampleYuv=predictSample(mode,int(dx),int(dy),int(n),L,c,dc);
@@ -375,6 +398,10 @@ void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
         AllMemoryBarrierWithGroupSync();
     }
 }
+[numthreads(64,1,1)]
+void moviePredict(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){predictRow(id,lane,64);}
+[numthreads(32,1,1)]
+void moviePredictXe(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){predictRow(id,lane,32);}
 // Adler-32 with zero seed as used by framecrc. Reduce weighted
 // contributions on device. No frame or digest leaves the GPU.
 groupshared uint3 sums[128];
@@ -574,19 +601,18 @@ void deblock(uint3 id,bool verticalEdge){
         }
         return;
     }
-    bool strong=false,sp=false,sq=false;
-    if(c==0){
-        int4 a=side4(idx-dx,-dx),b=side4(idx,dx);
-        int4 e=side4(idx+3*dy-dx,-dx),f=side4(idx+3*dy,dx);
-        int dp=curvature(a)+curvature(e),dq=curvature(b)+curvature(f);
-        if(dp+dq>=beta)return;
-        strong=strongSide(a,b,beta,tc) && strongSide(e,f,beta,tc);
-        sp=dp<((beta+(beta>>1))>>3);
-        sq=dq<((beta+(beta>>1))>>3);
-    }
-    [loop]for(int k=0;k<4;k++){
+    bool strong,sp,sq;
+    int4 a=side4(idx-dx,-dx),b=side4(idx,dx);
+    int4 e=side4(idx+3*dy-dx,-dx),f=side4(idx+3*dy,dx);
+    int dp=curvature(a)+curvature(e),dq=curvature(b)+curvature(f);
+    if(dp+dq>=beta)return;
+    strong=strongSide(a,b,beta,tc) && strongSide(e,f,beta,tc);
+    sp=dp<((beta+(beta>>1))>>3);
+    sq=dq<((beta+(beta>>1))>>3);
+    [unroll]for(int k=0;k<4;k++){
         int o=idx+k*dy;
-        int4 p=side4(o-dx,-dx),q=side4(o,dx);
+        int4 p=k==0?a:(k==3?e:side4(o-dx,-dx));
+        int4 q=k==0?b:(k==3?f:side4(o,dx));
         int d=(9*(q.x-p.x)-3*(q.y-p.y)+8)>>4;
         if(!strong && abs(d)>=10*tc)continue;
         d=clamp(d,-tc,tc);
@@ -631,18 +657,23 @@ void movieClassify(uint3 id:SV_DispatchThreadID){
     uint params=uint(jobs[256+ctu*3+c]);
     uint loc=sampleOffset(x,y,c);
     uint packedDelta=0;
-    if((params&65535)!=0){
+    // Each signed SAO value is a sign bit plus three magnitude bits.
+    // Zero/negative zero in all four bands requires no sample reads.
+    [branch]if((params&0x7777u)!=0){
         [unroll]for(uint j=0;j<8;j++)packedDelta|=(uint(correction(x+j,y,c,params,loc+j))&15)<<(4*j);
     }
     jobs[descBase()+loc/8]=int(packedDelta);
 }
-[numthreads(128,1,1)]
+// Same stacked plane grid as classification. Obtain the slice index
+// directly instead of dividing a linear offset by dynamic plane sizes.
+[numthreads(8,8,1)]
 void movieApply(uint3 tid:SV_DispatchThreadID){
-    uint startPos=tid.x*8;
-    if(startPos>=wide()*highY()*3/2)return;
-    int v=jobs[descBase()+tid.x];
-    uint planeSize=wide()*highY();
-    uint row=startPos<planeSize?startPos/(32*wide()):((startPos-planeSize)%(planeSize/4))/(8*wide());
+    uint c=tid.z,x=tid.x*8,y=tid.y,shift=uint(c!=0);
+    if(c==1 && y>=highY()/2){c=2;y-=highY()/2;}
+    if(x>=(wide()>>shift) || y>=(highY()>>shift))return;
+    uint startPos=sampleOffset(x,y,c);
+    int v=jobs[descBase()+startPos/8];
+    uint row=(y<<shift)>>5;
     if(jobs[80+row]!=0){
         [unroll]for(uint j=0;j<8;j++)picture[startPos+j]=0;
         return;
@@ -683,15 +714,34 @@ uint motionInfo(){
             if(!merge){
                 diff=unpackVector(syntaxWords[p]|(syntaxWords[p+1]<<16));p+=2;
             }
-            uint mv=packVector(unpackVector(spatialVector(x,y,w,h,idx,merge,excluded))+diff);
+            // A whole CTU touches both slice boundaries. Its only possible
+            // spatial candidate is A1, the bottom-right cell on the left.
+            bool whole=j==0 && w==32 && h==32;
+            uint predictor;
+            [branch]if(whole){
+                uint left=candidate(int(x)-1,int(y)+31);
+                predictor=idx==0 && left!=0x80008000u && (!merge || excluded!=2)?left:0;
+            }else predictor=spatialVector(x,y,w,h,idx,merge,excluded);
+            uint mv=merge?predictor:packVector(unpackVector(predictor)+diff);
             if(mv==0x80008000u)return 102;
             bool filtered=all((uint2(unpackVector(mv))&7)!=0);
             if(filtered && emitted+((w*h)>>6)>16*columns())return 102;
+            uint tag=(token&16384)!=0?8192:4096;
+            [branch]if(whole){
+                if(syntaxWords[p++]!=65535)return 102;
+                // Later CTUs can only query this CTU's rightmost column.
+                // Expand all 16 cells cooperatively after the row barrier.
+                uint right=col*4+3;
+                [unroll]for(uint k=0;k<4;k++)rowVectors[right+k*(wide()>>3)]=mv;
+                fullTags[col]=tag|(filtered?emitted+1:0);
+                if(filtered)emitted+=16;
+                break;
+            }
             [loop]for(uint py=y;py<y+h;py+=8){
                 [loop]for(uint px=x;px<x+w;px+=8){
                     uint cell=rowCell(px,py);
                     rowVectors[cell]=mv;
-                    rowTags[cell]=((token&16384)!=0?8192:4096)|(filtered?emitted+1:0);
+                    rowTags[cell]=tag|(filtered?emitted+1:0);
                     if(filtered)emitted++;
                 }
             }
@@ -709,6 +759,7 @@ uint motionInfo(){
 void cpuRows(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){
     rowId=id.x;
     uint cells=16*columns();
+    [loop]for(uint col=lane;col<columns();col+=32)fullTags[col]=0;
     [loop]for(uint i=lane;i<cells;i+=32)rowVectors[i]=0x80008000u;
     GroupMemoryBarrierWithGroupSync();
     if(lane==0){
@@ -722,15 +773,18 @@ void cpuRows(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){
     if(!predictive() || rowValid==0)return;
     // The low twelve bits contain a one-based row-local fractional index.
     [loop]for(uint i=lane;i<cells;i+=32){
-        uint mv=rowVectors[i];
+        uint stride=wide()>>3;
+        uint col=(i%stride)>>2;
+        uint full=fullTags[col];
+        uint mv=rowVectors[full!=0?4*col+3:i];
         if(mv==0x80008000u)continue;
         uint cell=rowId*cells+i;
-        uint tag=rowTags[i];
+        uint tag=full!=0?full:rowTags[i];
         jobs[edgeBase()+cell]=int(tag&0x3000u);
         jobs[edgeBase()+16*ctuCount()+cell]=int(mv);
         if((tag&4095)!=0){
             uint dst=fractionStart+(tag&4095)-1;
-            uint stride=wide()>>3;
+            if(full!=0)dst+=4*(i/stride)+(i&3);
             jobs[fractionBase()+dst]=int(((i%stride)<<3)|((rowId*32+8*(i/stride))<<16));
         }
     }
@@ -783,6 +837,11 @@ void unpackBlocks(uint col,uint r){
         [loop]for(uint t=0;t<side*side;t++){
             uint g=syntaxWords[p++],mask=syntaxWords[p++];
             uint2 startXY=uint2(sx,sy)+4*scanCoord(g,side,order);
+            // A DC-only group carries one coefficient at the origin.
+            if(g==0 && mask==1){
+                picture[sampleOffset(sx,sy,c)]=pendingValue(int(syntaxWords[p++]<<16)>>16);
+                break;
+            }
             [loop]while(mask!=0){
                 uint k=firstbithigh(mask);mask^=1u<<k;
                 uint2 xy=startXY+scanCoord(k,4,order);

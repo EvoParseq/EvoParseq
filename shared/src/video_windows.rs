@@ -800,6 +800,23 @@ fn publish_report(shared: &Shared, window: &crate::window::Window) {
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = Some(report);
 }
+fn wants_retry(low_latency: bool, no_output: bool, deferred: bool, due: bool) -> bool {
+    if deferred {
+        !due
+    } else {
+        low_latency && no_output
+    }
+}
+#[test]
+fn retry_does_not_displace_due_pictures() {
+    for low in [false, true] {
+        assert!(wants_retry(low, false, true, false));
+        assert!(!wants_retry(low, false, true, true));
+        assert!(!wants_retry(low, true, true, true));
+        assert!(!wants_retry(low, false, false, false));
+        assert_eq!(wants_retry(low, true, false, false), low);
+    }
+}
 fn worker_stopped(shared: &Shared) -> bool {
     shared.0.lock().unwrap_or_else(|e| e.into_inner()).stopped
 }
@@ -1365,8 +1382,22 @@ fn run(
             {
                 q.recovered(feed_finished);
             }
-            retry_pending = q.report.frames_decoded == decoded_before
-                && q.reset_generation == generation
+            // CABAC and reconstruction submission may have overlapped the
+            // DXGI signal. Retry a deferred conversion before publishing the
+            // report or arming the next event wait. Never sleep for the slot.
+            #[cfg(evoparseq_product)]
+            let delayed = session
+                .as_ref()
+                .and_then(|s| s.renderer.as_ref())
+                .is_some_and(|r| r.deferred_compute.is_some());
+            #[cfg(not(evoparseq_product))]
+            let delayed = false;
+            retry_pending = wants_retry(
+                presentation_mode.low_latency(),
+                q.report.frames_decoded == decoded_before,
+                delayed,
+                delayed && q.compute_display_backlog(feed_finished),
+            ) && q.reset_generation == generation
                 && !q.stopped
                 && q.report.failure_stage.is_none()
                 && !q.should_skip_display();
@@ -1467,10 +1498,7 @@ fn run(
         // Offer fresh input first: never present an older pending backbuffer
         // ahead of a newer decoded output. Still service pending output when
         // this feed produced no picture, without waiting for an empty queue.
-        if presentation_mode.low_latency()
-            && retry_pending
-            && session.as_ref().is_some_and(Session::has_pending_display)
-        {
+        if retry_pending && session.as_ref().is_some_and(Session::has_pending_display) {
             shared
                 .0
                 .lock()
