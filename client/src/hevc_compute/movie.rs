@@ -1,4 +1,4 @@
-//! Isolated row-sliced lossless NVENC video conformance run.
+//! Isolated row-sliced intra NVENC video conformance run.
 //! The CPU reads transport lengths and reference checksums, never samples.
 //! Bound the local test to 300 frames. Reuse resources across all frames.
 use super::{layouts, Gpu, AMD, INTEL};
@@ -13,17 +13,17 @@ use windows::{
     Win32::Graphics::{Direct3D::D3D_DRIVER_TYPE_UNKNOWN, Direct3D11::*, Dxgi::IDXGIAdapter},
 };
 const MAX_FRAMES: usize = 300;
-fn size(input: &mut dyn Read) -> Result<(u32, u32)> {
+fn size(input: &mut dyn Read) -> Result<(u32, u32, bool)> {
     let mut header = [0; 12];
     input.read_exact(&mut header)?;
     let w = u32::from_le_bytes(header[4..8].try_into()?);
     let h = u32::from_le_bytes(header[8..].try_into()?);
     ensure!(
-        &header[..4] == b"EVH2"
+        (&header[..4] == b"EVH2" || &header[..4] == b"EVH3")
             && matches!((w, h), (256, 128) | (512, 288) | (1024, 576) | (1920, 1080)),
         "unsupported video probe dimensions"
     );
-    Ok((w, h))
+    Ok((w, h, header[3] == b'3'))
 }
 
 fn packet(input: &mut dyn Read, buf: &mut [u32], index: usize) -> Result<bool> {
@@ -71,37 +71,63 @@ pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Re
     writeln!(
         log,
         "{}",
-        json!({"stage":"prepare_video","vendor":target,"codec":"hevc","mode":"intra_lossless"})
+        json!({"stage":"prepare_video","vendor":target,"codec":"hevc","mode":"intra"})
     )?;
     execute(&Gpu::new(Some(&dxgi), D3D_DRIVER_TYPE_UNKNOWN)?, input, log)
 }
 fn execute(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
-    let (w, h) = size(input)?;
+    let (w, h, quantized) = size(input)?;
     let rows = h.div_ceil(32);
     let area = rows * 32 * w;
     let start = Instant::now();
+    let audit = cfg!(test) && w == 256 && !quantized;
+    let words = MAX_FRAMES + if audit { 3 * 8 * 768 } else { 0 };
     let src = format!(
-        "#define MOVIE_COLUMNS {}\n{}",
+        "#define MOVIE_AUDIT 1\n#define MOVIE_COLUMNS {}\n#define MOVIE_QUANTIZED {}\n{}",
         w / 32,
+        u32::from(quantized),
         super::movie_kernel::SOURCE
     );
     let shader = |entry| gpu.compile(layouts(INTEL)[0], entry, &src);
+    let stages = if audit {
+        Some([
+            shader(s!("movieAudit"))?,
+            gpu.compile(
+                layouts(INTEL)[0],
+                s!("movieAudit"),
+                &src.replace("MOVIE_AUDIT 1", "MOVIE_AUDIT 2"),
+            )?,
+        ])
+    } else {
+        None
+    };
     let index = shader(s!("movieIndex")).context("index")?;
     let decode = shader(s!("movieEntropy")).context("entropy")?;
     let predict = shader(s!("moviePredict")).context("prediction")?;
+    let filters = if quantized {
+        Some([
+            shader(s!("movieInverse"))?,
+            shader(s!("movieVertical"))?,
+            shader(s!("movieHorizontal"))?,
+            shader(s!("movieClassify"))?,
+            shader(s!("movieApply"))?,
+        ])
+    } else {
+        None
+    };
     let check = shader(s!("movieCheck")).context("verification")?;
     writeln!(
         log,
         "{}",
-        json!({"stage":"video_ready","width":w,"height":h,"slices":rows,"setup_ms":start.elapsed().as_millis()})
+        json!({"stage":"video_ready","quantized":quantized,"width":w,"height":h,"slices":rows,"setup_ms":start.elapsed().as_millis()})
     )?;
     let mut buf = vec![0u32; 5 + area as usize];
     buf[3] = w;
     buf[4] = h;
     let data = gpu.buffer(buf.len() as u32, Some(&buf))?;
-    let jobs = gpu.buffer(192 + rows * 96 * (w / 32), None)?;
+    let jobs = gpu.buffer(256 + rows * (3 + 192 + 64) * (w / 32), None)?;
     let image = gpu.buffer(area * 3 / 2, None)?;
-    let report = gpu.buffer(MAX_FRAMES as u32, None)?;
+    let report = gpu.buffer(words as u32, None)?;
     let job_view = gpu.view(&jobs)?;
     let image_view = gpu.view(&image)?;
     let views = [
@@ -111,7 +137,7 @@ fn execute(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
     ];
     let timer = gpu.query(D3D11_QUERY_TIMESTAMP_DISJOINT)?;
     let mut samples = Vec::new();
-    let mut status = vec![0u32; MAX_FRAMES];
+    let mut status = vec![0u32; words];
     let mut clock = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
     let ctx = &gpu.ctx;
     let mut frames = 0usize;
@@ -125,7 +151,7 @@ fn execute(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
         let mut stage = None;
         gpu.device.CreateBuffer(
             &D3D11_BUFFER_DESC {
-                ByteWidth: (MAX_FRAMES * 4) as u32,
+                ByteWidth: (words * 4) as u32,
                 Usage: D3D11_USAGE_STAGING,
                 CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
                 ..Default::default()
@@ -161,9 +187,31 @@ fn execute(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
                 ctx.CSSetShader(&decode, None);
                 ctx.Dispatch(rows, 1, 1);
                 ctx.End(&stamps[1]);
+                if let Some(pair) = stages.as_ref().filter(|_| frames < 2) {
+                    ctx.CSSetShader(&pair[0], None);
+                    ctx.Dispatch(12, 4, 1);
+                }
+                if let Some([inverse, ..]) = &filters {
+                    ctx.CSSetShader(inverse, None);
+                    ctx.Dispatch(96 * (w / 32), rows, 1);
+                }
                 ctx.CSSetShader(&predict, None);
                 ctx.Dispatch(rows, 1, 1);
+                if let Some([_, vertical, horizontal, classify, apply]) = &filters {
+                    ctx.CSSetShader(vertical, None);
+                    ctx.Dispatch(w.div_ceil(64), rows, 3);
+                    ctx.CSSetShader(horizontal, None);
+                    ctx.Dispatch(w / 32, rows.div_ceil(2), 3);
+                    ctx.CSSetShader(classify, None);
+                    ctx.Dispatch(w.div_ceil(64), 4 * rows, 3);
+                    ctx.CSSetShader(apply, None);
+                    ctx.Dispatch((area * 3 / 2).div_ceil(1024), 1, 1);
+                }
                 ctx.End(&stamps[2]);
+                if let Some(pair) = stages.as_ref().filter(|_| frames < 2) {
+                    ctx.CSSetShader(&pair[1], None);
+                    ctx.Dispatch(12, 4, 1);
+                }
                 ctx.CSSetShader(&check, None);
                 ctx.Dispatch(1, 1, 1);
                 samples.push(stamps);
@@ -180,7 +228,7 @@ fn execute(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
         ctx.Map(&stage, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
         status.copy_from_slice(std::slice::from_raw_parts(
             mapped.pData.cast::<u32>(),
-            MAX_FRAMES,
+            words,
         ));
         ctx.Unmap(&stage, 0);
         ctx.GetData(
@@ -189,6 +237,24 @@ fn execute(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
             std::mem::size_of_val(&clock) as u32,
             0,
         )?;
+    }
+    #[cfg(test)]
+    if audit {
+        let expected = include_bytes!("fixtures/detail.fnv");
+        for (row, data) in status[MAX_FRAMES..].chunks_exact(3 * 768).enumerate() {
+            for field in 0..3 {
+                for i in 0..768 {
+                    let idx = i * 3 + field;
+                    let off = 4 * (row * 768 * 3 + idx);
+                    let want = u32::from_le_bytes(expected[off..off + 4].try_into()?);
+
+                    if data[idx] != want {
+                        eprintln!("audit row={row} block={i} field={field} desc={:#x} want={want:#x} got={:#x}",data[i*3],data[idx]);
+                        break;
+                    }
+                }
+            }
+        }
     }
     let mut entropy = Vec::new();
     let mut reconstruction = Vec::new();
@@ -223,9 +289,12 @@ fn execute(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
     writeln!(
         log,
         "{}",
-        json!({"frames":frames,"verified":frames-failures,"failed_frames":failures,"entropy":distribution(entropy),"predict":distribution(reconstruction),"decode":distribution(total)})
+        json!({"frames":frames,"verified":frames-failures,"failed_frames":failures,"entropy":distribution(entropy),"reconstruction":distribution(reconstruction),"decode":distribution(total)})
     )?;
-    ensure!(failures == 0, "HEVC validation failed");
+    ensure!(
+        failures == 0,
+        "HEVC validation failed (95 = reconstructed checksum mismatch)"
+    );
     Ok(())
 }
 #[cfg(test)]
@@ -246,7 +315,7 @@ mod tests {
             input.extend(h.to_le_bytes());
             assert_eq!(
                 size(&mut input.as_slice()).ok(),
-                (h != 1088).then_some((w, h))
+                (h != 1088).then_some((w, h, false))
             );
         }
         let mut buf = vec![0; 37];
@@ -272,12 +341,15 @@ mod tests {
             windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
         )?;
         let mut log = Vec::new();
-        let result = execute(
-            &gpu,
-            &mut &include_bytes!("fixtures/detail.evh")[..],
-            &mut log,
-        );
-        eprintln!("{}", String::from_utf8_lossy(&log));
-        result
+        for mut fixture in [
+            &include_bytes!("fixtures/detail.evh")[..],
+            &include_bytes!("fixtures/quantized.evh")[..],
+        ] {
+            let result = execute(&gpu, &mut fixture, &mut log);
+            eprintln!("{}", String::from_utf8_lossy(&log));
+            result?;
+            log.clear();
+        }
+        Ok(())
     }
 }

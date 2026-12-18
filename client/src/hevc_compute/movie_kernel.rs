@@ -7,6 +7,15 @@ uint highY(){return (stream[4]+31)&~31u;}
 uint columns(){return wide()/32;}
 uint slices(){return highY()/32;}
 uint maxBlocks(){return columns()*96;}
+// Stream-level profile, not remotely negotiable. The entropy reader
+// validates it against the actual PPS, SPS and first slice of each row.
+uint ctuCount(){return columns()*slices();}
+uint descBase(){return 256+3*ctuCount();}
+uint blockIndex(uint r,uint b){return descBase()+maxBlocks()*r+b;}
+uint metaBase(){return descBase()+96*ctuCount();}
+uint edgeBase(){return metaBase()+96*ctuCount();}
+uint edgeAt(uint x,uint y){return edgeBase()+(y/4)*(wide()/4)+x/4;}
+uint unpackQ(uint row){return uint(jobs[208+row]);}
 // jobs: 40 slots each for slice offsets, counts, status and TU counts,
 // then SPS, PPS and error counters. Each CTU can describe 96 4x4 blocks.
 [numthreads(128,1,1)]
@@ -29,7 +38,10 @@ void movieIndex(uint3 tid:SV_DispatchThreadID){
         if(r>=slices() || address!=r*columns() || (r==0)!=(first==1)){InterlockedAdd(jobs[162],1);return;}
         if(ue()!=2){InterlockedAdd(jobs[162],1);return;}
         if(take(2)!=3){InterlockedAdd(jobs[162],1);return;}
-        if(se()!=-26){InterlockedAdd(jobs[162],1);return;}
+        int q=26+se();
+        if(q<0 || q>29 || (!MOVIE_QUANTIZED && q!=0)){InterlockedAdd(jobs[162],1);return;}
+        InterlockedAdd(jobs[168+r],int(j));
+        InterlockedAdd(jobs[208+r],q);
         if(take(2)!=3){InterlockedAdd(jobs[162],1);return;}
         if(take(bitsLeft)!=0 || failed!=0){InterlockedAdd(jobs[162],1);return;}
         InterlockedAdd(jobs[r],int(cursor));
@@ -63,18 +75,18 @@ void movieIndex(uint3 tid:SV_DispatchThreadID){
         if(ue()!=1){InterlockedAdd(jobs[162],1);return;}
         if(ue()!=4){InterlockedAdd(jobs[162],1);return;}
         if(ue()!=0){InterlockedAdd(jobs[162],1);return;}
-        if(take(11)!=2000 || failed!=0){InterlockedAdd(jobs[162],1);return;}
+        if(take(11)!=(MOVIE_QUANTIZED?2040:2000) || failed!=0){InterlockedAdd(jobs[162],1);return;}
         InterlockedAdd(jobs[160],1);
     }else if(typeByte==68){
         start(a);
-        if(take(32)!=0xc0adf133u){InterlockedAdd(jobs[162],1);return;}
-        if(take(8)!=0x24 || failed!=0){InterlockedAdd(jobs[162],1);return;}
+        if(take(32)!=(MOVIE_QUANTIZED?0xc0937c0cu:0xc0adf133u)){InterlockedAdd(jobs[162],1);return;}
+        if(take(8)!=(MOVIE_QUANTIZED?0xc9:0x24) || failed!=0){InterlockedAdd(jobs[162],1);return;}
         InterlockedAdd(jobs[161],1);
     }else if(typeByte<64)InterlockedAdd(jobs[162],1);
 }
 
 // H.265 section 9.3 context initializers for I slices, in local syntax order.
-static const uint initI[132]={
+static const uint initI[134]={
     153,200,139,141,157,154,184,184,63,153,138,138,
     94,138,182,154,154,111,141,154,110,110,124,125,
     140,153,125,127,140,109,111,143,127,111,79,108,
@@ -85,9 +97,9 @@ static const uint initI[132]={
     179,153,125,140,139,182,182,152,136,152,136,153,
     136,139,111,136,139,111,140,92,137,138,140,152,
     138,139,153,74,149,92,139,107,122,152,140,179,
-    166,182,140,227,122,197,138,153,136,167,152,152
+    166,182,140,227,122,197,138,153,136,167,152,152,139,139
 };
-groupshared uint states[132];
+groupshared uint states[134];
 groupshared uint nzAt[16],magnitudes[16],cg[64];
 groupshared uint puMode[16],chromaFlags[5];
 static uint rowId,blockCount;
@@ -212,7 +224,7 @@ void residual(uint L,uint c,uint mode,uint addr){
                 value+=uint(remainder(rice));
                 if(value>(3u<<rice))rice=min(4u,rice+1);
             }
-            if(value>255){failed=91;return;}
+            if(value>(MOVIE_QUANTIZED?32767:255)){failed=91;return;}
             picture[nzAt[j]]=(signs&(1u<<(nz-1-j)))!=0?0u-value:value;
         }
     }
@@ -255,6 +267,44 @@ uint intraModes(uint ox,uint oy,uint size,bool nx,uint col){
     return mc==first?34:mc;
 }
 uint compactBits(uint v){return (v&1)|((v>>1)&2)|((v>>2)&4);}
+// Classify SAO contexts once per CTU. Offset magnitudes are bounded
+// to seven in the 8-bit profile. Chroma shares an edge direction.
+void saoParameters(uint address,bool inherited){
+    if(inherited){
+        [unroll]for(uint c=0;c<3;c++)jobs[address+c]=jobs[address-3+c];
+        return;
+    }
+    [loop]for(uint plane=0;plane<2;plane++){
+        if(ctxBin(1)==0)continue;
+        bool edge=bypass()!=0;
+        uint kind=0;
+        [loop]for(uint j=0;j<=plane;j++){
+            uint offsets=0;
+            [loop]for(uint k=0;k<4;k++){
+                uint magnitude=0;
+                [loop]while(magnitude<7){if(bypass()==0)break;magnitude++;}
+                offsets|=magnitude<<(k*4);
+            }
+            [loop]for(uint k=0;k<4;k++){
+                if(((offsets>>(4*k))&7)!=0){
+                    bool negative=k>=2;
+                    if(!edge)negative=bypass()!=0;
+                    if(negative)offsets|=8u<<(k*4);
+                }
+            }
+            if(!edge)kind=1+bypassBits(5);
+            else if(j==0)kind=33+bypassBits(2);
+            jobs[address+plane+j]=int((kind<<16)|offsets);
+        }
+    }
+}
+void tagEdges(uint x,uint y,uint logN){
+    uint n=1u<<logN;
+    [loop]for(uint i=0;i<n;i+=4){
+        jobs[edgeAt(x,y+i)]|=1;
+        jobs[edgeAt(x+i,y)]|=2;
+    }
+}
 static bool deltaSeen;
 // Iterative depth-first traversal of the HEVC transform quadtree.
 // z counts 4x4 leaves within the coding unit.
@@ -291,9 +341,17 @@ void tree(uint ox,uint oy,uint rootL,bool nx,uint chromaMode){
             uint sx=((x>>scale)>>logN)<<logN,sy=((y>>scale)>>logN)<<logN;
             uint pred=c==0?mode:chromaMode;
             if(blockCount>=maxBlocks()){failed=93;return;}
-            jobs[192+maxBlocks()*rowId+blockCount]=int(sx|(sy<<11)|(pred<<22)|((logN-2)<<28)|(c<<30));
+            jobs[blockIndex(rowId,blockCount)]=int(sx|(sy<<11)|(pred<<22)|((logN-2)<<28)|(c<<30));
             blockCount++;
             uint coded=c==0?luma:(bits>>(c-1))&1;
+#if MOVIE_QUANTIZED
+            if(c==0)tagEdges(sx,sy,logN);
+            if(coded!=0){
+                uint skipTransform=0;
+                if(logN==2)skipTransform=ctxBin(c==0?132:133);
+                jobs[metaBase()+rowId*maxBlocks()+blockCount-1]=int(1+skipTransform);
+            }
+#endif
             if(coded!=0)residual(logN,c,pred,sampleOffset(sx,sy,c));
             if(failed!=0)return;
         }
@@ -308,29 +366,33 @@ uint movieRow(){
     baseWord=5;
     lengthBytes=stream[0];
     if(rowId+1<slices()){
-        uint next=uint(jobs[rowId+1]);
-        if(next<10+uint(jobs[rowId]))return 83;
-        // Stop just before the next start code. Header plus NAL fields
-        // consume up to ten bytes, depending on the address width.
-        lengthBytes=next-(5+((21+firstbithigh(columns()*slices()-1)+1+7)/8));
+        uint next=uint(jobs[168+rowId+1]);
+        if(next<=uint(jobs[rowId]))return 83;
+        lengthBytes=next;
     }
     start(uint(jobs[rowId]));
     span=510; offset=take(9);
     if(offset>=span)return 84;
-    qp=0;
-    [loop]for(uint i=0;i<132;i++)states[i]=initial(int(initI[i]));
+    qp=int(unpackQ(rowId));
+    [loop]for(uint i=0;i<134;i++)states[i]=initial(int(initI[i]));
     uint leftSplit=0;
     [loop]for(uint col=0;col<columns();col++){
         uint inherit=0;
         if(col!=0)inherit=ctxBin(0);
+#if MOVIE_QUANTIZED
+        saoParameters(256+3*(columns()*rowId+col),inherit!=0);
+#else
         if(inherit==0){
             if(ctxBin(1)!=0)return 85;
             if(ctxBin(1)!=0)return 85;
         }
+#endif
         leftSplit=ctxBin(2+leftSplit);
         deltaSeen=false;
         [loop]for(uint j=0;j<(leftSplit!=0?4:1);j++){
+#if !MOVIE_QUANTIZED
             if(ctxBin(5)==0)return 86;
+#endif
             bool nx=false;
             if(leftSplit!=0)nx=ctxBin(6)==0;
             uint ox=(j&1)*2,oy=(j>>1)*2;
@@ -412,7 +474,7 @@ void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
     // the same compile-time number of barriers, even on failed rows.
     [loop]for(uint block=0;block<MOVIE_COLUMNS*96;block++){
         bool validBlock=block<count;
-        uint d=uint(jobs[192+maxBlocks()*row+block]);
+        uint d=uint(jobs[blockIndex(row,block)]);
         uint x=d&2047,y=(d>>11)&2047,mode=(d>>22)&63,L=2+((d>>28)&3),c=d>>30;
         uint n=1u<<L;
         uint rowHeight=c==0?32:16;
@@ -477,5 +539,189 @@ void movieCheck(uint lane:SV_GroupIndex){
         if(code==0 && (check.x|(check.y<<16))!=stream[1])code=95;
         report[stream[2]]=0x80000000u|code;
     }
+}
+
+#if MOVIE_QUANTIZED
+// Separable HEVC integer transforms. The vertical result is confined to
+// this group. The second pass writes the residual back into its own slot.
+groupshared int verticalStage[1024];
+static const int basis[33]={90,90,90,90,89,88,87,85,83,82,80,78,75,73,70,67,64,61,57,54,50,46,43,38,36,31,25,22,18,13,9,4,0};
+static const int dst4[16]={29,55,74,84,74,74,0,-74,84,-29,-74,55,55,-84,74,-29};
+int weight(uint k,uint pos,uint L,bool sine){
+    if(sine)return dst4[4*k+pos];
+    if(k==0)return 64;
+    uint a=(k*(2*pos+1)<<(5-L))&127;
+    if(a>64)a=128-a;
+    return a>32?-basis[64-a]:basis[a];
+}
+[numthreads(64,1,1)]
+void movieInverse(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){
+    uint r=id.y,i=id.x;
+    uint d=uint(jobs[blockIndex(r,i)]);
+    uint flags=uint(jobs[metaBase()+r*maxBlocks()+i]);
+    uint x=d&2047,y=(d>>11)&2047,L=2+((d>>28)&3),c=d>>30,n=1u<<L;
+    bool coded=jobs[80+r]==0 && i<uint(jobs[120+r]) && flags!=0;
+    bool skip=flags==2;
+    bool sine=c==0 && L==2;
+    int q=int(unpackQ(r));
+    uint end=coded?n*n:0;
+    [loop]for(uint t=lane;t<end;t+=64){
+        uint u=t&(n-1),v=t>>L;
+        int sum=64;
+        if(skip){
+            uint p=sampleOffset(x+u,y+v,c);
+            picture[p]=uint((inverseQ(int(picture[p]),q,8,L)+16)>>5);
+        }else{
+            [loop]for(uint k=0;k<n;k++){
+                int level=int(picture[sampleOffset(x+u,y+k,c)]);
+                sum+=weight(k,v,L,sine)*inverseQ(level,q,8,L);
+            }
+            verticalStage[t]=clamp(sum>>7,-32768,32767);
+        }
+    }
+    // A group sync alone does not order UAV reads before UAV writes.
+    AllMemoryBarrierWithGroupSync();
+    [loop]for(uint t=lane;t<(skip?0:end);t+=64){
+        uint u=t&(n-1),v=t>>L;
+        int sum=2048;
+        [loop]for(uint k=0;k<n;k++)sum+=weight(k,u,L,sine)*verticalStage[v*n+k];
+        picture[sampleOffset(x+u,y+v,c)]=uint(clamp(sum>>12,-32768,32767));
+    }
+}
+// Intra-only pictures have bS=2 on aligned TU edges. Each lane
+// handles a four-line segment and reads at most four pixels per side.
+// Adjacent segments eight pixels apart cannot overwrite those samples.
+int4 side4(int idx,int step){
+    return int4(picture[idx],picture[idx+step],picture[idx+2*step],picture[idx+3*step]);
+}
+int curvature(int4 p){return abs(p.z-2*p.y+p.x);}
+bool strongSide(int4 p,int4 q,int beta,int tc){
+    return abs(p.w-p.x)+abs(q.w-q.x)<(beta>>3) &&
+           abs(p.x-q.x)<((5*tc+1)>>1) &&
+           2*(curvature(p)+curvature(q))<(beta>>2);
+}
+void filterSide(int idx,int step,int4 p,int4 q,int tc,int adjust,bool strong,bool second){
+    if(strong){
+        int3 filtered=int3((p.z+2*(p.y+p.x+q.x)+q.y+4)>>3,
+                           (p.z+p.y+p.x+q.x+2)>>2,
+                           (2*p.w+3*p.z+p.y+p.x+q.x+4)>>3);
+        int3 result=p.xyz+clamp(filtered-p.xyz,-2*tc,2*tc);
+        picture[idx]=uint(result.x);
+        picture[idx+step]=uint(result.y);
+        picture[idx+2*step]=uint(result.z);
+    }else{
+        picture[idx]=uint(clamp(p.x+adjust,0,255));
+        if(second){
+            int d=((((p.z+p.x+1)>>1)-p.y+adjust)>>1);
+            picture[idx+step]=uint(clamp(p.y+clamp(d,-(tc>>1),tc>>1),0,255));
+        }
+    }
+}
+void deblock(uint3 id,bool verticalEdge){
+    uint c=id.z;
+    uint factor=uint(c!=0);
+    uint x=id.x*(verticalEdge?8:4),y=id.y*(verticalEdge?4:8);
+    uint w=wide()>>factor;
+    if((verticalEdge?x:y)==0 || x>=w || y>=(highY()>>factor))return;
+    if((jobs[edgeAt(x<<factor,y<<factor)]&(verticalEdge?1:2))==0)return;
+    uint row=(y<<factor)>>5;
+    int qv=int(unpackQ(row));
+    if(!verticalEdge && ((y<<factor)&31)==0)qv=(qv+int(unpackQ(row-1))+1)>>1;
+    if(qv<16)return;
+    int beta=qv<29?qv-10:2*qv-38;
+    int tc=qv<25?1:(qv<29?2:3);
+    int dx=verticalEdge?1:int(w),dy=verticalEdge?int(w):1;
+    int idx=int(sampleOffset(x,y,c));
+    bool strong=false,sp=false,sq=false;
+    if(c==0){
+        int4 a=side4(idx-dx,-dx),b=side4(idx,dx);
+        int4 e=side4(idx+3*dy-dx,-dx),f=side4(idx+3*dy,dx);
+        int dp=curvature(a)+curvature(e),dq=curvature(b)+curvature(f);
+        if(dp+dq>=beta)return;
+        strong=strongSide(a,b,beta,tc) && strongSide(e,f,beta,tc);
+        sp=dp<((beta+(beta>>1))>>3);
+        sq=dq<((beta+(beta>>1))>>3);
+    }
+    [loop]for(int k=0;k<4;k++){
+        int o=idx+k*dy;
+        int4 p=side4(o-dx,-dx),q=side4(o,dx);
+        int d=c==0?(9*(q.x-p.x)-3*(q.y-p.y)+8)>>4:(4*(q.x-p.x)+p.y-q.y+4)>>3;
+        if(c==0 && !strong && abs(d)>=10*tc)continue;
+        d=clamp(d,-tc,tc);
+        filterSide(o-dx,-dx,p,q,tc,d,strong,sp);
+        filterSide(o,dx,q,p,tc,-d,strong,sq);
+    }
+}
+[numthreads(8,8,1)]
+void movieVertical(uint3 id:SV_DispatchThreadID){deblock(id,true);}
+[numthreads(8,8,1)]
+void movieHorizontal(uint3 id:SV_DispatchThreadID){deblock(id,false);}
+
+// Reuse the now-dead descriptor storage for signed 4-bit SAO corrections.
+// Separate classification from application so all neighbours are original.
+int correction(uint x,uint y,uint c,uint params){
+    uint kind=params>>16;
+    if(kind==0)return 0;
+    uint loc=sampleOffset(x,y,c);
+    int val=int(picture[loc]);
+    uint which;
+    if(kind<=32){
+        which=(uint(val/8)+33-kind)&31;
+        if(which>=4)return 0;
+    }else{
+        uint dir=kind-33;
+        uint w=wide()>>uint(c!=0),h=highY()>>uint(c!=0);
+        if(dir!=1 && (x==0 || x+1==w))return 0;
+        if(dir!=0 && (y==0 || y+1==h))return 0;
+        int dist=dir==0?1:(dir==1?int(w):(dir==2?int(w)+1:1-int(w)));
+        int cls=sign(val-int(picture[int(loc)+dist]))+sign(val-int(picture[int(loc)-dist]));
+        if(cls==0)return 0;
+        which=uint(cls<0?cls+2:cls+1);
+    }
+    uint entry=(params>>(which*4))&15;
+    return (entry&8)!=0?-int(entry&7):int(entry);
+}
+[numthreads(8,8,1)]
+void movieClassify(uint3 id:SV_DispatchThreadID){
+    uint c=id.z,x=id.x*8,y=id.y,shift=uint(c!=0);
+    if(x>=(wide()>>shift) || y>=(highY()>>shift))return;
+    uint ctu=((y<<shift)>>5)*columns()+((x<<shift)>>5);
+    uint params=uint(jobs[256+ctu*3+c]);
+    uint packedDelta=0;
+    if(params!=0){
+        [unroll]for(uint j=0;j<8;j++)packedDelta|=(uint(correction(x+j,y,c,params))&15)<<(4*j);
+    }
+    jobs[descBase()+sampleOffset(x,y,c)/8]=int(packedDelta);
+}
+[numthreads(128,1,1)]
+void movieApply(uint3 tid:SV_DispatchThreadID){
+    uint startPos=tid.x*8;
+    if(startPos>=wide()*highY()*3/2)return;
+    int v=jobs[descBase()+tid.x];
+    if(v!=0){
+        [unroll]for(uint i=0;i<8;i++){
+            int d=(v<<(28-4*i))>>28;
+            picture[startPos+i]=uint(clamp(int(picture[startPos+i])+d,0,255));
+        }
+    }
+}
+
+#endif
+
+// Synthetic regression only. Emit one fingerprint per transform block
+// so failures can distinguish CABAC, addressing and prediction.
+[numthreads(64,1,1)]
+void movieAudit(uint3 id:SV_DispatchThreadID){
+    uint row=id.y,i=id.x;
+    if(i>=uint(jobs[120+row]))return;
+    uint d=uint(jobs[blockIndex(row,i)]);
+    uint x=d&2047,y=(d>>11)&2047,L=2+((d>>28)&3),c=d>>30,n=1u<<L;
+    uint hash=2166136261u;
+    [loop]for(uint t=0;t<n*n;t++){
+        hash=(hash^picture[sampleOffset(x+(t&(n-1)),y+(t>>L),c)])*16777619u;
+    }
+    uint addr=300+3*((stream[2]*4+row)*768+i);
+    report[addr]=d;
+    report[addr+MOVIE_AUDIT]=hash;
 }
 "#;
