@@ -5,12 +5,16 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match &args[..] {
         #[cfg(feature = "nvenc")]
-        [command, output] if command == "evohevc-stream" => {
+        [command, output] if command == "evohevc-stream" || command == "evohevc-live-sample" => {
+            let live = command == "evohevc-live-sample";
             if output == "-" {
-                return evoparseq_core::evohevc_sample::write_stream(&mut std::io::stdout().lock());
+                return evoparseq_core::evohevc_sample::write_profile(
+                    &mut std::io::stdout().lock(),
+                    live,
+                );
             }
             let mut file = std::fs::File::create_new(output)?;
-            return evoparseq_core::evohevc_sample::write_stream(&mut file);
+            return evoparseq_core::evohevc_sample::write_profile(&mut file, live);
         }
         [command, action] if command == "installer" => {
             return evoparseq_host::installer_action(action, None)

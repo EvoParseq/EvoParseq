@@ -55,11 +55,13 @@ impl Configuration {
         let mut state = self.desired.lock().unwrap();
         anyhow::ensure!(
             state.applied.is_none_or(|v| (
+                v.video.evohevc,
                 v.video.codec,
                 v.video.hdr,
                 v.video.ten_bit,
                 v.video.full_chroma
             ) == (
+                value.video.evohevc,
                 value.video.codec,
                 value.video.hdr,
                 value.video.ten_bit,

@@ -79,12 +79,16 @@ impl From<LiveVideo> for [u32; 5] {
         ]
     }
 }
+// Legacy peers reject the unknown high codec word instead of sending
+// an incompatible HEVC profile. Standard codec words remain unchanged.
+const EVOHEVC_FLAG: u32 = 1 << 24;
 impl TryFrom<[u32; 5]> for LiveVideo {
     type Error = anyhow::Error;
     fn try_from(v: [u32; 5]) -> Result<Self> {
         Self {
             video: crate::config::Video {
-                codec: crate::config::VideoCodec::from_id(1 + (v[4] >> 16))?,
+                evohevc: v[4] & EVOHEVC_FLAG != 0,
+                codec: crate::config::VideoCodec::from_id(1 + ((v[4] & !EVOHEVC_FLAG) >> 16))?,
                 ten_bit: v[4] & 0x2000 != 0,
                 hdr: v[4] & 0x8000 != 0,
                 full_chroma: v[4] & 0x4000 != 0,
@@ -96,6 +100,43 @@ impl TryFrom<[u32; 5]> for LiveVideo {
             slice_rows: v[4] & 0x1fff,
         }
         .validate()
+    }
+}
+#[test]
+fn compute_profile_requires_explicit_compatible_format() {
+    use crate::config::{Video, VideoCodec};
+    let mut v = Video {
+        codec: VideoCodec::Hevc,
+        evohevc: true,
+        ..Default::default()
+    };
+    for (width, height) in [(1280, 720), (1920, 1080)] {
+        v.width = width;
+        v.height = height;
+        let live = LiveVideo {
+            video: v,
+            slice_rows: 0,
+        };
+        assert_eq!(LiveVideo::decode(&live.encode().unwrap()).unwrap(), live);
+        let mut words = <[u32; 5]>::from(live);
+        assert!(VideoCodec::from_id(1 + (words[4] >> 16)).is_err());
+        words[4] &= !EVOHEVC_FLAG;
+        assert!(!LiveVideo::try_from(words).unwrap().video.evohevc);
+    }
+    for bad in [
+        Video { hdr: true, ..v },
+        Video { ten_bit: true, ..v },
+        Video {
+            full_chroma: true,
+            ..v
+        },
+        Video {
+            codec: VideoCodec::Av1,
+            ..v
+        },
+        Video { width: 2560, ..v },
+    ] {
+        assert!(bad.validate().is_err());
     }
 }
 #[test]
@@ -137,6 +178,7 @@ impl LiveVideo {
     // The low 13 bits hold rows. Zero high bits preserve H.264 ECF1 packets.
     fn format_word(self) -> u32 {
         ((self.video.codec as u32 - 1) << 16)
+            | (u32::from(self.video.evohevc) * EVOHEVC_FLAG)
             | (u32::from(self.video.ten_bit) << 13)
             | (u32::from(self.video.hdr) << 15)
             | (u32::from(self.video.full_chroma) << 14)

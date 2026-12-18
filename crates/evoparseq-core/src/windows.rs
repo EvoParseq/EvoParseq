@@ -1164,6 +1164,10 @@ impl Capture {
                 .SetMultithreadProtected(true);
             log::info!(target:crate::diagnostics::TARGET,"video_adapter vendor={:#x} codec={:?} hdr={} full_chroma={}",identity.vendor_id,video.codec,video.hdr,video.full_chroma);
             ensure!(
+                !video.evohevc || (cfg!(feature = "nvenc") && identity.vendor_id == 0x10de),
+                crate::config::EncoderIssue::Unsupported(video.codec)
+            );
+            ensure!(
                 !video.full_chroma
                     || (matches!(identity.vendor_id, 0x10de | 0x8086)
                         && video.codec == crate::config::VideoCodec::Hevc),

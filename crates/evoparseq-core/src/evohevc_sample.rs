@@ -34,6 +34,10 @@ fn plane(
 }
 
 pub fn write_stream(out: &mut dyn Write) -> Result<()> {
+    write_profile(out, false)
+}
+
+pub fn write_profile(out: &mut dyn Write, live: bool) -> Result<()> {
     let adapter = crate::gpu_windows::enumerate()?
         .into_iter()
         .find(|a| a.preference.vendor_id == 0x10de)
@@ -59,8 +63,9 @@ pub fn write_stream(out: &mut dyn Write) -> Result<()> {
     let ctx = ctx.context("D3D context")?;
     let video = Video {
         codec: VideoCodec::Hevc,
-        width: 256,
-        height: 128,
+        evohevc: live,
+        width: if live { 1920 } else { 256 },
+        height: if live { 1080 } else { 128 },
         fps: 60,
         bitrate: 30_000_000,
         ..Video::default()
@@ -89,6 +94,9 @@ pub fn write_stream(out: &mut dyn Write) -> Result<()> {
     let mut encoder = crate::nvenc::Encoder::open(&device, video, 0)?;
     encoder.ensure_full();
     for frame in 0..60u64 {
+        if live && frame == 40 {
+            encoder.request_keyframe();
+        }
         if frame == 0 || frame == 30 {
             let [l, u, v] = if frame == 0 {
                 [81., 90., 240.]
@@ -104,7 +112,7 @@ pub fn write_stream(out: &mut dyn Write) -> Result<()> {
         }
         let (bytes, _) = encoder.encode(&texture, (frame + 1) * video.duration_100ns() as u64)?;
         ensure!(
-            (1..=8192).contains(&bytes.len()),
+            (1..=if live { 8_388_608 } else { 8192 }).contains(&bytes.len()),
             "unexpected diagnostic picture size"
         );
         out.write_all(&(bytes.len() as u32).to_le_bytes())?;

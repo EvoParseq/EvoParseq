@@ -160,6 +160,7 @@ pub fn choices(presets: &[&str], current: &str) -> Vec<String> {
 }
 #[derive(Clone)]
 pub struct VideoDraft {
+    pub evohevc: bool,
     pub hdr: bool,
     pub ten_bit: bool,
     pub full_chroma: bool,
@@ -175,6 +176,7 @@ impl VideoDraft {
     }
     pub fn from_video(video: evoparseq_core::config::Video) -> Self {
         Self {
+            evohevc: video.evohevc,
             codec: video.codec,
             hdr: video.hdr,
             ten_bit: video.ten_bit,
@@ -217,6 +219,7 @@ impl VideoDraft {
     }
     pub fn video(&self) -> Result<evoparseq_core::config::Video> {
         evoparseq_core::config::Video {
+            evohevc: self.evohevc,
             codec: self.codec,
             hdr: self.hdr,
             ten_bit: self.ten_bit,

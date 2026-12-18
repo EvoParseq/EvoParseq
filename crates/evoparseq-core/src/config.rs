@@ -326,6 +326,8 @@ fn encoder_reports_are_bounded_and_distinguish_unsupported_from_init() {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Video {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub evohevc: bool,
     #[serde(default)]
     pub codec: VideoCodec,
     #[serde(default)]
@@ -344,6 +346,7 @@ impl Video {
         self.hdr || self.ten_bit
     }
     pub const MAXIMUM: Self = Self {
+        evohevc: false,
         codec: VideoCodec::H264,
         hdr: false,
         ten_bit: false,
@@ -354,6 +357,14 @@ impl Video {
         bitrate: 200_000_000,
     };
     pub fn validate(self) -> Result<Self> {
+        ensure!(
+            !self.evohevc
+                || (self.codec == VideoCodec::Hevc
+                    && !self.is_10bit()
+                    && !self.full_chroma
+                    && matches!((self.width, self.height), (1280, 720) | (1920, 1080))),
+            "EvoHEVC requires HEVC 8-bit SDR 4:2:0 at 720p or 1080p"
+        );
         ensure!(
             self.codec != VideoCodec::H264 || !(self.is_10bit() || self.full_chroma),
             "advanced color requires HEVC or AV1"
@@ -390,6 +401,7 @@ impl Video {
 impl Default for Video {
     fn default() -> Self {
         Self {
+            evohevc: false,
             codec: VideoCodec::H264,
             hdr: false,
             ten_bit: false,

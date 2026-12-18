@@ -200,6 +200,26 @@ fn configuration(mut config: NV_ENC_CONFIG, video: Video, rows: u32) -> NV_ENC_C
             hevc.outputBitDepth = NV_ENC_BIT_DEPTH::DEPTH_10;
         }
         hevc.set_chromaFormatIDC(if video.full_chroma { 3 } else { 1 });
+        if video.evohevc {
+            // Fixed IP profile for the compute decoder. Keep HEVC Main
+            // on the regular CBR path unless the peer explicitly opts in.
+            let rc = &mut config.rcParams;
+            rc.rateControlMode = NV_ENC_PARAMS_RC_MODE::CONSTQP;
+            rc.averageBitRate = 0;
+            rc.maxBitRate = 0;
+            rc.vbvBufferSize = 0;
+            rc.vbvInitialDelay = 0;
+            rc.set_enableAQ(0);
+            rc.set_enableMinQP(0);
+            rc.set_enableMaxQP(0);
+            rc.set_enableInitialRCQP(0);
+            rc.constQP.qpIntra = 19;
+            rc.constQP.qpInterP = 24;
+            rc.constQP.qpInterB = 24;
+            hevc.maxNumRefFramesInDPB = 1;
+            hevc.sliceMode = 3;
+            hevc.sliceModeData = video.height.div_ceil(32);
+        }
         hevc.idrPeriod = NVENC_INFINITE_GOPLENGTH;
         hevc.set_repeatSPSPPS(1);
         hevc.tfLevel = NV_ENC_TEMPORAL_FILTER_LEVEL::LEVEL_0;
@@ -326,7 +346,7 @@ impl Encoder {
             *this.config = configuration(preset.presetCfg, video, rows);
             let initialize = this.api.table.nvEncInitializeEncoder.unwrap();
             let original = *this.config;
-            if video.codec != VideoCodec::H264 {
+            if video.codec != VideoCodec::H264 && !video.evohevc {
                 split_config(&mut this.config, video.codec);
                 let mut init = initialization(video, &mut this.config);
                 init.set_reportSliceOffsets(1);
@@ -476,7 +496,7 @@ impl Encoder {
         self.force.set(true);
     }
     pub(crate) fn set_bitrate(&mut self, bitrate: u32) -> Result<()> {
-        if bitrate == self.video.bitrate {
+        if self.video.evohevc || bitrate == self.video.bitrate {
             return Ok(());
         }
         let video = Video {
@@ -1060,6 +1080,40 @@ mod tests {
     }
     fn calls() -> Vec<&'static str> {
         TRACE.with(|trace| trace.borrow().calls.clone())
+    }
+    #[test]
+    fn compute_hevc_has_one_reference_and_one_slice_per_ctu_row() {
+        for (width, height, rows) in [(1280, 720, 23), (1920, 1080, 34)] {
+            let video = Video {
+                codec: VideoCodec::Hevc,
+                evohevc: true,
+                width,
+                height,
+                ..Video::default()
+            };
+            let cfg = configuration(pod(), video, 0);
+            assert_eq!(cfg.rcParams.rateControlMode, NV_ENC_PARAMS_RC_MODE::CONSTQP);
+            assert_eq!(cfg.rcParams.constQP.qpInterP, 24);
+            assert_eq!(cfg.rcParams.constQP.qpIntra, 19);
+            // SAFETY: configuration selected HEVC Main.
+            let h = unsafe { cfg.encodeCodecConfig.hevcConfig };
+            assert_eq!(
+                (h.maxNumRefFramesInDPB, h.sliceMode, h.sliceModeData),
+                (1, 3, rows)
+            );
+            let original = configuration(
+                pod(),
+                Video {
+                    evohevc: false,
+                    ..video
+                },
+                0,
+            );
+            assert_eq!(
+                original.rcParams.rateControlMode,
+                NV_ENC_PARAMS_RC_MODE::CBR
+            );
+        }
     }
     #[test]
     fn nvenc_config_versions_zero_b_frames_and_one_frame_vbv_are_explicit() {
