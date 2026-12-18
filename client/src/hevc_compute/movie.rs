@@ -135,6 +135,8 @@ pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Re
         log,
         bits,
         matches!(target, "intel-window" | "amd-window"),
+        #[cfg(test)]
+        false,
     )
     .inspect_err(|error| {
         // Only report known classification and numeric HRESULT, never paths or driver text.
@@ -216,7 +218,7 @@ fn paced(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
 // Only a separate array of pass/fail words is staged after all frames.
 #[cfg(test)]
 fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write, bits: Option<u32>) -> Result<()> {
-    replay_output(gpu, input, log, bits, false)
+    replay_output(gpu, input, log, bits, false, false)
 }
 fn replay_output(
     gpu: &Gpu,
@@ -224,6 +226,7 @@ fn replay_output(
     log: &mut dyn Write,
     bits: Option<u32>,
     windowed: bool,
+    #[cfg(test)] force_xe: bool,
 ) -> Result<()> {
     let (w, h, profile) = size(input)?;
     ensure!(matches!(profile, b'5' | b'6'), "replay needs EVH5 or EVH6");
@@ -233,7 +236,15 @@ fn replay_output(
     } else {
         0
     };
-    let mut decoder = super::Decoder::create(&gpu.device, &gpu.ctx, w, h, bits)?;
+    let mut decoder = super::Decoder::create_profile(
+        &gpu.device,
+        &gpu.ctx,
+        w,
+        h,
+        bits,
+        #[cfg(test)]
+        force_xe,
+    )?;
     let verify = gpu.compile(s!("movieCheck"))?;
     let mut packet_buf = vec![0u32; 5 + crate::video_output::MAX_BYTES / 4];
     let init = packet_buf
@@ -494,6 +505,19 @@ mod tests {
         let matching: serde_json::Value = serde_json::from_slice(&log)?;
         assert_eq!(matching["exact_samples"], 49152);
         assert_eq!(matching["verified"], 1);
+        // Exercise the same signed projections and paired unpack on the
+        // Intel shader selection even when the CI adapter is WARP.
+        log.clear();
+        replay_output(&gpu, &mut exact.as_slice(), &mut log, None, false, true)?;
+        log.clear();
+        replay_output(
+            &gpu,
+            &mut &include_bytes!("fixtures/motion_qp.evh")[..],
+            &mut log,
+            None,
+            false,
+            true,
+        )?;
         exact[20 + size..].fill(0);
         log.clear();
         assert!(replay(&gpu, &mut exact.as_slice(), &mut log, None).is_err());

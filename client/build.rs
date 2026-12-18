@@ -27,6 +27,7 @@ fn compile_evohevc() {
     let source = format!("{}\n{}", kernel::SOURCE, movie_kernel::SOURCE);
     for entry in [
         "cpuRows",
+        "cpuRowsXe",
         "cpuBlocks",
         "cpuBlocksXe",
         "resetFrame",
@@ -37,8 +38,10 @@ fn compile_evohevc() {
         "inverse32Xe",
         "nativeDisplay",
         "movieMotion",
+        "movieMotionXe",
         "fractionalMotion",
         "moviePredict",
+        "moviePredictXe",
         "movieVertical",
         "movieHorizontal",
         "movieClassify",

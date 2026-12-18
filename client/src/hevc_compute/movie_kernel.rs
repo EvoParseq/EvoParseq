@@ -185,8 +185,7 @@ void reconstructMotion(uint index,int pred,bool skip){
 }
 // The common pass has no groupshared storage or barriers. A fractional
 // chroma vector may still have integer luma, so classify each plane.
-[numthreads(8,8,1)]
-void movieMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
+void movieMotionImpl(uint3 gid,uint lane,bool xe){
     uint2 base=gid.xy*8;
     int tag=jobs[edgeAt(base.x,base.y)]>>12;
     if(jobs[80+(base.y>>5)]!=0 || tag==0)return;
@@ -241,8 +240,8 @@ void movieMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
             uint stepSize=phase.x!=0?1:wide()>>shift;
             uint phaseId=phase.x|phase.y;
             // The first luma tap at phase 3 and last at phase 1 are zero.
-            uint beginTap=uint(shift==0 && phaseId==3);
-            uint endTap=n-uint(shift==0 && phaseId==1);
+            uint beginTap=uint(xe && shift==0 && phaseId==3);
+            uint endTap=n-uint(xe && shift==0 && phaseId==1);
             int sum=32;
             [branch]if(all(first>=0) && all(last<=limit)){
                 uint addr=sampleOffset(first.x,first.y,c);
@@ -257,6 +256,10 @@ void movieMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
         }
     }
 }
+[numthreads(8,8,1)]
+void movieMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){movieMotionImpl(gid,lane,false);}
+[numthreads(8,8,1)]
+void movieMotionXe(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){movieMotionImpl(gid,lane,true);}
 // Only cells with a two-axis filter enter this grid.
 [numthreads(8,8,1)]
 void fractionalMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
@@ -332,7 +335,7 @@ static const int inverseSlope[9]={0,4096,1638,910,630,482,390,315,256};
 int projection(int k,int axis,int inv){
     return k>=0?axis*k:-axis*((128-k*inv)>>8);
 }
-int predictSample(uint mode,int i,int j,int n,uint L,uint c,int dc){
+int predictSample(uint mode,int i,int j,int n,uint L,uint c,int dc,bool xe){
     if(mode==1){
         if(c==0 && n<32){
             if(i==0 && j==0)return (neighbor(-1)+neighbor(1)+2*dc+2)>>2;
@@ -355,7 +358,7 @@ int predictSample(uint mode,int i,int j,int n,uint L,uint c,int dc){
     bool filtered=c==0 && n>4 && dist>(n==8?7:(n==16?1:0));
     // The diagonal modes have integer projections. Adjacent lanes
     // use the same staged edge samples without slope or inverse lookup.
-    if(mode==18 || mode==2 || mode==34){
+    if(xe && (mode==18 || mode==2 || mode==34)){
         int refIndex=mode==18?i-j:((mode==2?-1:1)*(i+j+2));
         return refValue(refIndex,n,filtered);
     }
@@ -389,8 +392,7 @@ uint availableEdges(uint x,uint y,uint c,uint n,uint row,uint mode){
     if(y+n<(((row+1)*32)>>shift) && zOrder(x-1,y+n,c)<startZ)flags|=2;
     return flags;
 }
-[numthreads(64,1,1)]
-void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
+void moviePredictImpl(uint3 groupId,uint lane,bool xe){
     uint row=groupId.x;
     // Chroma descriptors are emitted in Cb/Cr pairs. Each half-group
     // owns one independent block and its own edges at the same Z index.
@@ -420,7 +422,7 @@ void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
         // small blocks. DC keeps its paired sum. The two chroma half-groups
         // still own disjoint banks and the same synchronization points.
         uint extent=shortEdge?n:2*n;
-        [branch]if(mode!=1 && extent*2<=lanes && x>0 && y>firstY){
+        [branch]if(xe && mode!=1 && extent*2<=lanes && x>0 && y>firstY){
             if(lane<extent*2){
                 bool top=lane<extent;
                 uint k=lane&(extent-1);
@@ -461,13 +463,17 @@ void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
         [loop]for(uint t=lane;t<n*n;t+=lanes){
             uint dx=t&(n-1),dy=t>>L;
             uint loc=sampleOffset(x+dx,y+dy,c);
-            int sampleYuv=predictSample(mode,int(dx),int(dy),int(n),L,c,dc);
+            int sampleYuv=predictSample(mode,int(dx),int(dy),int(n),L,c,dc,xe);
             [branch]if(coded)sampleYuv+=residualAt(loc);
             picture[loc]=uint(clamp(sampleYuv,0,255));
         }
         AllMemoryBarrierWithGroupSync();
     }
 }
+[numthreads(64,1,1)]
+void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){moviePredictImpl(groupId,lane,false);}
+[numthreads(64,1,1)]
+void moviePredictXe(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){moviePredictImpl(groupId,lane,true);}
 // Adler-32 with zero seed as used by framecrc. Reduce weighted
 // contributions on device. No frame or digest leaves the GPU.
 groupshared uint3 sums[128];
@@ -831,7 +837,7 @@ void movieApply(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
 // Prefix counts let separate CTUs populate the same ordered descriptor lists.
 Buffer<uint> syntaxWords:register(t1);
 uint slab(uint row){return row*columns()*2048;}
-uint motionInfo(){
+uint motionInfo(bool xe){
     if(predictive()&&report[stream[1]]!=0x80000000u)return 100;
     uint root=slab(rowId);
     blockCount=uint2(syntaxWords[root],syntaxWords[root+1]);
@@ -895,7 +901,9 @@ uint motionInfo(){
                 }
             }
         }
-        previousRight=nextRight;
+        if(xe)previousRight=nextRight;
+        else if(fullTags[col]==0)previousRight=rowVectors[3*(wide()>>3)+4*col+3];
+        else previousRight=nextRight;
     }
     // Reserve all two-axis interpolation records with one atomic per row.
     uint offset=0;
@@ -905,8 +913,7 @@ uint motionInfo(){
 }
 // One ordered AMVP/merge walk per row. Only the producer accesses
 // rowTags for valid entries until the second group barrier.
-[numthreads(32,1,1)]
-void cpuRows(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){
+void cpuRowsImpl(uint3 id,uint lane,bool xe){
     rowId=id.x;
     uint cells=16*columns();
     [loop]for(uint col=lane;col<columns();col+=32)fullTags[col]=0;
@@ -915,7 +922,7 @@ void cpuRows(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){
     if(lane==0){
         blockCount=0;codedCount=0;
         jobs[208+rowId]=int(syntaxWords[slab(rowId)+2]);
-        uint code=motionInfo();
+        uint code=motionInfo(xe);
         rowValid=uint(code==0);
         scheduleRow(code);
     }
@@ -942,6 +949,10 @@ void cpuRows(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){
         }
     }
 }
+[numthreads(32,1,1)]
+void cpuRows(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){cpuRowsImpl(id,lane,false);}
+[numthreads(32,1,1)]
+void cpuRowsXe(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){cpuRowsImpl(id,lane,true);}
 // At most six records and one reservation per CTU. Invalid rows must
 // clear even their inactive planes before this surface can be reused.
 void scheduleSao(uint ctu,uint active){
@@ -1023,15 +1034,15 @@ void unpackBlocks(uint col,uint r,bool xe){
         uint stride=wide()>>uint(c!=0),tuBase=sampleOffset(sx,sy,c);
         [loop]for(uint t=0;t<side*side;t++){
             uint g=syntaxWords[p++],mask=syntaxWords[p++];
-            if(mask==0){
+            if(xe && mask==0){
                 if(g==0)break;
                 continue;
             }
             uint2 offset=4*scanCoord(g,side,order);
-            uint origin=tuBase+offset.y*stride+offset.x;
-            maxAxis|=offset.x|offset.y;
+            uint origin=xe?tuBase+offset.y*stride+offset.x:sampleOffset(sx+offset.x,sy+offset.y,c);
+            if(mask!=0)maxAxis|=offset.x|offset.y;
             // A lone group-local DC has neither a scan nor a second cursor.
-            if(mask==1){
+            if(xe && mask==1){
                 picture[origin]=pendingValue(int(syntaxWords[p++]<<16)>>16);
                 if(g==0)break;
                 continue;

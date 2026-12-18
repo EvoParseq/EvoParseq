@@ -839,6 +839,24 @@ impl Decoder {
         height: u32,
         required_bits: Option<u32>,
     ) -> Result<Self> {
+        Self::create_profile(
+            device,
+            ctx,
+            width,
+            height,
+            required_bits,
+            #[cfg(test)]
+            false,
+        )
+    }
+    pub(super) fn create_profile(
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        width: u32,
+        height: u32,
+        required_bits: Option<u32>,
+        #[cfg(test)] force_xe: bool,
+    ) -> Result<Self> {
         ensure!(
             matches!(
                 (width, height),
@@ -876,12 +894,26 @@ impl Decoder {
         // SAFETY: query only the adapter belonging to this decoder device.
         let vendor =
             unsafe { dxgi.GetAdapter().and_then(|a| a.GetDesc()) }.map_or(0, |d| d.VendorId);
+        #[cfg(test)]
+        let vendor = if force_xe { super::INTEL } else { vendor };
         let shaders = [
             kernel!("resetFrame"),
-            kernel!("cpuRows"),
+            if vendor == super::INTEL {
+                kernel!("cpuRowsXe")
+            } else {
+                kernel!("cpuRows")
+            },
             kernel!("inverse4"),
-            kernel!("movieMotion"),
-            kernel!("moviePredict"),
+            if vendor == super::INTEL {
+                kernel!("movieMotionXe")
+            } else {
+                kernel!("movieMotion")
+            },
+            if vendor == super::INTEL {
+                kernel!("moviePredictXe")
+            } else {
+                kernel!("moviePredict")
+            },
             kernel!("movieVertical"),
             kernel!("movieHorizontal"),
             kernel!("movieClassify"),
