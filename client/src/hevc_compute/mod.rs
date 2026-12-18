@@ -1,4 +1,4 @@
-//! EvoHEVC offline HEVC compute conformance probe. No session inputs or decoder fallback.
+//! EvoHEVC synthetic HEVC compute conformance probe. No session inputs or decoder fallback.
 //! The GPU verifies synthetic samples. Only a status word per test leaves the device.
 mod kernel;
 use anyhow::{ensure, Context, Result};
@@ -193,17 +193,6 @@ const SEQUENCES: &[Sequence] = &[
         golden: [yuv(126, 128, 128); 4],
     },
     Sequence {
-        label: "run60",
-        bytes: include_bytes!("fixtures/run60.hevc"),
-        width: 256,
-        height: 128,
-        depth: 8,
-        chroma: 1,
-        frames: 60,
-        change_at: 30,
-        golden: [RED, RED, BLUE, BLUE],
-    },
-    Sequence {
         label: "slide60",
         bytes: include_bytes!("fixtures/slide60.hevc"),
         width: 256,
@@ -241,6 +230,36 @@ impl Sequence {
         words
     }
 }
+const MAX_PACKET: usize = 8192;
+
+// Only transport framing gets read here. NAL and slice parsing remain on the GPU.
+fn read_packet(reader: &mut dyn std::io::Read, words: &mut [u32]) -> Result<()> {
+    let mut prefix = [0; 4];
+    reader.read_exact(&mut prefix)?;
+    let len = u32::from_le_bytes(prefix) as usize;
+    ensure!(
+        (1..=MAX_PACKET).contains(&len) && words.len() == 9 + MAX_PACKET / 4,
+        "invalid probe packet"
+    );
+    words[0] = len as u32;
+    // SAFETY: u32 accepts any bit pattern. The exclusive byte view is
+    // bounded by the payload capacity and ends before the D3D11 upload.
+    let bytes =
+        unsafe { std::slice::from_raw_parts_mut(words[9..].as_mut_ptr().cast::<u8>(), len) };
+    reader.read_exact(bytes)?;
+    Ok(())
+}
+const HOST_SAMPLE: Sequence = Sequence {
+    label: "host_nvenc",
+    bytes: &[],
+    width: 256,
+    height: 128,
+    depth: 8,
+    chroma: 1,
+    frames: 60,
+    change_at: 30,
+    golden: [RED, RED, BLUE, BLUE],
+};
 struct Kernels {
     entropy: ID3D11ComputeShader,
     reconstruct: ID3D11ComputeShader,
@@ -371,16 +390,8 @@ impl Gpu {
         }
         out.context("query")
     }
-    fn verify(&self, layout: Layout, log: &mut dyn Write) -> Result<()> {
-        writeln!(log, "{}", json!({"stage":"prepare_intra_kernels"}))?;
-        let baseline = Kernels {
-            entropy: self.shader(layout, s!("entropy"))?,
-            reconstruct: self.shader(layout, s!("reconstruct"))?,
-            verifier: self.shader(layout, s!("verify"))?,
-        };
-        self.dispatch(layout, &baseline, None, log)?;
-        writeln!(log, "{}", json!({"stage":"prepare_nvenc_kernels"}))?;
-        let nv = Kernels {
+    fn nv_kernels(&self, layout: Layout) -> Result<Kernels> {
+        Ok(Kernels {
             entropy: self.shader(layout, s!("nvEntropy")).context("nv entropy")?,
             reconstruct: self
                 .shader(layout, s!("nvReconstruct"))
@@ -388,7 +399,18 @@ impl Gpu {
             verifier: self
                 .shader(layout, s!("nvVerify"))
                 .context("nv verification")?,
+        })
+    }
+    fn verify(&self, layout: Layout, log: &mut dyn Write) -> Result<()> {
+        writeln!(log, "{}", json!({"stage":"prepare_intra_kernels"}))?;
+        let baseline = Kernels {
+            entropy: self.shader(layout, s!("entropy"))?,
+            reconstruct: self.shader(layout, s!("reconstruct"))?,
+            verifier: self.shader(layout, s!("verify"))?,
         };
+        self.dispatch(layout, &baseline, None, None, log)?;
+        writeln!(log, "{}", json!({"stage":"prepare_nvenc_kernels"}))?;
+        let nv = self.nv_kernels(layout)?;
         let mut failures = 0;
         for seq in SEQUENCES {
             writeln!(
@@ -396,7 +418,7 @@ impl Gpu {
                 "{}",
                 json!({"nvenc_stream":seq.label,"pictures":seq.frames,"width":seq.width,"height":seq.height,"depth":seq.depth,"chroma":seq.chroma,"slices_per_picture":2})
             )?;
-            if let Err(e) = self.dispatch(layout, &nv, Some(seq), log) {
+            if let Err(e) = self.dispatch(layout, &nv, Some(seq), None, log) {
                 failures += 1;
                 let hr = e
                     .downcast_ref::<windows::core::Error>()
@@ -404,17 +426,39 @@ impl Gpu {
                 writeln!(log, "{}", json!({"nvenc_failed":seq.label,"hresult":hr}))?;
             }
         }
+        let mut fixture = &include_bytes!("fixtures/run60.au")[..];
+        self.stream(layout, &nv, &mut fixture, log)?;
+        ensure!(fixture.is_empty(), "unused packets");
         ensure!(failures == 0, "NVENC sequence verification failed");
         Ok(())
+    }
+    fn stream(
+        &self,
+        layout: Layout,
+        nv: &Kernels,
+        reader: &mut dyn std::io::Read,
+        log: &mut dyn Write,
+    ) -> Result<()> {
+        writeln!(
+            log,
+            "{}",
+            json!({"nvenc_stream":HOST_SAMPLE.label,"pictures":HOST_SAMPLE.frames,"packet_input":true})
+        )?;
+        self.dispatch(layout, nv, Some(&HOST_SAMPLE), Some(reader), log)
     }
     fn dispatch(
         &self,
         layout: Layout,
         program: &Kernels,
         seq: Option<&Sequence>,
+        mut packets: Option<&mut dyn std::io::Read>,
         log: &mut dyn Write,
     ) -> Result<()> {
-        let data = seq.map_or_else(fixture_batch, Sequence::upload);
+        let mut data = seq.map_or_else(fixture_batch, Sequence::upload);
+        if packets.is_some() {
+            data[3] |= 1024;
+            data.resize(9 + MAX_PACKET / 4, 0);
+        }
         let input = self.buffer(data.len() as u32, Some(&data))?;
         let jobs = self.buffer(
             seq.map_or(BATCH * 11, |s| {
@@ -475,6 +519,15 @@ impl Gpu {
             }
             c.Begin(&timer);
             for [start, middle, end] in &times {
+                if let Some(reader) = packets.as_mut() {
+                    if let Err(e) = read_packet(*reader, &mut data) {
+                        c.End(&timer);
+                        c.ClearState();
+                        return Err(e);
+                    }
+                    // SAFETY: default structured buffer exactly matches data.
+                    c.UpdateSubresource(&input, 0, None, data.as_ptr().cast(), 0, 0);
+                }
                 c.End(start);
                 c.CSSetShader(&program.entropy, None);
                 c.Dispatch(
@@ -553,7 +606,11 @@ impl Gpu {
     }
 }
 
-fn run_probe(log: &mut dyn Write, requested: &str) -> Result<()> {
+fn run_probe(
+    log: &mut dyn Write,
+    requested: &str,
+    packets: Option<&mut dyn std::io::Read>,
+) -> Result<()> {
     ensure!(
         matches!(requested, "intel" | "amd" | "all"),
         "Use intel, amd or all"
@@ -578,6 +635,16 @@ fn run_probe(log: &mut dyn Write, requested: &str) -> Result<()> {
         )?;
         let a: IDXGIAdapter = gpu.handle.cast()?;
         let gpu = Gpu::new(Some(&a), D3D_DRIVER_TYPE_UNKNOWN)?;
+        if let Some(reader) = packets {
+            let layout = layouts(v)[0];
+            writeln!(
+                log,
+                "{}",
+                json!({"stage":"prepare_host_stream","x":layout.x,"y":layout.y})
+            )?;
+            let kernels = gpu.nv_kernels(layout)?;
+            return gpu.stream(layout, &kernels, reader, log);
+        }
         for layout in layouts(v) {
             writeln!(
                 log,
@@ -597,7 +664,7 @@ fn run_probe(log: &mut dyn Write, requested: &str) -> Result<()> {
     ensure!(failed == 0, "HEVC compute check failed");
     Ok(())
 }
-pub fn probe(requested: &str) -> Result<()> {
+pub fn probe(requested: &str, source: Option<std::ffi::OsString>) -> Result<()> {
     let dir =
         PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Local app data unavailable")?)
             .join("EvoParseq");
@@ -615,7 +682,15 @@ pub fn probe(requested: &str) -> Result<()> {
         "{}",
         json!({"backend":"EvoHEVC","version":env!("CARGO_PKG_VERSION")})
     )?;
-    let result = run_probe(&mut log, requested);
+    let result = match source {
+        None => run_probe(&mut log, requested, None),
+        Some(path) if path == "-" => {
+            run_probe(&mut log, requested, Some(&mut std::io::stdin().lock()))
+        }
+        Some(path) => std::fs::File::open(path)
+            .map_err(anyhow::Error::from)
+            .and_then(|mut file| run_probe(&mut log, requested, Some(&mut file))),
+    };
     writeln!(log, "{}", json!({"complete":true,"success":result.is_ok()}))?;
     result
 }
@@ -623,6 +698,18 @@ pub fn probe(requested: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bounded_packet_input() {
+        let mut words = vec![0; 9 + MAX_PACKET / 4];
+        for len in [0u32, 1, 8193, u32::MAX] {
+            assert!(read_packet(&mut &len.to_le_bytes()[..], &mut words).is_err());
+        }
+        let mut packet = (MAX_PACKET as u32).to_le_bytes().to_vec();
+        packet.resize(MAX_PACKET + 4, 0xab);
+        read_packet(&mut packet.as_slice(), &mut words).unwrap();
+        assert_eq!(words[0], 8192);
+        assert_eq!(words.last(), Some(&0xabababab));
+    }
     #[test]
     fn warp_reference_vectors() -> Result<()> {
         // CI software rasterizer only. Never used by probe() or live sessions.
@@ -634,7 +721,7 @@ mod tests {
             r?;
             bytes.clear();
         }
-        assert!(run_probe(&mut bytes, "warp").is_err());
+        assert!(run_probe(&mut bytes, "warp", None).is_err());
         Ok(())
     }
 }

@@ -33,6 +33,8 @@ mod display_mode;
 mod display_power;
 #[cfg(all(test, windows, feature = "native-encoders"))]
 mod encoder_test;
+#[cfg(all(windows, feature = "nvenc"))]
+pub mod evohevc_sample;
 pub mod fec;
 #[cfg(windows)]
 #[path = "../../../shared/src/gpu_windows.rs"]

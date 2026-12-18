@@ -4,6 +4,14 @@ use anyhow::{bail, ensure, Result};
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match &args[..] {
+        #[cfg(feature = "nvenc")]
+        [command, output] if command == "evohevc-stream" => {
+            if output == "-" {
+                return evoparseq_core::evohevc_sample::write_stream(&mut std::io::stdout().lock());
+            }
+            let mut file = std::fs::File::create_new(output)?;
+            return evoparseq_core::evohevc_sample::write_stream(&mut file);
+        }
         [command, action] if command == "installer" => {
             return evoparseq_host::installer_action(action, None)
         }

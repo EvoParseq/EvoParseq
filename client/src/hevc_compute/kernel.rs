@@ -285,7 +285,9 @@ static int uOff, vOff;
 uint locateNV(uint lane,uint frameNo,uint state,out uint sp,out uint pp,out uint sl){
     uint scan=0,count=0,boundary=lengthBytes;
     sp=uint(jobs[state+2]); pp=uint(jobs[state+3]); sl=0;
-    uint begin=uint(jobs[state+1]);\n    jobs[state+1]=int(lengthBytes);
+    bool packet=(stream[3]&1024)!=0;
+    uint begin=packet?0:uint(jobs[state+1]);
+    jobs[state+1]=int(lengthBytes);
     [loop] for(uint j=begin;j<lengthBytes;j++){
         scan=(scan<<8)|octet(j);
         if((scan&0xffffff)!=1)continue;
@@ -293,6 +295,7 @@ uint locateNV(uint lane,uint frameNo,uint state,out uint sp,out uint pp,out uint
         uint nal=octet(j+1)>>1;
         if(count==2){
             if(nal<=31){
+                if(packet)return 32;
                 jobs[state+1]=int(j-2);
                 break;
             }
@@ -308,7 +311,7 @@ uint locateNV(uint lane,uint frameNo,uint state,out uint sp,out uint pp,out uint
     }
     jobs[state+2]=int(sp);jobs[state+3]=int(pp);
     lengthBytes=boundary;
-    return (count==2 && sp>0 && pp>sp && sl>pp && sl<boundary)?0:32;
+    return (count==2 && sp>0 && pp>sp && (sl>pp || (packet && frameNo!=0 && sl>0)) && sl<boundary)?0:32;
 }
 uint configNV(uint sp,uint pp){
     start(sp);

@@ -10,7 +10,7 @@ fn main() {
     #[cfg(windows)]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--evohevc-probe")) {
         let target = std::env::args().nth(2).unwrap_or_else(|| "all".into());
-        if evoparseq_client::hevc_compute::probe(&target).is_err() {
+        if evoparseq_client::hevc_compute::probe(&target, std::env::args_os().nth(3)).is_err() {
             std::process::exit(1);
         }
         return;
