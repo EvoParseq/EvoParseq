@@ -54,14 +54,20 @@ pub fn start(profile: &Profile, role: Role) -> Result<Option<crate::event_log::G
     if !enabled(profile)? {
         return Ok(None);
     }
+    // The global hook is installed once, before the writer can be enabled.
+    // Retry a failed file open without trying to replace the process logger.
+    static HOOK: std::sync::OnceLock<Result<()>> = std::sync::OnceLock::new();
+    if let Err(error) = HOOK.get_or_init(crate::connection_log::install) {
+        anyhow::bail!("Cannot install host diagnostic logger: {error}");
+    }
     crate::event_log::initialize(profile.root.join(role.filename()), true)?;
-    let guard = crate::event_log::Guard;
-    crate::connection_log::install()?;
-    Ok(Some(guard))
+    Ok(Some(crate::event_log::Guard))
 }
 // Reuse the broker and observation loops. No file queries on media threads.
 pub(super) fn refresh(profile: &Profile, role: Role, guard: &mut Option<crate::event_log::Guard>) {
-    let requested = enabled(profile).unwrap_or(false);
+    let Ok(requested) = enabled(profile) else {
+        return;
+    };
     if requested == crate::event_log::enabled() {
         return;
     }
@@ -80,6 +86,12 @@ mod tests {
         if let Some(path) = std::env::var_os(MARKER) {
             let profile = Profile { root: path.into() };
             let mut guard = None;
+            set_enabled(&profile, true).unwrap();
+            let log_path = profile.root.join(Role::Media.filename());
+            std::fs::create_dir(&log_path).unwrap();
+            assert!(start(&profile, Role::Media).is_err());
+            assert!(!crate::event_log::enabled());
+            std::fs::remove_dir(&log_path).unwrap();
             for (on, label) in [
                 (true, "first_sample"),
                 (false, "disabled_sample"),
@@ -87,6 +99,12 @@ mod tests {
             ] {
                 set_enabled(&profile, on).unwrap();
                 refresh(&profile, Role::Media, &mut guard);
+                assert_eq!(crate::event_log::enabled(), on);
+                let unreadable = Profile {
+                    root: profile.root.join("invalid\0profile"),
+                };
+                assert!(enabled(&unreadable).is_err());
+                refresh(&unreadable, Role::Media, &mut guard);
                 assert_eq!(crate::event_log::enabled(), on);
                 crate::event_log::record("INFO", label, serde_json::json!({}));
             }

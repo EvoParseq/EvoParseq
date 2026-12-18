@@ -403,7 +403,7 @@ void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
     bool sine=c==0 && L==2 && (d&(1u<<23))==0; \
     int q=int(unpackQ(r)); \
     uint end=coded?n*n:0; \
-    uint freqLog=skip?L:min(L,(d>>24)&7); \
+    uint freqLog=skip?uint(L):min(uint(L),(d>>24)&7u); \
     uint freq=1u<<freqLog; \
     bool dcOnly=coded && freqLog==0 && !sine && !skip; \
  \
@@ -691,7 +691,13 @@ void cpuBlocks(uint3 id:SV_DispatchThreadID){
             if(g==0)break;
         }
         uint occupied=maxAxis==0?0:1+uint(firstbithigh(maxAxis));
-        jobs[metaBase()+r*maxBlocks()+transformIndex[L-2]++]=int(pos|(((flags>>10)&1)<<22)|(uint(inter)<<23)|(occupied<<24));
+        // Dynamic vector writes force FXC to unroll the whole syntax loop.
+        uint index;
+        if(L==2)index=transformIndex.x++;
+        else if(L==3)index=transformIndex.y++;
+        else if(L==4)index=transformIndex.z++;
+        else index=transformIndex.w++;
+        jobs[metaBase()+r*maxBlocks()+index]=int(pos|(((flags>>10)&1)<<22)|(uint(inter)<<23)|(occupied<<24));
     }
 }
 
