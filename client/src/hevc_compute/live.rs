@@ -169,6 +169,7 @@ fn gpu_intervals_reject_missing_or_reversed_ticks() {
     assert!(intervals(&ticks, 1).is_none());
 }
 
+static CPU_ENTROPY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 const MAX: usize = crate::video_output::MAX_BYTES;
 type View = Option<ID3D11UnorderedAccessView>;
 pub(crate) struct Decoder {
@@ -220,8 +221,11 @@ impl Decoder {
     ) -> Result<Self> {
         Self::with_entropy(device, ctx, width, height, Self::cpu_requested())
     }
+    pub(crate) fn configure_entropy(requested: bool) {
+        CPU_ENTROPY.get_or_init(|| requested);
+    }
     pub(crate) fn cpu_requested() -> bool {
-        std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--evohevc-cpu"))
+        CPU_ENTROPY.get().copied().unwrap_or_default()
     }
     pub(super) fn with_entropy(
         device: &ID3D11Device,

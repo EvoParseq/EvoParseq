@@ -128,6 +128,7 @@ fn overlay_settings(w: f32, h: f32) -> window::Settings {
 pub fn run() -> Result<()> {
     platform::configure_renderer();
     let options = Options::parse(std::env::args_os().skip(1))?;
+    crate::hevc_compute::Decoder::configure_entropy(options.evohevc_cpu);
     let directory =
         PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is unavailable")?)
             .join("EvoParseq");
