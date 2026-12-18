@@ -678,8 +678,22 @@ fn nested_even_stages_preserve_sparse_integer_dot_products() {
                     weight(k, p, n) * (if k.is_multiple_of(3) { -32768 } else { 32767 })
                 };
                 let mut out = [0; 32];
-                out[0] = bias + term(0, 0);
-                let mut width = 2;
+                let coeff = |k: usize| {
+                    if k >= freq {
+                        0
+                    } else if k.is_multiple_of(3) {
+                        -32768
+                    } else {
+                        32767
+                    }
+                };
+                let dc = bias + term(0, 0);
+                let a = coeff(n / 4);
+                let b = 64 * coeff(n / 2);
+                let c = coeff(3 * n / 4);
+                let (o0, o1) = (83 * a + 36 * c, 36 * a - 83 * c);
+                out[..4].copy_from_slice(&[dc + b + o0, dc - b + o1, dc - b - o1, dc + b - o0]);
+                let mut width = 8;
                 while width <= n {
                     let step = n / width;
                     for p in 0..width / 2 {

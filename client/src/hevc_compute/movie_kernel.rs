@@ -191,6 +191,16 @@ void movieMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
     int tag=jobs[edgeAt(base.x,base.y)]>>12;
     if(jobs[80+(base.y>>5)]!=0 || tag==0)return;
     uint vectorBits=uint(jobs[vectorAt(base.x,base.y)]);
+    // The stationary case needs neither vector expansion nor boundary math.
+    [branch]if(vectorBits==0){
+        uint loc=(base.y+(lane>>3))*wide()+base.x+(lane&7);
+        reconstructMotion(loc,int(priorFrame[loc]),tag==2);
+        if(lane<32){
+            uint uv=sampleOffset((base.x>>1)+(lane&3),(base.y>>1)+((lane>>2)&3),1+(lane>>4));
+            reconstructMotion(uv,int(priorFrame[uv]),tag==2);
+        }
+        return;
+    }
     // Integer vectors in both planes use a single linear displacement
     // per plane. Border cells retain per-sample clamping below.
     int2 mv=unpackVector(vectorBits);
@@ -513,16 +523,35 @@ void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
         DEQUANT[off+j]=value; \
     } \
     AllMemoryBarrierWithGroupSync(); \
+    /* Fuse the two innermost butterfly levels in registers. */  \
+    if(L>=3 && coded && !skip && !dcOnly && lane<freq){ \
+        uint lineId=lane; \
+        uint addr=lineId,step=(n/4)*freq; \
+        uint dest=lineId,inc=freq; \
+        int dc=64+64*DEQUANT[addr]; \
+        int b=0,a=0,d3=0; \
+        if(freq>n/4)a=DEQUANT[addr+step]; \
+        if(freq>n/2){ \
+            b=64*DEQUANT[addr+2*step]; \
+            d3=DEQUANT[addr+3*step]; \
+        } \
+        int odd0=83*a+36*d3,odd1=36*a-83*d3; \
+        VSTAGE[dest]=dc+b+odd0; \
+        VSTAGE[dest+inc]=dc-b+odd1; \
+        VSTAGE[dest+2*inc]=dc-b-odd1; \
+        VSTAGE[dest+3*inc]=dc+b-odd0; \
+    } \
+    if(L>=3){GroupMemoryBarrierWithGroupSync();} \
     /* Expand the nested even transforms from size 2 through N/2. */ \
     /* Mirrored outputs share the unrounded even term. */ \
-    [unroll]for(uint level=1;level<(L>=3?L:1);level++){ \
+    [unroll]for(uint level=3;level<(L>=3?L:1);level++){ \
         uint halfSize=1u<<(level-1),stride=n>>level; \
         uint lines=freq; \
         [loop]for(uint q=lane;q<((coded && !dcOnly && !skip)?lines*halfSize:0);q+=stepSize){ \
-            uint pos=q/lines,lineId=q%lines; \
+            uint pos=q>>freqLog,lineId=q&(freq-1); \
             uint start=lineId,pitch=freq; \
             uint outBase=lineId,outPitch=freq; \
-            int evenPart=level==1?64+64*DEQUANT[start]:VSTAGE[outBase+pos*outPitch]; \
+            int evenPart=VSTAGE[outBase+pos*outPitch]; \
             int oddPart=0; \
             [loop]for(uint k=stride;k<freq;k+=2*stride) \
                 oddPart+=weight(k,pos,L,false)*DEQUANT[start+k*pitch]; \
@@ -551,16 +580,35 @@ void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
         } \
     } \
     GroupMemoryBarrierWithGroupSync(); \
+    /* Fuse the two innermost butterfly levels in registers. */  \
+    if(L>=3 && coded && !skip && !dcOnly && lane<n){ \
+        uint lineId=lane; \
+        uint addr=lineId*freq,step=(n/4)*1; \
+        uint dest=lineId*n,inc=1; \
+        int dc=2048+64*VSTAGE[addr]; \
+        int b=0,a=0,d3=0; \
+        if(freq>n/4)a=VSTAGE[addr+step]; \
+        if(freq>n/2){ \
+            b=64*VSTAGE[addr+2*step]; \
+            d3=VSTAGE[addr+3*step]; \
+        } \
+        int odd0=83*a+36*d3,odd1=36*a-83*d3; \
+        DEQUANT[dest]=dc+b+odd0; \
+        DEQUANT[dest+inc]=dc-b+odd1; \
+        DEQUANT[dest+2*inc]=dc-b-odd1; \
+        DEQUANT[dest+3*inc]=dc+b-odd0; \
+    } \
+    if(L>=3){GroupMemoryBarrierWithGroupSync();} \
     /* Expand the nested even transforms from size 2 through N/2. */ \
     /* Mirrored outputs share the unrounded even term. */ \
-    [unroll]for(uint level=1;level<(L>=3?L:1);level++){ \
+    [unroll]for(uint level=3;level<(L>=3?L:1);level++){ \
         uint halfSize=1u<<(level-1),stride=n>>level; \
         uint lines=n; \
         [loop]for(uint q=lane;q<((coded && !dcOnly && !skip)?lines*halfSize:0);q+=stepSize){ \
-            uint pos=q/lines,lineId=q%lines; \
+            uint pos=q>>L,lineId=q&(n-1); \
             uint start=lineId*freq,pitch=1; \
             uint outBase=lineId*n,outPitch=1; \
-            int evenPart=level==1?2048+64*VSTAGE[start]:DEQUANT[outBase+pos*outPitch]; \
+            int evenPart=DEQUANT[outBase+pos*outPitch]; \
             int oddPart=0; \
             [loop]for(uint k=stride;k<freq;k+=2*stride) \
                 oddPart+=weight(k,pos,L,false)*VSTAGE[start+k*pitch]; \
