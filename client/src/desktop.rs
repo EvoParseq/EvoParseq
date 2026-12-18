@@ -173,8 +173,8 @@ pub struct VideoDraft {
 pub const EVOHEVC: &str = "HEVC · EvoHEVC (preview)";
 pub fn compute_decoder(vendor: u32) -> Option<&'static str> {
     match vendor {
-        0x1002 => Some("EvoHEVC · AMD compute"),
-        0x8086 => Some("EvoHEVC · Intel compute"),
+        0x1002 => Some("EvoHEVC · AMD + CPU CABAC"),
+        0x8086 => Some("EvoHEVC · Intel + CPU CABAC"),
         _ => None,
     }
 }
@@ -196,8 +196,8 @@ pub fn compute_adapter_index(
 }
 #[test]
 fn compute_adapter_labels_match_the_device() {
-    assert_eq!(compute_decoder(0x8086), Some("EvoHEVC · Intel compute"));
-    assert_eq!(compute_decoder(0x1002), Some("EvoHEVC · AMD compute"));
+    assert_eq!(compute_decoder(0x8086), Some("EvoHEVC · Intel + CPU CABAC"));
+    assert_eq!(compute_decoder(0x1002), Some("EvoHEVC · AMD + CPU CABAC"));
     assert_eq!(compute_decoder(0x10de), None);
     assert_eq!(compute_decoder(0), None);
     assert_eq!(

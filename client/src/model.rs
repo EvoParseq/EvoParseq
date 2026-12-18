@@ -17,25 +17,26 @@ pub const ACTIONS: [&str; 4] = ["Add host", "Remove", "Copy client key", "Connec
 pub const SUBTITLE: &str = "Your computers, your connection";
 #[derive(Default)]
 pub struct Options {
-    pub evohevc_cpu: bool,
     pub identity: Option<PathBuf>,
     pub log: Option<PathBuf>,
 }
 impl Options {
     pub fn parse(args: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Self> {
         let mut options = Self::default();
+        // Accept existing shortcuts. EvoHEVC always uses CPU CABAC.
+        let mut legacy_cpu_flag = false;
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
             let slot = match arg.to_str() {
                 Some("--evohevc-cpu") => {
-                    ensure!(!options.evohevc_cpu, "Option specified more than once");
-                    options.evohevc_cpu = true;
+                    ensure!(!legacy_cpu_flag, "Option specified more than once");
+                    legacy_cpu_flag = true;
                     continue;
                 }
                 Some("--identity") => &mut options.identity,
                 Some("--log") => &mut options.log,
                 _ => anyhow::bail!(
-                    "Usage: EvoParseq [--evohevc-cpu] [--identity <identity.dpapi>] [--log <diagnostics.jsonl>]"
+                    "Usage: EvoParseq [--identity <identity.dpapi>] [--log <diagnostics.jsonl>]"
                 ),
             };
             ensure!(slot.is_none(), "Option specified more than once");
@@ -293,14 +294,19 @@ mod tests {
         assert_eq!(options.identity.unwrap(), PathBuf::from("local.dpapi"));
         assert_eq!(options.log.unwrap(), PathBuf::from("connection.jsonl"));
         assert!(parse(&[]).unwrap().identity.is_none());
-        assert!(!parse(&[]).unwrap().evohevc_cpu);
+        assert_eq!(
+            parse(&["--evohevc-cpu", "--log", "test.jsonl"])
+                .unwrap()
+                .log,
+            Some(PathBuf::from("test.jsonl"))
+        );
         for args in [
             vec!["--evohevc-cpu"],
             vec!["--evohevc-cpu", "--log", "test.jsonl"],
             vec!["--log", "test.jsonl", "--evohevc-cpu"],
             vec!["--identity", "test.dpapi", "--evohevc-cpu"],
         ] {
-            assert!(parse(&args).unwrap().evohevc_cpu);
+            assert!(parse(&args).is_ok());
         }
         assert!(parse(&["--evohevc-cpu", "--evohevc-cpu"]).is_err());
         assert!(parse(&["--evohevc-cpu", "unknown"]).is_err());

@@ -970,7 +970,22 @@ fn run(
                 });
             }
         }
-        if frame.is_none() && retry_display {
+        // A queue wake and the DXGI slot can arrive together. Present the
+        // existing compute output before overwriting it when caught up.
+        #[cfg(evoparseq_product)]
+        let ready_compute = retry_display
+            && frame.as_ref().is_some_and(|f| f.picture && !f.idr)
+            && session
+                .as_ref()
+                .is_some_and(|s| matches!(s.hardware, Some(Hardware::Evo(..))))
+            && !shared
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .compute_display_backlog(Instant::now());
+        #[cfg(not(evoparseq_product))]
+        let ready_compute = false;
+        if retry_display && (frame.is_none() || ready_compute) {
             if let Some(session) = &mut session {
                 shared
                     .0
@@ -2081,15 +2096,6 @@ impl Session {
                     crate::hevc_compute::Decoder::new(device, &renderer.cleanup.0, width, height)
                         .map_err(|_| unavailable("video-evohevc-init"))?;
                 decoder.enable_timing();
-                let label = if crate::hevc_compute::Decoder::cpu_requested() {
-                    if vendor == 0x8086 {
-                        "EvoHEVC · Intel + CPU CABAC"
-                    } else {
-                        "EvoHEVC · AMD + CPU CABAC"
-                    }
-                } else {
-                    label
-                };
                 Some(Hardware::Evo(Box::new(decoder), label))
             } else {
                 open_native(
@@ -3563,7 +3569,8 @@ impl Renderer {
     ) -> Result<Presentation> {
         let skip = {
             let mut queue = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-            let skip = queue.should_skip_display();
+            let skip = (self.pending_present && queue.compute_display_backlog(Instant::now()))
+                || queue.should_skip_display();
             if skip {
                 queue.report.display_updates_skipped += 1;
             }
@@ -3578,6 +3585,7 @@ impl Renderer {
             (rect.bottom - rect.top).max(0) as u32,
         );
         if skip || size.0 == 0 || size.1 == 0 {
+            self.pending_present = false;
             decoder
                 .submit(&frame.bytes, frame.idr, None)
                 .map_err(|_| unavailable("video-evohevc-input"))?;

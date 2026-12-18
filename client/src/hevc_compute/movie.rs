@@ -1,13 +1,10 @@
 //! Isolated row-sliced NVENC video conformance run.
 //! The CPU reads transport lengths and reference checksums, never samples.
 //! Bound the local test to 300 frames. Reuse resources across all frames.
-use super::{layouts, Gpu, AMD, INTEL};
+use super::{Gpu, AMD, INTEL};
 use anyhow::{ensure, Context, Result};
 use serde_json::json;
-use std::{
-    io::{Read, Write},
-    time::Instant,
-};
+use std::io::{Read, Write};
 use windows::{
     core::{s, Interface},
     Win32::Graphics::{Direct3D::D3D_DRIVER_TYPE_UNKNOWN, Direct3D11::*, Dxgi::IDXGIAdapter},
@@ -81,25 +78,15 @@ pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Re
     if matches!(target, "amd-cpu" | "intel-cpu") {
         return super::cpu_probe::run(&gpu, input, log);
     }
-    if target.ends_with("-live") || target.ends_with("-hybrid") {
-        replay(&gpu, input, log, target.ends_with("-hybrid"))
-    } else {
-        execute(&gpu, input, log)
-    }
+    replay(&gpu, input, log)
 }
 // Offline EVH5 replay through the actual live decoder and RGBA output.
 // Only a separate array of pass/fail words is staged after all frames.
-fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write, hybrid: bool) -> Result<()> {
+fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
     let (w, h, profile) = size(input)?;
     ensure!(profile == b'5', "live replay needs EVH5");
-    let mut decoder = super::Decoder::with_entropy(&gpu.device, &gpu.ctx, w, h, hybrid)?;
-    let source = format!(
-        "{}\n{}\n{}",
-        super::movie_kernel::LIVE,
-        super::movie_kernel::SOURCE,
-        super::movie_kernel::OUTPUT
-    );
-    let verify = gpu.compile(layouts(AMD)[0], s!("movieCheck"), &source)?;
+    let mut decoder = super::Decoder::new(&gpu.device, &gpu.ctx, w, h)?;
+    let verify = gpu.compile(s!("movieCheck"))?;
     let data = gpu.buffer(5, Some(&[0; 5]))?;
     let result = gpu.buffer(MAX_FRAMES as u32, None)?;
     let mut views = [None, None, Some(gpu.view(&result)?)];
@@ -217,277 +204,13 @@ fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write, hybrid: bool) ->
     )?;
     if let Some(frame) = first {
         anyhow::bail!(
-            "live decoder mismatch hybrid={hybrid} frame={frame} status={:#x}",
+            "live decoder mismatch frame={frame} status={:#x}",
             status[frame]
         );
     }
     Ok(())
 }
 
-fn execute(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
-    let (w, h, profile) = size(input)?;
-    let quantized = matches!(profile, b'3' | b'5');
-    let ip = matches!(profile, b'4' | b'5');
-    let rows = h.div_ceil(32);
-    let area = rows * 32 * w;
-    let start = Instant::now();
-    let audit = cfg!(test) && w == 256 && profile == b'2';
-    let words = MAX_FRAMES + if audit { 3 * 8 * 768 } else { 0 };
-    let src = format!(
-        "#define MOVIE_AUDIT 1\n#define MOVIE_COLUMNS {}\n#define MOVIE_QUANTIZED {}\n#define MOVIE_IP {}\n{}",
-        w / 32,
-        u32::from(quantized),u32::from(ip),
-        super::movie_kernel::SOURCE
-    );
-    let shader = |entry| gpu.compile(layouts(INTEL)[0], entry, &src);
-    let stages = if audit {
-        Some([
-            shader(s!("movieAudit"))?,
-            gpu.compile(
-                layouts(INTEL)[0],
-                s!("movieAudit"),
-                &src.replace("MOVIE_AUDIT 1", "MOVIE_AUDIT 2"),
-            )?,
-        ])
-    } else {
-        None
-    };
-    let index = shader(s!("movieIndex")).context("index")?;
-    let decode = shader(s!("movieEntropy")).context("entropy")?;
-    let motion = if ip {
-        Some(shader(s!("movieMotion")).context("motion")?)
-    } else {
-        None
-    };
-    let predict = shader(s!("moviePredict")).context("prediction")?;
-    let filters = if quantized {
-        Some([
-            shader(s!("movieInverse"))?,
-            shader(s!("movieVertical"))?,
-            shader(s!("movieHorizontal"))?,
-            shader(s!("movieClassify"))?,
-            shader(s!("movieApply"))?,
-        ])
-    } else {
-        None
-    };
-    let check = shader(s!("movieCheck")).context("verification")?;
-    writeln!(
-        log,
-        "{}",
-        json!({"stage":"video_ready","quantized":quantized,"predictive":ip,"width":w,"height":h,"slices":rows,"setup_ms":start.elapsed().as_millis()})
-    )?;
-    let mut buf = vec![0u32; 5 + area as usize];
-    buf[3] = w;
-    buf[4] = h;
-    let data = gpu.buffer(buf.len() as u32, Some(&buf))?;
-    // Each inter CTU adds one packed quarter-sample vector per 8x8
-    // region. Tags share the low-cost edge map. No reference blit.
-    let per_ctu = 3 + 192 + 16 + if ip { 16 } else { 0 };
-    let jobs = gpu.buffer(256 + rows * per_ctu * (w / 32), None)?;
-    let image = gpu.buffer(area * 3 / 2, None)?;
-    let report = gpu.buffer(words as u32, None)?;
-    let job_view = gpu.view(&jobs)?;
-    let image_view = gpu.view(&image)?;
-    // Alternate output and reference UAVs. Both hold original GPU
-    // reconstruction data. Intra-only profiles allocate just one.
-    let prior = if ip {
-        Some(gpu.view(&gpu.buffer(area * 3 / 2, None)?)?)
-    } else {
-        None
-    };
-    let mut views = [
-        Some(job_view.clone()),
-        Some(image_view),
-        Some(gpu.view(&report)?),
-        prior,
-    ];
-    let timer = gpu.query(D3D11_QUERY_TIMESTAMP_DISJOINT)?;
-    let mut samples = Vec::new();
-    let mut status = vec![0u32; words];
-    let mut clock = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
-    let ctx = &gpu.ctx;
-    let mut frames = 0usize;
-    // SAFETY: private device and context, fixed input and output sizes.
-    // The host payload cannot select shader code, dispatch dimensions or
-    // resources. Only the bounded verification report is staged.
-    unsafe {
-        let mut srv = None;
-        gpu.device
-            .CreateShaderResourceView(&data, None, Some(&mut srv))?;
-        let mut stage = None;
-        gpu.device.CreateBuffer(
-            &D3D11_BUFFER_DESC {
-                ByteWidth: (words * 4) as u32,
-                Usage: D3D11_USAGE_STAGING,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-                ..Default::default()
-            },
-            None,
-            Some(&mut stage),
-        )?;
-        let stage = stage.context("metadata")?;
-        ctx.CSSetShaderResources(0, Some(&[srv]));
-        ctx.CSSetUnorderedAccessViews(0, 4, Some(views.as_ptr()), None);
-        ctx.Begin(&timer);
-        let work = (|| -> Result<()> {
-            while packet(input, &mut buf, frames)? {
-                let stamps = [
-                    gpu.query(D3D11_QUERY_TIMESTAMP)?,
-                    gpu.query(D3D11_QUERY_TIMESTAMP)?,
-                    gpu.query(D3D11_QUERY_TIMESTAMP)?,
-                ];
-                let region = D3D11_BOX {
-                    left: 0,
-                    top: 0,
-                    front: 0,
-                    right: 20 + buf[0].next_multiple_of(4),
-                    bottom: 1,
-                    back: 1,
-                };
-                ctx.UpdateSubresource(&data, 0, Some(&region), buf.as_ptr().cast(), 0, 0);
-                ctx.End(&stamps[0]);
-                ctx.ClearUnorderedAccessViewUint(&job_view, &[0; 4]);
-                if ip && frames != 0 {
-                    views.swap(1, 3);
-                    ctx.CSSetUnorderedAccessViews(0, 4, Some(views.as_ptr()), None);
-                }
-                ctx.ClearUnorderedAccessViewUint(
-                    views[1].as_ref().context("missing output surface")?,
-                    &[0; 4],
-                );
-                ctx.CSSetShader(&index, None);
-                ctx.Dispatch(buf[0].div_ceil(128), 1, 1);
-                ctx.CSSetShader(&decode, None);
-                ctx.Dispatch(rows, 1, 1);
-                ctx.End(&stamps[1]);
-                if let Some(pair) = stages.as_ref().filter(|_| frames < 2) {
-                    ctx.CSSetShader(&pair[0], None);
-                    ctx.Dispatch(12, 4, 1);
-                }
-                if let Some([inverse, ..]) = &filters {
-                    ctx.CSSetShader(inverse, None);
-                    ctx.Dispatch(96 * (w / 32), rows, 1);
-                }
-                if let Some(compensate) = motion.as_ref().filter(|_| frames != 0) {
-                    ctx.CSSetShader(compensate, None);
-                    ctx.Dispatch(w / 8, rows * 4, 1);
-                }
-                ctx.CSSetShader(&predict, None);
-                ctx.Dispatch(rows, 1, 1);
-                if let Some([_, vertical, horizontal, classify, apply]) = &filters {
-                    ctx.CSSetShader(vertical, None);
-                    ctx.Dispatch(w.div_ceil(64), rows, 3);
-                    ctx.CSSetShader(horizontal, None);
-                    ctx.Dispatch(w / 32, rows.div_ceil(2), 3);
-                    ctx.CSSetShader(classify, None);
-                    ctx.Dispatch(w.div_ceil(64), 4 * rows, 3);
-                    ctx.CSSetShader(apply, None);
-                    ctx.Dispatch((area * 3 / 2).div_ceil(1024), 1, 1);
-                }
-                ctx.End(&stamps[2]);
-                if let Some(pair) = stages.as_ref().filter(|_| frames < 2) {
-                    ctx.CSSetShader(&pair[1], None);
-                    ctx.Dispatch(12, 4, 1);
-                }
-                ctx.CSSetShader(&check, None);
-                ctx.Dispatch(1, 1, 1);
-                samples.push(stamps);
-                frames += 1;
-            }
-            ensure!(frames != 0, "empty stream");
-            Ok(())
-        })();
-        ctx.End(&timer);
-        ctx.ClearState();
-        work?;
-        ctx.CopyResource(&stage, &report);
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        ctx.Map(&stage, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-        status.copy_from_slice(std::slice::from_raw_parts(
-            mapped.pData.cast::<u32>(),
-            words,
-        ));
-        ctx.Unmap(&stage, 0);
-        ctx.GetData(
-            &timer,
-            Some(std::ptr::from_mut(&mut clock).cast()),
-            std::mem::size_of_val(&clock) as u32,
-            0,
-        )?;
-    }
-    #[cfg(test)]
-    if audit {
-        let expected = include_bytes!("fixtures/detail.fnv");
-        for (row, data) in status[MAX_FRAMES..]
-            .as_chunks::<{ 3 * 768 }>()
-            .0
-            .iter()
-            .enumerate()
-        {
-            for field in 0..3 {
-                for i in 0..768 {
-                    let idx = i * 3 + field;
-                    let off = 4 * (row * 768 * 3 + idx);
-                    let want = u32::from_le_bytes(expected[off..off + 4].try_into()?);
-
-                    if data[idx] != want {
-                        eprintln!("audit row={row} block={i} field={field} desc={:#x} want={want:#x} got={:#x}",data[i*3],data[idx]);
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    let mut entropy = Vec::new();
-    let mut reconstruction = Vec::new();
-    let mut total = Vec::new();
-    let mut p_times = Vec::new();
-    let mut p_count = 0usize;
-    let mut failures = 0;
-    for (i, set) in samples.iter().enumerate() {
-        if status[i] != 0x80000000 {
-            if failures < 8 {
-                writeln!(
-                    log,
-                    "{}",
-                    json!({"frame":i,"stage_code":status[i]&0x7fff_ffff,"written":status[i]>>31})
-                )?;
-            }
-            failures += 1;
-            continue;
-        }
-        let predicted = ip && i > 0;
-        p_count += usize::from(predicted);
-        let mut ticks = [0u64; 3];
-        for (q, v) in set.iter().zip(&mut ticks) {
-            // SAFETY: eight-byte timestamp from this context, after the report fence.
-            unsafe {
-                ctx.GetData(q, Some(std::ptr::from_mut(v).cast()), 8, 0)?;
-            }
-        }
-        if clock.Frequency > 0 && !clock.Disjoint.as_bool() && ticks[0] > 0 && ticks.is_sorted() {
-            let unit = 1e6 / clock.Frequency as f64;
-            entropy.push((ticks[1] - ticks[0]) as f64 * unit);
-            reconstruction.push((ticks[2] - ticks[1]) as f64 * unit);
-            let elapsed = (ticks[2] - ticks[0]) as f64 * unit;
-            total.push(elapsed);
-            if predicted {
-                p_times.push(elapsed);
-            }
-        }
-    }
-    writeln!(
-        log,
-        "{}",
-        json!({"frames":frames,"verified_p":p_count,"p_decode":distribution(p_times),"verified":frames-failures,"failed_frames":failures,"entropy":distribution(entropy),"reconstruction":distribution(reconstruction),"decode":distribution(total)})
-    )?;
-    ensure!(
-        failures == 0,
-        "HEVC validation failed (95 = reconstructed checksum mismatch)"
-    );
-    Ok(())
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,22 +260,13 @@ mod tests {
             &gpu,
             &mut &include_bytes!("fixtures/detail.evh")[..],
             &mut log,
-            false
         )
         .is_err());
         let result = replay(
             &gpu,
             &mut &include_bytes!("fixtures/motion_qp.evh")[..],
             &mut log,
-            false,
         );
-        let mut hybrid = Vec::new();
-        replay(
-            &gpu,
-            &mut &include_bytes!("fixtures/motion_qp.evh")[..],
-            &mut hybrid,
-            true,
-        )?;
         eprintln!("{}", String::from_utf8_lossy(&log));
         result?;
         let report: serde_json::Value = serde_json::from_slice(&log)?;
@@ -560,41 +274,16 @@ mod tests {
         assert_eq!(report["keys"], 1);
         assert_eq!(report["first_failed"], serde_json::Value::Null);
         assert_eq!(report["frames"], 6);
+        let mut corrupt = include_bytes!("fixtures/motion_qp.evh").to_vec();
+        // Alter only the expected checksum of the IDR. All references must
+        // still decode correctly, independent of the diagnostic comparison.
+        corrupt[16] ^= 1;
+        log.clear();
+        assert!(replay(&gpu, &mut corrupt.as_slice(), &mut log).is_err());
+        let report: serde_json::Value = serde_json::from_slice(&log)?;
+        assert_eq!(report["first_failed"], 0);
+        assert_eq!(report["code"], 95);
+        assert_eq!(report["verified"], 5);
         Ok(())
-    }
-    #[test]
-    fn moving_nvenc_detail() -> Result<()> {
-        let gpu = Gpu::new(
-            None,
-            windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
-        )?;
-        let mut log = Vec::new();
-        let mut outcome = Ok(());
-        for mut fixture in [
-            &include_bytes!("fixtures/detail.evh")[..],
-            &include_bytes!("fixtures/quantized.evh")[..],
-            &include_bytes!("fixtures/motion.evh")[..],
-            &include_bytes!("fixtures/motion_qp.evh")[..],
-        ] {
-            let profile = fixture[3];
-            let result = execute(&gpu, &mut fixture, &mut log);
-            if result.is_ok() {
-                let summary: serde_json::Value = serde_json::from_slice(
-                    log.split(|b| *b == b'\n')
-                        .rfind(|v| !v.is_empty())
-                        .context("summary")?,
-                )?;
-                let expected = match profile {
-                    b'4' => 4,
-                    b'5' => 5,
-                    _ => 0,
-                };
-                assert_eq!(summary["verified_p"], expected);
-            }
-            eprintln!("{}", String::from_utf8_lossy(&log));
-            outcome = outcome.and(result);
-            log.clear();
-        }
-        outcome
     }
 }

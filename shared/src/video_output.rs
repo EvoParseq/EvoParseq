@@ -469,11 +469,13 @@ impl Queue {
             .filter(|f| f.present_at.is_none_or(|at| at <= now))
             .count();
         skip_display_for_backlog(ready)
-            || (self.display_catch_up.aggressive
-                && self
-                    .frames
-                    .front()
-                    .is_some_and(|next| next.picture && next.present_at.is_none_or(|at| at <= now)))
+            || (self.display_catch_up.aggressive && self.compute_display_backlog(now))
+    }
+    /// A due picture can supersede an EvoHEVC display update, never its reference.
+    pub(crate) fn compute_display_backlog(&self, now: Instant) -> bool {
+        self.frames
+            .front()
+            .is_some_and(|next| next.picture && next.present_at.is_none_or(|at| at <= now))
     }
     pub fn schedule_last(&mut self, present_at: Option<Instant>) {
         if let Some(frame) = self.frames.back_mut() {
@@ -895,6 +897,24 @@ mod tests {
         assert_eq!(queue.pop().unwrap().timestamp_100ns, 2);
     }
     use super::*;
+    #[test]
+    fn display_backlog_requires_a_due_picture_and_preserves_references() {
+        let now = Instant::now();
+        let mut q = Queue::default();
+        assert!(!q.compute_display_backlog(now));
+        assert!(q.submit(&[7], false, true, 0));
+        assert!(q.submit(&[5], true, false, 1));
+        let due = now + Duration::from_millis(20);
+        q.schedule_last(Some(due));
+        assert!(!q.compute_display_backlog(due));
+        assert_eq!(q.pop().unwrap().bytes, [7]);
+        assert!(!q.compute_display_backlog(now));
+        assert!(q.compute_display_backlog(due));
+        assert!(q.pop_at(due).unwrap().idr);
+        assert!(q.submit(&[6], false, false, 2));
+        assert!(q.compute_display_backlog(due));
+        assert_eq!(q.pop().unwrap().bytes, [6]);
+    }
     #[test]
     fn opening_on_headers_does_not_rearm_ingress_after_a_queued_idr() {
         let mut queue = Queue::default();

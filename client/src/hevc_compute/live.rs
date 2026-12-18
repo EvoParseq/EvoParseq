@@ -42,9 +42,9 @@ impl Drop for Completion {
 }
 
 const STAGES: [&str; 12] = [
-    "clear",
+    "setup",
     "index",
-    "entropy",
+    "unpack",
     "inverse",
     "motion",
     "predict",
@@ -169,7 +169,6 @@ fn gpu_intervals_reject_missing_or_reversed_ticks() {
     assert!(intervals(&ticks, 1).is_none());
 }
 
-static CPU_ENTROPY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 const MAX: usize = crate::video_output::MAX_BYTES;
 type View = Option<ID3D11UnorderedAccessView>;
 pub(crate) struct Decoder {
@@ -178,14 +177,14 @@ pub(crate) struct Decoder {
     slot: Option<usize>,
     timing: Option<Timing>,
     gpu: Gpu,
-    shaders: [ID3D11ComputeShader; 11],
-    cpu: Option<(super::cpu_probe::Upload, ID3D11ComputeShader)>,
+    shaders: [ID3D11ComputeShader; 13],
+    cpu: super::cpu_probe::Upload,
     data: ID3D11Buffer,
     args: ID3D11Buffer,
     work: View,
     limits: Option<ID3D11Buffer>,
     input: Option<ID3D11ShaderResourceView>,
-    pub(super) views: [View; 5],
+    pub(super) views: [View; 4],
     width: u32,
     height: u32,
     sequence: Option<u32>,
@@ -219,21 +218,6 @@ impl Decoder {
         width: u32,
         height: u32,
     ) -> Result<Self> {
-        Self::with_entropy(device, ctx, width, height, Self::cpu_requested())
-    }
-    pub(crate) fn configure_entropy(requested: bool) {
-        CPU_ENTROPY.get_or_init(|| requested);
-    }
-    pub(crate) fn cpu_requested() -> bool {
-        CPU_ENTROPY.get().copied().unwrap_or_default()
-    }
-    pub(super) fn with_entropy(
-        device: &ID3D11Device,
-        ctx: &ID3D11DeviceContext,
-        width: u32,
-        height: u32,
-        hybrid: bool,
-    ) -> Result<Self> {
         ensure!(
             matches!((width, height), (1280, 720) | (1920, 1080))
                 || (cfg!(test) && (width, height) == (256, 128)),
@@ -242,15 +226,8 @@ impl Decoder {
         let gpu = Gpu {
             device: device.clone(),
             ctx: ctx.clone(),
-            nv_entropy: Default::default(),
         };
-        #[cfg(not(evohevc_embedded))]
-        let source = format!(
-            "{}\n{}\n{}",
-            super::movie_kernel::LIVE,
-            super::movie_kernel::SOURCE,
-            super::movie_kernel::OUTPUT
-        );
+
         macro_rules! kernel {
             ($name:literal) => {{
                 #[cfg(evohevc_embedded)]
@@ -268,22 +245,13 @@ impl Decoder {
                 }
                 #[cfg(not(evohevc_embedded))]
                 {
-                    gpu.compile(
-                        super::layouts(super::AMD)[0],
-                        windows::core::s!($name),
-                        &source,
-                    )
-                    .context($name)?
+                    gpu.compile(windows::core::s!($name)).context($name)?
                 }
             }};
         }
         let shaders = [
             kernel!("movieIndex"),
-            if hybrid {
-                kernel!("cpuRows")
-            } else {
-                kernel!("movieEntropy")
-            },
+            kernel!("cpuRows"),
             kernel!("movieInverse"),
             kernel!("movieMotion"),
             kernel!("moviePredict"),
@@ -293,16 +261,11 @@ impl Decoder {
             kernel!("movieApply"),
             kernel!("liveFinish"),
             kernel!("liveDisplay"),
+            kernel!("cpuBlocks"),
+            kernel!("resetFrame"),
         ];
         let rows = height.div_ceil(32);
-        let cpu = if hybrid {
-            Some((
-                super::cpu_probe::Upload::new(&gpu, (width / 32 * rows * 2048) as usize)?,
-                kernel!("cpuBlocks"),
-            ))
-        } else {
-            None
-        };
+        let cpu = super::cpu_probe::Upload::new(&gpu, (width / 32 * rows * 2048) as usize)?;
         let pixels = rows * 32 * width;
         let words = 5 + MAX / 4;
         let data = gpu.buffer(words as u32, Some(&vec![0; words]))?;
@@ -363,7 +326,6 @@ impl Decoder {
             view(pixels * 3 / 2)?,
             view(257)?,
             view(pixels * 3 / 2)?,
-            None,
         ];
         Ok(Self {
             dxgi: device.cast()?,
@@ -439,13 +401,11 @@ impl Decoder {
             w,
             self.height,
         ];
-        let cpu_sample = if let Some((upload, _)) = &mut self.cpu {
-            let start = Instant::now();
-            let packed = upload.prepare(&self.gpu, bytes, idr, (w / 32) as usize, rows as usize)?;
-            Some((start.elapsed(), packed, upload.uma()))
-        } else {
-            None
-        };
+        let start = Instant::now();
+        let (packed, workers) =
+            self.cpu
+                .prepare(&self.gpu, bytes, idr, (w / 32) as usize, rows as usize)?;
+        let elapsed = start.elapsed();
         let slot = self.slot.context("EvoHEVC completion queue lost")?;
         let mut target = None;
         // SAFETY: prepare the transient view before consuming any event.
@@ -456,10 +416,12 @@ impl Decoder {
                     .CreateUnorderedAccessView(back, None, Some(&mut target))?;
             }
         }
+        let wait_start = Instant::now();
         let waited = self.done[slot].acquire()?;
+        let wait_us = wait_start.elapsed().as_micros();
         // Never reuse an unsignalled slot after a device/queue failure.
         self.slot = None;
-        self.views[4] = target;
+
         self.upload(0, header.map(u32::to_le_bytes).as_flattened());
         let aligned = bytes.len() & !3;
         self.upload(20, &bytes[..aligned]);
@@ -472,15 +434,7 @@ impl Decoder {
             .timing
             .as_mut()
             .is_some_and(|t| t.begin(ctx, slot, idr, output.is_some(), waited));
-        if measure {
-            if let Some((elapsed, (packed, workers), uma)) = cpu_sample {
-                crate::event_log::record(
-                    "INFO",
-                    "evohevc_cpu_cabac",
-                    serde_json::json!({"uma":uma,"workers":workers,"packed_bytes":packed,"elapsed_us":elapsed.as_micros(),"idr":idr}),
-                );
-            }
-        }
+
         let stamp = |i: usize| {
             if measure {
                 // SAFETY: indices correspond to the twelve dispatch boundaries.
@@ -495,8 +449,9 @@ impl Decoder {
         // SAFETY: every UAV is a different buffer. No staging or CPU access flags.
         unsafe {
             ctx.CSSetShaderResources(0, Some(std::slice::from_ref(&self.input)));
-            ctx.CSSetUnorderedAccessViews(0, 5, Some(self.views.as_ptr()), None);
-            ctx.ClearUnorderedAccessViewUint(self.views[0].as_ref().unwrap(), &[0; 4]);
+            ctx.CSSetUnorderedAccessViews(0, 4, Some(self.views.as_ptr()), None);
+            ctx.CSSetUnorderedAccessViews(5, 1, Some(std::ptr::from_ref(&self.work)), None);
+            self.dispatch(12, (rows * (w / 32) * 16).max(256).div_ceil(128), 1, 1);
             // The IDR and first P overwrite both destinations after any
             // malformed chain. Further valid pictures consume signed high
             // halves and leave reconstructed 8-bit samples in every slot.
@@ -510,17 +465,10 @@ impl Decoder {
         // SAFETY: the work UAV is unbound before indirect dispatch.
         // Only 16 bytes of scheduling metadata are copied on the GPU.
         unsafe {
-            ctx.ClearUnorderedAccessViewUint(self.work.as_ref().unwrap(), &[0; 4]);
-            ctx.CSSetUnorderedAccessViews(5, 1, Some(std::ptr::from_ref(&self.work)), None);
-            if let Some((upload, _)) = &self.cpu {
-                ctx.CSSetShaderResources(1, Some(std::slice::from_ref(&upload.view)));
-            }
+            ctx.CSSetShaderResources(1, Some(std::slice::from_ref(&self.cpu.view)));
             self.dispatch(1, rows, 1, 1);
-            if let Some((_, blocks)) = &self.cpu {
-                ctx.CSSetShader(blocks, None);
-                ctx.Dispatch(w.div_ceil(1024), rows, 1);
-                ctx.CSSetShaderResources(1, Some(&[None]));
-            }
+            self.dispatch(11, w.div_ceil(1024), rows, 1);
+            ctx.CSSetShaderResources(1, Some(&[None]));
             stamp(3);
             ctx.CSSetUnorderedAccessViews(5, 1, Some([None].as_ptr()), None);
             ctx.CopyResource(self.limits.as_ref().unwrap(), &self.args);
@@ -548,6 +496,10 @@ impl Decoder {
         self.dispatch(9, 1, 1, 1);
         stamp(11);
         if let Some((_, (width, height))) = output {
+            // Bind the swap-chain buffer only at final conversion.
+            unsafe {
+                ctx.CSSetUnorderedAccessViews(4, 1, Some(std::ptr::from_ref(&target)), None);
+            }
             self.dispatch(10, width.div_ceil(16), height.div_ceil(8), 1);
         }
         stamp(12);
@@ -565,7 +517,7 @@ impl Decoder {
             ctx.CSSetConstantBuffers(0, Some(&[None]));
             ctx.CSSetShader(None, None);
         }
-        self.views[4] = None;
+
         // SAFETY: completion covers compute commands, not scanout or Present.
         if let Err(error) = unsafe { self.dxgi.EnqueueSetEvent(self.done[slot].0) } {
             // The interval is closed, but completion cannot be proven.
@@ -573,6 +525,13 @@ impl Decoder {
             self.timing = None;
             self.sequence = None;
             return Err(error.into());
+        }
+        if measure {
+            crate::event_log::record(
+                "INFO",
+                "evohevc_cpu_cabac",
+                serde_json::json!({"uma":self.cpu.uma(),"workers":workers,"packed_bytes":packed,"elapsed_us":elapsed.as_micros(),"gpu_slot_wait_us":wait_us,"idr":idr}),
+            );
         }
         self.slot = Some(slot ^ 1);
         self.sequence = Some(seq);

@@ -12,12 +12,10 @@ fn main() {
     if std::env::var("PROFILE").as_deref() == Ok("release")
         && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
     {
-        compile_nv_entropy();
+        compile_evohevc();
         println!("cargo:rustc-cfg=evohevc_embedded");
     }
 }
-// The entropy entry point owns one slice per group and does not use
-// the layout macros. Compile it once for all release adapter layouts.
 #[cfg(windows)]
 #[path = "src/hevc_compute/kernel.rs"]
 mod kernel;
@@ -25,23 +23,13 @@ mod kernel;
 #[path = "src/hevc_compute/movie_kernel.rs"]
 mod movie_kernel;
 #[cfg(windows)]
-fn compile_nv_entropy() {
-    let source = format!(
-        "#define GROUP_X 16\n#define GROUP_Y 8\n#define GROUP_LANES 32\n{}",
-        kernel::SOURCE
-    );
-    compile_entry(&source, "nvEntropy");
-    let source = format!(
-        "{source}\n{}\n{}\n{}",
-        movie_kernel::LIVE,
-        movie_kernel::SOURCE,
-        movie_kernel::OUTPUT
-    );
+fn compile_evohevc() {
+    let source = format!("{}\n{}", kernel::SOURCE, movie_kernel::SOURCE);
     for entry in [
         "cpuRows",
         "cpuBlocks",
         "movieIndex",
-        "movieEntropy",
+        "resetFrame",
         "movieInverse",
         "movieMotion",
         "moviePredict",
@@ -99,6 +87,6 @@ fn compile_entry(source: &str, entry: &str) {
                 binary.GetBufferSize(),
             ),
         )
-        .expect("write nvEntropy");
+        .expect("write EvoHEVC shader");
     }
 }
