@@ -542,6 +542,8 @@ uint blocksNV(uint dst,uint frameNo){
     uint blockBase=44+(bottom?firstCount:0);
     uint deltaCtx=initial(154);
     uint columnIndex=0;
+    uint firstColor=0;
+    bool varied=false;
     [loop] for(uint n=0;n<total;n++){
         bool left=columnIndex!=0, up=n>=cols;
         uint inherited=0;
@@ -639,12 +641,21 @@ uint blocksNV(uint dst,uint frameNo){
                 if(any(levels!=0))delta=flatResidual(levels,int(depthNV),int(chromaNV),qp,uOff,vOff);
                 uint rc=predictNV(n,columnIndex,blockBase+n,idx,delta);
                 if(rc!=0)return rc;
+                uint value=uint(jobs[addr])&0x3fffffffu;
+                if(n==0)firstColor=value;
+                else if(value!=firstColor)varied=true;
             }
         }
         if(failed!=0)return failed;
         if(endNV()!=(n+1==total))return 64;
         columnIndex=columnIndex+1==cols?0:columnIndex+1;
     }
+    if(!inter){
+        jobs[32+uint(bottom)]=int(varied);
+        jobs[34+uint(bottom)]=int(firstColor);
+        if(varied && qp+max(0,max(uOff,vOff))>=16)return 71;
+    }
+    jobs[36+uint(bottom)]=int(hasMotion);
     jobs[dst+1]=int(depthNV);
     jobs[dst+2]=int(chromaNV);
     jobs[dst+3]=qp;
@@ -659,7 +670,7 @@ uint blocksNV(uint dst,uint frameNo){
 void nvEntropy(uint3 pos:SV_DispatchThreadID){
     uint lane=pos.x,state=22+lane*5,d=lane*11;
     uint frameNo=uint(jobs[state]);
-    baseWord=9;lengthBytes=stream[0];failed=0;
+    baseWord=11;lengthBytes=stream[0];failed=0;
     uint sp,pp,sl;
     uint rc=uint(jobs[state+4]);
     if(rc==0)rc=locateNV(lane,frameNo,state,sp,pp,sl);
@@ -676,6 +687,23 @@ void nvEntropy(uint3 pos:SV_DispatchThreadID){
     jobs[state]=int(frameNo+1);
 }
 
+// H.265 8.7.2, two flat intra slices. Nonzero filtering here is
+// limited to 8-bit 4:2:0, no offsets, QP 16..24 and a sharp luma
+// transition. With bS=2 the chroma tC is one. At |dY| >= 28 the
+// weak luma delta is outside its 10*tC limit and strong is excluded.
+uint boundaryNV(out int2 adjustment){
+    adjustment=0;
+    int q=(jobs[3]+jobs[14]+1)>>1;
+    if(q+max(0,max(jobs[7],jobs[8]))<16)return 0;
+    if(jobs[32]!=0 || jobs[33]!=0)return 71;
+    int3 a=unpackNV(uint(jobs[34]));
+    int3 b=unpackNV(uint(jobs[35]));
+    if(all(a==b))return 0;
+    if(jobs[1]!=8 || jobs[2]!=1 || q<16 || q>24 ||
+       jobs[7]!=0 || jobs[8]!=0 || abs(b.x-a.x)<28)return 79;
+    adjustment=clamp((3*(b.yz-a.yz)+4)>>3,-1,1);
+    return 0;
+}
 // Reconstruct from the prior reference slots without an intermediate blit.
 uint mapNV(uint2 xy,uint w){
     return uint(jobs[44+(xy.y>>5)*(w>>5)+(xy.x>>5)]);
@@ -687,7 +715,17 @@ void nvReconstruct(uint3 pos:SV_DispatchThreadID){
     uint d=pos.y<((h+31)/64)*32?0:11;
     uint index=pos.y*w+pos.x;
     if(jobs[22]==1){
-        picture[index]=uint(jobs[44+(pos.y/32)*(w/32)+pos.x/32])&0x3fffffffu;
+        uint packedValue=mapNV(pos.xy,w)&0x3fffffffu;
+        uint boundary=((h+31)/64)*32;
+        if(pos.y+2>=boundary && pos.y<boundary+2){
+            int2 correction;
+            if(boundaryNV(correction)==0 && any(correction!=0)){
+                int3 color=unpackNV(packedValue);
+                color.yz+=pos.y<boundary?correction:-correction;
+                packedValue=uint(color.x|(color.y<<10)|(color.z<<20));
+            }
+        }
+        picture[index]=packedValue;
         return;
     }
     uint info=mapNV(pos.xy,w);
@@ -720,6 +758,10 @@ void nvVerify(uint3 pos:SV_DispatchThreadID){
     if(code==0 && uint(jobs[d+10])!=w*(lane==0?halfRows:((h+31)&~31u)-halfRows)/1024)code=66;
     if(code==0 && (jobs[0]!=0 || jobs[11]!=0 || jobs[22]!=jobs[27]))code=67;
     uint frameNo=uint(jobs[22])-1;
+    if(code==0 && frameNo==0){
+        int2 delta;
+        code=boundaryNV(delta);
+    }
     uint slot=(pos.x/2)*4+lane+(frameNo==0?0:2);
     uint prior=frameNo>1?report[slot]:0;
     uint errors=prior&65535;
@@ -731,6 +773,9 @@ void nvVerify(uint3 pos:SV_DispatchThreadID){
             int q=jobs[i+3]+max(0,max(jobs[i+7],jobs[i+8]));
             if(q>10)uniformOnly=true;
         }
+        // The intra kernel handles the supported intra edges. A fully
+        // skipped static P picture retains the already filtered samples.
+        if(frameNo==0 || (jobs[9]==2 && jobs[20]==2 && jobs[36]==0 && jobs[37]==0))uniformOnly=false;
         uint anchor=picture[frameNo==0?0:slotNV(uint(jobs[44]))*w*h];
         uint edge=w/2+((stream[3]&512)!=0?min(3u,frameNo)*8:0);
         [loop]for(uint j=first+pos.x/2;j<end;j+=16){
@@ -738,7 +783,10 @@ void nvVerify(uint3 pos:SV_DispatchThreadID){
             uint activeSlot=frameNo==0?0:slotNV(mapNV(uint2(j%w,j/w),w));
             uint actual=picture[j+activeSlot*w*h];
             if(uniformOnly && actual!=anchor)code=71;
-            if(actual!=stream[4+region+(frameNo>=stream[8]?2:0)])errors++;
+            uint expected=stream[4+region+(frameNo>=stream[8]?2:0)];
+            uint row=j/w;
+            if((stream[3]&2048)!=0 && row+2>=halfRows && row<halfRows+2)expected=stream[9+lane];
+            if(actual!=expected)errors++;
         }
     }
     if((prior&0x7fff0000)!=0)code=(prior>>16)&32767;

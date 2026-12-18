@@ -203,6 +203,17 @@ const SEQUENCES: &[Sequence] = &[
         change_at: 1,
         golden: [RED, BLUE, RED, BLUE],
     },
+    Sequence {
+        label: "boundary",
+        bytes: include_bytes!("fixtures/boundary.hevc"),
+        width: 256,
+        height: 128,
+        depth: 8,
+        chroma: 1,
+        frames: 2,
+        change_at: 1,
+        golden: [RED, BLUE, RED, BLUE],
+    },
 ];
 impl Sequence {
     fn upload(&self) -> Vec<u32> {
@@ -217,11 +228,13 @@ impl Sequence {
                 + match self.label {
                     "vertical" => 256,
                     "slide60" => 768,
+                    "boundary" => 2048,
                     _ => 0,
                 },
         ];
         words.extend(self.golden);
         words.push(self.change_at);
+        words.extend([yuv(81, 91, 239), yuv(41, 239, 111)]);
         words.extend(self.bytes.chunks(4).map(|part| {
             let mut word = [0; 4];
             word[..part.len()].copy_from_slice(part);
@@ -238,14 +251,14 @@ fn read_packet(reader: &mut dyn std::io::Read, words: &mut [u32]) -> Result<()> 
     reader.read_exact(&mut prefix)?;
     let len = u32::from_le_bytes(prefix) as usize;
     ensure!(
-        (1..=MAX_PACKET).contains(&len) && words.len() == 9 + MAX_PACKET / 4,
+        (1..=MAX_PACKET).contains(&len) && words.len() == 11 + MAX_PACKET / 4,
         "invalid probe packet"
     );
     words[0] = len as u32;
     // SAFETY: u32 accepts any bit pattern. The exclusive byte view is
     // bounded by the payload capacity and ends before the D3D11 upload.
     let bytes =
-        unsafe { std::slice::from_raw_parts_mut(words[9..].as_mut_ptr().cast::<u8>(), len) };
+        unsafe { std::slice::from_raw_parts_mut(words[11..].as_mut_ptr().cast::<u8>(), len) };
     reader.read_exact(bytes)?;
     Ok(())
 }
@@ -268,6 +281,7 @@ struct Kernels {
 struct Gpu {
     device: ID3D11Device,
     ctx: ID3D11DeviceContext,
+    nv_entropy: std::cell::OnceCell<ID3D11ComputeShader>,
 }
 impl Gpu {
     fn new(adapter: Option<&IDXGIAdapter>, kind: D3D_DRIVER_TYPE) -> Result<Self> {
@@ -290,6 +304,7 @@ impl Gpu {
         Ok(Self {
             device: device.context("device")?,
             ctx: ctx.context("context")?,
+            nv_entropy: std::cell::OnceCell::new(),
         })
     }
     fn shader(&self, layout: Layout, entry: PCSTR) -> Result<ID3D11ComputeShader> {
@@ -391,8 +406,32 @@ impl Gpu {
         out.context("query")
     }
     fn nv_kernels(&self, layout: Layout) -> Result<Kernels> {
+        if self.nv_entropy.get().is_none() {
+            #[cfg(evohevc_embedded)]
+            let entropy = {
+                let mut shader = None;
+                // SAFETY: build.rs emits the immutable cs_5_0 blob for this entry point.
+                unsafe {
+                    self.device.CreateComputeShader(
+                        include_bytes!(concat!(env!("OUT_DIR"), "/nvEntropy.dxbc")),
+                        None,
+                        Some(&mut shader),
+                    )?;
+                }
+                shader.context("embedded nv entropy")?
+            };
+            #[cfg(not(evohevc_embedded))]
+            let entropy = self.shader(layout, s!("nvEntropy")).context("nv entropy")?;
+            self.nv_entropy
+                .set(entropy)
+                .map_err(|_| anyhow::anyhow!("duplicate entropy shader"))?;
+        }
         Ok(Kernels {
-            entropy: self.shader(layout, s!("nvEntropy")).context("nv entropy")?,
+            entropy: self
+                .nv_entropy
+                .get()
+                .context("missing entropy shader")?
+                .clone(),
             reconstruct: self
                 .shader(layout, s!("nvReconstruct"))
                 .context("nv reconstruction")?,
@@ -457,7 +496,7 @@ impl Gpu {
         let mut data = seq.map_or_else(fixture_batch, Sequence::upload);
         if packets.is_some() {
             data[3] |= 1024;
-            data.resize(9 + MAX_PACKET / 4, 0);
+            data.resize(11 + MAX_PACKET / 4, 0);
         }
         let input = self.buffer(data.len() as u32, Some(&data))?;
         let jobs = self.buffer(
@@ -700,7 +739,7 @@ mod tests {
     use super::*;
     #[test]
     fn bounded_packet_input() {
-        let mut words = vec![0; 9 + MAX_PACKET / 4];
+        let mut words = vec![0; 11 + MAX_PACKET / 4];
         for len in [0u32, 1, 8193, u32::MAX] {
             assert!(read_packet(&mut &len.to_le_bytes()[..], &mut words).is_err());
         }
