@@ -719,7 +719,7 @@ pub fn probe(requested: &str, source: Option<std::ffi::OsString>) -> Result<()> 
     writeln!(
         log,
         "{}",
-        json!({"backend":"EvoHEVC","version":env!("CARGO_PKG_VERSION")})
+        json!({"backend":"EvoHEVC","probe_revision":2,"version":env!("CARGO_PKG_VERSION")})
     )?;
     let result = match source {
         None => run_probe(&mut log, requested, None),
