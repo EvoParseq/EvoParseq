@@ -469,7 +469,60 @@ uint predictNV(uint n,uint columnIndex,uint addr,uint mpmIdx,int3 delta){
     jobs[addr]=int(uint(p.x|(p.y<<10)|(p.z<<20))|(mode<<30));
     return 0;
 }
-uint blocksNV(uint dst,bool inter){
+// Per-CTU reference map for integer motion. Each coordinate has two
+// possible homes. A skipped block keeps its slot; a moved block writes
+// only its new samples to the other slot. All reads see the prior map.
+uint slotNV(uint word){return (word>>30)&1;}
+uint previousNV(uint word){return (word>>29)&1;}
+int2 vectorNV(uint word){
+    return int2(int(word<<19)>>19,int(word<<6)>>19);
+}
+uint packMotion(int2 mv,uint prior,bool skip,bool replace){
+    return (uint(mv.x)&8191)|((uint(mv.y)&8191)<<13)|(prior<<29)
+          |((prior^uint(replace))<<30)|(uint(skip)<<31);
+}
+int motionPart(uint present,uint aboveOne){
+    if(present==0)return 0;
+    uint value=1;
+    if(aboveOne!=0){
+        uint k=1;
+        [loop]while(k<=14){if(bypass()==0)break;k++;}
+        if(k>14){failed=73;return 0;}
+        value=1;
+        [loop]for(uint j=0;j<k;j++)value=(value<<1)|bypass();
+    }
+    return bypass()!=0?-int(value):int(value);
+}
+// Spatial merge with one usable reference, no temporal MVP or B pictures.
+// Only complete 32x32 prediction units enter this path.
+int2 spatialNV(uint addr,bool left,bool up,bool right,uint idx){
+    int2 a=0,b=0;
+    uint count=0;
+    if(left){
+        a=vectorNV(uint(jobs[addr-1]));
+        if(idx==count++)return a;
+    }
+    if(up){
+        b=vectorNV(uint(jobs[addr-cols]));
+        if(!left || any(b!=a)){if(idx==count++)return b;}
+        if(right){
+            int2 c=vectorNV(uint(jobs[addr-cols+1]));
+            if(any(c!=b)){if(idx==count++)return c;}
+        }
+        if(left){
+            int2 corner=vectorNV(uint(jobs[addr-cols-1]));
+            if(any(corner!=a) && any(corner!=b)){if(idx==count++)return corner;}
+        }
+    }
+    // First padding candidate has L0 index zero. Later indices may
+    // require older reference pictures.
+    if(idx!=count)failed=74;
+    return int2(0,0);
+}
+uint blocksNV(uint dst,uint frameNo){
+    bool inter=frameNo!=0;
+    uint nonzeroMV=initial(140),largeMV=initial(198),part=initial(154);
+    uint mergeFlag=initial(110),ref0=initial(153),mvp=initial(168),rootCbf=initial(79);
     uint merge=initial(153),sao=initial(inter?185:200);
     uint split=initial(inter?107:139),transform=initial(inter?124:153);
     uint skip0=initial(197),skip1=initial(185),skip2=initial(201);
@@ -479,7 +532,7 @@ uint blocksNV(uint dst,bool inter){
     uint cx=initial(108),cy=cx,one=initial(inter?194:179),two=initial(inter?107:152);
     uint yx=initial(inter?110:111),yy=yx,y1=initial(inter?196:92),y2=initial(inter?107:138);
     int3 seed=0;
-    bool skipped=false,useRef=false;
+    bool skipped=false,useRef=false,hasMotion=false;
     uint firstCount=cols*(rows/2);
     bool bottom=dst==11 || dst==33;
     uint total=bottom?cols*rows-firstCount:firstCount;
@@ -496,17 +549,54 @@ uint blocksNV(uint dst,bool inter){
             if(decision(sao)!=0)return 54;
         }
         if(decision(split)!=0)return 55;
+        uint addr=blockBase+n;
+        bool skip=false;
         if(inter){
-            uint neighbours=skipped?(uint(left)+uint(up)):0;
+            uint neighbours=0;
+            if(left)neighbours+=uint(jobs[addr-1])>>31;
+            if(up)neighbours+=uint(jobs[addr-cols])>>31;
             uint flag=0;
             if(neighbours==0)flag=decision(skip0);
             else if(neighbours==1)flag=decision(skip1);
             else flag=decision(skip2);
-            if(n==0)skipped=flag!=0;
-            if(skipped!=(flag!=0))return 56;
+            skip=flag!=0;
+            if(n==0)skipped=skip;
+            if(!skipped && skip)return 56;
         }
         if(skipped){
-            if(decision(mergeIdx)!=0)return 57;
+            int2 mv=0;
+            if(skip){
+                uint choice=decision(mergeIdx);
+                if(choice!=0){
+                    [loop]while(choice<4){if(bypass()==0)break;choice++;}
+                }
+                // Until a nonzero vector occurs all neighbours are
+                // co-located. Avoid neighbour loads on static P slices.
+                if(hasMotion || choice!=0)mv=spatialNV(addr,left,up,columnIndex+1<cols,choice);
+            }else{
+                if(decision(pred)!=0)return 75;
+                if(decision(part)!=1)return 75;
+                if(decision(mergeFlag)!=0)return 75;
+                if(frameNo>1){if(decision(ref0)!=0)return 74;}
+                uint x=decision(nonzeroMV);
+                uint y=decision(nonzeroMV);
+                uint gx=0,gy=0;
+                if(x!=0)gx=decision(largeMV);
+                if(y!=0)gy=decision(largeMV);
+                int dx=motionPart(x,gx);
+                int dy=motionPart(y,gy);
+                // Only admit AMVP zero when the neighbouring vectors
+                // prove that the predictor is zero.
+                if(decision(mvp)!=0 || !left)return 76;
+                if(any(vectorNV(uint(jobs[addr-1]))!=0))return 76;
+                if(decision(rootCbf)!=0)return 77;
+                if(((dx|dy)&7)!=0)return 78;
+                mv=int2(dx,dy)/4;
+                hasMotion=hasMotion || any(mv!=0);
+                if(any(abs(mv)>4095))return 78;
+            }
+            uint prior=frameNo==1?0:slotNV(uint(jobs[addr]));
+            jobs[addr]=int(packMotion(mv,prior,skip,any(mv!=0)));
         }else{
             bool intra=true;
             uint idx=0;
@@ -536,7 +626,11 @@ uint blocksNV(uint dst,bool inter){
                 if(cb!=0)levels.y=dcNV(cx,cy,one,two);
                 if(cr!=0)levels.z=dcNV(cx,cy,one,two);
             }
-            if(inter){if(n==0)seed=levels;}
+            if(inter){
+                if(n==0)seed=levels;
+                uint oldSlot=frameNo==1?0:slotNV(uint(jobs[addr]));
+                jobs[addr]=int(packMotion(int2(0,0),oldSlot,false,true));
+            }
             else {
                 int3 delta=0;
                 if(any(levels!=0))delta=flatResidual(levels,int(depthNV),int(chromaNV),qp,uOff,vOff);
@@ -573,14 +667,16 @@ void nvEntropy(uint3 pos:SV_DispatchThreadID){
         uOff=jobs[d+7];vOff=jobs[d+8];
     }
     if(rc==0)rc=headerNV(sl,lane,frameNo);
-    if(rc==0)rc=blocksNV(d,frameNo!=0);
+    if(rc==0)rc=blocksNV(d,frameNo);
     jobs[d]=int(rc);
     jobs[state+4]=int(rc);
     jobs[state]=int(frameNo+1);
 }
 
-// Only zero motion and uniform inter residuals are admitted here. Each
-// thread owns one pixel across pictures. A skip needs no pixel write.
+// Reconstruct from the prior reference slots without an intermediate blit.
+uint mapNV(uint2 xy,uint w){
+    return uint(jobs[44+(xy.y>>5)*(w>>5)+(xy.x>>5)]);
+}
 [numthreads(GROUP_X,GROUP_Y,1)]
 void nvReconstruct(uint3 pos:SV_DispatchThreadID){
     uint w=stream[1],h=stream[2];
@@ -591,14 +687,23 @@ void nvReconstruct(uint3 pos:SV_DispatchThreadID){
         picture[index]=uint(jobs[44+(pos.y/32)*(w/32)+pos.x/32])&0x3fffffffu;
         return;
     }
-    if(jobs[d+9]==2)return;
+    uint info=mapNV(pos.xy,w);
+    uint target=index+slotNV(info)*w*h;
+    if(jobs[d+9]==2){
+        int2 motion=vectorNV(info);
+        if(all(motion==0))return;
+        uint2 src=uint2(clamp(int2(pos.xy)+motion,int2(0,0),int2(w-1,h-1)));
+        uint sourceSlot=previousNV(mapNV(src,w));
+        picture[target]=picture[src.y*w+src.x+sourceSlot*w*h];
+        return;
+    }
     int limit=(1<<jobs[d+1])-1;
     int3 predictor=(limit+1)>>1;
-    if(jobs[d+9]==1)predictor=unpackNV(picture[index]);
+    if(jobs[d+9]==1)predictor=unpackNV(picture[index+previousNV(info)*w*h]);
     int3 delta=flatResidual(int3(jobs[d+4],jobs[d+5],jobs[d+6]),jobs[d+1],
                            jobs[d+2],jobs[d+3],jobs[d+7],jobs[d+8]);
     int3 p=clamp(predictor+delta,0,limit);
-    picture[index]=uint(p.x|(p.y<<10)|(p.z<<20));
+    picture[target]=uint(p.x|(p.y<<10)|(p.z<<20));
 }
 
 // Compare before the next dispatch changes the reference. Keep one
@@ -623,10 +728,12 @@ void nvVerify(uint3 pos:SV_DispatchThreadID){
             int q=jobs[i+3]+max(0,max(jobs[i+7],jobs[i+8]));
             if(q>10)uniformOnly=true;
         }
-        uint anchor=picture[0];
+        uint anchor=picture[frameNo==0?0:slotNV(uint(jobs[44]))*w*h];
+        uint edge=w/2+((stream[3]&512)!=0?min(3u,frameNo)*8:0);
         [loop]for(uint j=first+pos.x/2;j<end;j+=16){
-            uint region=(stream[3]&256)!=0?uint((j%w)>=(w/2)):lane;
-            uint actual=picture[j];
+            uint region=(stream[3]&256)!=0?uint((j%w)>=edge):lane;
+            uint activeSlot=frameNo==0?0:slotNV(mapNV(uint2(j%w,j/w),w));
+            uint actual=picture[j+activeSlot*w*h];
             if(uniformOnly && actual!=anchor)code=71;
             if(actual!=stream[4+region+(frameNo>=stream[8]?2:0)])errors++;
         }

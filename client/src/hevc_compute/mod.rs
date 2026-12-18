@@ -203,6 +203,17 @@ const SEQUENCES: &[Sequence] = &[
         change_at: 30,
         golden: [RED, RED, BLUE, BLUE],
     },
+    Sequence {
+        label: "slide60",
+        bytes: include_bytes!("fixtures/slide60.hevc"),
+        width: 256,
+        height: 128,
+        depth: 8,
+        chroma: 1,
+        frames: 60,
+        change_at: 1,
+        golden: [RED, BLUE, RED, BLUE],
+    },
 ];
 impl Sequence {
     fn upload(&self) -> Vec<u32> {
@@ -212,7 +223,13 @@ impl Sequence {
             self.bytes.len() as u32,
             self.width,
             self.height,
-            self.depth * 16 + self.chroma + if self.label == "vertical" { 256 } else { 0 },
+            self.depth * 16
+                + self.chroma
+                + match self.label {
+                    "vertical" => 256,
+                    "slide60" => 768,
+                    _ => 0,
+                },
         ];
         words.extend(self.golden);
         words.push(self.change_at);
@@ -405,7 +422,7 @@ impl Gpu {
             }),
             None,
         )?;
-        let picture = self.buffer(seq.map_or(BATCH * PIXELS, |s| s.width * s.height), None)?;
+        let picture = self.buffer(seq.map_or(BATCH * PIXELS, |s| 2 * s.width * s.height), None)?;
         let names: &[&str] = if seq.is_some() {
             &["idr_top", "idr_bottom", "p_top", "p_bottom"]
         } else {
