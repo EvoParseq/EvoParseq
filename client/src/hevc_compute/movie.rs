@@ -13,7 +13,7 @@ use windows::{
     Win32::Graphics::{Direct3D::D3D_DRIVER_TYPE_UNKNOWN, Direct3D11::*, Dxgi::IDXGIAdapter},
 };
 const MAX_FRAMES: usize = 300;
-fn size(input: &mut dyn Read) -> Result<(u32, u32, u8)> {
+pub(super) fn size(input: &mut dyn Read) -> Result<(u32, u32, u8)> {
     let mut header = [0; 12];
     input.read_exact(&mut header)?;
     let w = u32::from_le_bytes(header[4..8].try_into()?);
@@ -30,7 +30,7 @@ fn size(input: &mut dyn Read) -> Result<(u32, u32, u8)> {
     Ok((w, h, header[3]))
 }
 
-fn packet(input: &mut dyn Read, buf: &mut [u32], index: usize) -> Result<bool> {
+pub(super) fn packet(input: &mut dyn Read, buf: &mut [u32], index: usize) -> Result<bool> {
     let mut prefix = [0; 8];
     if input.read(&mut prefix[..1])? == 0 {
         return Ok(false);
@@ -63,8 +63,8 @@ fn distribution(mut times: Vec<f64>) -> serde_json::Value {
 
 pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Result<()> {
     let v = match target {
-        "intel" | "intel-live" => INTEL,
-        "amd" | "amd-live" => AMD,
+        "intel" | "intel-live" | "intel-cpu" => INTEL,
+        "amd" | "amd-live" | "amd-cpu" => AMD,
         _ => anyhow::bail!("choose intel or amd"),
     };
     let adapter = crate::gpu_windows::enumerate()?
@@ -78,6 +78,9 @@ pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Re
         json!({"stage":"prepare_video","vendor":target,"codec":"hevc"})
     )?;
     let gpu = Gpu::new(Some(&dxgi), D3D_DRIVER_TYPE_UNKNOWN)?;
+    if matches!(target, "amd-cpu" | "intel-cpu") {
+        return super::cpu_probe::run(&gpu, input, log);
+    }
     if matches!(target, "amd-live" | "intel-live") {
         replay(&gpu, input, log)
     } else {

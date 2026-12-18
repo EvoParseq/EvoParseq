@@ -1134,6 +1134,11 @@ void movieClassify(uint3 id:SV_DispatchThreadID){
     if(params!=0){
         [unroll]for(uint j=0;j<8;j++)packedDelta|=(uint(correction(x+j,y,c,params))&15)<<(4*j);
     }
+#ifdef EVO_LIVE
+    // SAO magnitudes never exceed seven. Reserve -8 in every nibble
+    // to discard partial writes after CABAC fails on a slice.
+    if(jobs[80+((y<<shift)>>5)]!=0)packedDelta=0x88888888u;
+#endif
     jobs[descBase()+sampleOffset(x,y,c)/8]=int(packedDelta);
 }
 [numthreads(128,1,1)]
@@ -1141,6 +1146,12 @@ void movieApply(uint3 tid:SV_DispatchThreadID){
     uint startPos=tid.x*8;
     if(startPos>=wide()*highY()*3/2)return;
     int v=jobs[descBase()+tid.x];
+#ifdef EVO_LIVE
+    if(uint(v)==0x88888888u){
+        [unroll]for(uint j=0;j<8;j++)picture[startPos+j]=0;
+        return;
+    }
+#endif
     if(v!=0){
         [unroll]for(uint i=0;i<8;i++){
             int d=(v<<(28-4*i))>>28;

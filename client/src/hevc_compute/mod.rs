@@ -1,4 +1,5 @@
 //! Opt-in GPU HEVC decoder. Offline verification and staging are isolated from live sessions.
+mod cpu_probe;
 mod live;
 pub(crate) use live::Decoder;
 mod kernel;

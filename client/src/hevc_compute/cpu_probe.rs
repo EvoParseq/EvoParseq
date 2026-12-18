@@ -1,0 +1,899 @@
+//! Offline only: consume the NVENC EVH5 syntax through the CABAC termination
+//! bit. No pixel reconstruction or session hooks. Writes a dynamic D3D11 buffer.
+use anyhow::{ensure, Context, Result};
+use std::io::{Read, Write};
+use std::time::Instant;
+use windows::Win32::{
+    Foundation::FILETIME,
+    System::Threading::{GetCurrentProcess, GetProcessTimes},
+};
+
+// H.265 section 9.3 tables, in the same context order as the GPU profile.
+const LPS: [usize; 64] = [
+    0xf0d0b080, 0xe3c5a780, 0xd8bb9e80, 0xcdb2967b, 0xc3a98e74, 0xb9a0876f, 0xaf988069, 0xa6907a64,
+    0x9e89745f, 0x96826e5a, 0x8e7b6855, 0x87756351, 0x806f5e4d, 0x7a695949, 0x74645545, 0x6e5f5042,
+    0x685a4c3e, 0x6356483b, 0x5e514538, 0x594d4135, 0x55493e33, 0x50453b30, 0x4c42382e, 0x483f352b,
+    0x453b3229, 0x41383027, 0x3e362d25, 0x3b332b23, 0x38302921, 0x352e2720, 0x322b251e, 0x3029231d,
+    0x2d27211b, 0x2b251f1a, 0x29231e18, 0x27211c17, 0x25201b16, 0x231e1a15, 0x211d1814, 0x1f1b1713,
+    0x1e1a1612, 0x1c191511, 0x1b171410, 0x1916130f, 0x1815120e, 0x1714110e, 0x1613100d, 0x15120f0c,
+    0x14110e0c, 0x13100e0b, 0x120f0d0b, 0x110f0c0a, 0x100e0c0a, 0x0f0d0b09, 0x0e0c0b09, 0x0e0c0a08,
+    0x0d0b0908, 0x0c0b0907, 0x0c0a0907, 0x0b0a0807, 0x0b090806, 0x0a090706, 0x09080706, 0x02020202,
+];
+const NEXT: [usize; 64] = [
+    0, 0, 1, 2, 2, 4, 4, 5, 6, 7, 8, 9, 9, 11, 11, 12, 13, 13, 15, 15, 16, 16, 18, 18, 19, 19, 21,
+    21, 22, 22, 23, 24, 24, 25, 26, 26, 27, 27, 28, 29, 29, 30, 30, 30, 31, 32, 32, 33, 33, 33, 34,
+    34, 35, 35, 35, 36, 36, 36, 37, 37, 37, 38, 38, 63,
+];
+const INIT_P: [usize; 147] = [
+    153, 185, 107, 139, 126, 154, 154, 154, 152, 124, 138, 94, 149, 107, 167, 154, 154, 153, 111,
+    154, 125, 110, 94, 110, 95, 79, 125, 111, 110, 78, 110, 111, 111, 95, 94, 108, 123, 108, 125,
+    110, 94, 110, 95, 79, 125, 111, 110, 78, 110, 111, 111, 95, 94, 108, 123, 108, 121, 140, 61,
+    154, 155, 154, 139, 153, 139, 123, 123, 63, 153, 166, 183, 140, 136, 153, 154, 166, 183, 140,
+    136, 153, 154, 166, 183, 140, 136, 153, 154, 170, 153, 123, 123, 107, 121, 107, 121, 167, 151,
+    183, 140, 151, 183, 140, 154, 196, 196, 167, 154, 152, 167, 182, 182, 134, 149, 136, 153, 121,
+    136, 137, 169, 194, 166, 167, 154, 167, 137, 182, 107, 167, 91, 122, 107, 167, 139, 139, 197,
+    185, 201, 149, 139, 154, 154, 110, 122, 140, 198, 168, 79,
+];
+const INIT_I: [usize; 134] = [
+    153, 200, 139, 141, 157, 154, 184, 184, 63, 153, 138, 138, 94, 138, 182, 154, 154, 111, 141,
+    154, 110, 110, 124, 125, 140, 153, 125, 127, 140, 109, 111, 143, 127, 111, 79, 108, 123, 63,
+    110, 110, 124, 125, 140, 153, 125, 127, 140, 109, 111, 143, 127, 111, 79, 108, 123, 63, 91,
+    171, 134, 141, 111, 111, 125, 110, 110, 94, 124, 108, 124, 107, 125, 141, 179, 153, 125, 107,
+    125, 141, 179, 153, 125, 107, 125, 141, 179, 153, 125, 140, 139, 182, 182, 152, 136, 152, 136,
+    153, 136, 139, 111, 136, 139, 111, 140, 92, 137, 138, 140, 152, 138, 139, 153, 74, 149, 92,
+    139, 107, 122, 152, 140, 179, 166, 182, 140, 227, 122, 197, 138, 153, 136, 167, 152, 152, 139,
+    139,
+];
+const ZIG: [usize; 85] = [
+    0, 0, 8, 1, 9, 0, 8, 1, 16, 9, 2, 24, 17, 10, 3, 25, 18, 11, 26, 19, 27, 0, 8, 1, 16, 9, 2, 24,
+    17, 10, 3, 32, 25, 18, 11, 4, 40, 33, 26, 19, 12, 5, 48, 41, 34, 27, 20, 13, 6, 56, 49, 42, 35,
+    28, 21, 14, 7, 57, 50, 43, 36, 29, 22, 15, 58, 51, 44, 37, 30, 23, 59, 52, 45, 38, 31, 60, 53,
+    46, 39, 61, 54, 47, 62, 55, 63,
+];
+const SIG: [usize; 16] = [0, 1, 4, 5, 2, 3, 4, 5, 6, 6, 8, 8, 7, 7, 8, 8];
+
+struct Reader<'a> {
+    out: &'a mut [MaybeUninit<u16>],
+    used: usize,
+    buf: &'a [u8],
+    cache: u32,
+    left: u32,
+    zeros: u32,
+    span: usize,
+    offset: usize,
+    ctx: [u8; 147],
+    bins: usize,
+    col: usize,
+    modes: [usize; 16],
+    skip: [bool; 16],
+}
+impl<'a> Reader<'a> {
+    fn new(buf: &'a [u8], out: &'a mut [MaybeUninit<u16>]) -> Self {
+        Self {
+            out,
+            used: 0,
+            buf,
+            cache: 0,
+            left: 0,
+            zeros: 0,
+            span: 510,
+            offset: 0,
+            ctx: [0; 147],
+            bins: 0,
+            col: 0,
+            modes: [0; 16],
+            skip: [false; 16],
+        }
+    }
+    #[inline]
+    fn take(&mut self, n: u32) -> Option<usize> {
+        while self.left < n {
+            let (&mut_byte, tail) = self.buf.split_first()?;
+            self.buf = tail;
+            let mut b = mut_byte;
+            if self.zeros == 2 && b == 3 {
+                let (&v, t) = self.buf.split_first()?;
+                if v > 3 {
+                    return None;
+                }
+                b = v;
+                self.buf = t;
+                self.zeros = 0;
+            }
+            self.zeros = if b == 0 { self.zeros + 1 } else { 0 };
+            self.cache = (self.cache << 8) | u32::from(b);
+            self.left += 8;
+        }
+        self.left -= n;
+        Some(((self.cache >> self.left) & ((1 << n) - 1)) as usize)
+    }
+    fn emit(&mut self, v: usize) -> Option<()> {
+        self.out.get_mut(self.used)?.write(v as u16);
+        self.used += 1;
+        Some(())
+    }
+    fn ue(&mut self) -> Option<usize> {
+        let mut n = 0;
+        while self.take(1)? == 0 {
+            n += 1;
+            if n > 15 {
+                return None;
+            }
+        }
+        Some((1 << n) - 1 + self.take(n)?)
+    }
+    #[inline]
+    fn bin(&mut self, k: usize) -> Option<usize> {
+        let st = usize::from(*self.ctx.get(k)?);
+        let state = st & 63;
+        let r = (LPS[state] >> ((self.span >> 3) & 24)) & 255;
+        self.span -= r;
+        let rare = self.offset >= self.span;
+        let next = if rare {
+            self.offset -= self.span;
+            self.span = r;
+            ((st & 64) ^ if state == 0 { 64 } else { 0 }) | NEXT[state]
+        } else {
+            (st & 64) | (state + 1).min(62)
+        };
+        self.ctx[k] = next as u8;
+        self.bins += 1;
+        if self.span < 256 {
+            let shift = 8 - self.span.ilog2();
+            self.span <<= shift;
+            self.offset = (self.offset << shift) | self.take(shift)?;
+        }
+        Some((st >> 6) ^ usize::from(rare))
+    }
+    #[inline]
+    fn bypass(&mut self, n: u32) -> Option<usize> {
+        self.bins += n as usize;
+        let v = (self.offset << n) | self.take(n)?;
+        self.offset = v % self.span;
+        Some(v / self.span)
+    }
+    fn prefix(&mut self, l: usize, chroma: bool, start: usize) -> Option<usize> {
+        let base = if chroma {
+            15
+        } else {
+            3 * (l - 2) + ((l - 1) >> 2)
+        };
+        let shift = if chroma { l - 2 } else { (l + 1) >> 2 };
+        let mut p = 0;
+        while p < 2 * l - 1 && self.bin(start + base + (p >> shift))? != 0 {
+            p += 1;
+        }
+        Some(p)
+    }
+    fn pos(&mut self, p: usize) -> Option<usize> {
+        if p < 4 {
+            return Some(p);
+        }
+        let n = (p >> 1) as u32 - 1;
+        Some(((2 + (p & 1)) << n) + self.bypass(n)?)
+    }
+    fn rice(&mut self, k: u32) -> Option<usize> {
+        let mut p = 0u32;
+        while self.bypass(1)? != 0 {
+            p += 1;
+            if p >= 18 {
+                return None;
+            }
+        }
+        let ext = p.saturating_sub(3);
+        let base = if p < 3 { p as usize } else { 2 + (1 << ext) };
+        Some((base << k) + self.bypass(k + ext)?)
+    }
+    fn levels(&mut self, n: usize, set: usize, chroma: bool) -> Option<usize> {
+        let mut val = [1usize; 16];
+        let mut first = 16;
+        let mut one = 1;
+        for (j, v) in val.iter_mut().take(n.min(8)).enumerate() {
+            if self.bin(102 + 16 * usize::from(chroma) + 4 * set + one)? != 0 {
+                *v = 2;
+                first = first.min(j);
+                one = 0;
+            } else if one != 0 {
+                one = (one + 1).min(3);
+            }
+        }
+        if first < 8 {
+            val[first] += self.bin(126 + 4 * usize::from(chroma) + set)?;
+        }
+        let signs = self.bypass(n as u32)?;
+        let mut k = 0;
+        for (j, v) in val.iter_mut().take(n).enumerate() {
+            let limit = if j >= 8 {
+                1
+            } else if j == first {
+                3
+            } else {
+                2
+            };
+            if *v == limit {
+                *v += self.rice(k)?;
+                if *v > (3 << k) {
+                    k = (k + 1).min(4);
+                }
+            }
+            if *v > 32767 {
+                return None;
+            }
+            let sign = (signs >> (n - 1 - j)) & 1;
+            self.out.get_mut(self.used)?.write(if sign == 0 {
+                *v as u16
+            } else {
+                0u16.wrapping_sub(*v as u16)
+            });
+            self.used += 1;
+        }
+        Some(one)
+    }
+    fn residual(&mut self, l: usize, chroma: bool, mode: usize) -> Option<()> {
+        let mut order = 0;
+        if l <= if chroma { 2 } else { 3 } {
+            if (6..=14).contains(&mode) {
+                order = 1;
+            } else if (22..=30).contains(&mode) {
+                order = 2;
+            }
+        }
+        let x = self.prefix(l, chroma, 20)?;
+        let y = self.prefix(l, chroma, 38)?;
+        let (mut x, mut y) = (self.pos(x)?, self.pos(y)?);
+        if order == 2 {
+            std::mem::swap(&mut x, &mut y);
+        }
+        let side = 1 << (l - 2);
+        let high = rank(x >> 2, y >> 2, side, order);
+        let tail = rank(x & 3, y & 3, 4, order);
+        let mut one = 1;
+        let mut cg = [0usize; 64];
+        for g in (0..=high).rev() {
+            let (gx, gy) = coord(g, side, order);
+            let k = gy * side + gx;
+            let mut mask = 0;
+            if gx + 1 < side {
+                mask = cg[k + 1];
+            }
+            if gy + 1 < side {
+                mask += 2 * cg[k + side];
+            }
+            if g != 0
+                && g != high
+                && self.bin(56 + 2 * usize::from(chroma) + usize::from(mask != 0))? == 0
+            {
+                continue;
+            }
+            cg[k] = 1;
+            let mut n = 0;
+            let mut map = 0u16;
+            for s in (0..=if g == high { tail } else { 15 }).rev() {
+                let infer = (g == high && s == tail) || (s == 0 && g != 0 && g != high && n == 0);
+                if infer || self.bin(60 + sig(l, chroma, order, g, mask, coord(s, 4, order)))? != 0
+                {
+                    n += 1;
+                    map |= 1 << s;
+                }
+            }
+            // Only materialize nonempty groups. g=0 always terminates this TU.
+            if n != 0 || g == 0 {
+                self.emit(g)?;
+                self.emit(map as usize)?;
+            }
+            if n != 0 {
+                let set = usize::from(one == 0) + 2 * usize::from(g > 0 && !chroma);
+                one = self.levels(n, set, chroma)?;
+            }
+        }
+        Some(())
+    }
+    fn intra(&mut self, ox: usize, oy: usize, size: usize, nx: bool, col: usize) -> Option<usize> {
+        let count = if nx { 4 } else { 1 };
+        let step = if nx { 1 } else { size };
+        let mut flags = 0;
+        for j in 0..count {
+            flags |= self.bin(7)? << j;
+        }
+        for j in 0..count {
+            let x = ox + (j & 1) * step;
+            let y = oy + (j >> 1) * step;
+            let a = if x + col != 0 {
+                self.modes[y * 4 + ((x + 3) & 3)]
+            } else {
+                1
+            };
+            let b = if y != 0 {
+                self.modes[(y - 1) * 4 + x]
+            } else {
+                1
+            };
+            let mut list = if a == b {
+                if a < 2 {
+                    [0, 1, 26]
+                } else {
+                    [a, 2 + (a + 29) % 32, 2 + (a - 1) % 32]
+                }
+            } else if a == 0 || b == 0 {
+                [a, b, if a == 1 || b == 1 { 26 } else { 1 }]
+            } else {
+                [a, b, 0]
+            };
+            let mode = if flags & (1 << j) != 0 {
+                if self.bypass(1)? == 0 {
+                    list[0]
+                } else {
+                    list[1 + self.bypass(1)?]
+                }
+            } else {
+                let mut v = self.bypass(5)?;
+                list.sort_unstable();
+                for m in list {
+                    v += usize::from(v >= m);
+                }
+                v
+            };
+            for row in y..y + step {
+                self.modes[4 * row + x..4 * row + x + step].fill(mode);
+            }
+        }
+        let first = self.modes[oy * 4 + ox];
+        if self.bin(8)? == 0 {
+            return Some(first);
+        }
+        let mc = [0, 26, 10, 1][self.bypass(2)?];
+        Some(if mc == first { 34 } else { mc })
+    }
+    fn tree(
+        &mut self,
+        origin: (usize, usize),
+        root: usize,
+        nx: bool,
+        mc: usize,
+        inter: bool,
+    ) -> Option<()> {
+        let mut l = root;
+        let mut z = 0usize;
+        let total = 1 << (2 * (root - 2));
+        let mut seen = false;
+        let mut cb = [3; 5];
+        while z < total {
+            let depth = root - l;
+            let split = (nx && depth == 0)
+                || (l > 2 && depth < 3 + usize::from(nx) && self.bin(14 - l)? != 0);
+            let mut bits = if depth == 0 { 3 } else { cb[depth - 1] };
+            if l > 2 {
+                let mut child = 0;
+                for c in 0..2 {
+                    if bits & (1 << c) != 0 {
+                        child |= self.bin(12 + depth)? << c;
+                    }
+                }
+                bits = child;
+            }
+            cb[depth] = bits;
+            if split {
+                l -= 1;
+                continue;
+            }
+            let lum = if !inter || depth != 0 || bits != 0 {
+                self.bin(if depth == 0 { 18 } else { 17 })?
+            } else {
+                1
+            };
+            if !seen && bits | lum != 0 {
+                if self.bin(19)? != 0 {
+                    return None;
+                }
+                seen = true;
+            }
+            let compact = |v: usize| (v & 1) | ((v >> 1) & 2) | ((v >> 2) & 4);
+            let x = origin.0 + 4 * compact(z);
+            let y = origin.1 + 4 * compact(z >> 1);
+            for c in 0..3 {
+                if c != 0 && l == 2 && z & 3 != 3 {
+                    break;
+                }
+                let coded = (lum | (bits << 1)) & (1 << c) != 0;
+                if inter && !coded {
+                    continue;
+                }
+                let chroma = c != 0;
+                let log = (l - usize::from(chroma)).max(2);
+                let skip = if coded && log == 2 {
+                    self.bin(132 + usize::from(chroma))?
+                } else {
+                    0
+                };
+                let mode = if chroma {
+                    mc
+                } else {
+                    self.modes[(y / 8) * 4 + x / 8]
+                };
+                // Slice-local 32-bit TU descriptor: position, component, log size,
+                // intra mode (35 means inter), transform skip and coded flag.
+                self.emit(self.col * 32 + x + (y << 11))?;
+                self.emit(
+                    c | ((log - 2) << 2)
+                        | ((if inter { 35 } else { mode }) << 4)
+                        | (skip << 10)
+                        | (usize::from(coded) << 11),
+                )?;
+                if coded {
+                    self.residual(log, chroma, mode)?;
+                }
+            }
+            z += 1usize << (2 * (l - 2));
+            l = 2 + z.trailing_zeros() as usize / 2;
+        }
+        Some(())
+    }
+    fn motion(&mut self, skipped: bool, size: usize) -> Option<bool> {
+        let mut parts = 1;
+        if !skipped && self.bin(6)? == 0 {
+            parts = 2;
+            let horizontal = self.bin(138)? != 0;
+            if size == 2 {
+                if !horizontal && self.bin(139)? == 0 {
+                    parts = 4;
+                }
+            } else if self.bin(140)? == 0 {
+                self.bypass(1)?;
+            }
+        }
+        let mut merged = false;
+        for _ in 0..parts {
+            merged = skipped || self.bin(141)? != 0;
+            if merged {
+                if self.bin(142)? != 0 {
+                    for _ in 1..4 {
+                        if self.bypass(1)? == 0 {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                let mut delta = [self.bin(143)?, self.bin(143)?];
+                for d in &mut delta {
+                    if *d != 0 {
+                        *d += self.bin(144)?;
+                    }
+                }
+                for d in delta {
+                    if d == 2 {
+                        let mut k = 1;
+                        while self.bypass(1)? != 0 {
+                            k += 1;
+                            if k >= 16 {
+                                return None;
+                            }
+                        }
+                        self.bypass(k)?;
+                    }
+                    if d != 0 {
+                        self.bypass(1)?;
+                    }
+                }
+                self.bin(145)?;
+            }
+        }
+        Some(!skipped && ((parts == 1 && merged) || self.bin(146)? != 0))
+    }
+    fn sao(&mut self) -> Option<()> {
+        for plane in 0..2 {
+            if self.bin(1)? == 0 {
+                continue;
+            }
+            let edge = self.bypass(1)? != 0;
+            for j in 0..=plane {
+                let mut signs = 0;
+                for _ in 0..4 {
+                    let mut n = 0;
+                    while n < 7 && self.bypass(1)? != 0 {
+                        n += 1;
+                    }
+                    signs += u32::from(n != 0);
+                }
+                if !edge {
+                    self.bypass(signs + 5)?;
+                } else if j == 0 {
+                    self.bypass(2)?;
+                }
+            }
+        }
+        Some(())
+    }
+    fn row(&mut self, cols: usize, rows: usize, row: usize, p: bool) -> Option<usize> {
+        if self.take(1)? != usize::from(row == 0) {
+            return None;
+        }
+        if !p {
+            self.take(1)?;
+        }
+        if self.ue()? != 0 {
+            return None;
+        }
+        if row != 0 && self.take((cols * rows - 1).ilog2() + 1)? != row * cols {
+            return None;
+        }
+        if self.ue()? != if p { 1 } else { 2 } {
+            return None;
+        }
+        if p {
+            self.take(8)?;
+            if self.take(6)? != 57 {
+                return None;
+            }
+        } else if self.take(2)? != 3 {
+            return None;
+        }
+        let s = self.ue()? as i32;
+        let qp = 26 + if s & 1 == 1 { (s + 1) / 2 } else { -s / 2 };
+        if !(0..=29).contains(&qp) || self.take(2)? != 3 || self.take(self.left)? != 0 {
+            return None;
+        }
+        self.offset = self.take(9)?;
+        if self.offset >= 510 {
+            return None;
+        }
+        let table: &[usize] = if p { &INIT_P } else { &INIT_I };
+        for (v, &m) in self.ctx.iter_mut().zip(table) {
+            let m = m as i32;
+            let pre = ((((m / 16 * 5 - 45) * qp) >> 4) + 8 * (m % 16) - 16).clamp(1, 126);
+            *v = if pre >= 64 { pre } else { 63 - pre } as u8;
+        }
+        let mut split = 0;
+        for col in 0..cols {
+            self.col = col;
+            if col == 0 || self.bin(0)? == 0 {
+                self.sao()?;
+            }
+            split = self.bin(2 + split)?;
+            for j in 0..if split == 0 { 1 } else { 4 } {
+                let (x, y) = ((j & 1) * 2, (j >> 1) * 2);
+                let size = 4 >> split;
+                let prev = (col + x != 0 && self.skip[4 * y + ((x + 3) & 3)]) as usize;
+                let top = (y > 0 && self.skip[4 * (y - 1) + x]) as usize;
+                let skipped = p && self.bin(134 + prev + top)? != 0;
+                let inter = p && (skipped || self.bin(137)? == 0);
+                for r in y..y + size {
+                    self.skip[r * 4 + x..r * 4 + x + size].fill(skipped);
+                    if inter {
+                        self.modes[r * 4 + x..r * 4 + x + size].fill(1);
+                    }
+                }
+                if inter && !self.motion(skipped, size)? {
+                    continue;
+                }
+                let nx = !inter && split != 0 && self.bin(6)? == 0;
+                let mc = if inter {
+                    1
+                } else {
+                    self.intra(x, y, size, nx, col)?
+                };
+                self.tree((x * 8, y * 8), 5 - split, nx, mc, inter)?;
+            }
+            self.span -= 2;
+            if (self.offset >= self.span) != (col + 1 == cols) {
+                return None;
+            }
+            if self.span < 256 && col + 1 != cols {
+                self.span *= 2;
+                self.offset = self.offset * 2 + self.take(1)?;
+            }
+        }
+        Some(self.bins)
+    }
+}
+fn rank(x: usize, y: usize, n: usize, order: usize) -> usize {
+    if order == 1 {
+        return y * n + x;
+    }
+    if order == 2 {
+        return x * n + y;
+    }
+    let d = x + y;
+    if d < n {
+        return d * (d + 1) / 2 + x;
+    }
+    let k = 2 * (n - 1) - d;
+    n * n - n - k * (k + 1) / 2 + x
+}
+fn coord(r: usize, n: usize, order: usize) -> (usize, usize) {
+    if order == 1 {
+        return (r % n, r / n);
+    }
+    if order == 2 {
+        return (r / n, r % n);
+    }
+    let v = ZIG[(n * n - 1) / 3 + r];
+    (v & 7, v >> 3)
+}
+fn sig(l: usize, c: bool, order: usize, g: usize, mask: usize, (x, y): (usize, usize)) -> usize {
+    let mut off = if c { 27 } else { 0 };
+    if l == 2 {
+        return off + SIG[x + 4 * y];
+    }
+    if g == 0 && x + y == 0 {
+        return off;
+    }
+    off += match (c, l, order) {
+        (true, 3, _) => 9,
+        (true, _, _) => 12,
+        (false, 3, 0) => 9,
+        (false, 3, _) => 15,
+        _ => 21,
+    };
+    if !c && g != 0 {
+        off += 3;
+    }
+    off + match mask {
+        0 => match x + y {
+            0 => 2,
+            1..=2 => 1,
+            _ => 0,
+        },
+        3 => 2,
+        1 => 2usize.saturating_sub(y),
+        _ => 2usize.saturating_sub(x),
+    }
+}
+fn cpu_ticks() -> Result<u64> {
+    let mut file = [FILETIME::default(); 4];
+    let [a, b, c, d] = &mut file;
+    // SAFETY: pseudo-handle for our own process and four independent time outputs.
+    unsafe {
+        GetProcessTimes(GetCurrentProcess(), a, b, c, d)?;
+    }
+    let ticks = |t: &FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+    Ok(ticks(c) + ticks(d))
+}
+fn slices(bytes: &[u8], rows: usize) -> Result<(bool, Vec<&[u8]>)> {
+    let mut out = Vec::with_capacity(rows);
+    let mut key = None;
+    let mut start = None;
+    for (i, w) in bytes.windows(5).enumerate() {
+        if w[..3] != [0, 0, 1] {
+            continue;
+        }
+        if let Some(a) = start.take() {
+            out.push(&bytes[a..i]);
+        }
+        if w[3] & 0x7e < 64 {
+            ensure!(
+                matches!(w[3], 2 | 38) && w[4] == 1 && out.len() < rows,
+                "unsupported VCL"
+            );
+            let idr = w[3] == 38;
+            ensure!(*key.get_or_insert(idr) == idr, "mixed slices");
+            start = Some(i + 5);
+        }
+    }
+    if let Some(a) = start {
+        out.push(&bytes[a..]);
+    }
+    ensure!(out.len() == rows, "missing slices");
+    Ok((key.context("no picture")?, out))
+}
+use std::mem::MaybeUninit;
+use windows::Win32::Graphics::Direct3D11::*;
+struct Mapped<'a>(&'a super::Gpu, &'a ID3D11Buffer);
+impl Drop for Mapped<'_> {
+    fn drop(&mut self) {
+        // SAFETY: created only after a successful map, on the context owner.
+        unsafe {
+            self.0.ctx.Unmap(self.1, 0);
+        }
+    }
+}
+struct Upload<'a> {
+    gpu: &'a super::Gpu,
+    buf: ID3D11Buffer,
+    words: usize,
+    uma: Option<bool>,
+}
+impl<'a> Upload<'a> {
+    fn new(gpu: &'a super::Gpu, words: usize) -> Result<Self> {
+        let mut opts = D3D11_FEATURE_DATA_D3D11_OPTIONS2::default();
+        let mut buf = None;
+        // SAFETY: feature-specific output and bounded, write-only upload storage.
+        let uma = unsafe {
+            gpu.device.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: u32::try_from(words * 2)?,
+                    Usage: D3D11_USAGE_DYNAMIC,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut buf),
+            )?;
+            gpu.device
+                .CheckFeatureSupport(
+                    D3D11_FEATURE_D3D11_OPTIONS2,
+                    std::ptr::from_mut(&mut opts).cast(),
+                    std::mem::size_of_val(&opts) as u32,
+                )
+                .ok()
+                .map(|_| opts.UnifiedMemoryArchitecture.as_bool())
+        };
+        Ok(Self {
+            gpu,
+            buf: buf.context("upload buffer")?,
+            words,
+            uma,
+        })
+    }
+    fn fill(
+        &mut self,
+        write: impl FnOnce(&mut [MaybeUninit<u16>]) -> Result<(usize, usize)>,
+    ) -> Result<(usize, usize)> {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: discard map is write-only. Workers receive disjoint slices,
+        // join before unmapping, and never touch the immediate context.
+        unsafe {
+            self.gpu
+                .ctx
+                .Map(&self.buf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
+            let _mapping = Mapped(self.gpu, &self.buf);
+            write(std::slice::from_raw_parts_mut(
+                mapped.pData.cast(),
+                self.words,
+            ))
+        }
+    }
+}
+fn decode(
+    rows: &[&[u8]],
+    key: bool,
+    cols: usize,
+    workers: usize,
+    stride: usize,
+    out: &mut [MaybeUninit<u16>],
+) -> Result<(usize, usize)> {
+    let count = rows.len();
+    let chunk = count.div_ceil(workers);
+    std::thread::scope(|scope| {
+        let mut tasks = Vec::new();
+        for (i, (slices, dst)) in rows
+            .chunks(chunk)
+            .zip(out.chunks_mut(chunk * stride))
+            .enumerate()
+        {
+            let work = move || {
+                let mut bins = 0;
+                let mut written = 0;
+                for (j, (slice, buf)) in slices.iter().zip(dst.chunks_mut(stride)).enumerate() {
+                    let row = i * chunk + j;
+                    let mut r = Reader::new(slice, buf);
+                    bins += r
+                        .row(cols, count, row, !key)
+                        .with_context(|| format!("invalid entropy row {row}"))?;
+                    written += r.used;
+                }
+                Ok::<_, anyhow::Error>((bins, written))
+            };
+            if workers == 1 {
+                return work();
+            }
+            tasks.push(std::thread::Builder::new().spawn_scoped(scope, work)?);
+        }
+        let mut total = (0, 0);
+        for task in tasks {
+            let (n, w) = task.join().map_err(|_| anyhow::anyhow!("CABAC worker"))??;
+            total.0 += n;
+            total.1 += w;
+        }
+        Ok(total)
+    })
+}
+pub(super) fn run(gpu: &super::Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
+    use super::movie::{distribution, packet, size};
+    let (w, h, profile) = size(input)?;
+    ensure!(profile == b'5', "CPU entropy requires EVH5");
+    let cols = w as usize / 32;
+    let rows = (h as usize).div_ceil(32);
+    // At most one descriptor, group index, mask and 16 levels per 4x4.
+    let stride = cols * 96 * 20;
+    let mut upload = Upload::new(gpu, rows * stride)?;
+    let mut payload = vec![0u32; 5 + crate::video_output::MAX_BYTES / 4];
+    let mut frames = Vec::new();
+    let mut size = 0;
+    while packet(input, &mut payload, frames.len())? {
+        let n = payload[0] as usize;
+        size += n;
+        ensure!(size <= 64 * 1024 * 1024, "CPU probe limit");
+        // SAFETY: packet checked the length in bytes against the initialized buffer.
+        frames.push(
+            unsafe { std::slice::from_raw_parts(payload[5..].as_ptr().cast::<u8>(), n) }.to_vec(),
+        );
+    }
+    ensure!(!frames.is_empty(), "empty sample");
+    let logical = std::thread::available_parallelism()?.get();
+    for workers in [1, 2, 4] {
+        let mut p = Vec::new();
+        let mut keys = Vec::new();
+        let mut bins = 0;
+        let mut bytes = 0;
+        let cpu = cpu_ticks()?;
+        for frame in &frames {
+            let start = Instant::now();
+            let (key, s) = slices(frame, rows)?;
+            let (n, w) = upload.fill(|out| decode(&s, key, cols, workers, stride, out))?;
+            bins += n;
+            bytes += 2 * w;
+            let elapsed = start.elapsed().as_secs_f64() * 1e6;
+            if key {
+                keys.push(elapsed);
+            } else {
+                p.push(elapsed);
+            }
+        }
+        let cpu_us = (cpu_ticks()? - cpu) as f64 / 10.0 / frames.len() as f64;
+        writeln!(
+            log,
+            "{}",
+            serde_json::json!({"stage":"cpu_cabac_probe","workers":workers,"frames":frames.len(),"logical":logical,"uma":upload.uma,"bins":bins,"packed_tu_bytes":bytes,"cpu_us_per_frame":cpu_us,"ideal_cpu_percent_at_60":cpu_us*0.006/logical as f64,"p":distribution(p),"idr":distribution(keys)})
+        )?;
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn syntax_and_termination() -> Result<()> {
+        for side in [1, 2, 4, 8] {
+            for order in 0..3 {
+                for r in 0..side * side {
+                    let (x, y) = coord(r, side, order);
+                    assert_eq!(rank(x, y, side, order), r);
+                }
+            }
+        }
+        let mut input = &include_bytes!("fixtures/motion_qp.evh")[..];
+        let (w, h, profile) = super::super::movie::size(&mut input)?;
+        assert_eq!((w, h, profile), (256, 128, b'5'));
+        let mut payload = vec![0; 65536];
+        let stride = 8 * 96 * 20;
+        let mut out = vec![MaybeUninit::uninit(); 4 * stride];
+        for index in 0..6 {
+            assert!(super::super::movie::packet(
+                &mut input,
+                &mut payload,
+                index
+            )?);
+            let b: Vec<_> = payload[5..]
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .take(payload[0] as usize)
+                .collect();
+            let (key, s) = slices(&b, 4)?;
+            assert_eq!(key, index == 0);
+            let serial = decode(&s, key, 8, 1, stride, &mut out)?;
+            assert!(serial.0 > 0);
+            assert_eq!(serial, decode(&s, key, 8, 2, stride, &mut out)?);
+            assert!(slices(&b[..8], 4).is_err());
+            assert!(Reader::new(&s[0][..2], &mut out)
+                .row(8, 4, 0, !key)
+                .is_none());
+        }
+        Ok(())
+    }
+    #[test]
+    fn cpu_upload_probe() -> Result<()> {
+        let gpu = super::super::Gpu::new(
+            None,
+            windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
+        )?;
+        let mut log = Vec::new();
+        run(
+            &gpu,
+            &mut &include_bytes!("fixtures/motion_qp.evh")[..],
+            &mut log,
+        )?;
+        assert_eq!(String::from_utf8(log)?.lines().count(), 3);
+        Ok(())
+    }
+}
