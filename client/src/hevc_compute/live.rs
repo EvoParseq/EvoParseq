@@ -527,9 +527,10 @@ fn packed_filter_grid_and_indirect_lists_fit_every_profile() {
             let records = (maximum * cols).div_ceil(chunk);
             assert!(records <= capacity && records * rows <= 65535);
         }
+        assert!(6 * rows * cols <= 65535);
         let packed = width + width / 2;
         let mut total = 0;
-        for (sx, sy) in [(8, 4), (4, 8), (8, 1), (8, 1)] {
+        for (sx, sy) in [(8, 4), (4, 8)] {
             assert_eq!(packed % (8 * sx), 0);
             let h = rows * 32;
             total += packed / (8 * sx) * h.div_ceil(8 * sy);
@@ -555,8 +556,53 @@ fn packed_filter_grid_and_indirect_lists_fit_every_profile() {
             assert_eq!(visits, [y, y / 4, y / 4]);
         }
         if width == 1920 {
-            assert_eq!(total, 15300);
+            assert_eq!(total, 3060);
         }
+    }
+}
+#[test]
+fn active_sao_regions_cover_exactly_the_enabled_planes() {
+    for active in 0u32..8 {
+        let mut seen = [false; 192];
+        let count = 4 * (active & 1) + (active >> 1).count_ones();
+        for part in 0usize..6 {
+            let plane = part.saturating_sub(3);
+            if active & (1 << plane) == 0 {
+                continue;
+            }
+            for lane in 0..32 {
+                let x = if plane == 0 { (part & 1) * 2 } else { 0 } + (lane & 1);
+                let y = ((part & 2) << 3) + (lane >> 1);
+                let loc = [0, 128, 160][plane] + y * [4, 2, 2][plane] + x;
+                assert!(!std::mem::replace(&mut seen[loc], true));
+            }
+        }
+        assert_eq!(seen.iter().filter(|v| **v).count(), count as usize * 32);
+        for (i, v) in seen.into_iter().enumerate() {
+            assert_eq!(v, active & (1 << (i / 128 + i / 160)) != 0);
+        }
+    }
+}
+
+#[test]
+fn xe_sparse_pairs_match_descending_level_order() {
+    for mask in 0u32..=65535 {
+        let mut rest = mask;
+        let mut head = 0;
+        let mut tail = mask.count_ones();
+        while rest != 0 {
+            let high = 31 - rest.leading_zeros();
+            assert_eq!(head, (mask >> (high + 1)).count_ones());
+            rest ^= 1 << high;
+            head += 1;
+            if rest != 0 {
+                let low = rest.trailing_zeros();
+                tail -= 1;
+                assert_eq!(tail, (mask >> (low + 1)).count_ones());
+                rest &= rest - 1;
+            }
+        }
+        assert_eq!(head, tail);
     }
 }
 #[test]
@@ -756,7 +802,7 @@ impl Decoder {
         unsafe {
             device.CreateBuffer(
                 &D3D11_BUFFER_DESC {
-                    ByteWidth: 224,
+                    ByteWidth: 240,
                     BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
                     MiscFlags: D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS.0 as u32,
                     ..Default::default()
@@ -766,7 +812,7 @@ impl Decoder {
             )?;
             device.CreateBuffer(
                 &D3D11_BUFFER_DESC {
-                    ByteWidth: 224,
+                    ByteWidth: 240,
                     BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
                     ..Default::default()
                 },
@@ -776,7 +822,7 @@ impl Decoder {
         }
         let args = args.context("EvoHEVC dispatch arguments")?;
         let mut work = None;
-        // SAFETY: 56 typed u32 entries span both 224-byte buffers.
+        // SAFETY: 60 typed u32 entries span both 240-byte buffers.
         unsafe {
             device.CreateUnorderedAccessView(
                 &args,
@@ -785,7 +831,7 @@ impl Decoder {
                     ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
                     Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
                         Buffer: D3D11_BUFFER_UAV {
-                            NumElements: 56,
+                            NumElements: 60,
                             ..Default::default()
                         },
                     },
@@ -798,7 +844,7 @@ impl Decoder {
         let view = |n| gpu.view(&gpu.buffer(n, None)?).map(Some);
         let ([picture, prior], reference_bits) = references(device, pixels * 3 / 2, required_bits)?;
         let views = [
-            view(256 + rows * ((3 + 192 + 32 + 16) * columns + 4 * chunks))?,
+            view(256 + rows * ((3 + 192 + 32 + 16 + 6) * columns + 4 * chunks))?,
             Some(picture),
             view(257)?,
             Some(prior),
@@ -1008,7 +1054,7 @@ impl Decoder {
         }
         stamp(3);
         // SAFETY: the work UAV is unbound before indirect dispatch.
-        // Only 224 bytes of scheduling metadata are copied on the GPU.
+        // Only 240 bytes of scheduling metadata are copied on the GPU.
         unsafe {
             ctx.CSSetShaderResources(1, Some(std::slice::from_ref(&self.cpu.view)));
             self.dispatch(1, rows, 1, 1);
@@ -1044,9 +1090,17 @@ impl Decoder {
         stamp(9);
         self.dispatch(6, filter_width / 32, rows.div_ceil(2), 1);
         stamp(10);
-        self.dispatch(7, filter_width / 64, 4 * rows, 1);
-        stamp(11);
-        self.dispatch(8, filter_width / 64, 4 * rows, 1);
+        // SAFETY: the unbound work UAV holds a sixth XYZ record at word
+        // 56. Both stages visit exactly the same active SAO regions.
+        unsafe {
+            for stage in [7, 8] {
+                ctx.CSSetShader(&self.shaders[stage], None);
+                ctx.DispatchIndirect(&self.args, 56 * 4);
+                if stage == 7 {
+                    stamp(11);
+                }
+            }
+        }
         stamp(12);
         self.dispatch(9, 1, 1, 1);
         stamp(13);

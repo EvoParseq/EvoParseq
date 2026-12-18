@@ -800,37 +800,6 @@ fn publish_report(shared: &Shared, window: &crate::window::Window) {
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = Some(report);
 }
-// An already converted buffer can be presented immediately. Avoid
-// converting a stale reference if a newer picture is already due.
-#[cfg(evoparseq_product)]
-fn supersedes_deferred(
-    mode: PresentationMode,
-    deferred: bool,
-    target: Option<Instant>,
-    now: Instant,
-) -> bool {
-    mode.low_latency() && deferred && target.is_none_or(|t| t <= now)
-}
-#[cfg(all(test, evoparseq_product))]
-#[test]
-fn simultaneous_input_and_display_wakes_preserve_early_and_converted_output() {
-    use PresentationMode::*;
-    let now = Instant::now();
-    for mode in [LowLatency, Vrr] {
-        assert!(supersedes_deferred(mode, true, None, now));
-        assert!(supersedes_deferred(mode, true, Some(now), now));
-        assert!(!supersedes_deferred(mode, false, None, now));
-        assert!(!supersedes_deferred(
-            mode,
-            true,
-            Some(now + Duration::from_millis(1)),
-            now
-        ));
-    }
-    for mode in [Vsync, Automatic] {
-        assert!(!supersedes_deferred(mode, true, None, now));
-    }
-}
 fn wants_retry(low_latency: bool, no_output: bool, deferred: bool, due: bool) -> bool {
     if deferred {
         !due
@@ -1026,23 +995,11 @@ fn run(
                 });
             }
         }
-        // Simultaneous input and DXGI readiness: avoid spending a slot on
-        // an unconverted predecessor when the fresh frame is already due.
+        // Poll once before rotating the reference even if input woke us first.
+        // Do not wait, replay across IDRs or spend a slot when already behind.
         #[cfg(evoparseq_product)]
         let ready_compute = retry_display
-            && frame.as_ref().is_some_and(|f| {
-                f.picture
-                    && !f.idr
-                    && !supersedes_deferred(
-                        presentation_mode,
-                        session
-                            .as_ref()
-                            .and_then(|s| s.renderer.as_ref())
-                            .is_some_and(|r| r.deferred_compute.is_some()),
-                        f.present_at,
-                        Instant::now(),
-                    )
-            })
+            && frame.as_ref().is_some_and(|f| f.picture && !f.idr)
             && session
                 .as_ref()
                 .is_some_and(|s| matches!(s.hardware, Some(Hardware::Evo(..))))
@@ -3278,6 +3235,56 @@ fn timing_present(
     }
 }
 
+#[cfg(evoparseq_product)]
+enum ComputeSkip {
+    DeferredReplaced,
+    PresentReplaced,
+    Backlog,
+    BusySuccessor,
+    ConversionError,
+}
+#[cfg(evoparseq_product)]
+impl crate::video_output::Snapshot {
+    fn skip_compute(&mut self, reason: ComputeSkip) {
+        self.display_updates_skipped += 1;
+        let counts = &mut self.compute_skips;
+        match reason {
+            ComputeSkip::DeferredReplaced => counts.deferred_replaced += 1,
+            ComputeSkip::PresentReplaced => counts.present_replaced += 1,
+            ComputeSkip::Backlog => counts.backlog += 1,
+            ComputeSkip::BusySuccessor => counts.busy_successor += 1,
+            ComputeSkip::ConversionError => counts.conversion_error += 1,
+        }
+    }
+}
+#[cfg(all(test, evoparseq_product))]
+#[test]
+fn compute_skips_charge_exactly_one_reason() {
+    use ComputeSkip::*;
+    let mut report = crate::video_output::Snapshot::default();
+    for reason in [
+        DeferredReplaced,
+        PresentReplaced,
+        Backlog,
+        BusySuccessor,
+        BusySuccessor,
+    ] {
+        report.skip_compute(reason);
+    }
+    assert_eq!(report.display_updates_skipped, 5);
+    let s = report.compute_skips;
+    assert_eq!(
+        (
+            s.deferred_replaced,
+            s.present_replaced,
+            s.backlog,
+            s.busy_successor,
+            s.conversion_error
+        ),
+        (1, 1, 1, 2, 0)
+    );
+}
+
 // Only a successfully written back buffer may be retried by Present.
 #[cfg(evoparseq_product)]
 fn finish_deferred(
@@ -3289,7 +3296,7 @@ fn finish_deferred(
     match &converted {
         Ok(Some(_)) => {}
         Ok(None) => update(shared, |s| s.presentations_not_visible += 1),
-        Err(_) => update(shared, |s| s.display_updates_skipped += 1),
+        Err(_) => update(shared, |s| s.skip_compute(ComputeSkip::ConversionError)),
     }
     converted
 }
@@ -3318,6 +3325,7 @@ fn deferred_failures_never_present_stale_output() {
     assert!(pending);
     let q = shared.0.lock().unwrap();
     assert_eq!(q.report.display_updates_skipped, 1);
+    assert_eq!(q.report.compute_skips.conversion_error, 1);
     assert_eq!(q.report.presentations_not_visible, 1);
 }
 #[cfg(evoparseq_product)]
@@ -3790,9 +3798,15 @@ impl Renderer {
         // New input supersedes any pending conversion. The decoder still
         // reconstructs every reference, even if its output would be obsolete.
         let pending = std::mem::take(&mut self.pending_present);
-        self.deferred_compute = None;
+        let deferred = self.deferred_compute.take().is_some();
         if pending {
-            update(shared, |s| s.display_updates_skipped += 1);
+            update(shared, |s| {
+                s.skip_compute(if deferred {
+                    ComputeSkip::DeferredReplaced
+                } else {
+                    ComputeSkip::PresentReplaced
+                })
+            });
         }
         // Signal the existing bounded slot before touching the back buffer.
         // Reconstruction, conversion and reference rotation stay ordered on
@@ -3827,7 +3841,13 @@ impl Renderer {
                     self.deferred_compute = Some(Instant::now());
                     self.pending_present = true;
                 } else {
-                    update(shared, |s| s.display_updates_skipped += 1);
+                    update(shared, |s| {
+                        s.skip_compute(if backlog {
+                            ComputeSkip::Backlog
+                        } else {
+                            ComputeSkip::BusySuccessor
+                        })
+                    });
                 }
                 Ok(Presentation::Busy)
             }

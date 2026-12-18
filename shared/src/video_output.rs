@@ -241,7 +241,17 @@ impl DisplayCatchUp {
 }
 
 #[derive(Clone, Default, Serialize)]
+pub struct ComputeSkips {
+    pub deferred_replaced: u64,
+    pub present_replaced: u64,
+    pub backlog: u64,
+    pub busy_successor: u64,
+    pub conversion_error: u64,
+}
+
+#[derive(Clone, Default, Serialize)]
 pub struct Snapshot {
+    pub compute_skips: ComputeSkips,
     pub local_timing: LocalTiming,
     pub presentation_mode: Option<&'static str>,
     pub display_updates_skipped: u64,
