@@ -1706,7 +1706,7 @@ fn decoder_selection_only_probes_matching_vendor_once() {
 
 #[cfg(evoparseq_product)]
 enum Hardware {
-    Evo(Box<crate::hevc_compute::Decoder>),
+    Evo(Box<crate::hevc_compute::Decoder>, &'static str),
     Amd(crate::amf_decode::Decoder),
     Intel(Box<crate::vpl_decode::Decoder>),
 }
@@ -1845,7 +1845,7 @@ impl Session {
             };
         }
         #[cfg(evoparseq_product)]
-        if matches!(self.hardware, Some(Hardware::Evo(_))) {
+        if matches!(self.hardware, Some(Hardware::Evo(..))) {
             return "EvoHEVC compute / DXGI";
         }
         "D3D11 VideoProcessor / DXGI"
@@ -2014,7 +2014,7 @@ impl Session {
             Some(
                 api("video-gpu-enumeration", crate::gpu_windows::enumerate())?
                     .into_iter()
-                    .find(|a| a.preference.vendor_id == 0x1002)
+                    .find(|a| crate::desktop::compute_decoder(a.preference.vendor_id).is_some())
                     .ok_or_else(|| unavailable("video-evohevc-adapter"))?
                     .preference,
             )
@@ -2038,9 +2038,8 @@ impl Session {
                 (h.visible_width, h.visible_height)
             });
             let hardware = if compute {
-                if vendor != 0x1002 {
-                    return Err(unavailable("video-evohevc-adapter"));
-                }
+                let label = crate::desktop::compute_decoder(vendor)
+                    .ok_or_else(|| unavailable("video-evohevc-adapter"))?;
                 if codec != crate::video_stream::Codec::Hevc
                     || !hevc.is_some_and(|h| h.bit_depth == 8 && h.chroma == 1 && h.profile == 1)
                 {
@@ -2049,7 +2048,7 @@ impl Session {
                 let decoder =
                     crate::hevc_compute::Decoder::new(device, &renderer.cleanup.0, width, height)
                         .map_err(|_| unavailable("video-evohevc-init"))?;
-                Some(Hardware::Evo(Box::new(decoder)))
+                Some(Hardware::Evo(Box::new(decoder), label))
             } else {
                 open_native(
                     vendor,
@@ -2266,7 +2265,7 @@ impl Session {
         #[cfg(evoparseq_product)]
         if let Some(h) = &self.hardware {
             return match h {
-                Hardware::Evo(_) => "EvoHEVC · AMD compute",
+                Hardware::Evo(_, label) => label,
                 Hardware::Amd(_) => "AMD AMF",
                 Hardware::Intel(_) => "Intel oneVPL",
             };
@@ -2372,7 +2371,7 @@ impl Session {
             let renderer = self.renderer.as_mut().unwrap();
             let start = Instant::now();
             let generation = self.surface_generation;
-            if let Hardware::Evo(decoder) = vendor {
+            if let Hardware::Evo(decoder, _) = vendor {
                 let h = self
                     .hevc
                     .ok_or_else(|| unavailable("video-evohevc-format"))?;
@@ -2465,7 +2464,7 @@ impl Session {
                     Ok(())
                 };
             match vendor {
-                Hardware::Evo(_) => unreachable!("compute presents directly"),
+                Hardware::Evo(..) => unreachable!("compute presents directly"),
                 Hardware::Amd(d) => d.decode(&frame.bytes, consume),
                 Hardware::Intel(d) => d.decode(&frame.bytes, consume),
             }
@@ -2493,7 +2492,7 @@ impl Session {
                 s.record_decoder_input(frame.bytes.len());
                 let timings = match vendor {
                     Hardware::Intel(d) => d.timings.take(),
-                    Hardware::Amd(_) | Hardware::Evo(_) => None,
+                    Hardware::Amd(_) | Hardware::Evo(..) => None,
                 };
                 if let Some((submit, sync)) = timings {
                     s.local_timing.vpl_submit.record(submit);

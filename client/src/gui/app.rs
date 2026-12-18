@@ -367,8 +367,8 @@ impl App {
                 self.book
                     .decoder
                     .as_ref()
-                    .is_none_or(|gpu| gpu.vendor_id == 0x1002),
-                "Select Automatic or an AMD decoder GPU for EvoHEVC."
+                    .is_none_or(|gpu| desktop::compute_decoder(gpu.vendor_id).is_some()),
+                "Select Automatic, Intel or AMD as the decoder GPU for EvoHEVC."
             );
         }
         self.book.network.validate()?;

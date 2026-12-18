@@ -15,7 +15,8 @@ pub fn video_error(stage: &str) -> String {
             "The client decoder could not provide 10-bit video. Turn off HDR in Settings.".into()
         }
         "video-evohevc-adapter" => {
-            "EvoHEVC needs an AMD decoder GPU. Choose Automatic or an AMD GPU in Settings.".into()
+            "EvoHEVC needs an Intel or AMD GPU. Choose Automatic or a supported GPU in Settings."
+                .into()
         }
         "video-evohevc-format" => "EvoHEVC requires HEVC Main 8-bit SDR at 720p or 1080p.".into(),
         "video-evohevc-init" | "video-evohevc-output" | "video-evohevc-input" => {

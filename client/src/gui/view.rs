@@ -795,7 +795,7 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                 ),
                 choice(
                     if app.edit.video.evohevc {
-                        "Video codec · NVIDIA host → AMD client · 8-bit SDR · Variable bitrate"
+                        "Video codec · NVIDIA host → Intel or AMD client · 8-bit SDR · Variable bitrate"
                     } else {
                         "Video codec"
                     },

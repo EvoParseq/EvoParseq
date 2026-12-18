@@ -170,7 +170,21 @@ pub struct VideoDraft {
     pub fps: String,
     pub bitrate: String,
 }
-pub const EVOHEVC: &str = "HEVC · EvoHEVC (AMD preview)";
+pub const EVOHEVC: &str = "HEVC · EvoHEVC (preview)";
+pub fn compute_decoder(vendor: u32) -> Option<&'static str> {
+    match vendor {
+        0x1002 => Some("EvoHEVC · AMD compute"),
+        0x8086 => Some("EvoHEVC · Intel compute"),
+        _ => None,
+    }
+}
+#[test]
+fn compute_adapter_labels_match_the_device() {
+    assert_eq!(compute_decoder(0x8086), Some("EvoHEVC · Intel compute"));
+    assert_eq!(compute_decoder(0x1002), Some("EvoHEVC · AMD compute"));
+    assert_eq!(compute_decoder(0x10de), None);
+    assert_eq!(compute_decoder(0), None);
+}
 impl VideoDraft {
     pub fn codec_label(&self) -> &'static str {
         if self.evohevc {

@@ -60,7 +60,7 @@ fn distribution(mut times: Vec<f64>) -> serde_json::Value {
 
 pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Result<()> {
     let v = match target {
-        "intel" => INTEL,
+        "intel" | "intel-live" => INTEL,
         "amd" | "amd-live" => AMD,
         _ => anyhow::bail!("choose intel or amd"),
     };
@@ -75,7 +75,7 @@ pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Re
         json!({"stage":"prepare_video","vendor":target,"codec":"hevc"})
     )?;
     let gpu = Gpu::new(Some(&dxgi), D3D_DRIVER_TYPE_UNKNOWN)?;
-    if target == "amd-live" {
+    if matches!(target, "amd-live" | "intel-live") {
         replay(&gpu, input, log)
     } else {
         execute(&gpu, input, log)
