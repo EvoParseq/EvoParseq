@@ -388,6 +388,7 @@ fn picture_view(
 fn references(
     device: &ID3D11Device,
     samples: u32,
+    required_bits: Option<u32>,
 ) -> Result<([ID3D11UnorderedAccessView; 2], u32)> {
     let pair = |format| -> Result<_> {
         Ok([
@@ -395,11 +396,15 @@ fn references(
             picture_view(device, samples, format)?,
         ])
     };
-    if compact_supported(device) {
+    if required_bits != Some(32) && compact_supported(device) {
         if let Ok(views) = pair(DXGI_FORMAT_R16_UINT) {
             return Ok((views, 16));
         }
     }
+    ensure!(
+        required_bits.is_none_or(|bits| bits == 32),
+        "16-bit reference storage unavailable"
+    );
     Ok((pair(DXGI_FORMAT_R32_UINT)?, 32))
 }
 #[test]
@@ -469,13 +474,14 @@ impl Decoder {
             matches!((width, height), (1280, 720) | (1920, 1080)),
             "unsupported EvoHEVC dimensions"
         );
-        Self::create(device, ctx, width, height)
+        Self::create(device, ctx, width, height, None)
     }
     pub(super) fn create(
         device: &ID3D11Device,
         ctx: &ID3D11DeviceContext,
         width: u32,
         height: u32,
+        required_bits: Option<u32>,
     ) -> Result<Self> {
         ensure!(
             matches!(
@@ -593,7 +599,7 @@ impl Decoder {
         let columns = width / 32;
         let chunks = (96 * columns).div_ceil(64);
         let view = |n| gpu.view(&gpu.buffer(n, None)?).map(Some);
-        let ([picture, prior], reference_bits) = references(device, pixels * 3 / 2)?;
+        let ([picture, prior], reference_bits) = references(device, pixels * 3 / 2, required_bits)?;
         let views = [
             view(256 + rows * ((3 + 192 + 32 + 16) * columns + 4 * chunks))?,
             Some(picture),
@@ -653,6 +659,7 @@ impl Decoder {
         bytes: &[u8],
         idr: bool,
         output: Option<(&ID3D11Texture2D, (u32, u32))>,
+        fullscreen: Option<bool>,
     ) -> Result<()> {
         ensure!((8..=MAX).contains(&bytes.len()), "invalid EvoHEVC packet");
         let seq = sequence_after(self.sequence, idr)?;
@@ -824,7 +831,7 @@ impl Decoder {
             crate::event_log::record(
                 "INFO",
                 "evohevc_cpu_cabac",
-                serde_json::json!({"uma":self.cpu.uma(),"workers":workers,"packed_bytes":packed,"elapsed_us":elapsed.as_micros(),"gpu_slot_wait_us":wait_us,"picture_cleared":reset_picture,"reference_bits":self.reference_bits,"native_output":output.map(|(_,size)|size==(w,self.height)),"idr":idr}),
+                serde_json::json!({"uma":self.cpu.uma(),"workers":workers,"packed_bytes":packed,"elapsed_us":elapsed.as_micros(),"gpu_slot_wait_us":wait_us,"picture_cleared":reset_picture,"reference_bits":self.reference_bits,"fullscreen":fullscreen,"output_width":output.map(|(_,size)|size.0),"output_height":output.map(|(_,size)|size.1),"native_output":output.map(|(_,size)|size==(w,self.height)),"idr":idr}),
             );
         }
         self.slot = Some(slot ^ 1);

@@ -266,6 +266,10 @@ Rust reads the slice syntax and writes packed transform, SAO and motion data int
 
 With logging enabled, compare `evohevc_cpu_cabac` (elapsed microseconds, worker count, bytes written and reported UMA capability) with `evohevc_gpu_us` (sampled GPU stages). These stages can overlap across pictures. Neither counter measures scanout.
 
+The live evohevc_cpu_cabac sample records the client stream window fullscreen state and output_width/output_height in pixels. A skipped output has null dimensions. Native output means matching dimensions regardless of window mode.
+
+For offline storage checks run `--evohevc-probe intel-ref16` and `--evohevc-probe intel-ref32` (or amd-ref16 and amd-ref32). Append the same EVH6 path to both for per-sample YUV verification. The built-in EVH5 sample verifies checksums only. A forced 16-bit run fails if unavailable. Live sessions still negotiate storage automatically.
+
 For a paced offline benchmark use `--evohevc-video intel-60 sample.evh` (or `amd-60`). This schedules 60 submissions per second against absolute deadlines with a private GPU output. It excludes network, presentation and verification. Use at least 125 frames for a timing window. The live path has no pacing sleep.
 
 For an isolated EVH5 sample use `--evohevc-video intel-hybrid sample.evh` to verify reconstructed pictures, or `--evohevc-video intel-cpu sample.evh` to compare CPU worker counts without reconstruction. Replace `intel` with `amd` for Radeon. The CPU percentage at 60 FPS is extrapolated from process CPU time and logical processor count.

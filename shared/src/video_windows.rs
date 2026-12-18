@@ -2423,7 +2423,8 @@ impl Session {
                 let h = self
                     .hevc
                     .ok_or_else(|| unavailable("video-evohevc-format"))?;
-                let presented = renderer.compute_frame(decoder, frame, shared)?;
+                let presented =
+                    renderer.compute_frame(decoder, frame, shared, window.is_fullscreen())?;
                 update(shared, |s| {
                     s.record_decoder_input(frame.bytes.len());
                     s.frames_decoded += 1;
@@ -3566,6 +3567,7 @@ impl Renderer {
         decoder: &mut crate::hevc_compute::Decoder,
         frame: &Frame,
         shared: &Shared,
+        fullscreen: bool,
     ) -> Result<Presentation> {
         // Never block the decode worker on DXGI. A single due successor can
         // supersede this conversion only when the output is already occupied.
@@ -3579,7 +3581,7 @@ impl Renderer {
         if backlog || (due && (self.pending_present || !self.poll_slot(shared))) {
             self.pending_present = false;
             decoder
-                .submit(&frame.bytes, frame.idr, None)
+                .submit(&frame.bytes, frame.idr, None, Some(fullscreen))
                 .map_err(|_| unavailable("video-evohevc-input"))?;
             update(shared, |s| s.display_updates_skipped += 1);
             return Ok(Presentation::Busy);
@@ -3595,7 +3597,7 @@ impl Renderer {
         if size.0 == 0 || size.1 == 0 {
             self.pending_present = false;
             decoder
-                .submit(&frame.bytes, frame.idr, None)
+                .submit(&frame.bytes, frame.idr, None, Some(fullscreen))
                 .map_err(|_| unavailable("video-evohevc-input"))?;
             return Ok(Presentation::NotVisible);
         }
@@ -3610,7 +3612,12 @@ impl Renderer {
         }
         let back: ID3D11Texture2D = api("video-swapchain-buffer", self.swap.GetBuffer(0))?;
         decoder
-            .submit(&frame.bytes, frame.idr, Some((&back, size)))
+            .submit(
+                &frame.bytes,
+                frame.idr,
+                Some((&back, size)),
+                Some(fullscreen),
+            )
             .map_err(|_| unavailable("video-evohevc-output"))?;
         self.pending_present = true;
         Ok(self.try_present(shared)?.unwrap_or(Presentation::Busy))

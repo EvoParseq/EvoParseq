@@ -58,7 +58,30 @@ pub(super) fn distribution(mut times: Vec<f64>) -> serde_json::Value {
     json!({"samples":times.len(),"p50_us":at(50),"p95_us":at(95),"p99_us":at(99),"max_us":at(100)})
 }
 
+fn verification_target(target: &str) -> (&str, Option<u32>) {
+    match target {
+        "intel-ref16" => ("intel", Some(16)),
+        "intel-ref32" => ("intel", Some(32)),
+        "amd-ref16" => ("amd", Some(16)),
+        "amd-ref32" => ("amd", Some(32)),
+        _ => (target, None),
+    }
+}
+#[test]
+fn explicit_reference_storage_is_offline_only() {
+    for vendor in ["amd", "intel"] {
+        for bits in [16, 32] {
+            assert_eq!(
+                verification_target(&format!("{vendor}-ref{bits}")),
+                (vendor, Some(bits))
+            );
+        }
+        assert_eq!(verification_target(vendor), (vendor, None));
+    }
+    assert_eq!(verification_target("amd-60-ref16"), ("amd-60-ref16", None));
+}
 pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Result<()> {
+    let (target, bits) = verification_target(target);
     let v = match target {
         "intel-60" | "intel" | "intel-live" | "intel-cpu" | "intel-hybrid" => INTEL,
         "amd-60" | "amd" | "amd-live" | "amd-cpu" | "amd-hybrid" => AMD,
@@ -82,7 +105,7 @@ pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Re
         return paced(&gpu, input, log);
     }
     let mut usage = crate::logging::load::Sampler::new();
-    replay(&gpu, input, log)?;
+    replay(&gpu, input, log, bits)?;
     writeln!(log, "{}", json!({"offline_process_load":usage.sample()}))?;
     Ok(())
 }
@@ -116,7 +139,7 @@ fn paced(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
     use std::time::{Duration, Instant};
     let (w, h, profile) = size(input)?;
     ensure!(profile == b'5', "paced replay needs EVH5");
-    let mut decoder = super::Decoder::create(&gpu.device, &gpu.ctx, w, h)?;
+    let mut decoder = super::Decoder::create(&gpu.device, &gpu.ctx, w, h, None)?;
     let texture = output_texture(gpu, w, h)?;
     decoder.measure_probe()?;
     let mut buf = vec![0u32; 5 + crate::video_output::MAX_BYTES / 4];
@@ -132,7 +155,7 @@ fn paced(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
         if let Some(wait) = due.checked_duration_since(Instant::now()) {
             std::thread::sleep(wait)
         }
-        decoder.submit(bytes, key, Some((&texture, (w, h))))?;
+        decoder.submit(bytes, key, Some((&texture, (w, h))), None)?;
         if let Some(window) = decoder.probe_window() {
             writeln!(log, "{}", json!({"evohevc_p_gpu_window":window}))?;
         }
@@ -151,7 +174,7 @@ fn paced(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
 }
 // Offline EVH5 replay through the actual live decoder and RGBA output.
 // Only a separate array of pass/fail words is staged after all frames.
-fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
+fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write, bits: Option<u32>) -> Result<()> {
     let (w, h, profile) = size(input)?;
     ensure!(matches!(profile, b'5' | b'6'), "replay needs EVH5 or EVH6");
     // Only EVH6 contains independent reference pixels. Offline only.
@@ -160,7 +183,7 @@ fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
     } else {
         0
     };
-    let mut decoder = super::Decoder::create(&gpu.device, &gpu.ctx, w, h)?;
+    let mut decoder = super::Decoder::create(&gpu.device, &gpu.ctx, w, h, bits)?;
     let verify = gpu.compile(s!("movieCheck"))?;
     let mut packet_buf = vec![0u32; 5 + crate::video_output::MAX_BYTES / 4];
     let init = packet_buf
@@ -194,7 +217,7 @@ fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
             let start = gpu.query(D3D11_QUERY_TIMESTAMP)?;
             let finish = gpu.query(D3D11_QUERY_TIMESTAMP)?;
             ctx.End(&start);
-            let submitted = decoder.submit(bytes, key, Some((&texture, (w, h))));
+            let submitted = decoder.submit(bytes, key, Some((&texture, (w, h))), None);
             ctx.End(&finish);
             submitted?;
             stamps.push((start, finish, key));
@@ -330,12 +353,14 @@ mod tests {
             &gpu,
             &mut &include_bytes!("fixtures/detail.evh")[..],
             &mut log,
+            None,
         )
         .is_err());
         let result = replay(
             &gpu,
             &mut &include_bytes!("fixtures/motion_qp.evh")[..],
             &mut log,
+            None,
         );
         eprintln!("{}", String::from_utf8_lossy(&log));
         result?;
@@ -344,6 +369,16 @@ mod tests {
         assert_eq!(report["keys"], 1);
         assert_eq!(report["first_failed"], serde_json::Value::Null);
         assert_eq!(report["frames"], 6);
+        let mut wide_log = Vec::new();
+        replay(
+            &gpu,
+            &mut &include_bytes!("fixtures/motion_qp.evh")[..],
+            &mut wide_log,
+            Some(32),
+        )?;
+        let wide: serde_json::Value = serde_json::from_slice(&wide_log)?;
+        assert_eq!(wide["reference_bits"], 32);
+        assert_eq!(wide["verified"], report["verified"]);
         let mut paced_log = Vec::new();
         paced(
             &gpu,
@@ -358,7 +393,7 @@ mod tests {
         // still decode correctly, independent of the diagnostic comparison.
         corrupt[16] ^= 1;
         log.clear();
-        assert!(replay(&gpu, &mut corrupt.as_slice(), &mut log).is_err());
+        assert!(replay(&gpu, &mut corrupt.as_slice(), &mut log, None).is_err());
         let report: serde_json::Value = serde_json::from_slice(&log)?;
         assert_eq!(report["first_failed"], 0);
         assert_eq!(report["code"], 95);
@@ -370,7 +405,7 @@ mod tests {
         exact.truncate(20 + size);
         exact.resize(20 + size + 256 * 128 * 3 / 2, 0);
         log.clear();
-        assert!(replay(&gpu, &mut exact.as_slice(), &mut log).is_err());
+        assert!(replay(&gpu, &mut exact.as_slice(), &mut log, None).is_err());
         let report: serde_json::Value = serde_json::from_slice(&log)?;
         assert_eq!(report["code"], 96);
         assert_eq!(report["exact_samples"], 49152);
