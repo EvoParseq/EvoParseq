@@ -166,7 +166,67 @@ fn tails_keep_stalls_and_exclude_missing() {
     assert_eq!(partial["p95_us"], 87);
     assert_eq!((t.count, t.missing), (0, 0));
 }
+// Conversion is ordered after the reconstruction event. Read metadata
+// only after the *next* batch's event is acquired, never after the event
+// that preceded the conversion. No extra event, flush or pixel readback.
+#[derive(Default)]
+struct OutputFence {
+    next_batch: bool,
+    waiting: Option<usize>,
+}
+impl OutputFence {
+    fn acquired(&mut self, slot: usize) -> bool {
+        if std::mem::take(&mut self.next_batch) {
+            self.waiting = Some(slot);
+            return false;
+        }
+        if self.waiting == Some(slot) {
+            self.waiting = None;
+            return true;
+        }
+        false
+    }
+}
+#[test]
+fn conversion_requires_a_later_reconstruction_fence() {
+    for first in [0, 1] {
+        let mut f = OutputFence::default();
+        assert!(!f.acquired(first));
+        f.next_batch = true;
+        assert!(!f.acquired(first ^ 1));
+        assert!(!f.acquired(first));
+        assert!(f.acquired(first ^ 1));
+        assert!(!f.acquired(first ^ 1));
+    }
+}
+struct OutputTiming {
+    span: Span,
+    fence: OutputFence,
+    next: Instant,
+    size: (u32, u32),
+}
+impl OutputTiming {
+    fn new(gpu: &Gpu) -> Result<Self> {
+        Ok(Self {
+            span: Span::new(gpu)?,
+            fence: OutputFence::default(),
+            next: Instant::now(),
+            size: (0, 0),
+        })
+    }
+    fn collect(&mut self, ctx: &ID3D11DeviceContext, slot: usize) {
+        if self.fence.acquired(slot) {
+            let elapsed = self.span.take(ctx);
+            crate::event_log::record(
+                "INFO",
+                "evohevc_output_gpu_us",
+                serde_json::json!({"conversion_us":elapsed,"width":self.size.0,"height":self.size.1}),
+            );
+        }
+    }
+}
 struct Timing {
+    conversion: Option<OutputTiming>,
     spans: [Span; 2],
     tail: Tail,
     probe: Option<Option<serde_json::Value>>,
@@ -195,6 +255,7 @@ impl Timing {
         Ok(Self {
             spans: [Span::new(gpu)?, Span::new(gpu)?],
             tail: Tail::new(),
+            conversion: None,
             probe: None,
             clock: gpu.query(D3D11_QUERY_TIMESTAMP_DISJOINT)?,
             stamps: (0..=STAGES.len())
@@ -217,10 +278,13 @@ impl Timing {
         waited: bool,
         picture_cleared: bool,
     ) -> bool {
+        if let Some(conversion) = &mut self.conversion {
+            conversion.collect(ctx, slot);
+        }
         self.waits += u32::from(waited);
         if self.pending == Some(slot) {
             let total = self.log(ctx);
-            if !self.key && self.output {
+            if !self.key && (self.output || self.probe.is_none()) {
                 self.observe(total);
             }
             self.pending = None;
@@ -250,7 +314,7 @@ impl Timing {
             if let Some(latest) = &mut self.probe {
                 *latest = Some(report)
             } else {
-                crate::event_log::record("INFO", "evohevc_p_gpu_window", report);
+                crate::event_log::record("INFO", "evohevc_reconstruction_window", report);
             }
         }
     }
@@ -721,8 +785,11 @@ impl Decoder {
         Ok(())
     }
     pub(crate) fn enable_timing(&mut self) {
-        if crate::event_log::enabled() {
-            self.timing = Timing::new(&self.gpu).ok();
+        if cfg!(test) || crate::event_log::enabled() {
+            self.timing = Timing::new(&self.gpu).ok().map(|mut timer| {
+                timer.conversion = OutputTiming::new(&self.gpu).ok();
+                timer
+            });
         }
     }
     fn dispatch(&self, stage: usize, x: u32, y: u32, z: u32) {
@@ -732,17 +799,20 @@ impl Decoder {
             self.gpu.ctx.Dispatch(x, y, z);
         }
     }
-    fn convert(&self, width: u32, height: u32) {
-        let stage = if (width, height) == (self.width, self.height) {
+    fn output_stage(&self, size: (u32, u32)) -> usize {
+        if size == (self.width, self.height) {
             15
         } else {
             10
-        };
-        self.dispatch(stage, width.div_ceil(16), height.div_ceil(8), 1);
+        }
     }
     // Same immediate context, ordered after reconstruction and before any
     // further reference rotation. No saved texture or extra picture queue.
-    pub(crate) fn display_latest(&self, back: &ID3D11Texture2D, size: (u32, u32)) -> Result<()> {
+    pub(crate) fn display_latest(
+        &mut self,
+        back: &ID3D11Texture2D,
+        size: (u32, u32),
+    ) -> Result<()> {
         ensure!(self.sequence.is_some(), "missing reconstructed picture");
         let ctx = &self.gpu.ctx;
         let mut target = None;
@@ -752,10 +822,29 @@ impl Decoder {
             self.gpu
                 .device
                 .CreateUnorderedAccessView(back, None, Some(&mut target))?;
+            let stage = self.output_stage(size);
+            let capture = self
+                .timing
+                .as_mut()
+                .and_then(|timer| timer.conversion.as_mut())
+                .filter(|t| !t.span.active && Instant::now() >= t.next);
+            if let Some(t) = capture.as_deref() {
+                ctx.Begin(&t.span.clock);
+                ctx.End(&t.span.start);
+            }
             ctx.CSSetShaderResources(0, Some(std::slice::from_ref(&self.input)));
             ctx.CSSetUnorderedAccessViews(1, 2, Some(self.views[1..3].as_ptr()), None);
             ctx.CSSetUnorderedAccessViews(4, 1, Some(std::ptr::from_ref(&target)), None);
-            self.convert(size.0, size.1);
+            ctx.CSSetShader(&self.shaders[stage], None);
+            ctx.Dispatch(size.0.div_ceil(16), size.1.div_ceil(8), 1);
+            if let Some(t) = capture {
+                ctx.End(&t.span.end);
+                ctx.End(&t.span.clock);
+                t.span.active = true;
+                t.fence.next_batch = true;
+                t.size = size;
+                t.next = Instant::now() + Duration::from_secs(1);
+            }
             let empty: [View; 4] = Default::default();
             ctx.CSSetUnorderedAccessViews(1, 4, Some(empty.as_ptr()), None);
             ctx.CSSetShaderResources(0, Some(&[None]));
@@ -763,12 +852,21 @@ impl Decoder {
         }
         Ok(())
     }
-    pub(crate) fn submit(
+    pub(crate) fn reconstruct(
+        &mut self,
+        bytes: &[u8],
+        idr: bool,
+        fullscreen: bool,
+        size: (u32, u32),
+    ) -> Result<()> {
+        self.submit(bytes, idr, None, Some((fullscreen, size)))
+    }
+    pub(super) fn submit(
         &mut self,
         bytes: &[u8],
         idr: bool,
         output: Option<(&ID3D11Texture2D, (u32, u32))>,
-        fullscreen: Option<bool>,
+        window: Option<(bool, (u32, u32))>,
     ) -> Result<()> {
         ensure!((8..=MAX).contains(&bytes.len()), "invalid EvoHEVC packet");
         let seq = sequence_after(self.sequence, idr)?;
@@ -813,7 +911,8 @@ impl Decoder {
             .as_mut()
             .is_some_and(|t| t.begin(ctx, slot, idr, output.is_some(), waited, reset_picture));
 
-        let brief = !measure && !idr && output.is_some() && self.timing.is_some();
+        let brief =
+            !measure && !idr && self.timing.is_some() && (output.is_some() || window.is_some());
         if brief {
             let span = &mut self.timing.as_mut().unwrap().spans[slot];
             // SAFETY: disjoint from the detailed interval and the prior slot use.
@@ -896,7 +995,12 @@ impl Decoder {
             unsafe {
                 ctx.CSSetUnorderedAccessViews(4, 1, Some(std::ptr::from_ref(&target)), None);
             }
-            self.convert(width, height);
+            self.dispatch(
+                self.output_stage((width, height)),
+                width.div_ceil(16),
+                height.div_ceil(8),
+                1,
+            );
         }
         stamp(14);
         if brief {
@@ -932,10 +1036,15 @@ impl Decoder {
             return Err(error.into());
         }
         if measure {
+            let fullscreen = window.map(|v| v.0);
+            let size = window
+                .map(|v| v.1)
+                .filter(|s| s.0 > 0 && s.1 > 0)
+                .or_else(|| output.map(|v| v.1));
             crate::event_log::record(
                 "INFO",
                 "evohevc_cpu_cabac",
-                serde_json::json!({"uma":self.cpu.uma(),"workers":workers,"packed_bytes":packed,"elapsed_us":elapsed.as_micros(),"gpu_slot_wait_us":wait_us,"picture_cleared":reset_picture,"reference_bits":self.reference_bits,"fullscreen":fullscreen,"output_width":output.map(|(_,size)|size.0),"output_height":output.map(|(_,size)|size.1),"native_output":output.map(|(_,size)|size==(w,self.height)),"idr":idr}),
+                serde_json::json!({"uma":self.cpu.uma(),"workers":workers,"packed_bytes":packed,"elapsed_us":elapsed.as_micros(),"gpu_slot_wait_us":wait_us,"picture_cleared":reset_picture,"reference_bits":self.reference_bits,"fullscreen":fullscreen,"output_width":size.map(|s|s.0),"output_height":size.map(|s|s.1),"native_output":size.map(|s|s==(w,self.height)),"idr":idr}),
             );
         }
         self.slot = Some(slot ^ 1);

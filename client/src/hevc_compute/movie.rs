@@ -432,16 +432,17 @@ mod tests {
             let (w, h, _) = size(&mut input)?;
             let mut decoder =
                 crate::hevc_compute::Decoder::create(&gpu.device, &gpu.ctx, w, h, None)?;
+            decoder.enable_timing();
             let target = output_texture(&gpu, 193, 101)?;
             assert!(decoder.display_latest(&target, (193, 101)).is_err());
             let mut buf = vec![0u32; 5 + crate::video_output::MAX_BYTES / 4];
-            for index in 0..3 {
+            for index in 0..6 {
                 assert!(packet(&mut input, &mut buf, index)?);
                 // SAFETY: packet initialized the bounded payload.
                 let bytes = unsafe {
                     std::slice::from_raw_parts(buf[5..].as_ptr().cast::<u8>(), buf[0] as usize)
                 };
-                decoder.submit(bytes, index == 0, None, None)?;
+                decoder.reconstruct(bytes, index == 0, false, (193, 101))?;
                 if index != 1 {
                     decoder.display_latest(&target, (193, 101))?;
                 }

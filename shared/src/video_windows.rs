@@ -1889,7 +1889,7 @@ impl Session {
             renderer.pending_present = false;
             renderer.deferred_compute = None;
             let converted = (|| {
-                let Some(Hardware::Evo(decoder, _)) = &self.hardware else {
+                let Some(Hardware::Evo(decoder, _)) = &mut self.hardware else {
                     return Err(unavailable("video-evohevc-deferred"));
                 };
                 let size = renderer.compute_size()?;
@@ -3744,13 +3744,6 @@ impl Renderer {
     ) -> Result<Presentation> {
         // Never block the decode worker on DXGI. A single due successor can
         // supersede this conversion only when the output is already occupied.
-        let (backlog, due) = {
-            let queue = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                queue.should_skip_display(),
-                queue.compute_display_backlog(Instant::now()),
-            )
-        };
         // New input supersedes any pending conversion. The decoder still
         // reconstructs every reference, even if its output would be obsolete.
         let pending = std::mem::take(&mut self.pending_present);
@@ -3758,27 +3751,32 @@ impl Renderer {
         if pending {
             update(shared, |s| s.display_updates_skipped += 1);
         }
+        // Signal the existing bounded slot before touching the back buffer.
+        // Reconstruction, conversion and reference rotation stay ordered on
+        // the same immediate context. Check readiness after CABAC, not before.
         let size = self.compute_size()?;
+        decoder
+            .reconstruct(&frame.bytes, frame.idr, fullscreen, size)
+            .map_err(|_| unavailable("video-evohevc-input"))?;
+        let (backlog, due) = {
+            let queue = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                queue.should_skip_display(),
+                queue.compute_display_backlog(Instant::now()),
+            )
+        };
         let visible = size.0 != 0 && size.1 != 0;
         let ready = visible && !backlog && self.poll_slot(shared);
         match compute_output(visible, backlog, due, ready) {
             ComputeOutput::Draw => {
                 let back = self.compute_target(size)?;
                 decoder
-                    .submit(
-                        &frame.bytes,
-                        frame.idr,
-                        Some((&back, size)),
-                        Some(fullscreen),
-                    )
+                    .display_latest(&back, size)
                     .map_err(|_| unavailable("video-evohevc-output"))?;
                 self.pending_present = true;
                 Ok(self.try_present(shared)?.unwrap_or(Presentation::Busy))
             }
             action => {
-                decoder
-                    .submit(&frame.bytes, frame.idr, None, Some(fullscreen))
-                    .map_err(|_| unavailable("video-evohevc-input"))?;
                 if action == ComputeOutput::Hidden {
                     return Ok(Presentation::NotVisible);
                 }
