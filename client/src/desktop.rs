@@ -178,16 +178,19 @@ pub fn compute_decoder(vendor: u32) -> Option<&'static str> {
         _ => None,
     }
 }
-pub fn compute_adapter_index(candidates: impl IntoIterator<Item = (u32, bool)>) -> Option<usize> {
+/// Return the adapter index and whether its output matches the stream monitor.
+pub fn compute_adapter_index(
+    candidates: impl IntoIterator<Item = (u32, bool)>,
+) -> Option<(usize, bool)> {
     let mut first = None;
     for (index, (vendor, drives_monitor)) in candidates.into_iter().enumerate() {
         if compute_decoder(vendor).is_none() {
             continue;
         }
         if drives_monitor {
-            return Some(index);
+            return Some((index, true));
         }
-        first.get_or_insert(index);
+        first.get_or_insert((index, false));
     }
     first
 }
@@ -199,15 +202,15 @@ fn compute_adapter_labels_match_the_device() {
     assert_eq!(compute_decoder(0), None);
     assert_eq!(
         compute_adapter_index([(0x8086, false), (0x1002, true)]),
-        Some(1)
+        Some((1, true))
     );
     assert_eq!(
         compute_adapter_index([(0x1002, false), (0x8086, true)]),
-        Some(1)
+        Some((1, true))
     );
     assert_eq!(
         compute_adapter_index([(0x10de, true), (0x8086, false), (0x1002, false)]),
-        Some(1)
+        Some((1, false))
     );
     assert_eq!(compute_adapter_index([(0x10de, true)]), None);
 }

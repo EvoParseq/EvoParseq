@@ -2014,17 +2014,41 @@ impl Session {
             use windows::Win32::Graphics::Gdi::{MonitorFromWindow, MONITOR_DEFAULTTONEAREST};
             let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
             let mut adapters = api("video-gpu-enumeration", crate::gpu_windows::enumerate())?;
+            let mut enumeration_error = false;
             let candidates = adapters.iter().map(|a| {
-                let drives_monitor = (0..64)
-                    .map_while(|i| a.handle.EnumOutputs(i).ok())
-                    .any(|o| {
-                        o.GetDesc()
-                            .is_ok_and(|d| d.AttachedToDesktop.as_bool() && d.Monitor == monitor)
-                    });
-                (a.preference.vendor_id, drives_monitor)
+                let vendor = a.preference.vendor_id;
+                if crate::desktop::compute_decoder(vendor).is_some() {
+                    for i in 0..64 {
+                        let output = match a.handle.EnumOutputs(i) {
+                            Ok(output) => output,
+                            Err(e) => {
+                                enumeration_error |= e.code() != DXGI_ERROR_NOT_FOUND;
+                                break;
+                            }
+                        };
+                        match output.GetDesc() {
+                            Ok(d) if d.AttachedToDesktop.as_bool() && d.Monitor == monitor => {
+                                return (vendor, true)
+                            }
+                            Ok(_) => {}
+                            Err(_) => enumeration_error = true,
+                        }
+                    }
+                }
+                (vendor, false)
             });
-            let index = crate::desktop::compute_adapter_index(candidates)
+            let (index, matched) = crate::desktop::compute_adapter_index(candidates)
                 .ok_or_else(|| unavailable("video-evohevc-adapter"))?;
+            if !matched {
+                crate::event_log::record(
+                    "WARN",
+                    "evohevc_monitor_fallback",
+                    serde_json::json!({
+                        "output_query_error":enumeration_error,
+                        "vendor":adapters[index].preference.vendor_id,
+                    }),
+                );
+            }
             Some(adapters.swap_remove(index).preference)
         } else {
             None
