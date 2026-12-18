@@ -36,7 +36,7 @@ fn packet(input: &mut dyn Read, buf: &mut [u32], index: usize) -> Result<bool> {
     ensure!(index < MAX_FRAMES && buf.len() >= 5, "video probe limit");
     let len = u32::from_le_bytes(prefix[..4].try_into()?);
     ensure!(
-        len >= 128 && (len as usize) <= (buf.len() - 5) * 4,
+        len >= 8 && (len as usize) <= (buf.len() - 5) * 4,
         "invalid access unit size"
     );
     buf[0] = len;
@@ -61,7 +61,7 @@ fn distribution(mut times: Vec<f64>) -> serde_json::Value {
 pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Result<()> {
     let v = match target {
         "intel" => INTEL,
-        "amd" => AMD,
+        "amd" | "amd-live" => AMD,
         _ => anyhow::bail!("choose intel or amd"),
     };
     let adapter = crate::gpu_windows::enumerate()?
@@ -74,8 +74,111 @@ pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Re
         "{}",
         json!({"stage":"prepare_video","vendor":target,"codec":"hevc"})
     )?;
-    execute(&Gpu::new(Some(&dxgi), D3D_DRIVER_TYPE_UNKNOWN)?, input, log)
+    let gpu = Gpu::new(Some(&dxgi), D3D_DRIVER_TYPE_UNKNOWN)?;
+    if target == "amd-live" {
+        replay(&gpu, input, log)
+    } else {
+        execute(&gpu, input, log)
+    }
 }
+// Offline EVH5 replay through the actual live decoder and RGBA output.
+// Only a separate array of pass/fail words is staged after all frames.
+fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
+    let (w, h, profile) = size(input)?;
+    ensure!(profile == b'5', "live replay needs EVH5");
+    let mut decoder = super::Decoder::new(&gpu.device, &gpu.ctx, w, h)?;
+    let source = format!(
+        "{}\n{}\n{}",
+        super::movie_kernel::LIVE,
+        super::movie_kernel::SOURCE,
+        super::movie_kernel::OUTPUT
+    );
+    let verify = gpu.compile(layouts(AMD)[0], s!("movieCheck"), &source)?;
+    let data = gpu.buffer(5, Some(&[0; 5]))?;
+    let result = gpu.buffer(MAX_FRAMES as u32, None)?;
+    let mut views = [None, None, Some(gpu.view(&result)?)];
+    let mut packet_buf = vec![0u32; 5 + crate::video_output::MAX_BYTES / 4];
+    let mut frames = 0usize;
+    let mut keys = 0usize;
+    let mut status = [0u32; MAX_FRAMES];
+    let ctx = &gpu.ctx;
+    // SAFETY: local device, matching buffer sizes, independent verification
+    // resources, and no mapping of any input, image or display surface.
+    unsafe {
+        let mut srv = None;
+        gpu.device
+            .CreateShaderResourceView(&data, None, Some(&mut srv))?;
+        let mut texture = None;
+        gpu.device.CreateTexture2D(
+            &D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+                ..Default::default()
+            },
+            None,
+            Some(&mut texture),
+        )?;
+        let texture = texture.context("output")?;
+        while packet(input, &mut packet_buf, frames)? {
+            let bytes = std::slice::from_raw_parts(
+                packet_buf[5..].as_ptr().cast::<u8>(),
+                packet_buf[0] as usize,
+            );
+            let key = crate::video_stream::hevc_configuration(bytes).is_some();
+            keys += usize::from(key);
+            decoder.submit(bytes, key, Some((&texture, (w, h))))?;
+            packet_buf[3] = w;
+            packet_buf[4] = h;
+            ctx.UpdateSubresource(&data, 0, None, packet_buf.as_ptr().cast(), 0, 0);
+            views[0] = decoder.views[0].clone();
+            views[1] = decoder.views[1].clone();
+            ctx.CSSetShaderResources(0, Some(std::slice::from_ref(&srv)));
+            ctx.CSSetUnorderedAccessViews(0, 3, Some(views.as_ptr()), None);
+            ctx.CSSetShader(&verify, None);
+            ctx.Dispatch(1, 1, 1);
+            frames += 1;
+        }
+        ctx.ClearState();
+        ensure!(frames > 0, "empty replay");
+        let mut staging = None;
+        gpu.device.CreateBuffer(
+            &D3D11_BUFFER_DESC {
+                ByteWidth: (MAX_FRAMES * 4) as u32,
+                Usage: D3D11_USAGE_STAGING,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..Default::default()
+            },
+            None,
+            Some(&mut staging),
+        )?;
+        let staging = staging.context("probe status")?;
+        ctx.CopyResource(&staging, &result);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        status.copy_from_slice(std::slice::from_raw_parts(
+            mapped.pData.cast::<u32>(),
+            MAX_FRAMES,
+        ));
+        ctx.Unmap(&staging, 0);
+    }
+    let first = status[..frames].iter().position(|v| *v != 0x80000000);
+    writeln!(
+        log,
+        "{}",
+        json!({"frames":frames,"keys":keys,"verified":status[..frames].iter().filter(|v|**v==0x80000000).count(),"first_failed":first,"code":first.map(|i|status[i]&0x7fff_ffff)})
+    )?;
+    ensure!(first.is_none(), "live decoder mismatch");
+    Ok(())
+}
+
 fn execute(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
     let (w, h, profile) = size(input)?;
     let quantized = matches!(profile, b'3' | b'5');
@@ -375,6 +478,31 @@ mod tests {
         let stats = distribution(vec![8., 1., 3.]);
         assert_eq!(stats["p50_us"], 3.);
         assert_eq!(stats["p95_us"], 8.);
+        Ok(())
+    }
+    #[test]
+    fn replay_compute_session() -> Result<()> {
+        let gpu = Gpu::new(
+            None,
+            windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
+        )?;
+        let mut log = Vec::new();
+        assert!(replay(
+            &gpu,
+            &mut &include_bytes!("fixtures/detail.evh")[..],
+            &mut log
+        )
+        .is_err());
+        let result = replay(
+            &gpu,
+            &mut &include_bytes!("fixtures/motion_qp.evh")[..],
+            &mut log,
+        );
+        eprintln!("{}", String::from_utf8_lossy(&log));
+        result?;
+        let report: serde_json::Value = serde_json::from_slice(&log)?;
+        assert_eq!(report["verified"], 6);
+        assert_eq!(report["keys"], 1);
         Ok(())
     }
     #[test]

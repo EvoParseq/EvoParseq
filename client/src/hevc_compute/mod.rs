@@ -1,5 +1,6 @@
-//! EvoHEVC synthetic HEVC compute conformance probe. No session inputs or decoder fallback.
-//! The GPU verifies synthetic samples. Only a status word per test leaves the device.
+//! Opt-in GPU HEVC decoder. Offline verification and staging are isolated from live sessions.
+mod live;
+pub(crate) use live::Decoder;
 mod kernel;
 mod movie;
 mod movie_kernel;

@@ -170,7 +170,45 @@ pub struct VideoDraft {
     pub fps: String,
     pub bitrate: String,
 }
+pub const EVOHEVC: &str = "HEVC · EvoHEVC (AMD preview)";
 impl VideoDraft {
+    pub fn codec_label(&self) -> &'static str {
+        if self.evohevc {
+            EVOHEVC
+        } else {
+            self.codec.label()
+        }
+    }
+    pub fn select_codec(&mut self, value: &str) {
+        use evoparseq_core::config::VideoCodec;
+        let compute = value == EVOHEVC;
+        let selected = if compute {
+            Some(VideoCodec::Hevc)
+        } else {
+            VideoCodec::ALL.into_iter().find(|c| c.label() == value)
+        };
+        let Some(codec) = selected else { return };
+        self.evohevc = compute;
+        self.codec = codec;
+        if compute || codec != VideoCodec::Hevc {
+            self.full_chroma = false;
+        }
+        if compute || codec == VideoCodec::H264 {
+            self.hdr = false;
+            self.ten_bit = false;
+        }
+        if compute && !self.resolutions().contains(&self.resolution().as_str()) {
+            self.width = "1920".into();
+            self.height = "1080".into();
+        }
+    }
+    pub fn resolutions(&self) -> &'static [&'static str] {
+        if self.evohevc {
+            &RESOLUTIONS[..2]
+        } else {
+            &RESOLUTIONS
+        }
+    }
     pub fn new(book: &Book) -> Self {
         Self::from_video(book.video)
     }
@@ -211,7 +249,7 @@ impl VideoDraft {
         format!("{} × {}", self.width, self.height)
     }
     pub fn select_resolution(&mut self, value: &str) -> Result<()> {
-        ensure!(RESOLUTIONS.contains(&value), "Unknown resolution");
+        ensure!(self.resolutions().contains(&value), "Unknown resolution");
         let (width, height) = value.split_once(" × ").context("Invalid resolution")?;
         self.width = width.into();
         self.height = height.into();
@@ -385,6 +423,26 @@ pub fn overlay_size(expanded: bool) -> (f32, f32) {
             OVERLAY_COLLAPSED
         },
     )
+}
+#[test]
+fn compute_is_an_explicit_profile_and_never_changes_regular_hevc() {
+    let mut draft = VideoDraft::from_video(Default::default());
+    draft.select_resolution(RESOLUTIONS[4]).unwrap();
+    draft.hdr = true;
+    draft.ten_bit = true;
+    draft.select_codec(EVOHEVC);
+    assert_eq!(draft.codec_label(), EVOHEVC);
+    assert!(draft.video().unwrap().evohevc);
+    assert!(draft.select_resolution(RESOLUTIONS[2]).is_err());
+    draft.select_resolution(RESOLUTIONS[0]).unwrap();
+    let mut draft = VideoDraft::from_video(draft.video().unwrap());
+    assert_eq!(draft.codec_label(), EVOHEVC);
+    draft.select_codec("HEVC");
+    assert!(!draft.video().unwrap().evohevc);
+    assert_eq!(draft.codec_label(), "HEVC");
+    draft.select_resolution(RESOLUTIONS[2]).unwrap();
+    draft.select_codec("AV1");
+    assert_eq!(draft.codec_label(), "AV1");
 }
 #[cfg(test)]
 mod tests {

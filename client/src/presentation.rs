@@ -14,6 +14,14 @@ pub fn video_error(stage: &str) -> String {
         "video-output-p010-unavailable" | "video-output-set-p010" => {
             "The client decoder could not provide 10-bit video. Turn off HDR in Settings.".into()
         }
+        "video-evohevc-adapter" => {
+            "EvoHEVC needs an AMD decoder GPU. Choose Automatic or an AMD GPU in Settings.".into()
+        }
+        "video-evohevc-format" => "EvoHEVC requires HEVC Main 8-bit SDR at 720p or 1080p.".into(),
+        "video-evohevc-init" | "video-evohevc-output" | "video-evohevc-input" => {
+            "EvoHEVC could not process this stream. Select standard HEVC or H.264 in Settings."
+                .into()
+        }
         "video-hevc-unavailable" => {
             "No compatible HEVC decoder. Check the Windows HEVC extension and selected format."
                 .into()
@@ -186,7 +194,11 @@ fn stats_groups_at(
                 ),
                 metric("ICE pair", ice.map(|p| p.pair()), ""),
                 metric(
-                    "Target bitrate",
+                    if applied.is_some_and(|v| v.video.evohevc) {
+                        "Pacing target"
+                    } else {
+                        "Target bitrate"
+                    },
                     host.map(|h| format!("{:.1}", h.bitrate as f64 / 1e6)),
                     "Mbps",
                 ),
@@ -233,7 +245,13 @@ fn stats_groups_at(
                 ),
                 metric(
                     "Video codec",
-                    applied.map(|v| v.video.codec.label().into()),
+                    applied.map(|v| {
+                        if v.video.evohevc {
+                            "HEVC · EvoHEVC".into()
+                        } else {
+                            v.video.codec.label().into()
+                        }
+                    }),
                     "",
                 ),
                 metric(

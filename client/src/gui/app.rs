@@ -355,6 +355,22 @@ impl App {
             slice_rows: self.book.slice_rows,
         };
         settings.validate()?;
+        if settings.video.evohevc {
+            anyhow::ensure!(
+                settings
+                    .encoder
+                    .as_ref()
+                    .is_none_or(|gpu| gpu.vendor_id == 0x10de),
+                "Select an NVIDIA host GPU for EvoHEVC."
+            );
+            anyhow::ensure!(
+                self.book
+                    .decoder
+                    .as_ref()
+                    .is_none_or(|gpu| gpu.vendor_id == 0x1002),
+                "Select Automatic or an AMD decoder GPU for EvoHEVC."
+            );
+        }
         self.book.network.validate()?;
         self.peer = Some(settings.peer.clone());
         self.starting = true;
@@ -500,22 +516,7 @@ impl App {
                     self.edit.video.ten_bit = false;
                 }
             }
-            Message::VideoCodec(value) => {
-                if let Some(c) = evoparseq_core::config::VideoCodec::ALL
-                    .into_iter()
-                    .find(|c| c.label() == value)
-                {
-                    self.edit.video.codec = c;
-                    if c != evoparseq_core::config::VideoCodec::Hevc {
-                        self.edit.video.full_chroma = false;
-                    }
-                    if c == evoparseq_core::config::VideoCodec::H264 {
-                        self.edit.video.hdr = false;
-                        self.edit.video.ten_bit = false;
-                        self.edit.video.full_chroma = false;
-                    }
-                }
-            }
+            Message::VideoCodec(value) => self.edit.video.select_codec(&value),
             Message::DefaultCodec(value) => {
                 if let Some(i) = evoparseq_core::audio::Codec::LABELS
                     .iter()

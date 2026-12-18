@@ -572,7 +572,13 @@ bool motionCU(uint x,uint y,uint n,bool skipped){
 uint movieRow(){
     int expected=predictive()?0:1;
     if(jobs[160]!=expected || jobs[161]!=expected || jobs[162]!=0)return 81;
-    if(predictive()){if(report[stream[2]-1]!=0x80000000u)return 100;}
+    if(predictive()){
+#ifdef EVO_LIVE
+        if(report[stream[1]]!=0x80000000u)return 100;
+#else
+        if(report[stream[2]-1]!=0x80000000u)return 100;
+#endif
+    }
     [loop]for(uint i=0;i<slices();i++){if(jobs[40+i]!=1)return 82;}
     baseWord=5;
     lengthBytes=stream[0];
@@ -776,7 +782,7 @@ void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
     // the same compile-time number of barriers, even on failed rows.
     [loop]for(uint block=0;block<MOVIE_COLUMNS*96;block++){
         bool validBlock=block<count;
-        uint d=uint(jobs[blockIndex(row,block)]);
+        uint d=uint(jobs[blockIndex(row,min(block,maxBlocks()-1))]);
         uint x=d&2047,y=(d>>11)&2047,mode=(d>>22)&63,L=2+((d>>28)&3),c=d>>30;
         // Inter samples have already been reconstructed by movieMotion.
         validBlock=validBlock && mode!=35;
@@ -1052,5 +1058,54 @@ void movieAudit(uint3 id:SV_DispatchThreadID){
     uint addr=300+3*((stream[2]*4+row)*768+i);
     report[addr]=d;
     report[addr+MOVIE_AUDIT]=hash;
+}
+"#;
+pub(super) const LIVE: &str = r#"
+#define EVO_LIVE 1
+#define MOVIE_AUDIT 1
+#define MOVIE_IP 1
+#define MOVIE_QUANTIZED 1
+#define MOVIE_COLUMNS 60
+"#;
+pub(super) const OUTPUT: &str = r#"
+// The live path never stages status or picture data. A failed slice
+// invalidates the reference chain until the next complete IDR.
+[numthreads(1,1,1)]
+void liveFinish(){
+    uint ok=0x80000000u;
+    [loop]for(uint r=0;r<slices();r++){
+        if(jobs[80+r]!=0)ok=0;
+    }
+    report[stream[2]]=ok;
+}
+RWTexture2D<unorm float4> outputRgb:register(u4);
+float planeValue(float2 pos,uint c){
+    uint shift=uint(c!=0);
+    uint2 limit=(uint2(wide(),stream[4])>>shift)-1;
+    float2 xy=clamp(pos,0,float2(limit));
+    uint2 a=uint2(xy),b=min(a+1,limit);
+    float2 t=frac(xy);
+    float upper=lerp(float(picture[sampleOffset(a.x,a.y,c)]),float(picture[sampleOffset(b.x,a.y,c)]),t.x);
+    float lower=lerp(float(picture[sampleOffset(a.x,b.y,c)]),float(picture[sampleOffset(b.x,b.y,c)]),t.x);
+    return lerp(upper,lower,t.y);
+}
+[numthreads(16,8,1)]
+void liveDisplay(uint3 id:SV_DispatchThreadID){
+    uint w,h;
+    outputRgb.GetDimensions(w,h);
+    if(id.x>=w || id.y>=h)return;
+    float2 src=float2(wide(),stream[4]);
+    float2 dst=float2(w,h);
+    float scale=min(dst.x/src.x,dst.y/src.y);
+    float2 pixel=(float2(id.xy)+0.5-(dst-scale*src)*0.5)/scale;
+    float3 rgb=0;
+    if(all(pixel>=0) && all(pixel<src) && report[stream[2]]!=0){
+        float y=(planeValue(pixel-0.5,0)-16.0)/219.0;
+        float2 uv=pixel*0.5-0.5;
+        float u=(planeValue(uv,1)-128.0)/224.0;
+        float v=(planeValue(uv,2)-128.0)/224.0;
+        rgb=float3(y+1.5748*v,y-0.187324*u-0.468124*v,y+1.8556*u);
+    }
+    outputRgb[id.xy]=float4(saturate(rgb),1.0);
 }
 "#;

@@ -1706,6 +1706,7 @@ fn decoder_selection_only_probes_matching_vendor_once() {
 
 #[cfg(evoparseq_product)]
 enum Hardware {
+    Evo(Box<crate::hevc_compute::Decoder>),
     Amd(crate::amf_decode::Decoder),
     Intel(Box<crate::vpl_decode::Decoder>),
 }
@@ -1843,6 +1844,10 @@ impl Session {
                 "Original NV12 / Windows Presentation API"
             };
         }
+        #[cfg(evoparseq_product)]
+        if matches!(self.hardware, Some(Hardware::Evo(_))) {
+            return "EvoHEVC compute / DXGI";
+        }
         "D3D11 VideoProcessor / DXGI"
     }
     fn adapter_name(&self) -> String {
@@ -1947,8 +1952,9 @@ impl Session {
                 )?;
                 let device = vendor.native_device()?;
                 let context = device.GetImmediateContext()?;
-                let renderer = Renderer::create_on_device(hwnd, device, context, presentation_mode)
-                    .map_err(|e| anyhow::anyhow!("{}", e.stage))?;
+                let renderer =
+                    Renderer::create_on_device(hwnd, device, context, presentation_mode, false)
+                        .map_err(|e| anyhow::anyhow!("{}", e.stage))?;
                 Ok(Some(Self {
                     hevc,
                     rotation: 0,
@@ -1991,8 +1997,6 @@ impl Session {
             );
         }
         let runtime = Runtime::start()?;
-        let mut renderer = Renderer::create(hwnd, preferred_gpu, presentation_mode)?;
-        renderer.verify_synthetic_pixels = verify_synthetic_pixels;
         #[cfg(evoparseq_product)]
         let request = _window
             .panel
@@ -2001,6 +2005,26 @@ impl Session {
             .unwrap()
             .map(|live| live.video)
             .ok_or_else(|| unavailable("video-request-missing"))?;
+        #[cfg(evoparseq_product)]
+        let compute = request.evohevc;
+        #[cfg(not(evoparseq_product))]
+        let compute = false;
+        #[cfg(evoparseq_product)]
+        let automatic = if compute && preferred_gpu.is_none() {
+            Some(
+                api("video-gpu-enumeration", crate::gpu_windows::enumerate())?
+                    .into_iter()
+                    .find(|a| a.preference.vendor_id == 0x1002)
+                    .ok_or_else(|| unavailable("video-evohevc-adapter"))?
+                    .preference,
+            )
+        } else {
+            None
+        };
+        #[cfg(evoparseq_product)]
+        let preferred_gpu = preferred_gpu.or(automatic.as_ref());
+        let mut renderer = Renderer::create(hwnd, preferred_gpu, presentation_mode, compute)?;
+        renderer.verify_synthetic_pixels = verify_synthetic_pixels;
         #[cfg(evoparseq_product)]
         {
             renderer.hdr = request.hdr;
@@ -2013,34 +2037,49 @@ impl Session {
             let (width, height) = hevc.map_or((request.width, request.height), |h| {
                 (h.visible_width, h.visible_height)
             });
-            let hardware = open_native(
-                vendor,
-                _allow_vendor,
-                || {
-                    crate::amf_decode::Decoder::open(
-                        device,
-                        codec,
-                        width,
-                        height,
-                        request.is_10bit(),
-                    )
-                    .map(Hardware::Amd)
-                },
-                || {
-                    crate::vpl_decode::Decoder::open(device, codec)
-                        .map(Box::new)
-                        .map(Hardware::Intel)
-                },
-            )
-            .unwrap_or_else(|_| {
-                fallback = Some("Native decoder initialization failed".into());
-                crate::event_log::record(
-                    "WARN",
-                    "video_mf_fallback_attempted",
-                    serde_json::json!({"stage":"native_init"}),
-                );
-                None
-            });
+            let hardware = if compute {
+                if vendor != 0x1002 {
+                    return Err(unavailable("video-evohevc-adapter"));
+                }
+                if codec != crate::video_stream::Codec::Hevc
+                    || !hevc.is_some_and(|h| h.bit_depth == 8 && h.chroma == 1 && h.profile == 1)
+                {
+                    return Err(unavailable("video-evohevc-format"));
+                }
+                let decoder =
+                    crate::hevc_compute::Decoder::new(device, &renderer.cleanup.0, width, height)
+                        .map_err(|_| unavailable("video-evohevc-init"))?;
+                Some(Hardware::Evo(Box::new(decoder)))
+            } else {
+                open_native(
+                    vendor,
+                    _allow_vendor,
+                    || {
+                        crate::amf_decode::Decoder::open(
+                            device,
+                            codec,
+                            width,
+                            height,
+                            request.is_10bit(),
+                        )
+                        .map(Hardware::Amd)
+                    },
+                    || {
+                        crate::vpl_decode::Decoder::open(device, codec)
+                            .map(Box::new)
+                            .map(Hardware::Intel)
+                    },
+                )
+                .unwrap_or_else(|_| {
+                    fallback = Some("Native decoder initialization failed".into());
+                    crate::event_log::record(
+                        "WARN",
+                        "video_mf_fallback_attempted",
+                        serde_json::json!({"stage":"native_init"}),
+                    );
+                    None
+                })
+            };
             if hardware.is_some() {
                 return Ok(Self {
                     hardware,
@@ -2227,6 +2266,7 @@ impl Session {
         #[cfg(evoparseq_product)]
         if let Some(h) = &self.hardware {
             return match h {
+                Hardware::Evo(_) => "EvoHEVC · AMD compute",
                 Hardware::Amd(_) => "AMD AMF",
                 Hardware::Intel(_) => "Intel oneVPL",
             };
@@ -2332,6 +2372,32 @@ impl Session {
             let renderer = self.renderer.as_mut().unwrap();
             let start = Instant::now();
             let generation = self.surface_generation;
+            if let Hardware::Evo(decoder) = vendor {
+                let h = self
+                    .hevc
+                    .ok_or_else(|| unavailable("video-evohevc-format"))?;
+                let presented = renderer.compute_frame(decoder, frame, shared)?;
+                update(shared, |s| {
+                    s.record_decoder_input(frame.bytes.len());
+                    s.frames_decoded += 1;
+                    s.gpu_surface_output = true;
+                    s.d3d11_decoder_surface = Some(false);
+                    s.width = Some(h.visible_width);
+                    s.height = Some(h.visible_height);
+                    s.nominal_range = Some(2);
+                    s.decoded_bit_depth = Some(8);
+                    s.decoded_chroma = Some("4:2:0");
+                    match presented {
+                        Presentation::Presented => s.frames_presented += 1,
+                        Presentation::Busy => s.presentations_busy += 1,
+                        Presentation::NotVisible => s.presentations_not_visible += 1,
+                    }
+                });
+                if presented == Presentation::Presented {
+                    window.set_video_ready_for(generation, true);
+                }
+                return Ok(());
+            }
             let mut presentation_error = None;
             let consume =
                 |texture: &ID3D11Texture2D, width: u32, height: u32| -> anyhow::Result<()> {
@@ -2399,6 +2465,7 @@ impl Session {
                     Ok(())
                 };
             match vendor {
+                Hardware::Evo(_) => unreachable!("compute presents directly"),
                 Hardware::Amd(d) => d.decode(&frame.bytes, consume),
                 Hardware::Intel(d) => d.decode(&frame.bytes, consume),
             }
@@ -2426,7 +2493,7 @@ impl Session {
                 s.record_decoder_input(frame.bytes.len());
                 let timings = match vendor {
                     Hardware::Intel(d) => d.timings.take(),
-                    Hardware::Amd(_) => None,
+                    Hardware::Amd(_) | Hardware::Evo(_) => None,
                 };
                 if let Some((submit, sync)) = timings {
                     s.local_timing.vpl_submit.record(submit);
@@ -3207,15 +3274,17 @@ impl Renderer {
         hwnd: HWND,
         preferred_gpu: Option<&crate::connection_settings::GpuPreference>,
         mode: PresentationMode,
+        compute: bool,
     ) -> Result<Self> {
         let (device, context) = create_device(preferred_gpu)?;
-        Self::create_on_device(hwnd, device, context, mode)
+        Self::create_on_device(hwnd, device, context, mode, compute)
     }
     unsafe fn create_on_device(
         hwnd: HWND,
         device: ID3D11Device,
         context: ID3D11DeviceContext,
         mode: PresentationMode,
+        compute: bool,
     ) -> Result<Self> {
         let multithread: ID3D10Multithread = api("video-d3d11-multithread", device.cast())?;
         // Return value is the previous protection state, not success/failure.
@@ -3247,12 +3316,20 @@ impl Renderer {
         let mut desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: size.0,
             Height: size.1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Format: if compute {
+                DXGI_FORMAT_R8G8B8A8_UNORM
+            } else {
+                DXGI_FORMAT_B8G8R8A8_UNORM
+            },
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
             },
-            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferUsage: if compute {
+                DXGI_USAGE_UNORDERED_ACCESS | DXGI_USAGE_RENDER_TARGET_OUTPUT
+            } else {
+                DXGI_USAGE_RENDER_TARGET_OUTPUT
+            },
             BufferCount: 2,
             Scaling: DXGI_SCALING_STRETCH,
             SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
@@ -3342,7 +3419,7 @@ impl Renderer {
             #[cfg(test)]
             rgb10_ramp_levels: None,
             size,
-            output_format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            output_format: desc.Format,
             hdr: false,
             #[cfg(evoparseq_product)]
             av1_1080: false,
@@ -3436,6 +3513,55 @@ impl Renderer {
         Ok(levels.len())
     }
 
+    #[cfg(evoparseq_product)]
+    unsafe fn compute_frame(
+        &mut self,
+        decoder: &mut crate::hevc_compute::Decoder,
+        frame: &Frame,
+        shared: &Shared,
+    ) -> Result<Presentation> {
+        let skip = {
+            let mut queue = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            let skip = queue.should_skip_display();
+            if skip {
+                queue.report.display_updates_skipped += 1;
+            }
+            skip
+        };
+        let mut rect = windows_sys::Win32::Foundation::RECT::default();
+        if windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect(self.hwnd.0, &mut rect) == 0 {
+            return Err(unavailable("video-surface-size"));
+        }
+        let size = (
+            (rect.right - rect.left).max(0) as u32,
+            (rect.bottom - rect.top).max(0) as u32,
+        );
+        if skip || size.0 == 0 || size.1 == 0 {
+            decoder
+                .submit(&frame.bytes, frame.idr, None)
+                .map_err(|_| unavailable("video-evohevc-input"))?;
+            return Ok(if skip {
+                Presentation::Busy
+            } else {
+                Presentation::NotVisible
+            });
+        }
+        if size != self.size {
+            self.cleanup.0.ClearState();
+            api(
+                "video-swapchain-resize",
+                self.swap
+                    .ResizeBuffers(2, size.0, size.1, self.output_format, self.swap_flags),
+            )?;
+            self.size = size;
+        }
+        let back: ID3D11Texture2D = api("video-swapchain-buffer", self.swap.GetBuffer(0))?;
+        decoder
+            .submit(&frame.bytes, frame.idr, Some((&back, size)))
+            .map_err(|_| unavailable("video-evohevc-output"))?;
+        self.pending_present = true;
+        Ok(self.try_present(shared)?.unwrap_or(Presentation::Busy))
+    }
     #[allow(clippy::too_many_arguments)] // GPU surface and its observed CPU-ready boundary.
     unsafe fn present_ready(
         &mut self,

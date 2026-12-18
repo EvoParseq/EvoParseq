@@ -93,7 +93,7 @@ fn video_settings<'a>(
     column![
         choice(
             "Resolution",
-            desktop::choices(&desktop::RESOLUTIONS, &resolution),
+            desktop::choices(draft.resolutions(), &resolution),
             resolution,
             events[0],
             enabled,
@@ -109,11 +109,19 @@ fn video_settings<'a>(
                 p
             ),
             choice(
-                "Mbps",
+                if draft.evohevc {
+                    "Rate control"
+                } else {
+                    "Mbps"
+                },
                 desktop::choices(&desktop::BITRATES, &draft.bitrate),
-                draft.bitrate.clone(),
+                if draft.evohevc {
+                    "Fixed QP 24".into()
+                } else {
+                    draft.bitrate.clone()
+                },
                 events[2],
-                enabled,
+                enabled && !draft.evohevc,
                 p
             )
         ]
@@ -786,12 +794,17 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                     p
                 ),
                 choice(
-                    "Video codec",
+                    if app.edit.video.evohevc {
+                        "Video codec · NVIDIA host → AMD client · 8-bit SDR · Variable bitrate"
+                    } else {
+                        "Video codec"
+                    },
                     evoparseq_core::config::VideoCodec::ALL
                         .iter()
-                        .map(|c| c.label().into())
+                        .map(|c| c.label().to_string())
+                        .chain(std::iter::once(desktop::EVOHEVC.to_string()))
                         .collect(),
-                    app.edit.video.codec.label().into(),
+                    app.edit.video.codec_label().into(),
                     Message::VideoCodec,
                     enabled,
                     p
@@ -800,6 +813,7 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                     .label("4:4:4 · full chroma")
                     .on_toggle_maybe(
                         (enabled
+                            && !app.edit.video.evohevc
                             && app.edit.video.codec == evoparseq_core::config::VideoCodec::Hevc)
                             .then_some(Message::FullChroma)
                     ),
@@ -807,6 +821,7 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                     .label("10-bit video · HEVC or AV1")
                     .on_toggle_maybe(
                         (enabled
+                            && !app.edit.video.evohevc
                             && !app.edit.video.hdr
                             && app.edit.video.codec != evoparseq_core::config::VideoCodec::H264)
                             .then_some(Message::TenBit)
@@ -815,6 +830,7 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                     .label("HDR · requires an active HDR display")
                     .on_toggle_maybe(
                         (enabled
+                            && !app.edit.video.evohevc
                             && app.edit.video.codec != evoparseq_core::config::VideoCodec::H264)
                             .then_some(Message::Hdr)
                     ),
