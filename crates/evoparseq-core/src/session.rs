@@ -757,6 +757,9 @@ async fn send_worker(
                     }
                     if transport_budget.is_some() && remaining.is_none(){capture_requests+=1;}else{budget_requests+=1;}
                     need_idr=true;worker.force.store(true,Ordering::Release);continue;};
+                // Local budget rejection ends at admission, even if a later
+                // socket write fails or the sender misses its pacing wake.
+                if keyframe{controller.key_admitted();}
                 pending=Some(Sending{queued_at_us,bytes,ends,retry_bits:Vec::new(),parity_rows:controller.parity_rows(),header:Header{channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:encoded.generation,budget_10ms},offset:0});
                 wake=Instant::now();frame=frame.wrapping_add(1);
             }
@@ -813,7 +816,6 @@ async fn send_worker(
                     if !outbox.is_full() && repair.parity_row(sending,payload_limit,now,row,&mut extra)?{outbox.push(&extra,sending.expires(),Kind::Parity)?;}
                 }
                 if end==sending.bytes.len(){
-                    if sending.header.keyframe{controller.key_admitted();}
                     if first_sent{log::info!(target:crate::diagnostics::TARGET,"first_frame_sent bytes={} keyframe={}",sending.bytes.len(),sending.header.keyframe);first_sent=false;}
                     if video.codec==crate::config::VideoCodec::Av1 {key_requests.sent_av1(crate::subframe::flags(&sending.bytes)?,sending.header.keyframe,sending.header.sequence);}
                     repair.finish(pending.take().unwrap());

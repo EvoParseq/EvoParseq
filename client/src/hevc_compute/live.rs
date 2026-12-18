@@ -623,6 +623,37 @@ fn full_partition_expansion_matches_scalar_addresses() {
     }
 }
 #[test]
+fn integer_motion_keeps_each_chroma_plane_inside_its_own_extent() {
+    for width in [1280i32, 1920] {
+        let height = if width == 1280 { 736 } else { 1088 };
+        for x in [0, width - 8] {
+            for y in [0, height - 8] {
+                for dx in [-8, 0, 8] {
+                    for dy in [-8, 0, 8] {
+                        let fits = |x: i32, y: i32, w: i32, h: i32, n: i32| {
+                            x >= 0 && y >= 0 && x + n <= w && y + n <= h
+                        };
+                        let inside = fits(x + dx, y + dy, width, height, 8);
+                        assert_eq!(
+                            inside,
+                            fits((x + dx) / 2, (y + dy) / 2, width / 2, height / 2, 4)
+                        );
+                        if inside {
+                            let delta = dy / 2 * (width / 2) + dx / 2;
+                            for plane in [0, 1] {
+                                let size = width * height / 4;
+                                let base = width * height + plane * size;
+                                let first = base + y / 2 * (width / 2) + x / 2 + delta;
+                                assert!(first >= base && first + 3 * (width / 2) + 3 < base + size);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+#[test]
 fn nested_even_stages_preserve_sparse_integer_dot_products() {
     fn weight(k: usize, p: usize, n: usize) -> i32 {
         if k == 0 {
@@ -644,7 +675,7 @@ fn nested_even_stages_preserve_sparse_integer_dot_products() {
         for freq in [2, 4, 8, 16, 32].into_iter().filter(|v| *v <= n) {
             for bias in [64, 2048] {
                 let term = |k: usize, p: usize| {
-                    weight(k, p, n) * (if k % 3 == 0 { -32768 } else { 32767 })
+                    weight(k, p, n) * (if k.is_multiple_of(3) { -32768 } else { 32767 })
                 };
                 let mut out = [0; 32];
                 out[0] = bias + term(0, 0);

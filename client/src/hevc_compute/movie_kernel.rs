@@ -195,7 +195,9 @@ void movieMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
     // per plane. Border cells retain per-sample clamping below.
     int2 mv=unpackVector(vectorBits);
     int2 moved=int2(base)+(mv>>2);
-    [branch]if(all((uint2(mv)&7)==0) && all(moved>=0) && all(moved+8<=int2(wide(),highY()))){
+    int2 chromaOrigin=int2(base>>1)+(mv>>3);
+    bool chromaInside=all(chromaOrigin>=0) && all(chromaOrigin+4<=int2(wide()/2,highY()/2));
+    [branch]if(all((uint2(mv)&7)==0) && chromaInside && all(moved>=0) && all(moved+8<=int2(wide(),highY()))){
         uint yIndex=(base.y+(lane>>3))*wide()+base.x+(lane&7);
         int displacement=(mv.y>>2)*int(wide())+(mv.x>>2);
         reconstructMotion(yIndex,int(priorFrame[int(yIndex)+displacement]),tag==2);
