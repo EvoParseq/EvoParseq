@@ -800,6 +800,37 @@ fn publish_report(shared: &Shared, window: &crate::window::Window) {
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = Some(report);
 }
+// An already converted buffer can be presented immediately. Avoid
+// converting a stale reference if a newer picture is already due.
+#[cfg(evoparseq_product)]
+fn supersedes_deferred(
+    mode: PresentationMode,
+    deferred: bool,
+    target: Option<Instant>,
+    now: Instant,
+) -> bool {
+    mode.low_latency() && deferred && target.is_none_or(|t| t <= now)
+}
+#[cfg(all(test, evoparseq_product))]
+#[test]
+fn simultaneous_input_and_display_wakes_preserve_early_and_converted_output() {
+    use PresentationMode::*;
+    let now = Instant::now();
+    for mode in [LowLatency, Vrr] {
+        assert!(supersedes_deferred(mode, true, None, now));
+        assert!(supersedes_deferred(mode, true, Some(now), now));
+        assert!(!supersedes_deferred(mode, false, None, now));
+        assert!(!supersedes_deferred(
+            mode,
+            true,
+            Some(now + Duration::from_millis(1)),
+            now
+        ));
+    }
+    for mode in [Vsync, Automatic] {
+        assert!(!supersedes_deferred(mode, true, None, now));
+    }
+}
 fn wants_retry(low_latency: bool, no_output: bool, deferred: bool, due: bool) -> bool {
     if deferred {
         !due
@@ -995,11 +1026,23 @@ fn run(
                 });
             }
         }
-        // A queue wake and the DXGI slot can arrive together. Present the
-        // existing compute output before overwriting it when caught up.
+        // Simultaneous input and DXGI readiness: avoid spending a slot on
+        // an unconverted predecessor when the fresh frame is already due.
         #[cfg(evoparseq_product)]
         let ready_compute = retry_display
-            && frame.as_ref().is_some_and(|f| f.picture && !f.idr)
+            && frame.as_ref().is_some_and(|f| {
+                f.picture
+                    && !f.idr
+                    && !supersedes_deferred(
+                        presentation_mode,
+                        session
+                            .as_ref()
+                            .and_then(|s| s.renderer.as_ref())
+                            .is_some_and(|r| r.deferred_compute.is_some()),
+                        f.present_at,
+                        Instant::now(),
+                    )
+            })
             && session
                 .as_ref()
                 .is_some_and(|s| matches!(s.hardware, Some(Hardware::Evo(..))))

@@ -45,6 +45,7 @@ fn compile_evohevc() {
         "movieApply",
         "liveFinish",
         "liveDisplay",
+        "upscaleDisplay",
     ] {
         compile_entry(&source, entry);
     }

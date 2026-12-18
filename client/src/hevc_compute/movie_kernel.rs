@@ -98,6 +98,7 @@ uint spatialVector(int x,int y,int w,int h,uint idx,bool mergeMode,uint excluded
     uint a1=candidate(x-1,y+h-1);
     [branch]if(mergeMode && idx==0 && excluded!=2 && a1!=none)return a1;
     uint a0=candidate(x-1,y+h);
+    [branch]if(!mergeMode && idx==0 && (a0!=none || a1!=none))return a0!=none?a0:a1;
     uint b1=candidate(x+w-1,y-1),b0=candidate(x+w,y-1);
     if(!mergeMode){
         // Single L0 reference. Select A0/A1 then B0/B1/B2 for AMVP.
@@ -126,11 +127,14 @@ uint spatialVector(int x,int y,int w,int h,uint idx,bool mergeMode,uint excluded
 // At most 5760 transforms per row, 34 rows. Pack start/end/row in 13/13/6 bits.
 uint chunkList(uint sizeId){return chunkBase()+sizeId*slices()*((maxBlocks()+63)/64);}
 uint fractionBase(){return chunkList(4);}
+// Each list still owns ceil(96 * columns / 64) records per row.
+// A 4:2:0 CTU contains at most 96/24/6/1 TUs by increasing size.
+uint chunkShift(uint sizeId){return 6-2*sizeId;}
 void scheduleRow(uint code){
     if(rowId==0){
         workSize[16]=1;workSize[18]=1;
         [unroll]for(uint k=0;k<4;k++){
-            workSize[4*k]=k==0?16:64;
+            workSize[4*k]=k==0?16:(1u<<chunkShift(k));
             workSize[4*k+2]=1;
         }
     }
@@ -140,11 +144,12 @@ void scheduleRow(uint code){
             uint count=codedCount[sizeId];
             uint end=first+count;
             if(count!=0){
-                uint chunks=(count+63)>>6;
+                uint shift=chunkShift(sizeId);
+                uint chunks=(count+(1u<<shift)-1)>>shift;
                 uint offset;
                 InterlockedAdd(workSize[4*sizeId+1],chunks,offset);
                 [loop]for(uint j=0;j<chunks;j++)
-                    jobs[chunkList(sizeId)+offset+j]=int((rowId<<26)|(end<<13)|(first+64*j));
+                    jobs[chunkList(sizeId)+offset+j]=int((rowId<<26)|(end<<13)|(first+(j<<shift)));
             }
             first=end;
         }
@@ -171,8 +176,11 @@ int tap(uint c,uint phase,uint i){
 // The filter halo is 15x15 for Y and 7x7 for each chroma plane.
 groupshared int refTile[323];
 groupshared int horizontalTap[176];
-void reconstructMotion(uint index,int pred){
-    picture[index]=uint(clamp(pred+residualAt(index),0,255));
+void reconstructMotion(uint index,int pred,bool skip){
+    // All interpolators return clipped samples. A true skip PU has no
+    // transform data, including at a nonzero or fractional displacement.
+    [branch]if(skip)picture[index]=uint(pred);
+    else picture[index]=uint(clamp(pred+residualAt(index),0,255));
 }
 // The common pass has no groupshared storage or barriers. A fractional
 // chroma vector may still have integer luma, so classify each plane.
@@ -208,7 +216,7 @@ void movieMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
         int2 limit=int2(wide()>>shift,highY()>>shift)-1;
         if((phase.x|phase.y)==0){
             int2 src=clamp(at,0,limit);
-            reconstructMotion(index,int(priorFrame[sampleOffset(src.x,src.y,c)]));
+            reconstructMotion(index,int(priorFrame[sampleOffset(src.x,src.y,c)]),tag==2);
         }else{
             int2 axis=phase.x!=0?int2(1,0):int2(0,1);
             int2 first=at-(int(n/2)-1)*axis;
@@ -225,7 +233,7 @@ void movieMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
                     sum+=int(priorFrame[sampleOffset(src.x,src.y,c)])*tap(c,phaseId,k);
                 }
             }
-            reconstructMotion(index,clamp(sum>>6,0,255));
+            reconstructMotion(index,clamp(sum>>6,0,255),tag==2);
         }
     }
 }
@@ -233,7 +241,8 @@ void movieMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
 [numthreads(8,8,1)]
 void fractionalMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
     uint packed=uint(jobs[fractionBase()+gid.y]);
-    uint2 base=uint2(packed&65535,packed>>16);
+    // The aligned X coordinate leaves bit zero free for the skip flag.
+    uint2 base=uint2(packed&65534,packed>>16);
     bool activeCell=jobs[80+(base.y>>5)]==0;
     int2 mv=unpackVector(uint(jobs[vectorAt(base.x,base.y)]));
 
@@ -277,7 +286,7 @@ void fractionalMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
             uint2 xy=(base>>shift)+uint2(lane%n,lane/n);
             int acc=2048;
             [loop]for(uint i=0;i<n;i++)acc+=horizontalTap[partial+lane+i*n]*tap(c,phase.y,i);
-            reconstructMotion(sampleOffset(xy.x,xy.y,c),clamp(acc>>12,0,255));
+            reconstructMotion(sampleOffset(xy.x,xy.y,c),clamp(acc>>12,0,255),(packed&1)!=0);
         }
     }
 }
@@ -362,8 +371,10 @@ void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
     // A constant-buffer bound keeps all lanes at the same barriers.
     [loop]for(uint block=0;block<count;block++){
         uint d=uint(jobs[blockIndex(row,base+block)]);
-        uint x=d&2044,y=(d>>11)&2047,mode=(d>>22)&63,L=2+((d>>28)&3),c=d>>30;
+        uint x=d&2044,y=(d>>11)&2044,mode=(d>>22)&63,L=2+((d>>28)&3),c=d>>30;
 
+        // Intra Y is also four-sample aligned. Bit 11 marks coded residuals.
+        bool coded=(d&2048)!=0;
         uint n=1u<<L;
         // Slice origins are known from dispatch, including chroma rows.
         // Never substitute grey at an internal CU or transform boundary.
@@ -399,7 +410,8 @@ void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
             uint dx=t&(n-1),dy=t>>L;
             uint loc=sampleOffset(x+dx,y+dy,c);
             int sampleYuv=predictSample(mode,int(dx),int(dy),int(n),L,c,dc);
-            picture[loc]=uint(clamp(sampleYuv+residualAt(loc),0,255));
+            [branch]if(coded)sampleYuv+=residualAt(loc);
+            picture[loc]=uint(clamp(sampleYuv,0,255));
         }
         AllMemoryBarrierWithGroupSync();
     }
@@ -552,13 +564,19 @@ void filterSide(int idx,int step,int4 p,int4 q,int tc,int adjust,bool strong,boo
         }
     }
 }
+// Pack U and V vertically next to Y. All widths are multiples of 128.
+uint filterPlane(inout uint x,inout uint y){
+    if(x<wide())return 0;
+    x-=wide();
+    if(y<highY()/2)return 1;
+    y-=highY()/2;
+    return 2;
+}
 void deblock(uint3 id,bool verticalEdge){
-    uint c=id.z;
-    uint factor=uint(c!=0);
     uint x=id.x*(verticalEdge?8:4),y=id.y*(verticalEdge?4:8);
+    uint c=filterPlane(x,y);
+    uint factor=uint(c!=0);
     uint w=wide()>>factor;
-    // Chroma planes share a single dispatch layer, stacked vertically.
-    if(c==1 && y>=highY()/2){c=2;y-=highY()/2;}
     if((verticalEdge?x:y)==0 || x>=w || y>=(highY()>>factor))return;
     uint lx=x<<factor,ly=y<<factor;
     uint flags=edgeFlags(lx,ly);
@@ -652,8 +670,8 @@ int correction(uint x,uint y,uint c,uint params,uint loc){
 }
 [numthreads(8,8,1)]
 void movieClassify(uint3 id:SV_DispatchThreadID){
-    uint c=id.z,x=id.x*8,y=id.y,shift=uint(c!=0);
-    if(c==1 && y>=highY()/2){c=2;y-=highY()/2;}
+    uint x=id.x*8,y=id.y;
+    uint c=filterPlane(x,y),shift=uint(c!=0);
     if(x>=(wide()>>shift) || y>=(highY()>>shift))return;
     uint ctu=((y<<shift)>>5)*columns()+((x<<shift)>>5);
     uint params=uint(jobs[256+ctu*3+c]);
@@ -670,8 +688,8 @@ void movieClassify(uint3 id:SV_DispatchThreadID){
 // directly instead of dividing a linear offset by dynamic plane sizes.
 [numthreads(8,8,1)]
 void movieApply(uint3 tid:SV_DispatchThreadID){
-    uint c=tid.z,x=tid.x*8,y=tid.y,shift=uint(c!=0);
-    if(c==1 && y>=highY()/2){c=2;y-=highY()/2;}
+    uint x=tid.x*8,y=tid.y;
+    uint c=filterPlane(x,y),shift=uint(c!=0);
     if(x>=(wide()>>shift) || y>=(highY()>>shift))return;
     uint startPos=sampleOffset(x,y,c);
     int v=jobs[descBase()+startPos/8];
@@ -699,6 +717,8 @@ uint motionInfo(){
     codedCount=uint4(syntaxWords[root+3],syntaxWords[root+4],syntaxWords[root+5],syntaxWords[root+6]);
     if(blockCount.x>64*columns() || blockCount.y>16*columns() ||
        codedCount.x+codedCount.y+codedCount.z+codedCount.w>maxBlocks())return 93;
+    // Bound every list independently before allocating indirect records.
+    if(any(codedCount>columns()*uint4(96,24,6,1)))return 93;
     if(!predictive())return 0;
     uint emitted=0;
     uint p=root+7+columns()*8;
@@ -716,11 +736,11 @@ uint motionInfo(){
             if(!merge){
                 diff=unpackVector(syntaxWords[p]|(syntaxWords[p+1]<<16));p+=2;
             }
-            // A whole CTU touches both slice boundaries. Its only possible
+            // A full-height partition touches both slice boundaries. Its only possible
             // spatial candidate is A1, the bottom-right cell on the left.
             bool whole=j==0 && w==32 && h==32;
             uint predictor;
-            [branch]if(whole){
+            [branch]if(h==32){
                 uint left=candidate(int(x)-1,int(y)+31);
                 predictor=idx==0 && left!=0x80008000u && (!merge || excluded!=2)?left:0;
             }else predictor=spatialVector(x,y,w,h,idx,merge,excluded);
@@ -773,21 +793,24 @@ void cpuRows(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){
     }
     GroupMemoryBarrierWithGroupSync();
     if(!predictive() || rowValid==0)return;
-    // The low twelve bits contain a one-based row-local fractional index.
-    [loop]for(uint i=lane;i<cells;i+=32){
-        uint stride=wide()>>3;
-        uint col=(i%stride)>>2;
+    // Iterate in scanlines: no per-cell division by the picture stride.
+    uint stride=wide()>>3;
+    [loop]for(uint x=lane;x<stride;x+=32){
+        uint col=x>>2;
         uint full=fullTags[col];
-        uint mv=rowVectors[full!=0?4*col+3:i];
-        if(mv==0x80008000u)continue;
-        uint cell=rowId*cells+i;
-        uint tag=full!=0?full:rowTags[i];
-        jobs[edgeBase()+cell]=int(tag&0x3000u);
-        jobs[edgeBase()+16*ctuCount()+cell]=int(mv);
-        if((tag&4095)!=0){
-            uint dst=fractionStart+(tag&4095)-1;
-            if(full!=0)dst+=4*(i/stride)+(i&3);
-            jobs[fractionBase()+dst]=int(((i%stride)<<3)|((rowId*32+8*(i/stride))<<16));
+        [unroll]for(uint y=0;y<4;y++){
+            uint i=y*stride+x;
+            uint mv=rowVectors[full!=0?4*col+3:i];
+            if(mv==0x80008000u)continue;
+            uint cell=rowId*cells+i;
+            uint tag=full!=0?full:rowTags[i];
+            jobs[edgeBase()+cell]=int(tag&0x3000u);
+            jobs[edgeBase()+16*ctuCount()+cell]=int(mv);
+            if((tag&4095)!=0){
+                uint dst=fractionStart+(tag&4095)-1;
+                if(full!=0)dst+=4*y+(x&3);
+                jobs[fractionBase()+dst]=int(((tag>>13)&1)|(x<<3)|((rowId*32+8*y)<<16));
+            }
         }
     }
 }
@@ -820,7 +843,7 @@ void unpackBlocks(uint col,uint r){
             if(c==0){dest=yIndex++;}
             else{dest=(48+16*c)*columns()+uvIndex;if(c==2)uvIndex++;}
             uint edges=availableEdges(sx,sy,c,1u<<L,r,mode);
-            jobs[blockIndex(r,dest)]=int(pos|(mode<<22)|edges);
+            jobs[blockIndex(r,dest)]=int(pos|(mode<<22)|edges|(flags&2048));
         }
         if(c==0){
             tagEdges(sx,sy,L);
@@ -913,6 +936,51 @@ void nativeDisplay(uint3 id:SV_DispatchThreadID,uint3 localId:SV_GroupThreadID,u
     float2 t=0.75-0.5*float2(localId.xy&1);
     float2 uv=lerp(lerp(uvTile[k],uvTile[k+1],t.x),lerp(uvTile[k+10],uvTile[k+11],t.x),t.y);
     outputRgb[id.xy]=report[stream[2]]!=0?bt709(float(picture[id.y*wide()+id.x]),uv):float4(0,0,0,1);
+}
+// For scale >= 1 an entire 16x8 group, including interpolation
+// neighbours, fits in 17x9 Y and 10x6 UV. Clamp the source loads at
+// the visible edge (not the padded CTU height). All lanes reach the barrier.
+groupshared float tileY[153];
+[numthreads(16,8,1)]
+void upscaleDisplay(uint3 id:SV_DispatchThreadID,uint3 localId:SV_GroupThreadID,uint lane:SV_GroupIndex){
+    uint w,h;
+    outputRgb.GetDimensions(w,h);
+    float2 src=float2(wide(),stream[4]),dst=float2(w,h);
+    float scale=min(dst.x/src.x,dst.y/src.y);
+    float2 margin=(dst-scale*src)*0.5;
+    float2 first=(float2(id.xy-localId.xy)+0.5-margin)/scale;
+    int2 yBase=int2(floor(first-0.5));
+    int2 uvBase=int2(floor(first*0.5-0.5));
+    [unroll]for(uint j=0;j<2;j++){
+        uint i=lane+j*128;
+        if(i<153){
+            int2 at=clamp(yBase+int2(i%17,i/17),0,int2(src)-1);
+            tileY[i]=float(picture[at.y*wide()+at.x]);
+        }
+    }
+    if(lane<60){
+        int2 at=clamp(uvBase+int2(lane%10,lane/10),0,int2(src*0.5)-1);
+        uvTile[lane]=float2(picture[sampleOffset(at.x,at.y,1)],picture[sampleOffset(at.x,at.y,2)]);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if(id.x>=w || id.y>=h)return;
+    float2 pixel=(float2(id.xy)+0.5-margin)/scale;
+    float4 rgba=float4(0,0,0,1);
+    if(all(pixel>=0) && all(pixel<src) && report[stream[2]]!=0){
+        float2 yPos=pixel-0.5,uvPos=pixel*0.5-0.5;
+        int2 dY=int2(floor(yPos))-yBase,dUV=int2(floor(uvPos))-uvBase;
+        // Floating-point rounding at integer boundaries can move a tap.
+        [branch]if(all(dY>=0) && all(dY<int2(16,8)) && all(dUV>=0) && all(dUV<int2(9,5))){
+            uint a=uint(dY.y*17+dY.x),b=uint(dUV.y*10+dUV.x);
+            float2 f=frac(yPos),g=frac(uvPos);
+            float y=lerp(lerp(tileY[a],tileY[a+1],f.x),lerp(tileY[a+17],tileY[a+18],f.x),f.y);
+            float2 uv=lerp(lerp(uvTile[b],uvTile[b+1],g.x),lerp(uvTile[b+10],uvTile[b+11],g.x),g.y);
+            rgba=bt709(y,uv);
+        }else{
+            rgba=bt709(planeValue(yPos,0),float2(planeValue(uvPos,1),planeValue(uvPos,2)));
+        }
+    }
+    outputRgb[id.xy]=rgba;
 }
 // At scale >= 5/8 the 16x8 group spans at most 12x5.6 chroma
 // intervals. Include both interpolation neighbours, even at padded edges.

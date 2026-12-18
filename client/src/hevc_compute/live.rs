@@ -495,12 +495,67 @@ fn references(
 #[test]
 fn prediction_edge_flags_leave_aligned_plane_origins_intact() {
     for x in (0u32..1920).step_by(4) {
-        for flags in 0..4 {
-            let descriptor = x | (1076 << 11) | (26 << 22) | (2 << 28) | (2 << 30) | flags;
+        for flags in 0..8 {
+            let descriptor = x
+                | ((flags & 4) << 9)
+                | (1076 << 11)
+                | (26 << 22)
+                | (2 << 28)
+                | (2 << 30)
+                | (flags & 3);
             assert_eq!(descriptor & 2044, x);
-            assert_eq!((descriptor >> 11) & 2047, 1076);
+            assert_eq!((descriptor >> 11) & 2044, 1076);
+            assert_eq!((descriptor >> 11) & 1, flags >> 2);
             assert_eq!((descriptor >> 22) & 63, 26);
-            assert_eq!(descriptor & 3, flags);
+            assert_eq!(descriptor & 3, flags & 3);
+        }
+    }
+}
+#[test]
+fn packed_filter_grid_and_indirect_lists_fit_every_profile() {
+    for (width, height) in [
+        (256u32, 128u32),
+        (512, 288),
+        (1024, 576),
+        (1280, 720),
+        (1920, 1080),
+    ] {
+        let cols = width / 32;
+        let rows = height.div_ceil(32);
+        for (maximum, chunk) in [(96, 64), (24, 16), (6, 4), (1, 1)] {
+            let capacity = (96 * cols).div_ceil(64);
+            let records = (maximum * cols).div_ceil(chunk);
+            assert!(records <= capacity && records * rows <= 65535);
+        }
+        let packed = width + width / 2;
+        let mut total = 0;
+        for (sx, sy) in [(8, 4), (4, 8), (8, 1), (8, 1)] {
+            assert_eq!(packed % (8 * sx), 0);
+            let h = rows * 32;
+            total += packed / (8 * sx) * h.div_ceil(8 * sy);
+            let mut visits = [0u32; 3];
+            for gy in 0..h.div_ceil(8 * sy) * 8 {
+                for gx in 0..packed / sx {
+                    let x = gx * sx;
+                    let y = gy * sy;
+                    if y >= h {
+                        continue;
+                    }
+                    let plane = if x < width {
+                        0
+                    } else if y < h / 2 {
+                        1
+                    } else {
+                        2
+                    };
+                    visits[plane] += 1;
+                }
+            }
+            let y = width * h / (sx * sy);
+            assert_eq!(visits, [y, y / 4, y / 4]);
+        }
+        if width == 1920 {
+            assert_eq!(total, 15300);
         }
     }
 }
@@ -566,7 +621,7 @@ pub(crate) struct Decoder {
     timing: Option<Timing>,
     gpu: Gpu,
     block_lanes: u32,
-    shaders: [ID3D11ComputeShader; 17],
+    shaders: [ID3D11ComputeShader; 18],
     cpu: super::cpu_probe::Upload,
     data: ID3D11Buffer,
     args: ID3D11Buffer,
@@ -683,6 +738,7 @@ impl Decoder {
             },
             kernel!("nativeDisplay"),
             kernel!("fractionalMotion"),
+            kernel!("upscaleDisplay"),
         ];
         let rows = height.div_ceil(32);
         let cpu = super::cpu_probe::Upload::new(&gpu, (width / 32 * rows * 2048) as usize)?;
@@ -802,6 +858,8 @@ impl Decoder {
     fn output_stage(&self, size: (u32, u32)) -> usize {
         if size == (self.width, self.height) {
             15
+        } else if size.0 >= self.width && size.1 >= self.height {
+            17
         } else {
             10
         }
@@ -962,7 +1020,7 @@ impl Decoder {
             ctx.CopyResource(self.limits.as_ref().unwrap(), &self.args);
             ctx.CSSetConstantBuffers(0, Some(std::slice::from_ref(&self.limits)));
             // The same input SRV and frame UAVs stay bound across all stages.
-            // Each X grid spans 64 TUs. Y covers occupied chunks of this size.
+            // Each Y record covers 64/16/4/1 TUs by size. Four 4x4 TUs share a group.
             for (size, stage) in [2, 12, 13, 14].into_iter().enumerate() {
                 ctx.CSSetShader(&self.shaders[stage], None);
                 ctx.DispatchIndirect(&self.args, (size * 16) as u32);
@@ -980,13 +1038,15 @@ impl Decoder {
         stamp(7);
         self.dispatch(4, rows, 3, 1);
         stamp(8);
-        self.dispatch(5, w.div_ceil(64), rows, 2);
+        // Every supported width aligns the stacked chroma column to whole groups.
+        let filter_width = w + w / 2;
+        self.dispatch(5, filter_width / 64, rows, 1);
         stamp(9);
-        self.dispatch(6, w / 32, rows.div_ceil(2), 2);
+        self.dispatch(6, filter_width / 32, rows.div_ceil(2), 1);
         stamp(10);
-        self.dispatch(7, w.div_ceil(64), 4 * rows, 2);
+        self.dispatch(7, filter_width / 64, 4 * rows, 1);
         stamp(11);
-        self.dispatch(8, w.div_ceil(64), 4 * rows, 2);
+        self.dispatch(8, filter_width / 64, 4 * rows, 1);
         stamp(12);
         self.dispatch(9, 1, 1, 1);
         stamp(13);
