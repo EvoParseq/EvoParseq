@@ -270,7 +270,7 @@ EvoHEVC requests a waitable DXGI flip chain with one queued presentation, includ
 
 The live evohevc_cpu_cabac sample records the client stream window fullscreen state and output_width/output_height in pixels. A skipped output has null dimensions. Native output means matching dimensions regardless of window mode.
 
-Use `--evohevc-probe amd-window sample.evh` (or intel-window) for an offline replay through delayed conversion to a private 1936×1133 output. The timer includes conversion. Verification covers reconstructed YUV, not the scaled RGB pixels or DXGI presentation.
+Use `--evohevc-probe amd-window sample.evh` (or intel-window) for an offline replay through a separate conversion dispatch to a private 1936×1133 output matching the measured client window. This synchronous benchmark submits conversion immediately after reconstruction. It does not simulate DXGI readiness, deferral or presentation retries. Both native and window replay timers include conversion. Verification covers reconstructed YUV, not the scaled RGB pixels or DXGI presentation.
 
 For offline storage checks run `--evohevc-probe intel-ref16` and `--evohevc-probe intel-ref32` (or amd-ref16 and amd-ref32). Append the same EVH6 path to both for per-sample YUV verification. The built-in EVH5 sample verifies checksums only. A forced 16-bit run fails if unavailable. Live sessions still negotiate storage automatically.
 

@@ -1858,23 +1858,26 @@ impl Session {
             if !renderer.poll_slot(shared) {
                 return Ok(false);
             }
-            let Some(Hardware::Evo(decoder, _)) = &self.hardware else {
-                return Err(unavailable("video-evohevc-deferred"));
-            };
-            // Consume the deferral before any fallible operation. Only a
-            // successful conversion makes this back buffer presentable.
             renderer.pending_present = false;
             renderer.deferred_compute = None;
-            let size = renderer.compute_size()?;
-            if size.0 == 0 || size.1 == 0 {
-                update(shared, |s| s.presentations_not_visible += 1);
+            let converted = (|| {
+                let Some(Hardware::Evo(decoder, _)) = &self.hardware else {
+                    return Err(unavailable("video-evohevc-deferred"));
+                };
+                let size = renderer.compute_size()?;
+                if size.0 == 0 || size.1 == 0 {
+                    return Ok(None);
+                }
+                let back = renderer.compute_target(size)?;
+                decoder
+                    .display_latest(&back, size)
+                    .map_err(|_| unavailable("video-evohevc-output"))?;
+                Ok(Some(size))
+            })();
+            let Some(size) = finish_deferred(shared, &mut renderer.pending_present, converted)?
+            else {
                 return Ok(true);
-            }
-            let back = renderer.compute_target(size)?;
-            decoder
-                .display_latest(&back, size)
-                .map_err(|_| unavailable("video-evohevc-output"))?;
-            renderer.pending_present = true;
+            };
             if crate::event_log::enabled()
                 && renderer
                     .compute_log
@@ -3204,6 +3207,48 @@ fn timing_present(
     }
 }
 
+// Only a successfully written back buffer may be retried by Present.
+#[cfg(evoparseq_product)]
+fn finish_deferred(
+    shared: &Shared,
+    pending: &mut bool,
+    converted: Result<Option<(u32, u32)>>,
+) -> Result<Option<(u32, u32)>> {
+    *pending = matches!(converted, Ok(Some(_)));
+    match &converted {
+        Ok(Some(_)) => {}
+        Ok(None) => update(shared, |s| s.presentations_not_visible += 1),
+        Err(_) => update(shared, |s| s.display_updates_skipped += 1),
+    }
+    converted
+}
+#[cfg(all(test, evoparseq_product))]
+#[test]
+fn deferred_failures_never_present_stale_output() {
+    let shared = Arc::new((
+        Mutex::new(Queue::with_display_policy(
+            crate::video_output::DisplayCatchUpPolicy::Fixed,
+        )),
+        Condvar::new(),
+        None,
+    ));
+    let mut pending = true;
+    assert!(finish_deferred(&shared, &mut pending, Err(unavailable("test"))).is_err());
+    assert!(!pending);
+    assert!(finish_deferred(&shared, &mut pending, Ok(None))
+        .unwrap()
+        .is_none());
+    assert!(!pending);
+    let size = Some((1280, 720));
+    assert_eq!(
+        finish_deferred(&shared, &mut pending, Ok(size)).unwrap(),
+        size
+    );
+    assert!(pending);
+    let q = shared.0.lock().unwrap();
+    assert_eq!(q.report.display_updates_skipped, 1);
+    assert_eq!(q.report.presentations_not_visible, 1);
+}
 #[cfg(evoparseq_product)]
 #[derive(Debug, PartialEq, Eq)]
 enum ComputeOutput {

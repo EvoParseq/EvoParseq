@@ -9,6 +9,8 @@ use windows::{
     core::{s, Interface},
     Win32::Graphics::{Direct3D::D3D_DRIVER_TYPE_UNKNOWN, Direct3D11::*, Dxgi::IDXGIAdapter},
 };
+// Reproduce the measured maximized window on the 1920x1200 client.
+const WINDOW_REPLAY_SIZE: (u32, u32) = (1936, 1133);
 const MAX_FRAMES: usize = 300;
 pub(super) fn size(input: &mut dyn Read) -> Result<(u32, u32, u8)> {
     let mut header = [0; 12];
@@ -253,7 +255,7 @@ fn replay_output(
         let mut srv = None;
         gpu.device
             .CreateShaderResourceView(&data, None, Some(&mut srv))?;
-        let size = if windowed { (1936, 1133) } else { (w, h) };
+        let size = if windowed { WINDOW_REPLAY_SIZE } else { (w, h) };
         let texture = output_texture(gpu, size.0, size.1)?;
         ctx.Begin(&timer);
         while packet(input, &mut packet_buf, frames)? {
