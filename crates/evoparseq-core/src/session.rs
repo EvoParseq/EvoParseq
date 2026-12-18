@@ -860,7 +860,7 @@ async fn send_worker(
                     if first_sent{log::info!(target:crate::diagnostics::TARGET,"first_frame_sent bytes={} keyframe={}",sending.bytes.len(),sending.header.keyframe);first_sent=false;}
                     if video.codec==crate::config::VideoCodec::Av1 {key_requests.sent_av1(crate::subframe::flags(&sending.bytes)?,sending.header.keyframe,sending.header.sequence);}
                     if video.evohevc && sending.header.keyframe {
-                        key_requests.last=Some(now);
+                        // A slow send must not extend the request holdoff.
                         key_requests.sent_key=Some(sending.header.sequence);
                     }
                     repair.finish(pending.take().unwrap());

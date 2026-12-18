@@ -833,7 +833,7 @@ uint slab(uint row){return row*columns()*2048;}
 // guaranteed prefix cooperatively, never the uninitialized slab tail.
 groupshared uint prefixWords[60];
 uint motionWord(uint start,uint offset){
-    [branch]if(offset<columns())return prefixWords[offset];
+    [branch]if(offset<min(columns(),60u))return prefixWords[offset];
     return syntaxWords[start+offset];
 }
 uint motionInfo(){
@@ -910,7 +910,7 @@ uint motionInfo(){
 void cpuRows(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){
     rowId=id.x;
     uint cells=16*columns();
-    [loop]for(uint col=lane;col<columns();col+=32){
+    [loop]for(uint col=lane;col<min(columns(),60u);col+=32){
         fullTags[col]=0;
         if(predictive())prefixWords[col]=syntaxWords[slab(rowId)+7+columns()*8+col];
     }

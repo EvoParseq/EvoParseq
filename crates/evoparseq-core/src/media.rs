@@ -158,11 +158,10 @@ pub struct Worker {
     pub configuration: Arc<Configuration>,
     pub force: Arc<AtomicBool>,
     pub bitrate: Arc<AtomicU32>,
-    stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 fn wait_for_space<T>(runtime: &tokio::runtime::Handle, tx: &tokio::sync::mpsc::Sender<T>) -> bool {
-    runtime.block_on(tx.reserve()).is_ok()
+    runtime.block_on(tx.reserve()).is_ok() && !tx.is_closed()
 }
 #[test]
 fn full_slot_wakes_on_consume_or_close() {
@@ -200,7 +199,6 @@ impl Worker {
         initial: Option<LiveVideo>,
     ) -> Self {
         let (tx, frames) = tokio::sync::mpsc::channel(1);
-        let stop = Arc::new(AtomicBool::new(false));
         let force = Arc::new(AtomicBool::new(false));
         let bitrate = Arc::new(AtomicU32::new(0));
         let worker_bitrate = bitrate.clone();
@@ -209,7 +207,6 @@ impl Worker {
         let runtime = initial
             .filter(|v| v.video.evohevc)
             .and_then(|_| tokio::runtime::Handle::try_current().ok());
-        let worker_stop = stop.clone();
         let worker_force = force.clone();
         let configuration = Arc::new(Configuration::default());
         let requested = configuration.clone();
@@ -230,7 +227,7 @@ impl Worker {
                     status.applied = current;
                     status.rejected = false;
                 }
-                while !worker_stop.load(Ordering::Relaxed) {
+                while !tx.is_closed() {
                     // One producer. Once space is available no competing
                     // sender can take it. Channel closure wakes shutdown.
                     if runtime
@@ -325,14 +322,13 @@ impl Worker {
             configuration,
             force,
             bitrate,
-            stop,
             thread: Some(thread),
         }
     }
 }
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        // Channel closure is the single shutdown signal for both poll and reserve.
         // Close before join, including when a network future is cancelled.
         // This releases a producer blocked on the one-slot handoff.
         self.frames.close();
