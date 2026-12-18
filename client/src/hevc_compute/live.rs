@@ -429,6 +429,18 @@ fn references(
     Ok((pair(DXGI_FORMAT_R32_UINT)?, 32))
 }
 #[test]
+fn prediction_edge_flags_leave_aligned_plane_origins_intact() {
+    for x in (0u32..1920).step_by(4) {
+        for flags in 0..4 {
+            let descriptor = x | (1076 << 11) | (26 << 22) | (2 << 28) | (2 << 30) | flags;
+            assert_eq!(descriptor & 2044, x);
+            assert_eq!((descriptor >> 11) & 2047, 1076);
+            assert_eq!((descriptor >> 22) & 63, 26);
+            assert_eq!(descriptor & 3, flags);
+        }
+    }
+}
+#[test]
 fn full_partition_expansion_matches_scalar_addresses() {
     for width in [256usize, 512, 1024, 1280, 1920] {
         let stride = width / 8;
@@ -586,11 +598,7 @@ impl Decoder {
             kernel!("cpuRows"),
             kernel!("inverse4"),
             kernel!("movieMotion"),
-            if vendor == super::INTEL || (cfg!(test) && vendor == 0x1414) {
-                kernel!("moviePredictXe")
-            } else {
-                kernel!("moviePredict")
-            },
+            kernel!("moviePredict"),
             kernel!("movieVertical"),
             kernel!("movieHorizontal"),
             kernel!("movieClassify"),

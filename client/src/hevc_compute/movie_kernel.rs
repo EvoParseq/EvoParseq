@@ -341,7 +341,19 @@ int predictSample(uint mode,int i,int j,int n,uint L,uint c,int dc){
     }
     return p;
 }
-void predictRow(uint3 groupId,uint lane,uint lanes){
+// Intra origins are aligned to four samples in each plane. Reserve the
+// two low X bits only in the prediction list, never in the TU list.
+uint availableEdges(uint x,uint y,uint c,uint n,uint row,uint mode){
+    if(mode==1 || mode==10 || mode==26)return 0;
+    uint shift=uint(c!=0);
+    uint startZ=zOrder(x,y,c);
+    uint flags=0;
+    if(x+n<(wide()>>shift) && zOrder(x+n,y-1,c)<startZ)flags|=1;
+    if(y+n<(((row+1)*32)>>shift) && zOrder(x-1,y+n,c)<startZ)flags|=2;
+    return flags;
+}
+[numthreads(64,1,1)]
+void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
     uint row=groupId.x;
     // Planes are independent. Retain the original Z order within each.
     uint plane=groupId.y;
@@ -350,33 +362,27 @@ void predictRow(uint3 groupId,uint lane,uint lanes){
     // A constant-buffer bound keeps all lanes at the same barriers.
     [loop]for(uint block=0;block<count;block++){
         uint d=uint(jobs[blockIndex(row,base+block)]);
-        uint x=d&2047,y=(d>>11)&2047,mode=(d>>22)&63,L=2+((d>>28)&3),c=d>>30;
+        uint x=d&2044,y=(d>>11)&2047,mode=(d>>22)&63,L=2+((d>>28)&3),c=d>>30;
 
         uint n=1u<<L;
         // Slice origins are known from dispatch, including chroma rows.
         // Never substitute grey at an internal CU or transform boundary.
         uint shift=c==0?0u:1u;
         uint firstY=(row*32u)>>shift;
-        uint endY=((row+1u)*32u)>>shift;
         bool shortEdge=mode==1 || mode==10 || mode==26;
-        uint availTop=n,availLeft=n;
-        if(!shortEdge){
-            uint startZ=zOrder(x,y,c);
-            if(x+n<(wide()>>shift) && zOrder(x+n,y-1,c)<startZ)availTop=2*n;
-            if(y+n<endY && zOrder(x-1,y+n,c)<startZ)availLeft=2*n;
-        }
-        [loop]for(uint edgeLane=lane;edgeLane<(shortEdge?n:2*n);edgeLane+=lanes){
+        uint availTop=n<<(d&1),availLeft=n<<((d>>1)&1);
+        if(lane<(shortEdge?n:2*n)){
             uint lastX=x-uint(x>0u);
             uint lastY=y-uint(y>firstY);
-            uint topX=x+min(edgeLane,availTop-1u);
-            uint leftY=y+min(edgeLane,availLeft-1u);
+            uint topX=x+min(lane,availTop-1u);
+            uint leftY=y+min(lane,availLeft-1u);
             // Edge substitution uses the nearest available sample.
             uint a=sampleOffset(y>firstY?topX:lastX,lastY,c);
             uint b=sampleOffset(lastX,x>0u?leftY:lastY,c);
             bool origin=x==0u && y==firstY;
-            edgeData[65+edgeLane]=origin?128:int(picture[a]);
-            edgeData[63-edgeLane]=origin?128:int(picture[b]);
-            if(edgeLane==0)edgeData[64]=origin?128:int(picture[sampleOffset(lastX,lastY,c)]);
+            edgeData[65+lane]=origin?128:int(picture[a]);
+            edgeData[63-lane]=origin?128:int(picture[b]);
+            if(lane==0)edgeData[64]=origin?128:int(picture[sampleOffset(lastX,lastY,c)]);
         }
         GroupMemoryBarrierWithGroupSync();
         // Uniform shared-memory reads let each lane form the same DC
@@ -389,7 +395,7 @@ void predictRow(uint3 groupId,uint lane,uint lanes){
             }
             dc=sum>>(L+1);
         }
-        [loop]for(uint t=lane;t<n*n;t+=lanes){
+        [loop]for(uint t=lane;t<n*n;t+=64){
             uint dx=t&(n-1),dy=t>>L;
             uint loc=sampleOffset(x+dx,y+dy,c);
             int sampleYuv=predictSample(mode,int(dx),int(dy),int(n),L,c,dc);
@@ -398,10 +404,6 @@ void predictRow(uint3 groupId,uint lane,uint lanes){
         AllMemoryBarrierWithGroupSync();
     }
 }
-[numthreads(64,1,1)]
-void moviePredict(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){predictRow(id,lane,64);}
-[numthreads(32,1,1)]
-void moviePredictXe(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){predictRow(id,lane,32);}
 // Adler-32 with zero seed as used by framecrc. Reduce weighted
 // contributions on device. No frame or digest leaves the GPU.
 groupshared uint3 sums[128];
@@ -817,7 +819,8 @@ void unpackBlocks(uint col,uint r){
             uint dest;
             if(c==0){dest=yIndex++;}
             else{dest=(48+16*c)*columns()+uvIndex;if(c==2)uvIndex++;}
-            jobs[blockIndex(r,dest)]=int(pos|(mode<<22));
+            uint edges=availableEdges(sx,sy,c,1u<<L,r,mode);
+            jobs[blockIndex(r,dest)]=int(pos|(mode<<22)|edges);
         }
         if(c==0){
             tagEdges(sx,sy,L);
