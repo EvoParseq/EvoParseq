@@ -589,6 +589,8 @@ impl<'a> Reader<'a> {
         }
         let s = self.ue()? as i32;
         let qp = 26 + if s & 1 == 1 { (s + 1) / 2 } else { -s / 2 };
+        // NVENC compute profile uses QP 19/24 (see compute_hevc_has_one_reference_and_one_slice_per_ctu_row).
+        // Above 29, chroma inverse quantization needs a different QP mapping.
         if !(0..=29).contains(&qp) || self.take(2)? != 3 || self.take(self.left)? != 0 {
             return None;
         }

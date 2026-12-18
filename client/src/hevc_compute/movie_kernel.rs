@@ -54,6 +54,7 @@ void movieIndex(uint3 tid:SV_DispatchThreadID){
             if(take(6)!=57){InterlockedAdd(jobs[162],1);return;}
         }else if(take(2)!=3){InterlockedAdd(jobs[162],1);return;}
         int q=26+se();
+        // The negotiated fixed-QP profile stays below the nonlinear 4:2:0 chroma table.
         if(q<0 || q>29){InterlockedAdd(jobs[162],1);return;}
         InterlockedAdd(jobs[168+r],int(j));
         InterlockedAdd(jobs[208+r],q);
@@ -280,7 +281,6 @@ uint zOrder(uint x,uint y,uint c){
     return (bx>>5)*64+spread(bx>>2)+2*spread(by>>2);
 }
 groupshared int edgeData[129];
-groupshared int avgDC;
 int neighbor(int k){return edgeData[64+k];}
 int refValue(int k,uint n,bool smoothRef){
     int v=neighbor(k);
@@ -292,9 +292,8 @@ static const int inverseSlope[9]={0,4096,1638,910,630,482,390,315,256};
 int projection(int k,int axis,int inv){
     return k>=0?axis*k:-axis*((128-k*inv)>>8);
 }
-int predictSample(uint mode,int i,int j,int n,uint L,uint c){
+int predictSample(uint mode,int i,int j,int n,uint L,uint c,int dc){
     if(mode==1){
-        int dc=avgDC;
         if(c==0 && n<32){
             if(i==0 && j==0)return (neighbor(-1)+neighbor(1)+2*dc+2)>>2;
             if(i==0)return (neighbor(-j-1)+3*dc+2)>>2;
@@ -361,16 +360,18 @@ void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
             if(lane==0)edgeData[64]=origin?128:int(picture[sampleOffset(lastX,lastY,c)]);
         }
         GroupMemoryBarrierWithGroupSync();
-        if(validBlock && lane==0 && mode==1){
+        // Uniform shared-memory reads let each lane form the same DC
+        // value once without a separate group barrier on every block.
+        int dc=0;
+        if(validBlock && mode==1){
             int sum=int(n);
             [loop]for(uint r=1;r<=n;r++)sum+=edgeData[64+r]+edgeData[64-r];
-            avgDC=sum>>(L+1);
+            dc=sum>>(L+1);
         }
-        GroupMemoryBarrierWithGroupSync();
         [loop]for(uint t=lane;t<(validBlock?n*n:0);t+=64){
             uint dx=t&(n-1),dy=t>>L;
             uint loc=sampleOffset(x+dx,y+dy,c);
-            int sampleYuv=predictSample(mode,int(dx),int(dy),int(n),L,c);
+            int sampleYuv=predictSample(mode,int(dx),int(dy),int(n),L,c,dc);
             picture[loc]=uint(clamp(sampleYuv+residualAt(loc),0,255));
         }
         AllMemoryBarrierWithGroupSync();

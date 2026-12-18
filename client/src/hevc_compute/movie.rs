@@ -85,7 +85,7 @@ pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Re
 fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
     let (w, h, profile) = size(input)?;
     ensure!(profile == b'5', "live replay needs EVH5");
-    let mut decoder = super::Decoder::new(&gpu.device, &gpu.ctx, w, h)?;
+    let mut decoder = super::Decoder::create(&gpu.device, &gpu.ctx, w, h)?;
     let verify = gpu.compile(s!("movieCheck"))?;
     let data = gpu.buffer(5, Some(&[0; 5]))?;
     let result = gpu.buffer(MAX_FRAMES as u32, None)?;

@@ -41,8 +41,10 @@ impl Drop for Completion {
     }
 }
 
-const STAGES: [&str; 12] = [
-    "setup",
+const STAGES: [&str; 14] = [
+    "bind",
+    "reset_metadata",
+    "clear_picture",
     "index",
     "unpack",
     "inverse",
@@ -63,6 +65,7 @@ struct Timing {
     key: bool,
     output: bool,
     waits: u32,
+    picture_cleared: bool,
 }
 fn intervals(ticks: &[u64], frequency: u64) -> Option<Vec<f64>> {
     if frequency == 0 || ticks.len() != STAGES.len() + 1 || ticks[0] == 0 || !ticks.is_sorted() {
@@ -87,6 +90,7 @@ impl Timing {
             key: false,
             output: false,
             waits: 0,
+            picture_cleared: false,
         })
     }
     fn begin(
@@ -96,6 +100,7 @@ impl Timing {
         key: bool,
         output: bool,
         waited: bool,
+        picture_cleared: bool,
     ) -> bool {
         self.waits += u32::from(waited);
         if self.pending == Some(slot) {
@@ -109,6 +114,7 @@ impl Timing {
         self.pending = Some(slot);
         self.next = now + Duration::from_secs(1);
         self.key = key;
+        self.picture_cleared = picture_cleared;
         self.output = output;
         // SAFETY: only one disjoint interval may be active on this context.
         unsafe {
@@ -147,9 +153,12 @@ impl Timing {
             }
         }
         if let Some(us) = intervals(&ticks, clock.Frequency) {
-            let mut fields = serde_json::json!({"idr":self.key,"output":self.output,"total_us":us.iter().sum::<f64>(),"queue_waits":self.waits});
+            let mut fields = serde_json::json!({"idr":self.key,"output":self.output,"total_us":us.iter().sum::<f64>(),"queue_waits":self.waits,"picture_cleared":self.picture_cleared});
             for (name, t) in STAGES.iter().zip(us) {
-                if (*name != "motion" || !self.key) && (*name != "display" || self.output) {
+                if (*name != "clear_picture" || self.picture_cleared)
+                    && (*name != "motion" || !self.key)
+                    && (*name != "display" || self.output)
+                {
                     fields[*name] = serde_json::json!(t);
                 }
             }
@@ -159,8 +168,11 @@ impl Timing {
 }
 #[test]
 fn gpu_intervals_reject_missing_or_reversed_ticks() {
-    let mut ticks: [u64; 13] = std::array::from_fn(|i| 10 * (i as u64 + 1));
-    assert_eq!(intervals(&ticks, 2_000_000).unwrap(), vec![5.0; 12]);
+    let mut ticks: [u64; STAGES.len() + 1] = std::array::from_fn(|i| 10 * (i as u64 + 1));
+    assert_eq!(
+        intervals(&ticks, 2_000_000).unwrap(),
+        vec![5.0; STAGES.len()]
+    );
     assert!(intervals(&ticks, 0).is_none());
     assert!(intervals(&[], 1).is_none());
     ticks[5] = 1;
@@ -219,8 +231,22 @@ impl Decoder {
         height: u32,
     ) -> Result<Self> {
         ensure!(
-            matches!((width, height), (1280, 720) | (1920, 1080))
-                || (cfg!(test) && (width, height) == (256, 128)),
+            matches!((width, height), (1280, 720) | (1920, 1080)),
+            "unsupported EvoHEVC dimensions"
+        );
+        Self::create(device, ctx, width, height)
+    }
+    pub(super) fn create(
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        width: u32,
+        height: u32,
+    ) -> Result<Self> {
+        ensure!(
+            matches!(
+                (width, height),
+                (256, 128) | (512, 288) | (1024, 576) | (1280, 720) | (1920, 1080)
+            ),
             "unsupported EvoHEVC dimensions"
         );
         let gpu = Gpu {
@@ -407,6 +433,7 @@ impl Decoder {
                 .prepare(&self.gpu, bytes, idr, (w / 32) as usize, rows as usize)?;
         let elapsed = start.elapsed();
         let slot = self.slot.context("EvoHEVC completion queue lost")?;
+        let reset_picture = initialize_destination(self.sequence, idr);
         let mut target = None;
         // SAFETY: prepare the transient view before consuming any event.
         if let Some((back, _)) = output {
@@ -433,11 +460,11 @@ impl Decoder {
         let measure = self
             .timing
             .as_mut()
-            .is_some_and(|t| t.begin(ctx, slot, idr, output.is_some(), waited));
+            .is_some_and(|t| t.begin(ctx, slot, idr, output.is_some(), waited, reset_picture));
 
         let stamp = |i: usize| {
             if measure {
-                // SAFETY: indices correspond to the twelve dispatch boundaries.
+                // SAFETY: indices correspond to the sampled stage boundaries.
                 unsafe {
                     ctx.End(&self.timing.as_ref().unwrap().stamps[i]);
                 }
@@ -451,17 +478,19 @@ impl Decoder {
             ctx.CSSetShaderResources(0, Some(std::slice::from_ref(&self.input)));
             ctx.CSSetUnorderedAccessViews(0, 4, Some(self.views.as_ptr()), None);
             ctx.CSSetUnorderedAccessViews(5, 1, Some(std::ptr::from_ref(&self.work)), None);
+            stamp(1);
             self.dispatch(12, (rows * (w / 32) * 16).max(256).div_ceil(128), 1, 1);
+            stamp(2);
             // The IDR and first P overwrite both destinations after any
             // malformed chain. Further valid pictures consume signed high
             // halves and leave reconstructed 8-bit samples in every slot.
-            if initialize_destination(self.sequence, idr) {
+            if reset_picture {
                 ctx.ClearUnorderedAccessViewUint(self.views[1].as_ref().unwrap(), &[0; 4]);
             }
         }
-        stamp(1);
+        stamp(3);
         self.dispatch(0, header[0].div_ceil(128), 1, 1);
-        stamp(2);
+        stamp(4);
         // SAFETY: the work UAV is unbound before indirect dispatch.
         // Only 16 bytes of scheduling metadata are copied on the GPU.
         unsafe {
@@ -469,7 +498,7 @@ impl Decoder {
             self.dispatch(1, rows, 1, 1);
             self.dispatch(11, w.div_ceil(1024), rows, 1);
             ctx.CSSetShaderResources(1, Some(&[None]));
-            stamp(3);
+            stamp(5);
             ctx.CSSetUnorderedAccessViews(5, 1, Some([None].as_ptr()), None);
             ctx.CopyResource(self.limits.as_ref().unwrap(), &self.args);
             ctx.CSSetConstantBuffers(0, Some(std::slice::from_ref(&self.limits)));
@@ -477,24 +506,24 @@ impl Decoder {
             // X spans 64 TUs, Y enumerates only occupied chunks across all slices.
             ctx.CSSetShader(&self.shaders[2], None);
             ctx.DispatchIndirect(&self.args, 0);
-            stamp(4);
+            stamp(6);
         }
         if !idr {
             self.dispatch(3, w / 8, rows * 4, 1);
         }
-        stamp(5);
-        self.dispatch(4, rows, 1, 1);
-        stamp(6);
-        self.dispatch(5, w.div_ceil(64), rows, 3);
         stamp(7);
-        self.dispatch(6, w / 32, rows.div_ceil(2), 3);
+        self.dispatch(4, rows, 1, 1);
         stamp(8);
-        self.dispatch(7, w.div_ceil(64), 4 * rows, 3);
+        self.dispatch(5, w.div_ceil(64), rows, 3);
         stamp(9);
-        self.dispatch(8, (area * 3 / 2).div_ceil(1024), 1, 1);
+        self.dispatch(6, w / 32, rows.div_ceil(2), 3);
         stamp(10);
-        self.dispatch(9, 1, 1, 1);
+        self.dispatch(7, w.div_ceil(64), 4 * rows, 3);
         stamp(11);
+        self.dispatch(8, (area * 3 / 2).div_ceil(1024), 1, 1);
+        stamp(12);
+        self.dispatch(9, 1, 1, 1);
+        stamp(13);
         if let Some((_, (width, height))) = output {
             // Bind the swap-chain buffer only at final conversion.
             unsafe {
@@ -502,13 +531,14 @@ impl Decoder {
             }
             self.dispatch(10, width.div_ceil(16), height.div_ceil(8), 1);
         }
-        stamp(12);
+        stamp(14);
         if measure {
             // SAFETY: matches the single Begin for this batch.
             unsafe {
                 ctx.End(&self.timing.as_ref().unwrap().clock);
             }
         }
+        // Slot 5 was explicitly unbound before CopyResource and DispatchIndirect.
         let empty: [View; 5] = Default::default();
         // SAFETY: release all bindings before another frame or swap-chain resize.
         unsafe {
@@ -530,7 +560,7 @@ impl Decoder {
             crate::event_log::record(
                 "INFO",
                 "evohevc_cpu_cabac",
-                serde_json::json!({"uma":self.cpu.uma(),"workers":workers,"packed_bytes":packed,"elapsed_us":elapsed.as_micros(),"gpu_slot_wait_us":wait_us,"idr":idr}),
+                serde_json::json!({"uma":self.cpu.uma(),"workers":workers,"packed_bytes":packed,"elapsed_us":elapsed.as_micros(),"gpu_slot_wait_us":wait_us,"picture_cleared":reset_picture,"idr":idr}),
             );
         }
         self.slot = Some(slot ^ 1);
@@ -548,7 +578,7 @@ fn gpu_timing_waits_for_the_original_slot() -> Result<()> {
     let event = Completion::new()?;
     assert!(!event.acquire()?);
     let mut timer = Timing::new(&gpu)?;
-    assert!(timer.begin(&gpu.ctx, 0, false, true, false));
+    assert!(timer.begin(&gpu.ctx, 0, false, true, false, false));
     // SAFETY: close an isolated interval with the real timestamp layout.
     unsafe {
         for stamp in &timer.stamps[1..] {
@@ -557,12 +587,13 @@ fn gpu_timing_waits_for_the_original_slot() -> Result<()> {
         gpu.ctx.End(&timer.clock);
         dxgi.EnqueueSetEvent(event.0)?;
     }
-    assert!(!timer.begin(&gpu.ctx, 1, false, true, false));
+    assert!(!timer.begin(&gpu.ctx, 1, false, true, false, false));
     assert_eq!(timer.pending, Some(0));
     let waited = event.acquire()?;
     timer.next = Instant::now() + Duration::from_secs(60);
-    assert!(!timer.begin(&gpu.ctx, 0, false, true, waited));
+    assert!(!timer.begin(&gpu.ctx, 0, false, true, waited, true));
     assert!(timer.pending.is_none());
+    assert!(!timer.picture_cleared);
     Ok(())
 }
 #[test]
