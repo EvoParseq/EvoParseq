@@ -178,6 +178,7 @@ pub(crate) struct Decoder {
     timing: Option<Timing>,
     gpu: Gpu,
     shaders: [ID3D11ComputeShader; 11],
+    cpu: Option<(super::cpu_probe::Upload, ID3D11ComputeShader)>,
     data: ID3D11Buffer,
     args: ID3D11Buffer,
     work: View,
@@ -216,6 +217,18 @@ impl Decoder {
         ctx: &ID3D11DeviceContext,
         width: u32,
         height: u32,
+    ) -> Result<Self> {
+        Self::with_entropy(device, ctx, width, height, Self::cpu_requested())
+    }
+    pub(crate) fn cpu_requested() -> bool {
+        std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--evohevc-cpu"))
+    }
+    pub(super) fn with_entropy(
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        width: u32,
+        height: u32,
+        hybrid: bool,
     ) -> Result<Self> {
         ensure!(
             matches!((width, height), (1280, 720) | (1920, 1080))
@@ -262,7 +275,11 @@ impl Decoder {
         }
         let shaders = [
             kernel!("movieIndex"),
-            kernel!("movieEntropy"),
+            if hybrid {
+                kernel!("cpuRows")
+            } else {
+                kernel!("movieEntropy")
+            },
             kernel!("movieInverse"),
             kernel!("movieMotion"),
             kernel!("moviePredict"),
@@ -274,6 +291,14 @@ impl Decoder {
             kernel!("liveDisplay"),
         ];
         let rows = height.div_ceil(32);
+        let cpu = if hybrid {
+            Some((
+                super::cpu_probe::Upload::new(&gpu, (width / 32 * rows * 2048) as usize)?,
+                kernel!("cpuBlocks"),
+            ))
+        } else {
+            None
+        };
         let pixels = rows * 32 * width;
         let words = 5 + MAX / 4;
         let data = gpu.buffer(words as u32, Some(&vec![0; words]))?;
@@ -343,6 +368,7 @@ impl Decoder {
             timing: None,
             gpu,
             shaders,
+            cpu,
             args,
             work,
             limits,
@@ -409,6 +435,13 @@ impl Decoder {
             w,
             self.height,
         ];
+        let cpu_sample = if let Some((upload, _)) = &mut self.cpu {
+            let start = Instant::now();
+            let packed = upload.prepare(&self.gpu, bytes, idr, (w / 32) as usize, rows as usize)?;
+            Some((start.elapsed(), packed, upload.uma()))
+        } else {
+            None
+        };
         let slot = self.slot.context("EvoHEVC completion queue lost")?;
         let mut target = None;
         // SAFETY: prepare the transient view before consuming any event.
@@ -435,6 +468,15 @@ impl Decoder {
             .timing
             .as_mut()
             .is_some_and(|t| t.begin(ctx, slot, idr, output.is_some(), waited));
+        if measure {
+            if let Some((elapsed, packed, uma)) = cpu_sample {
+                crate::event_log::record(
+                    "INFO",
+                    "evohevc_cpu_cabac",
+                    serde_json::json!({"uma":uma,"packed_bytes":packed,"elapsed_us":elapsed.as_micros(),"idr":idr}),
+                );
+            }
+        }
         let stamp = |i: usize| {
             if measure {
                 // SAFETY: indices correspond to the twelve dispatch boundaries.
@@ -466,7 +508,15 @@ impl Decoder {
         unsafe {
             ctx.ClearUnorderedAccessViewUint(self.work.as_ref().unwrap(), &[0; 4]);
             ctx.CSSetUnorderedAccessViews(5, 1, Some(std::ptr::from_ref(&self.work)), None);
+            if let Some((upload, _)) = &self.cpu {
+                ctx.CSSetShaderResources(1, Some(std::slice::from_ref(&upload.view)));
+            }
             self.dispatch(1, rows, 1, 1);
+            if let Some((_, blocks)) = &self.cpu {
+                ctx.CSSetShader(blocks, None);
+                ctx.Dispatch(w.div_ceil(1024), rows, 1);
+                ctx.CSSetShaderResources(1, Some(&[None]));
+            }
             stamp(3);
             ctx.CSSetUnorderedAccessViews(5, 1, Some([None].as_ptr()), None);
             ctx.CopyResource(self.limits.as_ref().unwrap(), &self.args);

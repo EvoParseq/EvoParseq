@@ -2081,6 +2081,15 @@ impl Session {
                     crate::hevc_compute::Decoder::new(device, &renderer.cleanup.0, width, height)
                         .map_err(|_| unavailable("video-evohevc-init"))?;
                 decoder.enable_timing();
+                let label = if crate::hevc_compute::Decoder::cpu_requested() {
+                    if vendor == 0x8086 {
+                        "EvoHEVC · Intel + CPU CABAC"
+                    } else {
+                        "EvoHEVC · AMD + CPU CABAC"
+                    }
+                } else {
+                    label
+                };
                 Some(Hardware::Evo(Box::new(decoder), label))
             } else {
                 open_native(

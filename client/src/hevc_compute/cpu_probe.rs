@@ -1,5 +1,5 @@
-//! Offline only: consume the NVENC EVH5 syntax through the CABAC termination
-//! bit. No pixel reconstruction or session hooks. Writes a dynamic D3D11 buffer.
+//! Opt-in entropy path: consume the NVENC EVH5 syntax through the CABAC termination
+//! bit. Writes compact syntax into a dynamic D3D11 buffer, never pixels.
 use anyhow::{ensure, Context, Result};
 use std::io::{Read, Write};
 use std::time::Instant;
@@ -63,7 +63,9 @@ struct Reader<'a> {
     offset: usize,
     ctx: [u8; 147],
     bins: usize,
-    col: usize,
+    mv_pos: usize,
+    intra: usize,
+    coded: usize,
     modes: [usize; 16],
     skip: [bool; 16],
 }
@@ -80,7 +82,9 @@ impl<'a> Reader<'a> {
             offset: 0,
             ctx: [0; 147],
             bins: 0,
-            col: 0,
+            mv_pos: 0,
+            intra: 0,
+            coded: 0,
             modes: [0; 16],
             skip: [false; 16],
         }
@@ -412,7 +416,9 @@ impl<'a> Reader<'a> {
                 };
                 // Slice-local 32-bit TU descriptor: position, component, log size,
                 // intra mode (35 means inter), transform skip and coded flag.
-                self.emit(self.col * 32 + x + (y << 11))?;
+                self.emit(x + (y << 5))?;
+                self.intra += usize::from(!inter);
+                self.coded += usize::from(coded);
                 self.emit(
                     c | ((log - 2) << 2)
                         | ((if inter { 35 } else { mode }) << 4)
@@ -428,80 +434,131 @@ impl<'a> Reader<'a> {
         }
         Some(())
     }
-    fn motion(&mut self, skipped: bool, size: usize) -> Option<bool> {
+    fn mv(&mut self, v: usize) -> Option<()> {
+        self.out.get_mut(self.mv_pos)?.write(v as u16);
+        self.mv_pos += 1;
+        Some(())
+    }
+    fn motion(&mut self, skipped: bool, size: usize, x: usize, y: usize) -> Option<bool> {
         let mut parts = 1;
+        let mut horizontal = false;
+        let mut first = size;
         if !skipped && self.bin(6)? == 0 {
             parts = 2;
-            let horizontal = self.bin(138)? != 0;
+            first = size / 2;
+            horizontal = self.bin(138)? != 0;
             if size == 2 {
                 if !horizontal && self.bin(139)? == 0 {
                     parts = 4;
                 }
             } else if self.bin(140)? == 0 {
-                self.bypass(1)?;
+                first = if self.bypass(1)? == 0 { 1 } else { 3 };
             }
         }
         let mut merged = false;
-        for _ in 0..parts {
+        for part in 0..parts {
+            let (mut a, mut b, mut w, mut h, mut exclude) = (x, y, size, size, 0);
+            if parts == 4 {
+                a += (part & 1) * first;
+                b += (part >> 1) * first;
+                w = first;
+                h = first;
+            } else if parts == 2 {
+                let n = if part == 0 { first } else { size - first };
+                if horizontal {
+                    b += part * first;
+                    h = n;
+                } else {
+                    a += part * first;
+                    w = n;
+                }
+                if part == 1 {
+                    exclude = if horizontal { 1 } else { 2 };
+                }
+            }
             merged = skipped || self.bin(141)? != 0;
+            let mut idx = 0;
+            let mut delta = [0usize; 2];
             if merged {
-                if self.bin(142)? != 0 {
-                    for _ in 1..4 {
-                        if self.bypass(1)? == 0 {
-                            break;
-                        }
+                idx = self.bin(142)?;
+                if idx != 0 {
+                    while idx < 4 && self.bypass(1)? != 0 {
+                        idx += 1;
                     }
                 }
             } else {
-                let mut delta = [self.bin(143)?, self.bin(143)?];
+                delta = [self.bin(143)?, self.bin(143)?];
                 for d in &mut delta {
                     if *d != 0 {
                         *d += self.bin(144)?;
                     }
                 }
-                for d in delta {
-                    if d == 2 {
+                for d in &mut delta {
+                    if *d == 2 {
                         let mut k = 1;
                         while self.bypass(1)? != 0 {
+                            *d += 1 << k;
                             k += 1;
                             if k >= 16 {
                                 return None;
                             }
                         }
-                        self.bypass(k)?;
+                        *d += self.bypass(k)?;
                     }
-                    if d != 0 {
-                        self.bypass(1)?;
+                    if *d != 0 && self.bypass(1)? != 0 {
+                        *d = d.wrapping_neg();
                     }
                 }
-                self.bin(145)?;
+                idx = self.bin(145)?;
+            }
+            self.mv(a
+                | (b << 2)
+                | ((w - 1) << 4)
+                | ((h - 1) << 6)
+                | (idx << 8)
+                | (exclude << 11)
+                | (usize::from(merged) << 13)
+                | (usize::from(skipped) << 14))?;
+            if !merged {
+                self.mv(delta[0])?;
+                self.mv(delta[1])?;
             }
         }
         Some(!skipped && ((parts == 1 && merged) || self.bin(146)? != 0))
     }
-    fn sao(&mut self) -> Option<()> {
+    fn sao(&mut self) -> Option<[usize; 3]> {
+        let mut params = [0; 3];
         for plane in 0..2 {
             if self.bin(1)? == 0 {
                 continue;
             }
             let edge = self.bypass(1)? != 0;
+            let mut kind = 0;
             for j in 0..=plane {
-                let mut signs = 0;
-                for _ in 0..4 {
-                    let mut n = 0;
-                    while n < 7 && self.bypass(1)? != 0 {
-                        n += 1;
+                let mut offsets = 0;
+                for i in 0..4 {
+                    let mut mag = 0;
+                    while mag < 7 && self.bypass(1)? != 0 {
+                        mag += 1;
                     }
-                    signs += u32::from(n != 0);
+                    offsets |= mag << (4 * i);
+                }
+                for i in 0..4 {
+                    if (offsets >> (4 * i)) & 7 != 0
+                        && (if edge { i >= 2 } else { self.bypass(1)? != 0 })
+                    {
+                        offsets |= 8 << (4 * i);
+                    }
                 }
                 if !edge {
-                    self.bypass(signs + 5)?;
+                    kind = 1 + self.bypass(5)?;
                 } else if j == 0 {
-                    self.bypass(2)?;
+                    kind = 33 + self.bypass(2)?;
                 }
+                params[plane + j] = offsets | (kind << 16);
             }
         }
-        Some(())
+        Some(params)
     }
     fn row(&mut self, cols: usize, rows: usize, row: usize, p: bool) -> Option<usize> {
         if self.take(1)? != usize::from(row == 0) {
@@ -543,10 +600,25 @@ impl<'a> Reader<'a> {
             *v = if pre >= 64 { pre } else { 63 - pre } as u8;
         }
         let mut split = 0;
+        let mut sao = [0; 3];
+        self.mv_pos = 2 + cols * 4;
+        self.used = self.mv_pos + 49 * cols;
         for col in 0..cols {
-            self.col = col;
+            let at = 2 + 4 * col;
+            for (dst, value) in self.out.get_mut(at..at + 4)?.iter_mut().zip([
+                self.used,
+                self.used >> 16,
+                self.intra,
+                self.coded,
+            ]) {
+                dst.write(value as u16);
+            }
             if col == 0 || self.bin(0)? == 0 {
-                self.sao()?;
+                sao = self.sao()?;
+            }
+            for v in sao {
+                self.emit(v)?;
+                self.emit(v >> 16)?;
             }
             split = self.bin(2 + split)?;
             for j in 0..if split == 0 { 1 } else { 4 } {
@@ -562,7 +634,8 @@ impl<'a> Reader<'a> {
                         self.modes[r * 4 + x..r * 4 + x + size].fill(1);
                     }
                 }
-                if inter && !self.motion(skipped, size)? {
+                if inter && !self.motion(skipped, size, x, y)? {
+                    self.emit(0x8000 | (x * 8) | ((y * 8) << 5) | ((5 - split) << 10))?;
                     continue;
                 }
                 let nx = !inter && split != 0 && self.bin(6)? == 0;
@@ -573,6 +646,8 @@ impl<'a> Reader<'a> {
                 };
                 self.tree((x * 8, y * 8), 5 - split, nx, mc, inter)?;
             }
+            self.emit(0xffff)?;
+            self.mv(0xffff)?;
             self.span -= 2;
             if (self.offset >= self.span) != (col + 1 == cols) {
                 return None;
@@ -582,6 +657,9 @@ impl<'a> Reader<'a> {
                 self.offset = self.offset * 2 + self.take(1)?;
             }
         }
+        self.out[0].write(self.intra as u16);
+        self.out[1].write(self.coded as u16);
+        self.used -= 2 + cols * 53 - self.mv_pos;
         Some(self.bins)
     }
 }
@@ -686,14 +764,14 @@ impl Drop for Mapped<'_> {
         }
     }
 }
-struct Upload<'a> {
-    gpu: &'a super::Gpu,
+pub(super) struct Upload {
+    pub(super) view: Option<ID3D11ShaderResourceView>,
     buf: ID3D11Buffer,
     words: usize,
     uma: Option<bool>,
 }
-impl<'a> Upload<'a> {
-    fn new(gpu: &'a super::Gpu, words: usize) -> Result<Self> {
+impl Upload {
+    pub(super) fn new(gpu: &super::Gpu, words: usize) -> Result<Self> {
         let mut opts = D3D11_FEATURE_DATA_D3D11_OPTIONS2::default();
         let mut buf = None;
         // SAFETY: feature-specific output and bounded, write-only upload storage.
@@ -718,25 +796,62 @@ impl<'a> Upload<'a> {
                 .ok()
                 .map(|_| opts.UnifiedMemoryArchitecture.as_bool())
         };
+        let buf = buf.context("upload buffer")?;
+        let mut view = None;
+        // SAFETY: R16_UINT is the exact unsigned syntax-word layout.
+        unsafe {
+            gpu.device.CreateShaderResourceView(
+                &buf,
+                Some(&D3D11_SHADER_RESOURCE_VIEW_DESC {
+                    Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16_UINT,
+                    ViewDimension: windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_BUFFER,
+                    Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D11_BUFFER_SRV {
+                            Anonymous1: D3D11_BUFFER_SRV_0 { FirstElement: 0 },
+                            Anonymous2: D3D11_BUFFER_SRV_1 {
+                                NumElements: words as u32,
+                            },
+                        },
+                    },
+                }),
+                Some(&mut view),
+            )?;
+        }
         Ok(Self {
-            gpu,
-            buf: buf.context("upload buffer")?,
+            view,
+            buf,
             words,
             uma,
         })
     }
+    pub(super) fn prepare(
+        &mut self,
+        gpu: &super::Gpu,
+        bytes: &[u8],
+        idr: bool,
+        cols: usize,
+        rows: usize,
+    ) -> Result<usize> {
+        let (key, parts) = slices(bytes, rows)?;
+        ensure!(key == idr, "EvoHEVC IDR mismatch");
+        let (_, words) = self.fill(gpu, |out| decode(&parts, key, cols, 2, cols * 2048, out))?;
+        Ok(words * 2)
+    }
+    pub(super) fn uma(&self) -> Option<bool> {
+        self.uma
+    }
     fn fill(
         &mut self,
+        gpu: &super::Gpu,
         write: impl FnOnce(&mut [MaybeUninit<u16>]) -> Result<(usize, usize)>,
     ) -> Result<(usize, usize)> {
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: discard map is write-only. Workers receive disjoint slices,
         // join before unmapping, and never touch the immediate context.
         unsafe {
-            self.gpu
-                .ctx
+            gpu.ctx
                 .Map(&self.buf, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
-            let _mapping = Mapped(self.gpu, &self.buf);
+            let _mapping = Mapped(gpu, &self.buf);
             write(std::slice::from_raw_parts_mut(
                 mapped.pData.cast(),
                 self.words,
@@ -795,7 +910,7 @@ pub(super) fn run(gpu: &super::Gpu, input: &mut dyn Read, log: &mut dyn Write) -
     let cols = w as usize / 32;
     let rows = (h as usize).div_ceil(32);
     // At most one descriptor, group index, mask and 16 levels per 4x4.
-    let stride = cols * 96 * 20;
+    let stride = cols * 2048;
     let mut upload = Upload::new(gpu, rows * stride)?;
     let mut payload = vec![0u32; 5 + crate::video_output::MAX_BYTES / 4];
     let mut frames = Vec::new();
@@ -820,7 +935,7 @@ pub(super) fn run(gpu: &super::Gpu, input: &mut dyn Read, log: &mut dyn Write) -
         for frame in &frames {
             let start = Instant::now();
             let (key, s) = slices(frame, rows)?;
-            let (n, w) = upload.fill(|out| decode(&s, key, cols, workers, stride, out))?;
+            let (n, w) = upload.fill(gpu, |out| decode(&s, key, cols, workers, stride, out))?;
             bins += n;
             bytes += 2 * w;
             let elapsed = start.elapsed().as_secs_f64() * 1e6;
@@ -856,7 +971,7 @@ mod tests {
         let (w, h, profile) = super::super::movie::size(&mut input)?;
         assert_eq!((w, h, profile), (256, 128, b'5'));
         let mut payload = vec![0; 65536];
-        let stride = 8 * 96 * 20;
+        let stride = 8 * 2048;
         let mut out = vec![MaybeUninit::uninit(); 4 * stride];
         for index in 0..6 {
             assert!(super::super::movie::packet(

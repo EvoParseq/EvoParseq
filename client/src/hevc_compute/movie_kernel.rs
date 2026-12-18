@@ -698,13 +698,7 @@ uint movieRow(){
     }
     return failed;
 }
-[numthreads(1,1,1)]
-void movieEntropy(uint3 tid:SV_DispatchThreadID){
-    rowId=tid.x;blockCount=0;failed=0;
-#ifdef EVO_LIVE
-    codedCount=0;
-#endif
-    uint code=movieRow();
+void scheduleRow(uint code){
 #ifdef EVO_LIVE
     if(rowId==0){workSize[0]=64;workSize[2]=1;}
     if(code==0){
@@ -725,6 +719,15 @@ void movieEntropy(uint3 tid:SV_DispatchThreadID){
 #else
     jobs[120+rowId]=int(blockCount);
 #endif
+}
+[numthreads(1,1,1)]
+void movieEntropy(uint3 tid:SV_DispatchThreadID){
+    rowId=tid.x;blockCount=0;failed=0;
+#ifdef EVO_LIVE
+    codedCount=0;
+#endif
+    uint code=movieRow();
+    scheduleRow(code);
 }
 #if MOVIE_IP
 RWStructuredBuffer<uint> priorFrame : register(u3);
@@ -1134,11 +1137,6 @@ void movieClassify(uint3 id:SV_DispatchThreadID){
     if(params!=0){
         [unroll]for(uint j=0;j<8;j++)packedDelta|=(uint(correction(x+j,y,c,params))&15)<<(4*j);
     }
-#ifdef EVO_LIVE
-    // SAO magnitudes never exceed seven. Reserve -8 in every nibble
-    // to discard partial writes after CABAC fails on a slice.
-    if(jobs[80+((y<<shift)>>5)]!=0)packedDelta=0x88888888u;
-#endif
     jobs[descBase()+sampleOffset(x,y,c)/8]=int(packedDelta);
 }
 [numthreads(128,1,1)]
@@ -1147,7 +1145,9 @@ void movieApply(uint3 tid:SV_DispatchThreadID){
     if(startPos>=wide()*highY()*3/2)return;
     int v=jobs[descBase()+tid.x];
 #ifdef EVO_LIVE
-    if(uint(v)==0x88888888u){
+    uint planeSize=wide()*highY();
+    uint row=startPos<planeSize?startPos/(32*wide()):((startPos-planeSize)%(planeSize/4))/(8*wide());
+    if(jobs[80+row]!=0){
         [unroll]for(uint j=0;j<8;j++)picture[startPos+j]=0;
         return;
     }
@@ -1187,6 +1187,96 @@ pub(super) const LIVE: &str = r#"
 #define MOVIE_COLUMNS 60
 "#;
 pub(super) const OUTPUT: &str = r#"
+
+// R16_UINT dynamic upload. Every row has an independent bounded slab.
+// Prefix counts let separate CTUs populate the same ordered descriptor lists.
+Buffer<uint> syntaxWords:register(t1);
+uint slab(uint row){return row*columns()*2048;}
+uint motionInfo(){
+    if(jobs[160]!=(predictive()?0:1)||jobs[161]!=jobs[160]||jobs[162]!=0||jobs[40+rowId]!=1)return 81;
+    if(predictive()&&report[stream[1]]!=0x80000000u)return 100;
+    uint root=slab(rowId);
+    blockCount=syntaxWords[root];codedCount=syntaxWords[root+1];
+    if(max(blockCount,codedCount)>maxBlocks())return 93;
+    if(!predictive())return 0;
+    uint p=root+2+columns()*4;
+    [loop]for(uint col=0;col<columns();col++){
+        [loop]for(uint j=0;j<=16;j++){
+            uint token=syntaxWords[p++];
+            if(token==65535)break;
+            if(j==16)return 102;
+            uint x=col*32+(token&3)*8,y=rowId*32+((token>>2)&3)*8;
+            uint w=8+((token>>4)&3)*8,h=8+((token>>6)&3)*8;
+            bool merge=(token&8192)!=0;
+            uint idx=(token>>8)&7,excluded=(token>>11)&3;
+            int2 diff=0;
+            if(!merge){
+                diff=unpackVector(syntaxWords[p]|(syntaxWords[p+1]<<16));p+=2;
+            }
+            uint mv=packVector(unpackVector(spatialVector(x,y,w,h,idx,merge,excluded))+diff);
+            if(mv==0x80008000u)return 102;
+            [loop]for(uint py=y;py<y+h;py+=8){
+                [loop]for(uint px=x;px<x+w;px+=8){
+                    jobs[vectorAt(px,py)]=int(mv);
+                    jobs[edgeAt(px,py)]=(token&16384)!=0?8192:4096;
+                }
+            }
+        }
+    }
+    return 0;
+}
+[numthreads(1,1,1)]
+void cpuRows(uint3 id:SV_GroupID){
+    rowId=id.x;blockCount=0;codedCount=0;
+    uint code=motionInfo();
+    scheduleRow(code);
+}
+[numthreads(32,1,1)]
+void cpuBlocks(uint3 id:SV_DispatchThreadID){
+    uint col=id.x,r=id.y;
+    if(col>=columns()||jobs[80+r]!=0)return;
+    uint root=slab(r),entry=root+2+4*col;
+    uint p=root+syntaxWords[entry]+(syntaxWords[entry+1]<<16);
+    uint intraIndex=syntaxWords[entry+2],transformIndex=syntaxWords[entry+3];
+    [unroll]for(uint plane=0;plane<3;plane++){
+        jobs[256+3*(r*columns()+col)+plane]=int(syntaxWords[p]|(syntaxWords[p+1]<<16));p+=2;
+    }
+    [loop]for(uint b=0;b<96;b++){
+        uint loc=syntaxWords[p++];
+        if(loc==65535)break;
+        uint x=32*col+(loc&31),y=32*r+((loc>>5)&31);
+        if(loc>=32768){tagEdges(x,y,(loc>>10)&7);continue;}
+        uint flags=syntaxWords[p++];
+        uint c=flags&3,L=2+((flags>>2)&3),mode=(flags>>4)&63;
+        bool coded=(flags&2048)!=0,inter=mode==35;
+        uint sx=((x>>uint(c!=0))>>L)<<L,sy=((y>>uint(c!=0))>>L)<<L;
+        uint pos=sx|(sy<<11)|((L-2)<<28)|(c<<30);
+        if(!inter)jobs[blockIndex(r,intraIndex++)]=int(pos|(mode<<22));
+        if(c==0){
+            tagEdges(sx,sy,L);
+            if(inter&&coded){
+                [loop]for(uint dy=0;dy<(1u<<L);dy+=4)
+                    [loop]for(uint dx=0;dx<(1u<<L);dx+=4)markEdge(sx+dx,sy+dy,4);
+            }
+        }
+        if(!coded)continue;
+        jobs[metaBase()+r*maxBlocks()+transformIndex++]=int(pos|(((flags>>10)&1)<<22)|(uint(inter)<<23));
+        uint order=0;
+        if(L<=(c!=0?2:3))order=(mode>=6&&mode<=14)?2:((mode>=22&&mode<=30)?1:0);
+        uint side=1u<<(L-2);
+        [loop]for(uint t=0;t<side*side;t++){
+            uint g=syntaxWords[p++],mask=syntaxWords[p++];
+            uint2 startXY=uint2(sx,sy)+4*scanCoord(g,side,order);
+            [loop]while(mask!=0){
+                uint k=firstbithigh(mask);mask^=1u<<k;
+                uint2 xy=startXY+scanCoord(k,4,order);
+                picture[sampleOffset(xy.x,xy.y,c)]=syntaxWords[p++]<<16;
+            }
+            if(g==0)break;
+        }
+    }
+}
+
 // The live path never stages status or picture data. A failed slice
 // invalidates the reference chain until the next complete IDR.
 [numthreads(1,1,1)]

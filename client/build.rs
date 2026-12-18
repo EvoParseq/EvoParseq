@@ -38,6 +38,8 @@ fn compile_nv_entropy() {
         movie_kernel::OUTPUT
     );
     for entry in [
+        "cpuRows",
+        "cpuBlocks",
         "movieIndex",
         "movieEntropy",
         "movieInverse",

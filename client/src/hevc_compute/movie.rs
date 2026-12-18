@@ -63,8 +63,8 @@ fn distribution(mut times: Vec<f64>) -> serde_json::Value {
 
 pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Result<()> {
     let v = match target {
-        "intel" | "intel-live" | "intel-cpu" => INTEL,
-        "amd" | "amd-live" | "amd-cpu" => AMD,
+        "intel" | "intel-live" | "intel-cpu" | "intel-hybrid" => INTEL,
+        "amd" | "amd-live" | "amd-cpu" | "amd-hybrid" => AMD,
         _ => anyhow::bail!("choose intel or amd"),
     };
     let adapter = crate::gpu_windows::enumerate()?
@@ -81,18 +81,18 @@ pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Re
     if matches!(target, "amd-cpu" | "intel-cpu") {
         return super::cpu_probe::run(&gpu, input, log);
     }
-    if matches!(target, "amd-live" | "intel-live") {
-        replay(&gpu, input, log)
+    if target.ends_with("-live") || target.ends_with("-hybrid") {
+        replay(&gpu, input, log, target.ends_with("-hybrid"))
     } else {
         execute(&gpu, input, log)
     }
 }
 // Offline EVH5 replay through the actual live decoder and RGBA output.
 // Only a separate array of pass/fail words is staged after all frames.
-fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
+fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write, hybrid: bool) -> Result<()> {
     let (w, h, profile) = size(input)?;
     ensure!(profile == b'5', "live replay needs EVH5");
-    let mut decoder = super::Decoder::new(&gpu.device, &gpu.ctx, w, h)?;
+    let mut decoder = super::Decoder::with_entropy(&gpu.device, &gpu.ctx, w, h, hybrid)?;
     let source = format!(
         "{}\n{}\n{}",
         super::movie_kernel::LIVE,
@@ -531,14 +531,23 @@ mod tests {
         assert!(replay(
             &gpu,
             &mut &include_bytes!("fixtures/detail.evh")[..],
-            &mut log
+            &mut log,
+            false
         )
         .is_err());
         let result = replay(
             &gpu,
             &mut &include_bytes!("fixtures/motion_qp.evh")[..],
             &mut log,
+            false,
         );
+        let mut hybrid = Vec::new();
+        replay(
+            &gpu,
+            &mut &include_bytes!("fixtures/motion_qp.evh")[..],
+            &mut hybrid,
+            true,
+        )?;
         eprintln!("{}", String::from_utf8_lossy(&log));
         result?;
         let report: serde_json::Value = serde_json::from_slice(&log)?;
