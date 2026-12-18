@@ -24,7 +24,7 @@ pub fn run(event: &str) -> Result<()> {
     })?;
     let profile = platform::system_profile()?;
     // Diagnostics are opt-in and must never prevent an otherwise valid session.
-    let _diagnostics = super::diagnostics::start(&profile, super::diagnostics::Role::Media)
+    let mut diagnostics = super::diagnostics::start(&profile, super::diagnostics::Role::Media)
         .unwrap_or_else(|_| {
             eprintln!("Host diagnostic file is unavailable; continuing without diagnostics");
             None
@@ -50,6 +50,11 @@ pub fn run(event: &str) -> Result<()> {
                 return;
             };
             while !finished.load(Ordering::Acquire) {
+                super::diagnostics::refresh(
+                    &profile,
+                    super::diagnostics::Role::Media,
+                    &mut diagnostics,
+                );
                 let snapshot = observed.snapshot();
                 let _ = super::ipc::call(
                     &Request::Report {

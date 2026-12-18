@@ -408,7 +408,7 @@ struct Shared {
     peer: String,
     observation: Option<(WorkerReport, Instant)>,
 }
-fn reply(_profile: &Profile, shared: &Shared) -> Reply {
+fn reply(profile: &Profile, shared: &Shared) -> Reply {
     let observation = shared.observation.as_ref().filter(|(report, at)| {
         Some(report.pid) == shared.worker && at.elapsed() < Duration::from_secs(3)
     });
@@ -423,6 +423,7 @@ fn reply(_profile: &Profile, shared: &Shared) -> Reply {
         configured: !shared.peer.is_empty(),
         desired: shared.policy.connect,
         startup: startup().ok(),
+        diagnostics: super::diagnostics::enabled(profile).ok(),
         known,
         public_key: shared.public.clone(),
         peer: shared.peer.clone(),
@@ -473,6 +474,13 @@ fn request(
                 shared.revision = shared.revision.saturating_add(1);
             }
             Request::Autostart { enabled } => set_startup(enabled)?,
+            Request::Diagnostics { enabled } => {
+                ensure!(
+                    client.sid == shared.policy.owner,
+                    "Only the host controller can change diagnostics"
+                );
+                super::diagnostics::set_enabled(profile, enabled)?;
+            }
         }
         Ok(())
     })();
@@ -519,7 +527,7 @@ fn broker(handle: SERVICE_STATUS_HANDLE) -> Result<()> {
     );
     let profile = platform::system_profile()?;
     let _private = platform::protected_directory(&profile.root, platform::PRIVATE_ACL)?;
-    let _diagnostics = super::diagnostics::start(&profile, super::diagnostics::Role::Broker)
+    let mut diagnostics = super::diagnostics::start(&profile, super::diagnostics::Role::Broker)
         .unwrap_or_else(|_| {
             eprintln!(
                 "Host service diagnostic file is unavailable; continuing without diagnostics"
@@ -588,6 +596,11 @@ fn broker(handle: SERVICE_STATUS_HANDLE) -> Result<()> {
             ensure!(
                 !failed.load(Ordering::Acquire),
                 "Local controller failed; stopping broker and media"
+            );
+            super::diagnostics::refresh(
+                &profile,
+                super::diagnostics::Role::Broker,
+                &mut diagnostics,
             );
             let session = unsafe { WTSGetActiveConsoleSessionId() };
             let valid = session != u32::MAX && session != 0;
@@ -753,6 +766,34 @@ mod observation_tests {
         assert_eq!(
             reply(&profile, &state.lock().unwrap()).signaling,
             Signaling::Disconnected
+        );
+        std::fs::remove_dir(profile.root).unwrap();
+    }
+    #[test]
+    fn diagnostics_require_the_controller_and_keep_the_worker_running() {
+        let (profile, state, wake) = fixture();
+        let change = |sid, enabled| {
+            request(
+                &profile,
+                &state,
+                wake.0 as usize,
+                ipc::Client { sid, pid: 3 },
+                Request::Diagnostics { enabled },
+            )
+        };
+        assert!(change("untrusted".into(), true).error.is_some());
+        assert_eq!(
+            change(ipc::current_sid().unwrap(), true).diagnostics,
+            Some(true)
+        );
+        assert_eq!(
+            change(ipc::current_sid().unwrap(), false).diagnostics,
+            Some(false)
+        );
+        let shared = state.lock().unwrap();
+        assert_eq!(
+            (shared.worker, shared.revision, shared.policy.connect),
+            (Some(1234), 0, true)
         );
         std::fs::remove_dir(profile.root).unwrap();
     }

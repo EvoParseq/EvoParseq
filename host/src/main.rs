@@ -24,7 +24,7 @@ fn main() -> Result<()> {
         }
         [command, mode] if command == "diagnostics" && matches!(mode.as_str(), "on" | "off") => {
             evoparseq_host::configure_diagnostics(mode == "on")?;
-            println!("Service diagnostics {}. Reconnect from the tray or restart EvoParseqHost to apply. File: %ProgramData%\\EvoParseqHost\\host-connection.jsonl", mode);
+            println!("Service diagnostics {}. Applies within the service observation interval. File: %ProgramData%\\EvoParseqHost\\host-connection.jsonl", mode);
             return Ok(());
         }
         [command] if command == "service" => return evoparseq_host::run_service(),
@@ -95,7 +95,7 @@ async fn console(args: Vec<String>) -> Result<()> {
         }
         [command,config] if command=="serve"=>session::serve(&Settings::read_host(Path::new(config))?).await?,
         [command,config,output] if command=="receive"=>session::receive(&Settings::read(Path::new(config))?,Path::new(output)).await?,
-        []=>println!("Experimental EvoParseq host\n  diagnostics on|off (administrator; applies to next worker)\n  install [controller-user-SID] (administrator; automatic before sign-in)\n  install-manual (administrator; manual service start)\n  uninstall (administrator; retains pairing data)\n  evoparseq-host-tray.exe (ordinary-user tray controls)\n  init <identity.dpapi>\n  capture <new-output.h264> <1..600 frames>\n  serve <host-settings.json>\n  receive <host-settings.json> <new-output.h264> (video-only recording)\n  --version\nAppend --diagnostics for controlled setup/MFT metadata on stderr.\nHost configuration contains identity and permitted peer only. Media and device settings are controlled by that authenticated client."),
+        []=>println!("Experimental EvoParseq host\n  diagnostics on|off (administrator; applies live)\n  install [controller-user-SID] (administrator; automatic before sign-in)\n  install-manual (administrator; manual service start)\n  uninstall (administrator; retains pairing data)\n  evoparseq-host-tray.exe (ordinary-user tray controls)\n  init <identity.dpapi>\n  capture <new-output.h264> <1..600 frames>\n  serve <host-settings.json>\n  receive <host-settings.json> <new-output.h264> (video-only recording)\n  --version\nAppend --diagnostics for controlled setup/MFT metadata on stderr.\nHost configuration contains identity and permitted peer only. Media and device settings are controlled by that authenticated client."),
         _=>bail!("invalid arguments; run without arguments for usage"),
     }
     Ok(())

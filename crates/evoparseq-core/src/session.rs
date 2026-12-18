@@ -649,7 +649,6 @@ async fn send_worker(
     // Requests can coalesce in the worker. They are not emitted picture counts.
     let (mut feedback_requests, mut budget_requests, mut capture_requests, mut send_requests) =
         (0u64, 0u64, 0u64, 0u64);
-    let diagnostics = log::log_enabled!(target:crate::diagnostics::TARGET,log::Level::Info);
     log::info!(target:crate::diagnostics::TARGET,"encoder_start codec={:?} hdr={} ten_bit={} full_chroma={} width={} height={} fps={} cap_bps={} datagram={datagram}",video.codec,video.hdr,video.is_10bit(),video.full_chroma,video.width,video.height,video.fps,video.bitrate);
     let mut first_sent = true;
     let mut first_expired = true;
@@ -708,7 +707,7 @@ async fn send_worker(
                 let parts=if ends.is_empty(){bytes.len().div_ceil(payload_limit)}else{ends.len()};
                 ensure!(bytes.len()<=MAX_FRAME&&parts<=crate::protocol::MAX_PARTS,"encoded frame exceeds negotiated fragment budget");
                 let queued_at_us=start.elapsed().as_micros() as u64;
-                if diagnostics {
+                if log::log_enabled!(target:crate::diagnostics::TARGET,log::Level::Info) {
                     let (since,count,size,idrs)=&mut encoder_window;
                     *count+=u64::from(chunk.is_none_or(|(_,last,_)|last));
                     *size+=bytes.len() as u64;
@@ -720,7 +719,7 @@ async fn send_worker(
                         encoder_window=(queued_at_us,0,0,0);
                         (feedback_requests,budget_requests,capture_requests,send_requests)=(0,0,0,0);
                     }
-                }
+                }else{encoder_window=(queued_at_us,0,0,0);(feedback_requests,budget_requests,capture_requests,send_requests)=(0,0,0,0);}
                 let timestamp_us=encoded.timestamp_us.unwrap_or(queued_at_us);
                 let base=bytes.len()+(parts-bytes.len().div_ceil(payload_limit))*96;
                 let repair_wire=crate::fec::wire_cost(parts as u16,controller.parity_rows(),|part|{let i=usize::from(part);if ends.is_empty(){(bytes.len()-i*payload_limit).min(payload_limit)}else{ends[i]-if i==0{0}else{ends[i-1]}}});

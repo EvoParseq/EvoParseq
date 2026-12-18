@@ -370,12 +370,13 @@ The direct ICE deadline and TURN fallback policy remain unchanged.
 
 ### Service diagnostic file (opt-in)
 
-The service does not log by default. In elevated PowerShell, run the installed
-`evoparseq-host.exe diagnostics on`, then use tray **Reconnect** or restart
-`EvoParseqHost` (which disconnects any active session). The next media worker
-writes `%ProgramData%\EvoParseqHost\host-connection.jsonl`. Read it from an elevated
+Logging defaults to off. In tray **Settings**, toggle **Save service and connection logs**.
+The controller saves the choice across restarts. The media worker checks it on
+its next status report (normally one second), and the service on its next wake.
+Neither requires a reconnect. Elevated PowerShell also supports
+`evoparseq-host.exe diagnostics on` and `diagnostics off`. The media worker writes `%ProgramData%\EvoParseqHost\host-connection.jsonl`. Read it from an elevated
 PowerShell with `Get-Content "$env:ProgramData\EvoParseqHost\host-connection.jsonl" -Tail 100`.
-Disable with `diagnostics off` and reconnect/restart again. Existing logs and pairing
+Existing logs and pairing
 are retained. The protected service profile ACL remains unchanged.
 
 This reuses the bounded asynchronous client diagnostic sink (128 pending events,
@@ -394,7 +395,7 @@ the corner radius and may override rounding by policy (for example maximized
 windows). Older systems retain explicit region clipping, which cannot provide
 compositor antialiasing. Live desktop validation is required for visual edges.
 
-When the service itself is restarted with diagnostics enabled, a separate
+With diagnostics enabled, a separate
 `host-service.jsonl` in the same protected directory records worker replacement
 conditions (console validity, session/policy changes and measured exit code).
 It does not change session eligibility or restart timing. Media and client logs

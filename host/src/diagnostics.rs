@@ -14,7 +14,10 @@ pub fn configure(enabled: bool) -> Result<()> {
 fn marker(profile: &Profile) -> std::path::PathBuf {
     profile.root.join("diagnostics.enabled")
 }
-fn set_enabled(profile: &Profile, enabled: bool) -> Result<()> {
+pub(super) fn enabled(profile: &Profile) -> std::io::Result<bool> {
+    marker(profile).try_exists()
+}
+pub(super) fn set_enabled(profile: &Profile, enabled: bool) -> Result<()> {
     if enabled {
         match std::fs::OpenOptions::new()
             .write(true)
@@ -34,6 +37,7 @@ fn set_enabled(profile: &Profile, enabled: bool) -> Result<()> {
     }
     Ok(())
 }
+#[derive(Clone, Copy)]
 pub enum Role {
     Media,
     Broker,
@@ -47,18 +51,72 @@ impl Role {
     }
 }
 pub fn start(profile: &Profile, role: Role) -> Result<Option<crate::event_log::Guard>> {
-    if !marker(profile).try_exists()? {
+    if !enabled(profile)? {
         return Ok(None);
     }
-    crate::event_log::initialize(profile.root.join(role.filename()), false)?;
+    crate::event_log::initialize(profile.root.join(role.filename()), true)?;
     let guard = crate::event_log::Guard;
-    crate::event_log::configure(true)?;
     crate::connection_log::install()?;
     Ok(Some(guard))
+}
+// Reuse the broker and observation loops. No file queries on media threads.
+pub(super) fn refresh(profile: &Profile, role: Role, guard: &mut Option<crate::event_log::Guard>) {
+    let requested = enabled(profile).unwrap_or(false);
+    if requested == crate::event_log::enabled() {
+        return;
+    }
+    if guard.is_some() {
+        let _ = crate::event_log::configure(requested);
+    } else if requested {
+        *guard = start(profile, role).ok().flatten();
+    }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn live_toggle_reuses_writer_across_disabled_period() {
+        const MARKER: &str = "EVOPARSEQ_LOG_CONTROL_TEST";
+        if let Some(path) = std::env::var_os(MARKER) {
+            let profile = Profile { root: path.into() };
+            let mut guard = None;
+            for (on, label) in [
+                (true, "first_sample"),
+                (false, "disabled_sample"),
+                (true, "second_sample"),
+            ] {
+                set_enabled(&profile, on).unwrap();
+                refresh(&profile, Role::Media, &mut guard);
+                assert_eq!(crate::event_log::enabled(), on);
+                crate::event_log::record("INFO", label, serde_json::json!({}));
+            }
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "evoparseq-toggle-{}",
+            evoparseq_core::signaling::session_id().unwrap()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let module = module_path!().split_once("::").unwrap().1;
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("{module}::live_toggle_reuses_writer_across_disabled_period"),
+                "--test-threads=1",
+            ])
+            .env(MARKER, &root)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let text = std::fs::read_to_string(root.join(Role::Media.filename())).unwrap();
+        assert!(text.contains("first_sample") && text.contains("second_sample"));
+        assert!(!text.contains("disabled_sample"));
+        std::fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn diagnostics_are_opt_in_and_disabling_retains_pairing_and_logs() {
         let root = std::env::temp_dir().join(format!(

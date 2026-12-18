@@ -13,6 +13,7 @@ pub enum Request {
     Disconnect {},
     Reconnect {},
     Autostart { enabled: bool },
+    Diagnostics { enabled: bool },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,6 +26,8 @@ pub struct Reply {
     pub configured: bool,
     pub desired: bool,
     pub startup: Option<bool>,
+    #[serde(default)]
+    pub diagnostics: Option<bool>,
     pub known: bool,
     pub public_key: String,
     pub peer: String,
@@ -96,6 +99,7 @@ mod tests {
             Request::Disconnect {},
             Request::Reconnect {},
             Request::Autostart { enabled: true },
+            Request::Diagnostics { enabled: false },
         ] {
             let bytes = serde_json::to_vec(&request).unwrap();
             assert!(bytes.len() < MAX_MESSAGE);
@@ -105,6 +109,7 @@ mod tests {
             r#"{"action":"launch","path":"cmd.exe"}"#,
             r#"{"action":"connect","path":"outside.json"}"#,
             r#"{"action":"private_key"}"#,
+            r#"{"action":"diagnostics","enabled":true,"path":"outside.json"}"#,
         ] {
             assert!(serde_json::from_str::<Request>(invalid).is_err());
         }
@@ -116,6 +121,7 @@ mod tests {
             configured: false,
             desired: true,
             startup: Some(true),
+            diagnostics: None,
             known: true,
             public_key: String::new(),
             peer: String::new(),

@@ -38,6 +38,7 @@ const CHECK_UPDATE: usize = 109;
 const DOWNLOAD_UPDATE: usize = 110;
 const CHANGELOG: usize = 111;
 const VDD: usize = 112;
+const DIAGNOSTICS: usize = 113;
 const VDD_URL: &str =
     "https://github.com/RamazanKara/Rubylight/tree/v7.9.6/rust/drivers/rubylight-vdisplay";
 #[derive(Clone, Copy)]
@@ -219,19 +220,23 @@ impl State {
             ] {
                 EnableWindow(handle, self.last.is_some() as i32);
             }
-            let startup = self.last.as_ref().and_then(|r| r.startup);
-            let control = GetDlgItem(self.hwnd, STARTUP as i32);
-            EnableWindow(control, startup.is_some() as i32);
-            SendMessageW(
-                control,
-                BM_SETCHECK,
-                match startup {
-                    Some(true) => BST_CHECKED,
-                    Some(false) => BST_UNCHECKED,
-                    None => BST_INDETERMINATE,
-                } as usize,
-                0,
-            );
+            for (id, value) in [
+                (STARTUP, self.last.as_ref().and_then(|r| r.startup)),
+                (DIAGNOSTICS, self.last.as_ref().and_then(|r| r.diagnostics)),
+            ] {
+                let control = GetDlgItem(self.hwnd, id as i32);
+                EnableWindow(control, value.is_some() as i32);
+                SendMessageW(
+                    control,
+                    BM_SETCHECK,
+                    match value {
+                        Some(true) => BST_CHECKED,
+                        Some(false) => BST_UNCHECKED,
+                        None => BST_INDETERMINATE,
+                    } as usize,
+                    0,
+                );
+            }
         }
     }
     fn show(&mut self) {
@@ -308,6 +313,11 @@ impl State {
                 }
             }
             DISCONNECT => self.apply(Request::Disconnect {})?,
+            DIAGNOSTICS => {
+                if let Some(current) = self.last.as_ref().and_then(|r| r.diagnostics) {
+                    self.apply(Request::Diagnostics { enabled: !current })?;
+                }
+            }
             STARTUP => {
                 if let Some(current) = self.last.as_ref().and_then(|r| r.startup) {
                     self.apply(Request::Autostart { enabled: !current })?;
@@ -622,6 +632,16 @@ unsafe fn form(context: &Context, class: &[u16]) -> Result<HWND> {
     SendMessageW(state.peer, EM_SETLIMITTEXT, 3072, 0);
     child(
         "BUTTON",
+        "Save service and connection logs",
+        BS_3STATE as u32,
+        20,
+        259,
+        440,
+        30,
+        DIAGNOSTICS,
+    );
+    child(
+        "BUTTON",
         "Save client keys",
         BS_DEFPUSHBUTTON as u32,
         550,
@@ -786,6 +806,7 @@ mod tests {
             configured: true,
             desired: !matches!(request, Request::Disconnect {}),
             startup: Some(!matches!(request, Request::Autostart { enabled: false })),
+            diagnostics: Some(matches!(request, Request::Diagnostics { enabled: true })),
             known: true,
             public_key: "public fixture only".into(),
             peer: String::new(),
@@ -931,6 +952,13 @@ mod tests {
         state.action(DOWNLOAD_UPDATE).unwrap();
         assert!(!unsafe { GetDlgItem(hwnd, VDD as i32) }.is_null());
         assert!(open_release(hwnd, "https://untrusted.invalid").is_err());
+        for expected in [BST_CHECKED, BST_UNCHECKED] {
+            state.action(DIAGNOSTICS).unwrap();
+            assert_eq!(
+                unsafe { SendMessageW(GetDlgItem(hwnd, DIAGNOSTICS as i32), BM_GETCHECK, 0, 0) },
+                expected as isize
+            );
+        }
         for action in [CONNECT, DISCONNECT, RECONNECT, STARTUP, INSTALL] {
             state.action(action).unwrap();
         }
