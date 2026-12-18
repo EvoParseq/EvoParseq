@@ -62,7 +62,22 @@ uint decision(inout uint ctx){
         state=nextLps[state];
     }else state=min(state+1,62u);
     ctx=(m<<6)|state;
-    [loop] for(uint n=0;n<7 && span<256;n++){span<<=1;offset=(offset<<1)|bitIn();}
+    if(span<256){
+        // A renormalization consumes at most seven bits. Drain the cached
+        // RBSP byte first, including across an emulation-prevention byte.
+        uint shift=8-firstbithigh(span);
+        uint avail=min(bitsLeft,shift);
+        bitsLeft-=avail;
+        span<<=shift;
+        offset=(offset<<avail)|((cached>>bitsLeft)&((1u<<avail)-1));
+        uint rest=shift-avail;
+        if(rest!=0){
+            offset=(offset<<1)|bitIn();
+            rest--;
+            bitsLeft-=rest;
+            offset=(offset<<rest)|((cached>>bitsLeft)&((1u<<rest)-1));
+        }
+    }
     return b;
 }
 uint once(int init){uint c=initial(init);return decision(c);}
@@ -259,31 +274,41 @@ void verify(uint3 id:SV_DispatchThreadID){
     }
     report[n]=0x80000000u|(uint(jobs[n*11])<<16)|errors;
 }
-// Constrained NVENC IP pairs. Each lane owns its own CABAC state and
+// Constrained NVENC IP streams. Each lane owns its own CABAC state and
 // consumes one independent slice. No reference data crosses the CPU.
 static uint cols, rows, depthNV, chromaNV, cropNV;
 static int uOff, vOff;
 
-// Locate the two IDR and two TRAIL_R slices in bitstream order. Limit
-// each reader to its NAL, even when another start code follows.
-uint locateNV(uint lane, out uint sp, out uint pp, out uint sl){
-    uint scan=0, count=0, boundary=lengthBytes;
-    sp=0;pp=0;sl=0;
-    [loop] for(uint j=0;j<lengthBytes;j++){
+// The two slices advance independently. Each saves its Annex B cursor,
+// parameter sets and status between picture dispatches. A failed slice
+// stays failed until a new probe starts with cleared state.
+uint locateNV(uint lane,uint frameNo,uint state,out uint sp,out uint pp,out uint sl){
+    uint scan=0,count=0,boundary=lengthBytes;
+    sp=uint(jobs[state+2]); pp=uint(jobs[state+3]); sl=0;
+    uint begin=uint(jobs[state+1]);\n    jobs[state+1]=int(lengthBytes);
+    [loop] for(uint j=begin;j<lengthBytes;j++){
         scan=(scan<<8)|octet(j);
         if((scan&0xffffff)!=1)continue;
         if(sl!=0 && boundary==lengthBytes)boundary=j-2;
         uint nal=octet(j+1)>>1;
-        if(nal==33)sp=j+3;
-        if(nal==34)pp=j+3;
+        if(count==2){
+            if(nal<=31){
+                jobs[state+1]=int(j-2);
+                break;
+            }
+            continue;
+        }
+        if(frameNo==0 && nal==33)sp=j+3;
+        if(frameNo==0 && nal==34)pp=j+3;
         if(nal<=31){
-            if(nal!=(count<2?19u:1u))return 31;
+            if(nal!=(frameNo==0?19u:1u))return 31;
             if(count==lane)sl=j+3;
             count++;
         }
     }
+    jobs[state+2]=int(sp);jobs[state+3]=int(pp);
     lengthBytes=boundary;
-    return (count==4 && sp>0 && pp>sp && sl>pp && sl<boundary)?0:32;
+    return (count==2 && sp>0 && pp>sp && sl>pp && sl<boundary)?0:32;
 }
 uint configNV(uint sp,uint pp){
     start(sp);
@@ -326,7 +351,8 @@ uint configNV(uint sp,uint pp){
     if(ue()!=0)return 42;
     if(ue()!=0)return 42;
     if(take(7)!=1)return 42;
-    ue();ue();
+    if(ue()!=3)return 42;
+    if(ue()!=0)return 42;
     if(se()!=0)return 42;
     bitIn();bitIn();
     if(bitIn()!=1)return 42;
@@ -341,9 +367,9 @@ uint configNV(uint sp,uint pp){
     if(take(2)!=0)return 42;
     return failed;
 }
-uint headerNV(uint sl,uint lane){
+uint headerNV(uint sl,uint lane,uint frameNo){
     start(sl);
-    bool inter=lane>=2;
+    bool inter=frameNo!=0;
     uint first=bitIn();
     if(first!=1-(lane&1))return 43;
     if(!inter)bitIn();
@@ -354,17 +380,25 @@ uint headerNV(uint sl,uint lane){
     }
     if(ue()!=(inter?1:2))return 45;
     if(inter){
-        // POC 1, explicit short-term RPS with the single IDR reference.
-        if(take(8)!=1)return 46;
-        if(take(2)!=0)return 46;
-        if(ue()!=1)return 46;
-        if(ue()!=0)return 46;
-        if(ue()!=0)return 46;
-        if(bitIn()!=1)return 46;
+        // NVENC grows its short-term list until it can reuse SPS RPS 0.
+        // Skip and zero-motion merge index 0 always use the latest picture.
+        if(take(8)!=(frameNo&255))return 46;
+        if(bitIn()==0){
+            if(bitIn()!=0)return 46;
+            uint refs=ue();
+            if(refs!=min(frameNo,4u))return 46;
+            if(ue()!=0)return 46;
+            [loop]for(uint r=0;r<refs;r++){
+                if(take(2)!=3)return 46;
+            }
+        }else if(frameNo<4)return 46;
     }
     if(take(2)!=3)return 47;
     if(inter){
-        if(take(3)!=6)return 48;
+        if(bitIn()!=0){
+            if(ue()!=min(frameNo,4u)-1)return 48;
+        }else if(frameNo<4)return 48;
+        if(bitIn()!=0)return 48;
         if(ue()!=0)return 48;
     }
     qp=26+se();
@@ -523,79 +557,81 @@ uint blocksNV(uint dst,bool inter){
     jobs[dst+10]=int(total);
     return failed;
 }
-[numthreads(4,1,1)]
+// Independent groups keep the two slice readers off the same SIMD wave.
+[numthreads(1,1,1)]
 void nvEntropy(uint3 pos:SV_DispatchThreadID){
-    uint d=pos.x*11;
-    baseWord=8;lengthBytes=stream[0];failed=0;
+    uint lane=pos.x,state=22+lane*5,d=lane*11;
+    uint frameNo=uint(jobs[state]);
+    baseWord=9;lengthBytes=stream[0];failed=0;
     uint sp,pp,sl;
-    uint rc=locateNV(pos.x,sp,pp,sl);
-    if(rc==0)rc=configNV(sp,pp);
-    if(rc==0)rc=headerNV(sl,pos.x);
-    if(rc==0)rc=blocksNV(d,pos.x>=2);
+    uint rc=uint(jobs[state+4]);
+    if(rc==0)rc=locateNV(lane,frameNo,state,sp,pp,sl);
+    if(rc==0 && frameNo==0)rc=configNV(sp,pp);
+    else if(rc==0){
+        cols=stream[1]/32;rows=(stream[2]+31)/32;
+        depthNV=uint(jobs[d+1]);chromaNV=uint(jobs[d+2]);
+        uOff=jobs[d+7];vOff=jobs[d+8];
+    }
+    if(rc==0)rc=headerNV(sl,lane,frameNo);
+    if(rc==0)rc=blocksNV(d,frameNo!=0);
     jobs[d]=int(rc);
+    jobs[state+4]=int(rc);
+    jobs[state]=int(frameNo+1);
 }
 
-int3 residualNV(uint d){
-    return flatResidual(int3(jobs[d+4],jobs[d+5],jobs[d+6]),jobs[d+1],jobs[d+2],jobs[d+3],jobs[d+7],jobs[d+8]);
-}
-// One packed 10:10:10 diagnostic surface per distinct picture. A skip
-// slice reuses the IDR range without any pixel writes or blits.
+// Only zero motion and uniform inter residuals are admitted here. Each
+// thread owns one pixel across pictures. A skip needs no pixel write.
 [numthreads(GROUP_X,GROUP_Y,1)]
 void nvReconstruct(uint3 pos:SV_DispatchThreadID){
     uint w=stream[1],h=stream[2];
-    if(pos.x>=w || pos.y>=h)return;
-    uint top=pos.y<((h+31)/64)*32?0:1;
-    uint first=top*11;
-    uint d=first+22;
+    if(pos.x>=w || pos.y>=h || jobs[0]!=0 || jobs[11]!=0)return;
+    uint d=pos.y<((h+31)/64)*32?0:11;
     uint index=pos.y*w+pos.x;
-    if(jobs[first]!=0)return;
-    int limit=(1<<jobs[first+1])-1;
-    int3 base=unpackNV(uint(jobs[44+(pos.y/32)*(w/32)+pos.x/32]));
-    picture[index]=uint(base.x|(base.y<<10)|(base.z<<20));
-    if(jobs[d]!=0 || jobs[d+9]==2)return;
+    if(jobs[22]==1){
+        picture[index]=uint(jobs[44+(pos.y/32)*(w/32)+pos.x/32])&0x3fffffffu;
+        return;
+    }
+    if(jobs[d+9]==2)return;
+    int limit=(1<<jobs[d+1])-1;
     int3 predictor=(limit+1)>>1;
-    if(jobs[d+9]==1)predictor=base;
-    int3 current=clamp(predictor+residualNV(d),0,limit);
-    picture[index+w*h]=uint(current.x|(current.y<<10)|(current.z<<20));
+    if(jobs[d+9]==1)predictor=unpackNV(picture[index]);
+    int3 delta=flatResidual(int3(jobs[d+4],jobs[d+5],jobs[d+6]),jobs[d+1],
+                           jobs[d+2],jobs[d+3],jobs[d+7],jobs[d+8]);
+    int3 p=clamp(predictor+delta,0,limit);
+    picture[index]=uint(p.x|(p.y<<10)|(p.z<<20));
 }
-[numthreads(64,1,1)]
+
+// Compare before the next dispatch changes the reference. Keep one
+// aggregate per thread and preserve the first failing stage.
+[numthreads(32,1,1)]
 void nvVerify(uint3 pos:SV_DispatchThreadID){
-    uint lane=pos.x%4,d=lane*11;
+    uint lane=pos.x%2,d=lane*11;
     uint w=stream[1],h=stream[2],halfRows=((h+31)/64)*32;
     uint code=uint(jobs[d]);
-    if(code==0 && uint(jobs[d+1]*16+jobs[d+2])!=(stream[3]&255)) code=65;
-    if(code==0 && uint(jobs[d+10])!=w*((lane&1)==0?halfRows:((h+31)&~31u)-halfRows)/1024)code=66;
-    if(lane>=2){if(jobs[d-22]!=0)code=67;}
-    // The pair is the unit of verification. Never sample an unwritten slice.
-    uint pair=lane>=2?22:0;
-    if(jobs[pair]!=0 || jobs[pair+11]!=0 || jobs[0]!=0 || jobs[11]!=0){
-        if(code==0)code=67;
-    }
-    uint errors=0;
+    if(code==0 && uint(jobs[d+1]*16+jobs[d+2])!=(stream[3]&255))code=65;
+    if(code==0 && uint(jobs[d+10])!=w*(lane==0?halfRows:((h+31)&~31u)-halfRows)/1024)code=66;
+    if(code==0 && (jobs[0]!=0 || jobs[11]!=0 || jobs[22]!=jobs[27]))code=67;
+    uint frameNo=uint(jobs[22])-1;
+    uint slot=(pos.x/2)*4+lane+(frameNo==0?0:2);
+    uint prior=frameNo>1?report[slot]:0;
+    uint errors=prior&65535;
     if(code==0){
-        uint first=(lane&1)*halfRows*w;
-        uint end=(lane&1)==0?halfRows*w:h*w;
-        uint refStart=0;
-        if(lane>=2 && jobs[d+9]!=2)refStart=w*h;
-        // No deblocking implementation yet. Only accept varied pixels at
-        // low QPs with zero filter offsets. At higher QPs the entire
-        // picture must be constant, including across the slice boundary.
+        uint first=lane*halfRows*w;
+        uint end=lane==0?halfRows*w:h*w;
         bool uniformOnly=false;
-        for(uint i=pair;i<=pair+11;i+=11){
+        for(uint i=0;i<=11;i+=11){
             int q=jobs[i+3]+max(0,max(jobs[i+7],jobs[i+8]));
             if(q>10)uniformOnly=true;
         }
-        uint origin=0;
-        if(lane>=2 && jobs[31]!=2)origin=w*h;
-        uint anchor=picture[origin];
-        [loop]for(uint j=first+pos.x/4;j<end;j+=16){
+        uint anchor=picture[0];
+        [loop]for(uint j=first+pos.x/2;j<end;j+=16){
             uint region=(stream[3]&256)!=0?uint((j%w)>=(w/2)):lane;
-            uint actual=picture[refStart+j];
+            uint actual=picture[j];
             if(uniformOnly && actual!=anchor)code=71;
-            if(actual!=stream[4+region])errors++;
+            if(actual!=stream[4+region+(frameNo>=stream[8]?2:0)])errors++;
         }
     }
-    report[pos.x]=0x80000000u|(code<<16)|min(errors,65535u);
+    if((prior&0x7fff0000)!=0)code=(prior>>16)&32767;
+    report[slot]=0x80000000u|(code<<16)|min(errors,65535u);
 }
-
 "#;

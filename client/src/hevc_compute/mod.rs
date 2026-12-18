@@ -94,6 +94,8 @@ struct Sequence {
     depth: u32,
     chroma: u32,
     golden: [u32; 4],
+    frames: u32,
+    change_at: u32,
 }
 const fn yuv(y: u32, u: u32, v: u32) -> u32 {
     y | (u << 10) | (v << 20)
@@ -109,6 +111,8 @@ const SEQUENCES: &[Sequence] = &[
         height: 128,
         depth: 8,
         chroma: 1,
+        frames: 2,
+        change_at: 1,
         golden: [RED, BLUE, RED, BLUE],
     },
     Sequence {
@@ -118,6 +122,8 @@ const SEQUENCES: &[Sequence] = &[
         height: 128,
         depth: 10,
         chroma: 1,
+        frames: 2,
+        change_at: 1,
         golden: [PQ_RED, PQ_RED, PQ_RED, PQ_RED],
     },
     Sequence {
@@ -127,6 +133,8 @@ const SEQUENCES: &[Sequence] = &[
         height: 128,
         depth: 8,
         chroma: 3,
+        frames: 2,
+        change_at: 1,
         golden: [RED, BLUE, RED, BLUE],
     },
     Sequence {
@@ -136,6 +144,8 @@ const SEQUENCES: &[Sequence] = &[
         height: 128,
         depth: 8,
         chroma: 1,
+        frames: 2,
+        change_at: 1,
         golden: [RED, RED, BLUE, BLUE],
     },
     Sequence {
@@ -145,6 +155,8 @@ const SEQUENCES: &[Sequence] = &[
         height: 128,
         depth: 8,
         chroma: 3,
+        frames: 2,
+        change_at: 1,
         golden: [RED, RED, BLUE, BLUE],
     },
     Sequence {
@@ -154,6 +166,8 @@ const SEQUENCES: &[Sequence] = &[
         height: 1080,
         depth: 8,
         chroma: 1,
+        frames: 2,
+        change_at: 1,
         golden: [RED, RED, RED, RED],
     },
     Sequence {
@@ -163,6 +177,8 @@ const SEQUENCES: &[Sequence] = &[
         height: 128,
         depth: 8,
         chroma: 1,
+        frames: 2,
+        change_at: 1,
         golden: [RED, BLUE, RED, BLUE],
     },
     Sequence {
@@ -172,7 +188,20 @@ const SEQUENCES: &[Sequence] = &[
         height: 1440,
         depth: 8,
         chroma: 1,
+        frames: 2,
+        change_at: 1,
         golden: [yuv(126, 128, 128); 4],
+    },
+    Sequence {
+        label: "run60",
+        bytes: include_bytes!("fixtures/run60.hevc"),
+        width: 256,
+        height: 128,
+        depth: 8,
+        chroma: 1,
+        frames: 60,
+        change_at: 30,
+        golden: [RED, RED, BLUE, BLUE],
     },
 ];
 impl Sequence {
@@ -186,6 +215,7 @@ impl Sequence {
             self.depth * 16 + self.chroma + if self.label == "vertical" { 256 } else { 0 },
         ];
         words.extend(self.golden);
+        words.push(self.change_at);
         words.extend(self.bytes.chunks(4).map(|part| {
             let mut word = [0; 4];
             word[..part.len()].copy_from_slice(part);
@@ -325,12 +355,14 @@ impl Gpu {
         out.context("query")
     }
     fn verify(&self, layout: Layout, log: &mut dyn Write) -> Result<()> {
+        writeln!(log, "{}", json!({"stage":"prepare_intra_kernels"}))?;
         let baseline = Kernels {
             entropy: self.shader(layout, s!("entropy"))?,
             reconstruct: self.shader(layout, s!("reconstruct"))?,
             verifier: self.shader(layout, s!("verify"))?,
         };
         self.dispatch(layout, &baseline, None, log)?;
+        writeln!(log, "{}", json!({"stage":"prepare_nvenc_kernels"}))?;
         let nv = Kernels {
             entropy: self.shader(layout, s!("nvEntropy")).context("nv entropy")?,
             reconstruct: self
@@ -345,7 +377,7 @@ impl Gpu {
             writeln!(
                 log,
                 "{}",
-                json!({"nvenc_pair":seq.label,"width":seq.width,"height":seq.height,"depth":seq.depth,"chroma":seq.chroma,"slices_per_picture":2})
+                json!({"nvenc_stream":seq.label,"pictures":seq.frames,"width":seq.width,"height":seq.height,"depth":seq.depth,"chroma":seq.chroma,"slices_per_picture":2})
             )?;
             if let Err(e) = self.dispatch(layout, &nv, Some(seq), log) {
                 failures += 1;
@@ -373,7 +405,7 @@ impl Gpu {
             }),
             None,
         )?;
-        let picture = self.buffer(seq.map_or(BATCH * PIXELS, |s| 2 * s.width * s.height), None)?;
+        let picture = self.buffer(seq.map_or(BATCH * PIXELS, |s| s.width * s.height), None)?;
         let names: &[&str] = if seq.is_some() {
             &["idr_top", "idr_bottom", "p_top", "p_bottom"]
         } else {
@@ -386,10 +418,17 @@ impl Gpu {
             Some(self.view(&report)?),
         ];
         let timer = self.query(D3D11_QUERY_TIMESTAMP_DISJOINT)?;
-        let start = self.query(D3D11_QUERY_TIMESTAMP)?;
-        let middle = self.query(D3D11_QUERY_TIMESTAMP)?;
-        let end = self.query(D3D11_QUERY_TIMESTAMP)?;
-        let mut stamps = [0u64; 3];
+        let frames = seq.map_or(1, |s| s.frames);
+        let times = (0..frames)
+            .map(|_| -> Result<_> {
+                Ok([
+                    self.query(D3D11_QUERY_TIMESTAMP)?,
+                    self.query(D3D11_QUERY_TIMESTAMP)?,
+                    self.query(D3D11_QUERY_TIMESTAMP)?,
+                ])
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut stamps = vec![[0u64; 3]; frames as usize];
         let mut clock = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
         let mut failures = 0;
         // SAFETY: the diagnostic context is private, with three UAV slots.
@@ -414,29 +453,34 @@ impl Gpu {
             let c = &self.ctx;
             c.CSSetShaderResources(0, Some(&[srv]));
             c.CSSetUnorderedAccessViews(0, 3, Some(views.as_ptr()), None);
-            c.Begin(&timer);
-            c.End(&start);
-            c.CSSetShader(&program.entropy, None);
-            c.Dispatch(
-                if seq.is_some() {
-                    1
-                } else {
-                    BATCH / layout.lanes
-                },
-                1,
-                1,
-            );
-            c.End(&middle);
-            c.CSSetShader(&program.reconstruct, None);
-            if let Some(s) = seq {
-                c.Dispatch(s.width.div_ceil(layout.x), s.height.div_ceil(layout.y), 1);
-            } else {
-                c.Dispatch(32 / layout.x, 32 / layout.y, BATCH);
+            if let Some(view) = &views[0] {
+                c.ClearUnorderedAccessViewUint(view, &[0; 4]);
             }
-            c.End(&end);
+            c.Begin(&timer);
+            for [start, middle, end] in &times {
+                c.End(start);
+                c.CSSetShader(&program.entropy, None);
+                c.Dispatch(
+                    if seq.is_some() {
+                        2
+                    } else {
+                        BATCH / layout.lanes
+                    },
+                    1,
+                    1,
+                );
+                c.End(middle);
+                c.CSSetShader(&program.reconstruct, None);
+                if let Some(s) = seq {
+                    c.Dispatch(s.width.div_ceil(layout.x), s.height.div_ceil(layout.y), 1);
+                } else {
+                    c.Dispatch(32 / layout.x, 32 / layout.y, BATCH);
+                }
+                c.End(end);
+                c.CSSetShader(&program.verifier, None);
+                c.Dispatch(if seq.is_some() { 1 } else { BATCH / 32 }, 1, 1);
+            }
             c.End(&timer);
-            c.CSSetShader(&program.verifier, None);
-            c.Dispatch(if seq.is_some() { 1 } else { BATCH / 32 }, 1, 1);
             c.ClearState();
             c.CopyResource(&stage, &report);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -468,18 +512,24 @@ impl Gpu {
                 std::mem::size_of_val(&clock) as u32,
                 0,
             )?;
-            for (q, v) in [&start, &middle, &end].into_iter().zip(&mut stamps) {
-                c.GetData(q, Some(std::ptr::from_mut(v).cast()), 8, 0)?;
+            for (set, values) in times.iter().zip(&mut stamps) {
+                for (q, v) in set.iter().zip(values) {
+                    c.GetData(q, Some(std::ptr::from_mut(v).cast()), 8, 0)?;
+                }
             }
         }
-        let micros = |a: u64, b: u64| {
-            (clock.Frequency > 0 && !clock.Disjoint.as_bool() && a != 0 && b >= a)
-                .then(|| (b - a) as f64 * 1e6 / clock.Frequency as f64)
+        let micros = |i: usize| {
+            let ticks = stamps.iter().try_fold(0u64, |sum, t| {
+                (t[i] > 0).then_some(())?;
+                sum.checked_add(t[i + 1].checked_sub(t[i])?)
+            })?;
+            (clock.Frequency > 0 && !clock.Disjoint.as_bool())
+                .then(|| ticks as f64 * 1e6 / clock.Frequency as f64)
         };
         writeln!(
             log,
             "{}",
-            json!({"batch":if seq.is_some(){2}else{BATCH},"entropy_us":micros(stamps[0],stamps[1]),"reconstruct_us":micros(stamps[1],stamps[2]),"mismatches":failures})
+            json!({"batch":if seq.is_some(){frames}else{BATCH},"entropy_us":micros(0),"reconstruct_us":micros(1),"mismatches":failures})
         )?;
         ensure!(failures == 0, "HEVC synthetic pixel mismatch");
         Ok(())
@@ -535,7 +585,14 @@ pub fn probe(requested: &str) -> Result<()> {
         PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Local app data unavailable")?)
             .join("EvoParseq");
     std::fs::create_dir_all(&dir)?;
-    let mut log = std::fs::File::create(dir.join("evohevc.jsonl"))?;
+    // Let a reader watch progress, but never truncate another running probe.
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut log = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .share_mode(1 /* FILE_SHARE_READ */)
+        .open(dir.join("evohevc.jsonl"))?;
     writeln!(
         log,
         "{}",

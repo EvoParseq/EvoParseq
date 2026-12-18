@@ -1,3 +1,7 @@
+EvoParseq Next — 1.0.0-next.37
+
+• Test continuous NVENC HEVC decoding in the isolated GPU probe. Keep the current picture on the GPU between frames and prevent concurrent probes from overwriting one log. Live decoder selection is unchanged.
+
 EvoParseq Next — 1.0.0-next.36
 
 • Exercise the EvoHEVC compute probe with NVIDIA-encoded, two-slice IDR/P sequences. Normal live HEVC decoding is unchanged.
