@@ -531,10 +531,8 @@ void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
         int dc=64+64*DEQUANT[addr]; \
         int b=0,a=0,d3=0; \
         if(freq>n/4)a=DEQUANT[addr+step]; \
-        if(freq>n/2){ \
-            b=64*DEQUANT[addr+2*step]; \
-            d3=DEQUANT[addr+3*step]; \
-        } \
+        if(freq>n/2)b=64*DEQUANT[addr+2*step]; \
+        if(freq>3*(n/4))d3=DEQUANT[addr+3*step]; \
         int odd0=83*a+36*d3,odd1=36*a-83*d3; \
         VSTAGE[dest]=dc+b+odd0; \
         VSTAGE[dest+inc]=dc-b+odd1; \
@@ -588,10 +586,8 @@ void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
         int dc=2048+64*VSTAGE[addr]; \
         int b=0,a=0,d3=0; \
         if(freq>n/4)a=VSTAGE[addr+step]; \
-        if(freq>n/2){ \
-            b=64*VSTAGE[addr+2*step]; \
-            d3=VSTAGE[addr+3*step]; \
-        } \
+        if(freq>n/2)b=64*VSTAGE[addr+2*step]; \
+        if(freq>3*(n/4))d3=VSTAGE[addr+3*step]; \
         int odd0=83*a+36*d3,odd1=36*a-83*d3; \
         DEQUANT[dest]=dc+b+odd0; \
         DEQUANT[dest+inc]=dc-b+odd1; \
