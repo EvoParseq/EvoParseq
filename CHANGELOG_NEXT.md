@@ -1,3 +1,7 @@
+EvoParseq Next — 1.0.0-next.38
+
+• Add a separate compute test for detailed NVENC lossless intra clips. Live decoder selection is unchanged.
+
 EvoParseq Next — 1.0.0-next.37
 
 • Test continuous NVENC HEVC decoding and integer motion in the isolated GPU probe. The host can generate a test stream using its own NVENC backend. Keep the current picture on the GPU between frames and prevent concurrent probes from overwriting one log. Live decoder selection is unchanged.

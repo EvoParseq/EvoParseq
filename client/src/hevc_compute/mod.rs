@@ -1,6 +1,8 @@
 //! EvoHEVC synthetic HEVC compute conformance probe. No session inputs or decoder fallback.
 //! The GPU verifies synthetic samples. Only a status word per test leaves the device.
 mod kernel;
+mod movie;
+mod movie_kernel;
 use anyhow::{ensure, Context, Result};
 use serde_json::json;
 use std::{io::Write, path::PathBuf};
@@ -308,9 +310,12 @@ impl Gpu {
         })
     }
     fn shader(&self, layout: Layout, entry: PCSTR) -> Result<ID3D11ComputeShader> {
+        self.compile(layout, entry, "")
+    }
+    fn compile(&self, layout: Layout, entry: PCSTR, extra: &str) -> Result<ID3D11ComputeShader> {
         let Layout { lanes, x, y } = layout;
         let src = format!(
-            "#define GROUP_X {x}\n#define GROUP_Y {y}\n#define GROUP_LANES {lanes}\n{}",
+            "#define GROUP_X {x}\n#define GROUP_Y {y}\n#define GROUP_LANES {lanes}\n{}\n{extra}",
             kernel::SOURCE
         );
         let mut blob = None;
@@ -327,7 +332,11 @@ impl Gpu {
                 None,
                 entry,
                 s!("cs_5_0"),
-                0,
+                if extra.is_empty() {
+                    0
+                } else {
+                    windows::Win32::Graphics::Direct3D::Fxc::D3DCOMPILE_OPTIMIZATION_LEVEL0
+                },
                 0,
                 &mut blob,
                 Some(&mut diagnostic),
@@ -704,6 +713,12 @@ fn run_probe(
     Ok(())
 }
 pub fn probe(requested: &str, source: Option<std::ffi::OsString>) -> Result<()> {
+    diagnostic(requested, source, false)
+}
+pub fn video_probe(requested: &str, path: std::ffi::OsString) -> Result<()> {
+    diagnostic(requested, Some(path), true)
+}
+fn diagnostic(requested: &str, source: Option<std::ffi::OsString>, video: bool) -> Result<()> {
     let dir =
         PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Local app data unavailable")?)
             .join("EvoParseq");
@@ -721,14 +736,20 @@ pub fn probe(requested: &str, source: Option<std::ffi::OsString>) -> Result<()> 
         "{}",
         json!({"backend":"EvoHEVC","probe_revision":2,"version":env!("CARGO_PKG_VERSION")})
     )?;
-    let result = match source {
-        None => run_probe(&mut log, requested, None),
-        Some(path) if path == "-" => {
-            run_probe(&mut log, requested, Some(&mut std::io::stdin().lock()))
-        }
-        Some(path) => std::fs::File::open(path)
+    let result = if video {
+        std::fs::File::open(source.context("missing input")?)
             .map_err(anyhow::Error::from)
-            .and_then(|mut file| run_probe(&mut log, requested, Some(&mut file))),
+            .and_then(|mut file| movie::run(&mut log, requested, &mut file))
+    } else {
+        match source {
+            None => run_probe(&mut log, requested, None),
+            Some(path) if path == "-" => {
+                run_probe(&mut log, requested, Some(&mut std::io::stdin().lock()))
+            }
+            Some(path) => std::fs::File::open(path)
+                .map_err(anyhow::Error::from)
+                .and_then(|mut file| run_probe(&mut log, requested, Some(&mut file))),
+        }
     };
     writeln!(log, "{}", json!({"complete":true,"success":result.is_ok()}))?;
     result
