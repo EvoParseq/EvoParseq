@@ -41,11 +41,12 @@ impl Drop for Completion {
     }
 }
 
-const STAGES: [&str; 13] = [
+const STAGES: [&str; 14] = [
     "bind",
     "reset_metadata",
     "clear_picture",
-    "unpack",
+    "unpack_rows",
+    "unpack_blocks",
     "inverse",
     "motion",
     "predict",
@@ -285,7 +286,7 @@ impl Timing {
         if let Some(us) = intervals(&ticks, clock.Frequency) {
             let us_total = us.iter().sum::<f64>();
             let mut fields = serde_json::json!({"idr":self.key,"output":self.output,"total_us":us_total,"queue_waits":self.waits,"picture_cleared":self.picture_cleared});
-            for (name, t) in STAGES.iter().zip(us) {
+            for (name, t) in STAGES.iter().zip(&us) {
                 if (*name != "clear_picture" || self.picture_cleared)
                     && (*name != "motion" || !self.key)
                     && (*name != "display" || self.output)
@@ -293,6 +294,7 @@ impl Timing {
                     fields[*name] = serde_json::json!(t);
                 }
             }
+            fields["unpack"] = serde_json::json!(us[3] + us[4]);
             crate::event_log::record("INFO", "evohevc_gpu_us", fields);
             return Some(us_total);
         }
@@ -426,6 +428,28 @@ fn references(
     Ok((pair(DXGI_FORMAT_R32_UINT)?, 32))
 }
 #[test]
+fn gains_and_dc_match_both_integer_rounding_steps() {
+    let table = super::kernel::SOURCE
+        .split_once("inverseGain[30]={")
+        .unwrap()
+        .1
+        .split_once('}')
+        .unwrap()
+        .0;
+    let gains: Vec<i32> = table.split(',').map(|v| v.parse().unwrap()).collect();
+    assert_eq!(gains.len(), 30);
+    for (q, gain) in gains.into_iter().enumerate() {
+        assert_eq!(gain, [40, 45, 51, 57, 64, 72][q % 6] * (16 << (q / 6)));
+    }
+    for value in -32768i32..=32767 {
+        let vertical = ((64 + 64 * value) >> 7).clamp(-32768, 32767);
+        assert_eq!(
+            (2048 + 64 * vertical) >> 12,
+            (2048 + 64 * ((64 + 64 * value) >> 7)) >> 12
+        );
+    }
+}
+#[test]
 fn compact_coefficients_preserve_inverse_quantization() {
     for q in 0usize..=29 {
         let scale = [40i32, 45, 51, 57, 64, 72][q % 6] * (16i32 << (q / 6));
@@ -447,6 +471,7 @@ pub(crate) struct Decoder {
     slot: Option<usize>,
     timing: Option<Timing>,
     gpu: Gpu,
+    block_lanes: u32,
     shaders: [ID3D11ComputeShader; 17],
     cpu: super::cpu_probe::Upload,
     data: ID3D11Buffer,
@@ -550,7 +575,11 @@ impl Decoder {
             kernel!("movieApply"),
             kernel!("liveFinish"),
             kernel!("liveDisplay"),
-            kernel!("cpuBlocks"),
+            if vendor == super::INTEL {
+                kernel!("cpuBlocksXe")
+            } else {
+                kernel!("cpuBlocks")
+            },
             kernel!("inverse8"),
             kernel!("inverse16"),
             if vendor == super::INTEL {
@@ -632,6 +661,7 @@ impl Decoder {
             timing: None,
             gpu,
             shaders,
+            block_lanes: if vendor == super::INTEL { 16 } else { 32 },
             cpu,
             args,
             work,
@@ -796,9 +826,10 @@ impl Decoder {
         unsafe {
             ctx.CSSetShaderResources(1, Some(std::slice::from_ref(&self.cpu.view)));
             self.dispatch(1, rows, 1, 1);
-            self.dispatch(11, w.div_ceil(1024), rows, 1);
-            ctx.CSSetShaderResources(1, Some(&[None]));
             stamp(4);
+            self.dispatch(11, (w / 32).div_ceil(self.block_lanes), rows, 1);
+            ctx.CSSetShaderResources(1, Some(&[None]));
+            stamp(5);
             ctx.CSSetUnorderedAccessViews(5, 1, Some([None].as_ptr()), None);
             ctx.CopyResource(self.limits.as_ref().unwrap(), &self.args);
             ctx.CSSetConstantBuffers(0, Some(std::slice::from_ref(&self.limits)));
@@ -808,7 +839,7 @@ impl Decoder {
                 ctx.CSSetShader(&self.shaders[stage], None);
                 ctx.DispatchIndirect(&self.args, (size * 16) as u32);
             }
-            stamp(5);
+            stamp(6);
         }
         if !idr {
             self.dispatch(3, w / 8, rows * 4, 1);
@@ -818,19 +849,19 @@ impl Decoder {
                 ctx.DispatchIndirect(&self.args, 64);
             }
         }
-        stamp(6);
-        self.dispatch(4, rows, 3, 1);
         stamp(7);
-        self.dispatch(5, w.div_ceil(64), rows, 2);
+        self.dispatch(4, rows, 3, 1);
         stamp(8);
-        self.dispatch(6, w / 32, rows.div_ceil(2), 2);
+        self.dispatch(5, w.div_ceil(64), rows, 2);
         stamp(9);
-        self.dispatch(7, w.div_ceil(64), 4 * rows, 2);
+        self.dispatch(6, w / 32, rows.div_ceil(2), 2);
         stamp(10);
-        self.dispatch(8, (area * 3 / 2).div_ceil(1024), 1, 1);
+        self.dispatch(7, w.div_ceil(64), 4 * rows, 2);
         stamp(11);
-        self.dispatch(9, 1, 1, 1);
+        self.dispatch(8, (area * 3 / 2).div_ceil(1024), 1, 1);
         stamp(12);
+        self.dispatch(9, 1, 1, 1);
+        stamp(13);
         if let Some((_, (width, height))) = output {
             // Bind the swap-chain buffer only at final conversion.
             unsafe {
@@ -838,7 +869,7 @@ impl Decoder {
             }
             self.convert(width, height);
         }
-        stamp(13);
+        stamp(14);
         if brief {
             let span = &self.timing.as_ref().unwrap().spans[slot];
             // SAFETY: exact pair for the short interval above.

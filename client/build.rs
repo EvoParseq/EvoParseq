@@ -28,6 +28,7 @@ fn compile_evohevc() {
     for entry in [
         "cpuRows",
         "cpuBlocks",
+        "cpuBlocksXe",
         "resetFrame",
         "inverse4",
         "inverse8",

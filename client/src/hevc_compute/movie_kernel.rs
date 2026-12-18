@@ -65,28 +65,37 @@ uint pendingValue(int v){return uint(clamp(v,-16384,16383)+32768);}
 int residualAt(uint index){int v=int(picture[index]);return v<256?0:v-32768;}
 void tagEdges(uint x,uint y,uint logN){
     uint n=1u<<logN;
-    [loop]for(uint i=0;i<n;i+=4){
-        markEdge(x,y+i,1);
-        markEdge(x+i,y,2);
+    if(logN==2){
+        markEdge(x,y,3);
+        return;
+    }
+    [loop]for(uint i=0;i<n;i+=8){
+        jobs[edgeAt(x,y+i)]|=65;
+        jobs[edgeAt(x+i,y)]|=18;
     }
 }
 // An independent slice spans one CTU row. A zero tag indicates an
 // unavailable neighbour (including intra). The cleared map also
 // excludes future partitions. Skip flags are separate from vectors.
 uint vectorAt(uint x,uint y){return edgeAt(x,y)+16*ctuCount();}
-uint tagAt(int x,int y){
-    if(x<0 || x>=int(wide()) || (y>>5)!=int(rowId))return 0;
-    return uint(jobs[edgeAt(x,y)])>>12;
-}
+// One independent 32-pixel slice, at most 1920/8 cells across.
+// Never resolve a candidate through a previous picture's device memory.
+groupshared uint rowVectors[4*240];
+groupshared uint rowTags[4*240];
+groupshared uint fractionStart;
+groupshared uint rowValid;
+uint rowCell(uint x,uint y){return ((y>>3)&3)*(wide()>>3)+(x>>3);}
 int2 unpackVector(uint v){return int2(int(v<<16)>>16,int(v)>>16);}
 uint packVector(int2 mv){return (uint(mv.x)&65535u)|(uint(mv.y)<<16);}
 uint candidate(int x,int y){
-    if(tagAt(x,y)==0)return 0x80008000u;
-    return uint(jobs[vectorAt(x,y)]);
+    if(x<0 || x>=int(wide()) || y<0 || (y>>5)!=int(rowId))return 0x80008000u;
+    return rowVectors[rowCell(uint(x),uint(y))];
 }
 uint spatialVector(int x,int y,int w,int h,uint idx,bool mergeMode,uint excluded){
     const uint none=0x80008000u;
-    uint a1=candidate(x-1,y+h-1),a0=candidate(x-1,y+h);
+    uint a1=candidate(x-1,y+h-1);
+    [branch]if(mergeMode && idx==0 && excluded!=2 && a1!=none)return a1;
+    uint a0=candidate(x-1,y+h);
     uint b1=candidate(x+w-1,y-1),b0=candidate(x+w,y-1);
     if(!mergeMode){
         // Single L0 reference. Select A0/A1 then B0/B1/B2 for AMVP.
@@ -282,6 +291,16 @@ int predictSample(uint mode,int i,int j,int n,uint L,uint c,int dc){
         }
         return dc;
     }
+    // Pure vertical/horizontal modes need no angular projection.
+    if(mode==10 || mode==26){
+        bool vertical=mode==26;
+        int directionSign=vertical?1:-1;
+        int along=vertical?i:j,across=vertical?j:i;
+        int value=neighbor(directionSign*(along+1));
+        if(c==0 && n<32 && along==0)
+            value=clamp(value+((neighbor(-directionSign*(across+1))-neighbor(0))>>1),0,255);
+        return value;
+    }
     int dist=min(abs(int(mode)-10),abs(int(mode)-26));
     bool filtered=c==0 && n>4 && dist>(n==8?7:(n==16?1:0));
     if(mode==0){
@@ -300,9 +319,6 @@ int predictSample(uint mode,int i,int j,int n,uint L,uint c,int dc){
     if(frac!=0){
         int next=refValue(projection(k+1,axis,inverseSlope[a]),n,filtered);
         p=((32-frac)*p+frac*next+16)>>5;
-    }
-    if(a==0 && c==0 && n<32 && u==0){
-        p=clamp(p+((neighbor(-axis*(v+1))-neighbor(0))>>1),0,255);
     }
     return p;
 }
@@ -328,7 +344,7 @@ void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
         uint availTop=n,availLeft=n;
         if(x+n<(wide()>>shift) && zOrder(x+n,y-1,c)<startZ)availTop=2*n;
         if(y+n<endY && zOrder(x-1,y+n,c)<startZ)availLeft=2*n;
-        if(lane<2*n){
+        if(lane<((mode==1 || mode==10 || mode==26)?n:2*n)){
             uint lastX=x-uint(x>0u);
             uint lastY=y-uint(y>firstY);
             uint topX=x+min(lane,availTop-1u);
@@ -423,7 +439,7 @@ void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
     bool skip=(d&(1u<<22))!=0; \
     uint x=d&2047,y=(d>>11)&2047,c=d>>30,n=1u<<L; \
     bool sine=c==0 && L==2 && (d&(1u<<23))==0; \
-    int q=int(unpackQ(r)); \
+    int gain=inverseGain[min(unpackQ(r),29u)]; \
     uint end=coded?n*n:0; \
     uint freqLog=skip?uint(L):min(uint(L),(d>>24)&7u); \
     uint freq=1u<<freqLog; \
@@ -431,39 +447,45 @@ void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
  \
     [loop]for(uint j=lane;j<(coded?freq*freq:0);j+=stepSize){ \
         uint p=sampleOffset(x+(j&(freq-1)),y+(j>>freqLog),c); \
-        DEQUANT[off+j]=inverseQ(residualAt(p),q,8,L); \
+        int value=inverseQ(residualAt(p),gain,L); \
+        if(dcOnly)value=(2048+64*((64+64*value)>>7))>>12; \
+        DEQUANT[off+j]=value; \
     } \
     AllMemoryBarrierWithGroupSync(); \
-    [loop]for(uint t=lane;t<(coded?n*freq:0);t+=stepSize){ \
+    uint paired=uint(L>=4 && !skip); \
+    [loop]for(uint t=lane;t<((coded && !dcOnly)?((n*freq)>>paired):0);t+=stepSize){ \
         uint u=t&(freq-1),v=t>>freqLog; \
-        int sum=64; \
-        if(dcOnly){ \
-            if(t==0)VSTAGE[off+0]=clamp((64+64*DEQUANT[off+0])>>7,-32768,32767); \
-        }else if(skip){ \
+        if(skip){ \
             uint p=sampleOffset(x+u,y+v,c); \
             picture[p]=pendingValue((DEQUANT[off+t]+16)>>5); \
-        }else{ \
-            [loop]for(uint k=0;k<freq;k++){ \
-                sum+=weight(k,v,L,sine)*DEQUANT[off+k*freq+u]; \
+        }else if(L>=4){ \
+            int evenV=64,oddV=0; \
+            [loop]for(uint k=0;k<freq;k+=2){ \
+                evenV+=weight(k,v,L,false)*DEQUANT[off+k*freq+u]; \
+                oddV+=weight(k+1,v,L,false)*DEQUANT[off+(k+1)*freq+u]; \
             } \
+            VSTAGE[off+t]=clamp((evenV+oddV)>>7,-32768,32767); \
+            VSTAGE[off+(n-1-v)*freq+u]=clamp((evenV-oddV)>>7,-32768,32767); \
+        }else{ \
+            int sum=64; \
+            [loop]for(uint k=0;k<freq;k++)sum+=weight(k,v,L,sine)*DEQUANT[off+k*freq+u]; \
             VSTAGE[off+t]=clamp(sum>>7,-32768,32767); \
         } \
     } \
- \
     GroupMemoryBarrierWithGroupSync(); \
     uint pairShift=uint(L>=4); \
     [loop]for(uint t=lane;t<(skip?0:(end>>pairShift));t+=stepSize){ \
         uint u=t&((n>>pairShift)-1),v=t>>(L-pairShift); \
         int evenSum=2048,oddSum=0; \
-        if(dcOnly)evenSum+=64*VSTAGE[off]; \
+        if(dcOnly)evenSum=DEQUANT[off]; \
         else if(L>=4){ \
             [loop]for(uint j=0;j<freq;j+=2){ \
                 evenSum+=weight(j,u,L,false)*VSTAGE[off+v*freq+j]; \
                 oddSum+=weight(j+1,u,L,false)*VSTAGE[off+v*freq+j+1]; \
             } \
         }else{[loop]for(uint j=0;j<freq;j++)evenSum+=weight(j,u,L,sine)*VSTAGE[off+v*freq+j];} \
-        picture[sampleOffset(x+u,y+v,c)]=pendingValue((evenSum+oddSum)>>12); \
-        if(L>=4)picture[sampleOffset(x+n-1-u,y+v,c)]=pendingValue((evenSum-oddSum)>>12); \
+        picture[sampleOffset(x+u,y+v,c)]=pendingValue(dcOnly?evenSum:((evenSum+oddSum)>>12)); \
+        if(L>=4)picture[sampleOffset(x+n-1-u,y+v,c)]=pendingValue(dcOnly?evenSum:((evenSum-oddSum)>>12)); \
     } \
 }
 INVERSE_KERNEL(inverse4,2,64,64,inverse4V,inverse4D)
@@ -495,7 +517,7 @@ void filterSide(int idx,int step,int4 p,int4 q,int tc,int adjust,bool strong,boo
         picture[idx+2*step]=uint(result.z);
     }else{
         picture[idx]=uint(clamp(p.x+adjust,0,255));
-        if(second){
+        if(second && tc>1){
             int d=((((p.z+p.x+1)>>1)-p.y+adjust)>>1);
             picture[idx+step]=uint(clamp(p.y+clamp(d,-(tc>>1),tc>>1),0,255));
         }
@@ -529,7 +551,7 @@ void deblock(uint3 id,bool verticalEdge){
         }else if(!edge && (flags>=8)==(other>=8))return;
     }else
     if(!edge)return;
-    uint row=(y<<factor)>>5;
+    uint row=ly>>5;
     int qv=int(unpackQ(row));
     if(!verticalEdge && ((y<<factor)&31)==0)qv=(qv+int(unpackQ(row-1))+1)>>1;
     if(qv<16)return;
@@ -539,6 +561,19 @@ void deblock(uint3 id,bool verticalEdge){
     int tc=indexQ<27?1:(indexQ<31?2:3);
     int dx=verticalEdge?1:int(w),dy=verticalEdge?int(w):1;
     int idx=int(sampleOffset(x,y,c));
+    // Chroma only uses the two nearest samples on each side.
+    if(c!=0){
+        [unroll]for(int lineIndex=0;lineIndex<4;lineIndex++){
+            int pos=idx+lineIndex*dy;
+            int p0=int(picture[pos-dx]),q0=int(picture[pos]);
+            int delta=clamp((4*(q0-p0)+int(picture[pos-2*dx])-int(picture[pos+dx])+4)>>3,-tc,tc);
+            if(delta!=0){
+                picture[pos-dx]=uint(clamp(p0+delta,0,255));
+                picture[pos]=uint(clamp(q0-delta,0,255));
+            }
+        }
+        return;
+    }
     bool strong=false,sp=false,sq=false;
     if(c==0){
         int4 a=side4(idx-dx,-dx),b=side4(idx,dx);
@@ -552,8 +587,8 @@ void deblock(uint3 id,bool verticalEdge){
     [loop]for(int k=0;k<4;k++){
         int o=idx+k*dy;
         int4 p=side4(o-dx,-dx),q=side4(o,dx);
-        int d=c==0?(9*(q.x-p.x)-3*(q.y-p.y)+8)>>4:(4*(q.x-p.x)+p.y-q.y+4)>>3;
-        if(c==0 && !strong && abs(d)>=10*tc)continue;
+        int d=(9*(q.x-p.x)-3*(q.y-p.y)+8)>>4;
+        if(!strong && abs(d)>=10*tc)continue;
         d=clamp(d,-tc,tc);
         filterSide(o-dx,-dx,p,q,tc,d,strong,sp);
         filterSide(o,dx,q,p,tc,-d,strong,sq);
@@ -566,10 +601,9 @@ void movieHorizontal(uint3 id:SV_DispatchThreadID){deblock(id,false);}
 
 // Reuse the now-dead descriptor storage for signed 4-bit SAO corrections.
 // Separate classification from application so all neighbours are original.
-int correction(uint x,uint y,uint c,uint params){
+int correction(uint x,uint y,uint c,uint params,uint loc){
     uint kind=params>>16;
     if(kind==0)return 0;
-    uint loc=sampleOffset(x,y,c);
     int val=int(picture[loc]);
     uint which;
     if(kind<=32){
@@ -595,11 +629,12 @@ void movieClassify(uint3 id:SV_DispatchThreadID){
     if(x>=(wide()>>shift) || y>=(highY()>>shift))return;
     uint ctu=((y<<shift)>>5)*columns()+((x<<shift)>>5);
     uint params=uint(jobs[256+ctu*3+c]);
+    uint loc=sampleOffset(x,y,c);
     uint packedDelta=0;
     if((params&65535)!=0){
-        [unroll]for(uint j=0;j<8;j++)packedDelta|=(uint(correction(x+j,y,c,params))&15)<<(4*j);
+        [unroll]for(uint j=0;j<8;j++)packedDelta|=(uint(correction(x+j,y,c,params,loc+j))&15)<<(4*j);
     }
-    jobs[descBase()+sampleOffset(x,y,c)/8]=int(packedDelta);
+    jobs[descBase()+loc/8]=int(packedDelta);
 }
 [numthreads(128,1,1)]
 void movieApply(uint3 tid:SV_DispatchThreadID){
@@ -615,7 +650,7 @@ void movieApply(uint3 tid:SV_DispatchThreadID){
     if(v!=0){
         [unroll]for(uint i=0;i<8;i++){
             int d=(v<<(28-4*i))>>28;
-            picture[startPos+i]=uint(clamp(int(picture[startPos+i])+d,0,255));
+            if(d!=0)picture[startPos+i]=uint(clamp(int(picture[startPos+i])+d,0,255));
         }
     }
 }
@@ -650,38 +685,57 @@ uint motionInfo(){
             }
             uint mv=packVector(unpackVector(spatialVector(x,y,w,h,idx,merge,excluded))+diff);
             if(mv==0x80008000u)return 102;
-            // The CPU emits a partition of each 32x32 CTU. At most
-            // 16 cells per CTU and 32640 groups per picture at 1080p.
             bool filtered=all((uint2(unpackVector(mv))&7)!=0);
-            uint dst=0;
-            if(filtered){
-                uint cells=(w*h)>>6;
-                emitted+=cells;
-                if(emitted>16*columns())return 102;
-                InterlockedAdd(workSize[17],cells,dst);
-                if(dst+cells>16*ctuCount())return 102;
-            }
+            if(filtered && emitted+((w*h)>>6)>16*columns())return 102;
             [loop]for(uint py=y;py<y+h;py+=8){
                 [loop]for(uint px=x;px<x+w;px+=8){
-                    if(filtered)jobs[fractionBase()+dst++]=int(px|(py<<16));
-                    jobs[vectorAt(px,py)]=int(mv);
-                    jobs[edgeAt(px,py)]=(token&16384)!=0?8192:4096;
+                    uint cell=rowCell(px,py);
+                    rowVectors[cell]=mv;
+                    rowTags[cell]=((token&16384)!=0?8192:4096)|(filtered?emitted+1:0);
+                    if(filtered)emitted++;
                 }
             }
         }
     }
+    // Reserve all two-axis interpolation records with one atomic per row.
+    uint offset=0;
+    if(emitted!=0)InterlockedAdd(workSize[17],emitted,offset);
+    fractionStart=offset;
     return 0;
 }
-[numthreads(1,1,1)]
-void cpuRows(uint3 id:SV_GroupID){
-    rowId=id.x;blockCount=0;codedCount=0;
-    jobs[208+rowId]=int(syntaxWords[slab(rowId)+2]);
-    uint code=motionInfo();
-    scheduleRow(code);
-}
+// One ordered AMVP/merge walk per row. Only the producer accesses
+// rowTags for valid entries until the second group barrier.
 [numthreads(32,1,1)]
-void cpuBlocks(uint3 id:SV_DispatchThreadID){
-    uint col=id.x,r=id.y;
+void cpuRows(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){
+    rowId=id.x;
+    uint cells=16*columns();
+    [loop]for(uint i=lane;i<cells;i+=32)rowVectors[i]=0x80008000u;
+    GroupMemoryBarrierWithGroupSync();
+    if(lane==0){
+        blockCount=0;codedCount=0;
+        jobs[208+rowId]=int(syntaxWords[slab(rowId)+2]);
+        uint code=motionInfo();
+        rowValid=uint(code==0);
+        scheduleRow(code);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if(!predictive() || rowValid==0)return;
+    // The low twelve bits contain a one-based row-local fractional index.
+    [loop]for(uint i=lane;i<cells;i+=32){
+        uint mv=rowVectors[i];
+        if(mv==0x80008000u)continue;
+        uint cell=rowId*cells+i;
+        uint tag=rowTags[i];
+        jobs[edgeBase()+cell]=int(tag&0x3000u);
+        jobs[edgeBase()+16*ctuCount()+cell]=int(mv);
+        if((tag&4095)!=0){
+            uint dst=fractionStart+(tag&4095)-1;
+            uint stride=wide()>>3;
+            jobs[fractionBase()+dst]=int(((i%stride)<<3)|((rowId*32+8*(i/stride))<<16));
+        }
+    }
+}
+void unpackBlocks(uint col,uint r){
     if(col>=columns()||jobs[80+r]!=0)return;
     uint root=slab(r),entry=root+7+8*col;
     uint p=root+syntaxWords[entry]+(syntaxWords[entry+1]<<16);
@@ -714,8 +768,9 @@ void cpuBlocks(uint3 id:SV_DispatchThreadID){
         if(c==0){
             tagEdges(sx,sy,L);
             if(inter&&coded){
-                [loop]for(uint dy=0;dy<(1u<<L);dy+=4)
-                    [loop]for(uint dx=0;dx<(1u<<L);dx+=4)markEdge(sx+dx,sy+dy,4);
+                if(L==2)markEdge(sx,sy,4);
+                else [loop]for(uint dy=0;dy<(1u<<L);dy+=8)
+                    [loop]for(uint dx=0;dx<(1u<<L);dx+=8)jobs[edgeAt(sx+dx,sy+dy)]|=2340;
             }
         }
         if(!coded)continue;
@@ -746,6 +801,11 @@ void cpuBlocks(uint3 id:SV_DispatchThreadID){
         jobs[metaBase()+r*maxBlocks()+index]=int(pos|(((flags>>10)&1)<<22)|(uint(inter)<<23)|(occupied<<24));
     }
 }
+
+[numthreads(32,1,1)]
+void cpuBlocks(uint3 id:SV_DispatchThreadID){unpackBlocks(id.x,id.y);}
+[numthreads(16,1,1)]
+void cpuBlocksXe(uint3 id:SV_DispatchThreadID){unpackBlocks(id.x,id.y);}
 
 // The live path never stages status or picture data. A failed slice
 // invalidates the reference chain until the next complete IDR.
