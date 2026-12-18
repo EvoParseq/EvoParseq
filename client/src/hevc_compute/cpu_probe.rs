@@ -477,7 +477,7 @@ impl<'a> Reader<'a> {
                 }
             }
             merged = skipped || self.bin(141)? != 0;
-            let mut idx = 0;
+            let mut idx;
             let mut delta = [0usize; 2];
             if merged {
                 idx = self.bin(142)?;
@@ -876,7 +876,7 @@ fn decode(
             .zip(out.chunks_mut(chunk * stride))
             .enumerate()
         {
-            let work = move || {
+            let mut work = move || {
                 let mut bins = 0;
                 let mut written = 0;
                 for (j, (slice, buf)) in slices.iter().zip(dst.chunks_mut(stride)).enumerate() {

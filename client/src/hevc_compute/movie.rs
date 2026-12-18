@@ -52,7 +52,7 @@ pub(super) fn packet(input: &mut dyn Read, buf: &mut [u32], index: usize) -> Res
     input.read_exact(payload)?;
     Ok(true)
 }
-fn distribution(mut times: Vec<f64>) -> serde_json::Value {
+pub(super) fn distribution(mut times: Vec<f64>) -> serde_json::Value {
     if times.is_empty() {
         return serde_json::Value::Null;
     }
