@@ -58,30 +58,50 @@ pub(super) fn distribution(mut times: Vec<f64>) -> serde_json::Value {
     json!({"samples":times.len(),"p50_us":at(50),"p95_us":at(95),"p99_us":at(99),"max_us":at(100)})
 }
 
-fn verification_target(target: &str) -> (&str, Option<u32>) {
-    match target {
-        "intel-ref16" => ("intel", Some(16)),
-        "intel-ref32" => ("intel", Some(32)),
-        "amd-ref16" => ("amd", Some(16)),
-        "amd-ref32" => ("amd", Some(32)),
-        _ => (target, None),
-    }
+fn verification_target(target: &str) -> Result<(&str, Option<u32>)> {
+    let Some((vendor, width)) = target.rsplit_once("-ref") else {
+        return Ok((target, None));
+    };
+    ensure!(
+        matches!(vendor, "amd" | "intel"),
+        "reference width requires a plain replay target"
+    );
+    let bits = match width {
+        "16" => 16,
+        "32" => 32,
+        _ => anyhow::bail!("unsupported reference width"),
+    };
+    Ok((vendor, Some(bits)))
 }
 #[test]
-fn explicit_reference_storage_is_offline_only() {
+fn explicit_reference_storage_is_offline_only() -> Result<()> {
     for vendor in ["amd", "intel"] {
         for bits in [16, 32] {
             assert_eq!(
-                verification_target(&format!("{vendor}-ref{bits}")),
+                verification_target(&format!("{vendor}-ref{bits}"))?,
                 (vendor, Some(bits))
             );
         }
-        assert_eq!(verification_target(vendor), (vendor, None));
+        assert_eq!(verification_target(vendor)?, (vendor, None));
     }
-    assert_eq!(verification_target("amd-60-ref16"), ("amd-60-ref16", None));
+    for bad in [
+        "amd-60-ref16",
+        "intel-cpu-ref32",
+        "amd-ref64",
+        "intel-ref16-ref32",
+    ] {
+        assert!(verification_target(bad).is_err());
+    }
+    Ok(())
 }
 pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Result<()> {
-    let (target, bits) = verification_target(target);
+    let (target, bits) = verification_target(target).inspect_err(|_| {
+        let _ = writeln!(
+            log,
+            "{}",
+            json!({"error":"expected intel-ref16, intel-ref32, amd-ref16 or amd-ref32 for replay"})
+        );
+    })?;
     let v = match target {
         "intel-60" | "intel" | "intel-live" | "intel-cpu" | "intel-hybrid" => INTEL,
         "amd-60" | "amd" | "amd-live" | "amd-cpu" | "amd-hybrid" => AMD,
@@ -95,7 +115,7 @@ pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Re
     writeln!(
         log,
         "{}",
-        json!({"stage":"prepare_video","vendor":target,"codec":"hevc"})
+        json!({"stage":"prepare_video","vendor":target,"requested_reference_bits":bits,"codec":"hevc"})
     )?;
     let gpu = Gpu::new(Some(&dxgi), D3D_DRIVER_TYPE_UNKNOWN)?;
     if matches!(target, "amd-cpu" | "intel-cpu") {
@@ -105,7 +125,16 @@ pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Re
         return paced(&gpu, input, log);
     }
     let mut usage = crate::logging::load::Sampler::new();
-    replay(&gpu, input, log, bits)?;
+    replay(&gpu, input, log, bits).inspect_err(|error| {
+        // Only report known classification and numeric HRESULT, never paths or driver text.
+        let reason = error
+            .downcast_ref::<super::live::CompactFailure>()
+            .map_or_else(|| String::from("replay_failed"), ToString::to_string);
+        let hr = error
+            .downcast_ref::<windows::core::Error>()
+            .map(|e| e.code().0);
+        let _ = writeln!(log, "{}", json!({"error":reason,"hresult":hr}));
+    })?;
     writeln!(log, "{}", json!({"offline_process_load":usage.sample()}))?;
     Ok(())
 }

@@ -385,6 +385,20 @@ fn picture_view(
     }
     view.context("picture view")
 }
+#[derive(Debug)]
+pub(super) enum CompactFailure {
+    Unsupported,
+    Allocation,
+}
+impl std::fmt::Display for CompactFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(match self {
+            Self::Unsupported => "r16_unsupported",
+            Self::Allocation => "r16_allocation_failed",
+        })
+    }
+}
+impl std::error::Error for CompactFailure {}
 fn references(
     device: &ID3D11Device,
     samples: u32,
@@ -397,13 +411,17 @@ fn references(
         ])
     };
     if required_bits != Some(32) && compact_supported(device) {
-        if let Ok(views) = pair(DXGI_FORMAT_R16_UINT) {
-            return Ok((views, 16));
+        match pair(DXGI_FORMAT_R16_UINT) {
+            Ok(views) => return Ok((views, 16)),
+            Err(error) if required_bits == Some(16) => {
+                return Err(error.context(CompactFailure::Allocation))
+            }
+            Err(_) => {}
         }
     }
     ensure!(
         required_bits.is_none_or(|bits| bits == 32),
-        "16-bit reference storage unavailable"
+        CompactFailure::Unsupported
     );
     Ok((pair(DXGI_FORMAT_R32_UINT)?, 32))
 }
