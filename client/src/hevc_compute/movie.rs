@@ -20,7 +20,7 @@ fn size(input: &mut dyn Read) -> Result<(u32, u32, u8)> {
     let h = u32::from_le_bytes(header[8..].try_into()?);
     ensure!(
         &header[..3] == b"EVH"
-            && matches!(header[3], b'2'..=b'4')
+            && matches!(header[3], b'2'..=b'5')
             && matches!((w, h), (256, 128) | (512, 288) | (1024, 576) | (1920, 1080)),
         "unsupported video probe dimensions"
     );
@@ -78,8 +78,8 @@ pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Re
 }
 fn execute(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
     let (w, h, profile) = size(input)?;
-    let quantized = profile == b'3';
-    let ip = profile == b'4';
+    let quantized = matches!(profile, b'3' | b'5');
+    let ip = matches!(profile, b'4' | b'5');
     let rows = h.div_ceil(32);
     let area = rows * 32 * w;
     let start = Instant::now();
@@ -133,7 +133,10 @@ fn execute(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
     buf[3] = w;
     buf[4] = h;
     let data = gpu.buffer(buf.len() as u32, Some(&buf))?;
-    let jobs = gpu.buffer(256 + rows * (3 + 192 + 64) * (w / 32), None)?;
+    // Each inter CTU adds one packed quarter-sample vector per 4x4
+    // region. Tags share the low-cost edge map. No reference blit.
+    let per_ctu = 3 + 192 + 64 + if ip { 64 } else { 0 };
+    let jobs = gpu.buffer(256 + rows * per_ctu * (w / 32), None)?;
     let image = gpu.buffer(area * 3 / 2, None)?;
     let report = gpu.buffer(words as u32, None)?;
     let job_view = gpu.view(&jobs)?;
@@ -147,7 +150,7 @@ fn execute(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
     };
     let mut views = [
         Some(job_view.clone()),
-        Some(image_view.clone()),
+        Some(image_view),
         Some(gpu.view(&report)?),
         prior,
     ];
@@ -291,6 +294,8 @@ fn execute(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
     let mut entropy = Vec::new();
     let mut reconstruction = Vec::new();
     let mut total = Vec::new();
+    let mut p_times = Vec::new();
+    let mut p_count = 0usize;
     let mut failures = 0;
     for (i, set) in samples.iter().enumerate() {
         if status[i] != 0x80000000 {
@@ -304,6 +309,8 @@ fn execute(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
             failures += 1;
             continue;
         }
+        let predicted = ip && i > 0;
+        p_count += usize::from(predicted);
         let mut ticks = [0u64; 3];
         for (q, v) in set.iter().zip(&mut ticks) {
             // SAFETY: eight-byte timestamp from this context, after the report fence.
@@ -315,13 +322,17 @@ fn execute(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
             let unit = 1e6 / clock.Frequency as f64;
             entropy.push((ticks[1] - ticks[0]) as f64 * unit);
             reconstruction.push((ticks[2] - ticks[1]) as f64 * unit);
-            total.push((ticks[2] - ticks[0]) as f64 * unit);
+            let elapsed = (ticks[2] - ticks[0]) as f64 * unit;
+            total.push(elapsed);
+            if predicted {
+                p_times.push(elapsed);
+            }
         }
     }
     writeln!(
         log,
         "{}",
-        json!({"frames":frames,"verified":frames-failures,"failed_frames":failures,"entropy":distribution(entropy),"reconstruction":distribution(reconstruction),"decode":distribution(total)})
+        json!({"frames":frames,"verified_p":p_count,"p_decode":distribution(p_times),"verified":frames-failures,"failed_frames":failures,"entropy":distribution(entropy),"reconstruction":distribution(reconstruction),"decode":distribution(total)})
     )?;
     ensure!(
         failures == 0,
@@ -378,8 +389,23 @@ mod tests {
             &include_bytes!("fixtures/detail.evh")[..],
             &include_bytes!("fixtures/quantized.evh")[..],
             &include_bytes!("fixtures/motion.evh")[..],
+            &include_bytes!("fixtures/motion_qp.evh")[..],
         ] {
+            let profile = fixture[3];
             let result = execute(&gpu, &mut fixture, &mut log);
+            if result.is_ok() {
+                let summary: serde_json::Value = serde_json::from_slice(
+                    log.split(|b| *b == b'\n')
+                        .rfind(|v| !v.is_empty())
+                        .context("summary")?,
+                )?;
+                let expected = match profile {
+                    b'4' => 4,
+                    b'5' => 5,
+                    _ => 0,
+                };
+                assert_eq!(summary["verified_p"], expected);
+            }
             eprintln!("{}", String::from_utf8_lossy(&log));
             outcome = outcome.and(result);
             log.clear();

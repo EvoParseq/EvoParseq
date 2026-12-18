@@ -85,7 +85,7 @@ void movieIndex(uint3 tid:SV_DispatchThreadID){
         InterlockedAdd(jobs[160],1);
     }else if(typeByte==68){
         start(a);
-        if(take(32)!=(MOVIE_IP?0xc0f7c4ccu:(MOVIE_QUANTIZED?0xc0937c0cu:0xc0adf133u))){InterlockedAdd(jobs[162],1);return;}
+        if(take(32)!=(MOVIE_IP?(MOVIE_QUANTIZED?0xc0f7c0ccu:0xc0f7c4ccu):(MOVIE_QUANTIZED?0xc0937c0cu:0xc0adf133u))){InterlockedAdd(jobs[162],1);return;}
         if(take(8)!=(MOVIE_IP?0x90:(MOVIE_QUANTIZED?0xc9:0x24)) || failed!=0){InterlockedAdd(jobs[162],1);return;}
         InterlockedAdd(jobs[161],1);
     }else if(typeByte<64)InterlockedAdd(jobs[162],1);
@@ -425,13 +425,21 @@ void tree(uint ox,uint oy,uint rootL,bool nx,uint chromaMode){
             uint sx=((x>>scale)>>logN)<<logN,sy=((y>>scale)>>logN)<<logN;
             uint pred=c==0?mode:chromaMode;
             if(blockCount>=maxBlocks()){failed=93;return;}
-            if(!interCU){
-                jobs[blockIndex(rowId,blockCount)]=int(sx|(sy<<11)|(pred<<22)|((logN-2)<<28)|(c<<30));
+            if(!interCU || MOVIE_QUANTIZED){
+                uint prediction=interCU?35:pred;
+                jobs[blockIndex(rowId,blockCount)]=int(sx|(sy<<11)|(prediction<<22)|((logN-2)<<28)|(c<<30));
                 blockCount++;
             }
             uint coded=c==0?luma:(bits>>(c-1))&1;
 #if MOVIE_QUANTIZED
-            if(c==0)tagEdges(sx,sy,logN);
+            if(c==0){
+                tagEdges(sx,sy,logN);
+                if(interCU && coded!=0){
+                    [loop]for(uint ry=0;ry<(1u<<logN);ry+=4){
+                        [loop]for(uint rx=0;rx<(1u<<logN);rx+=4)jobs[edgeAt(sx+rx,sy+ry)]|=4;
+                    }
+                }
+            }
             if(coded!=0){
                 uint skipTransform=0;
                 if(logN==2)skipTransform=ctxBin(c==0?132:133);
@@ -450,16 +458,16 @@ void tree(uint ox,uint oy,uint rootL,bool nx,uint chromaMode){
 // An independent slice spans one CTU row. A zero tag indicates an
 // unavailable neighbour (including intra). The cleared map also
 // excludes future partitions. Skip flags are separate from vectors.
-uint motionTag(uint x,uint y){return metaBase()+edgeAt(x,y)-edgeBase();}
+uint vectorAt(uint x,uint y){return edgeAt(x,y)+64*ctuCount();}
 uint tagAt(int x,int y){
     if(x<0 || x>=int(wide()) || (y>>5)!=int(rowId))return 0;
-    return uint(jobs[motionTag(x,y)]);
+    return uint(jobs[edgeAt(x,y)])>>3;
 }
 int2 unpackVector(uint v){return int2(int(v<<16)>>16,int(v)>>16);}
 uint packVector(int2 mv){return (uint(mv.x)&65535u)|(uint(mv.y)<<16);}
 uint candidate(int x,int y){
     if(tagAt(x,y)==0)return 0x80008000u;
-    return uint(jobs[edgeAt(x,y)]);
+    return uint(jobs[vectorAt(x,y)]);
 }
 uint spatialVector(int x,int y,int w,int h,uint idx,bool mergeMode,uint excluded){
     const uint none=0x80008000u;
@@ -523,8 +531,8 @@ void motionUnit(uint x,uint y,uint w,uint h,bool mergeMode,uint excluded,bool sk
     if(mv==0x80008000u){failed=102;return;}
     [loop]for(uint py=y;py<y+h;py+=4){
         [loop]for(uint px=x;px<x+w;px+=4){
-            jobs[edgeAt(px,py)]=int(mv);
-            jobs[motionTag(px,py)]=skipped?2:1;
+            jobs[vectorAt(px,py)]=int(mv);
+            jobs[edgeAt(px,py)]=skipped?16:8;
         }
     }
 }
@@ -689,8 +697,8 @@ void movieMotion(uint3 id:SV_DispatchThreadID){
     uint c=id.z,shift=uint(c!=0);
     if(id.x>=(wide()>>shift) || id.y>=(highY()>>shift))return;
     uint2 luma=id.xy<<shift;
-    if(jobs[80+(luma.y>>5)]!=0 || jobs[motionTag(luma.x,luma.y)]==0)return;
-    int2 mv=unpackVector(uint(jobs[edgeAt(luma.x,luma.y)]));
+    if(jobs[80+(luma.y>>5)]!=0 || jobs[edgeAt(luma.x,luma.y)]<8)return;
+    int2 mv=unpackVector(uint(jobs[vectorAt(luma.x,luma.y)]));
     uint index=sampleOffset(id.x,id.y,c);
     int pred=compensate(int2(id.xy),mv,c);
     picture[index]=uint(clamp(pred+int(picture[index]),0,255));
@@ -761,6 +769,8 @@ void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
         bool validBlock=block<count;
         uint d=uint(jobs[blockIndex(row,block)]);
         uint x=d&2047,y=(d>>11)&2047,mode=(d>>22)&63,L=2+((d>>28)&3),c=d>>30;
+        // Inter samples have already been reconstructed by movieMotion.
+        validBlock=validBlock && mode!=35;
         uint n=1u<<L;
         // Slice origins are known from dispatch, including chroma rows.
         // Never substitute grey at an internal CU or transform boundary.
@@ -849,7 +859,7 @@ void movieInverse(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){
     uint x=d&2047,y=(d>>11)&2047,L=2+((d>>28)&3),c=d>>30,n=1u<<L;
     bool coded=jobs[80+r]==0 && i<uint(jobs[120+r]) && flags!=0;
     bool skip=flags==2;
-    bool sine=c==0 && L==2;
+    bool sine=c==0 && L==2 && ((d>>22)&63)!=35;
     int q=int(unpackQ(r));
     uint end=coded?n*n:0;
     [loop]for(uint t=lane;t<end;t+=64){
@@ -910,13 +920,36 @@ void deblock(uint3 id,bool verticalEdge){
     uint x=id.x*(verticalEdge?8:4),y=id.y*(verticalEdge?4:8);
     uint w=wide()>>factor;
     if((verticalEdge?x:y)==0 || x>=w || y>=(highY()>>factor))return;
-    if((jobs[edgeAt(x<<factor,y<<factor)]&(verticalEdge?1:2))==0)return;
+    uint lx=x<<factor,ly=y<<factor;
+    uint flags=uint(jobs[edgeAt(lx,ly)]);
+    bool edge=(flags&(verticalEdge?1:2))!=0;
+    bool weak=false;
+#if MOVIE_IP
+    if(predictive()){
+        uint px=lx-(verticalEdge?1:0),py=ly-(verticalEdge?0:1);
+        uint other=uint(jobs[edgeAt(px,py)]);
+        // H.265 8.7.2.4, one common reference. Inter/inter has bS=1
+        // only for a coded transform edge or >=1 luma sample of motion.
+        if(flags>=8 && other>=8){
+            if(c!=0)return;
+            weak=true;
+            if(!edge || ((flags|other)&4)==0){
+                int2 a=unpackVector(uint(jobs[vectorAt(lx,ly)]));
+                int2 b=unpackVector(uint(jobs[vectorAt(px,py)]));
+                if(all(abs(a-b)<4))return;
+            }
+        }else if(!edge && (flags>=8)==(other>=8))return;
+    }else
+#endif
+    if(!edge)return;
     uint row=(y<<factor)>>5;
     int qv=int(unpackQ(row));
     if(!verticalEdge && ((y<<factor)&31)==0)qv=(qv+int(unpackQ(row-1))+1)>>1;
     if(qv<16)return;
     int beta=qv<29?qv-10:2*qv-38;
-    int tc=qv<25?1:(qv<29?2:3);
+    int indexQ=qv+(weak?0:2);
+    if(indexQ<18)return;
+    int tc=indexQ<27?1:(indexQ<31?2:3);
     int dx=verticalEdge?1:int(w),dy=verticalEdge?int(w):1;
     int idx=int(sampleOffset(x,y,c));
     bool strong=false,sp=false,sq=false;
