@@ -33,14 +33,14 @@ static uint2 blockCount;
 static uint4 codedCount;
 RWBuffer<uint> workSize:register(u5);
 uint chunkBase(){return edgeBase()+32*ctuCount();}
-cbuffer WorkLimits:register(b0){uint4 limits[4];}
+cbuffer WorkLimits:register(b0){uint4 limits[14];}
 // Index counters and edge tags are the only jobs read before assignment.
 // Descriptors, SAO parameters and vectors are overwritten by the producer.
 [numthreads(128,1,1)]
 void resetFrame(uint3 id:SV_DispatchThreadID){
 
     if(id.x<16*ctuCount())jobs[edgeBase()+id.x]=0;
-    if(id.x<16)workSize[id.x]=0;
+    if(id.x<56)workSize[id.x]=0;
 }
 static const uint zig[85]={
     0,0,8,1,9,0,8,1,16,9,2,24,17,10,3,25,18,
@@ -58,11 +58,11 @@ uint2 scanCoord(uint rank,uint side,uint order){
 uint sampleOffset(uint x,uint y,uint c){
     return c==0?y*wide()+x:wide()*highY()+(c-1)*(wide()*highY()/4)+y*(wide()/2)+x;
 }
-// A reconstructed Main sample occupies only the low byte. Pending signed
-// coefficients and residuals occupy the upper half instead, so a previously
-// reconstructed surface already contains a zero residual at every pixel.
-// Both ping-pong destinations are initialized at each IDR boundary.
-int residualAt(uint index){return int(picture[index])>>16;}
+// Final samples are 0..255 and imply zero residual on reuse. A signed
+// coefficient outside +/-16384 already saturates inverseQ (minimum gain
+// 640/256). Residuals beyond this range saturate the final 8-bit sample.
+uint pendingValue(int v){return uint(clamp(v,-16384,16383)+32768);}
+int residualAt(uint index){int v=int(picture[index]);return v<256?0:v-32768;}
 void tagEdges(uint x,uint y,uint logN){
     uint n=1u<<logN;
     [loop]for(uint i=0;i<n;i+=4){
@@ -114,8 +114,10 @@ uint spatialVector(int x,int y,int w,int h,uint idx,bool mergeMode,uint excluded
 // Four disjoint indirect grids. One allocation per active row and size.
 // At most 5760 transforms per row, 34 rows. Pack start/end/row in 13/13/6 bits.
 uint chunkList(uint sizeId){return chunkBase()+sizeId*slices()*((maxBlocks()+63)/64);}
+uint fractionBase(){return chunkList(4);}
 void scheduleRow(uint code){
     if(rowId==0){
+        workSize[16]=1;workSize[18]=1;
         [unroll]for(uint k=0;k<4;k++){
             workSize[4*k]=k==0?16:64;
             workSize[4*k+2]=1;
@@ -135,13 +137,12 @@ void scheduleRow(uint code){
             }
             first=end;
         }
-        InterlockedMax(workSize[3],blockCount.x);
-        InterlockedMax(workSize[7],blockCount.y);
+        workSize[20+rowId]=blockCount.x|(blockCount.y<<16);
     }
     jobs[80+rowId]=int(code);
-    jobs[120+rowId]=int(blockCount.x|(blockCount.y<<16));
+
 }
-RWStructuredBuffer<uint> priorFrame : register(u3);
+RWBuffer<uint> priorFrame : register(u3);
 // H.265 8.5.3. Eight-tap quarter luma and four-tap eighth chroma.
 // Keep both axes at full precision until the final rounding step.
 static const int lumaFilter[32]={
@@ -162,30 +163,23 @@ groupshared int horizontalTap[176];
 void reconstructMotion(uint index,int pred){
     picture[index]=uint(clamp(pred+residualAt(index),0,255));
 }
-// All three planes have separate scratch regions. Load the halos together,
-// then share one barrier per axis across the group. Integer and one-axis
-// vectors bypass scratch storage entirely.
+// The common pass has no groupshared storage or barriers. A fractional
+// chroma vector may still have integer luma, so classify each plane.
 [numthreads(8,8,1)]
 void movieMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
     uint2 base=gid.xy*8;
     int tag=jobs[edgeAt(base.x,base.y)]>>12;
-    bool activeCell=jobs[80+(base.y>>5)]==0 && tag!=0;
+    if(jobs[80+(base.y>>5)]!=0 || tag==0)return;
     int2 mv=unpackVector(uint(jobs[vectorAt(base.x,base.y)]));
     [unroll]for(uint c=0;c<3;c++){
-        uint shift=uint(c!=0),bits=2+shift;
-        uint n=8>>shift, stride=2*n-1;
+        uint shift=uint(c!=0),bits=2+shift,n=8>>shift;
         uint2 pos=base>>shift;
         uint2 phase=uint2(mv)&((1u<<bits)-1);
         int2 origin=int2(pos)+(mv>>bits);
         int2 limit=int2(wide()>>shift,highY()>>shift)-1;
-        uint tile=c==0?0:(c==1?225:274);
         int bias=int(n/2)-1;
-        if(activeCell && all(phase!=0)){
-            [loop]for(uint j=lane;j<stride*stride;j+=64){
-                int2 src=clamp(origin+int2(j%stride,j/stride)-bias,0,limit);
-                refTile[tile+j]=int(priorFrame[sampleOffset(src.x,src.y,c)]);
-            }
-        }else if(activeCell && lane<n*n){
+        if(!all(phase!=0) && lane<n*n){
+
             uint2 xy=uint2(lane%n,lane/n);
             uint index=sampleOffset(pos.x+xy.x,pos.y+xy.y,c);
             int2 at=origin+int2(xy);
@@ -203,6 +197,31 @@ void movieMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
                     sum+=int(priorFrame[sampleOffset(src.x,src.y,c)])*tap(c,phase.x|phase.y,k);
                 }
                 reconstructMotion(index,clamp(sum>>6,0,255));
+            }
+        }
+    }
+}
+// Only cells with a two-axis filter enter this grid.
+[numthreads(8,8,1)]
+void fractionalMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
+    uint packed=uint(jobs[fractionBase()+gid.y]);
+    uint2 base=uint2(packed&65535,packed>>16);
+    bool activeCell=jobs[80+(base.y>>5)]==0;
+    int2 mv=unpackVector(uint(jobs[vectorAt(base.x,base.y)]));
+
+    [unroll]for(uint c=0;c<3;c++){
+        uint shift=uint(c!=0),bits=2+shift;
+        uint n=8>>shift, stride=2*n-1;
+        uint2 pos=base>>shift;
+        uint2 phase=uint2(mv)&((1u<<bits)-1);
+        int2 origin=int2(pos)+(mv>>bits);
+        int2 limit=int2(wide()>>shift,highY()>>shift)-1;
+        uint tile=c==0?0:(c==1?225:274);
+        int bias=int(n/2)-1;
+        if(activeCell && all(phase!=0)){
+            [loop]for(uint j=lane;j<stride*stride;j+=64){
+                int2 src=clamp(origin+int2(j%stride,j/stride)-bias,0,limit);
+                refTile[tile+j]=int(priorFrame[sampleOffset(src.x,src.y,c)]);
             }
         }
     }
@@ -293,14 +312,12 @@ void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
     // Planes are independent. Retain the original Z order within each.
     uint plane=groupId.y;
     uint base=plane==0?0:(48+16*plane)*columns();
-    uint count=jobs[80+row]==0?((uint(jobs[120+row])>>(plane==0?0:16))&65535u):0;
+    uint count=(limits[5+(row>>2)][row&3]>>(plane==0?0:16))&65535u;
     // A constant-buffer bound keeps all lanes at the same barriers.
-    [loop]for(uint block=0;block<(plane==0?limits[0].w:limits[1].w);block++){
-        bool validBlock=block<count;
-        uint d=validBlock?uint(jobs[blockIndex(row,min(base+block,maxBlocks()-1))]):0;
+    [loop]for(uint block=0;block<count;block++){
+        uint d=uint(jobs[blockIndex(row,base+block)]);
         uint x=d&2047,y=(d>>11)&2047,mode=(d>>22)&63,L=2+((d>>28)&3),c=d>>30;
-        // Inter samples have already been reconstructed by movieMotion.
-        validBlock=validBlock && mode!=35;
+
         uint n=1u<<L;
         // Slice origins are known from dispatch, including chroma rows.
         // Never substitute grey at an internal CU or transform boundary.
@@ -311,7 +328,7 @@ void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
         uint availTop=n,availLeft=n;
         if(x+n<(wide()>>shift) && zOrder(x+n,y-1,c)<startZ)availTop=2*n;
         if(y+n<endY && zOrder(x-1,y+n,c)<startZ)availLeft=2*n;
-        if(validBlock && lane<2*n){
+        if(lane<2*n){
             uint lastX=x-uint(x>0u);
             uint lastY=y-uint(y>firstY);
             uint topX=x+min(lane,availTop-1u);
@@ -328,12 +345,12 @@ void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
         // Uniform shared-memory reads let each lane form the same DC
         // value once without a separate group barrier on every block.
         int dc=0;
-        if(validBlock && mode==1){
+        if(mode==1){
             int sum=int(n);
             [loop]for(uint r=1;r<=n;r++)sum+=edgeData[64+r]+edgeData[64-r];
             dc=sum>>(L+1);
         }
-        [loop]for(uint t=lane;t<(validBlock?n*n:0);t+=64){
+        [loop]for(uint t=lane;t<n*n;t+=64){
             uint dx=t&(n-1),dy=t>>L;
             uint loc=sampleOffset(x+dx,y+dy,c);
             int sampleYuv=predictSample(mode,int(dx),int(dy),int(n),L,c,dc);
@@ -385,6 +402,8 @@ int weight(uint k,uint pos,uint L,bool sine){
 }
 // Each 4x4 workgroup handles four independent blocks. Larger kernels
 // reserve only their own transform size, with a separate 32x32 Xe variant.
+// A mirrored DCT output shares the even terms and negates the odd terms.
+// Keep the DST and small blocks scalar to preserve their lane utilization.
 #define INVERSE_KERNEL(NAME,L,lanes,SIZE,VSTAGE,DEQUANT) \
 groupshared int VSTAGE[SIZE]; \
 groupshared int DEQUANT[SIZE]; \
@@ -419,7 +438,7 @@ void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
             if(t==0)VSTAGE[off+0]=clamp((64+64*DEQUANT[off+0])>>7,-32768,32767); \
         }else if(skip){ \
             uint p=sampleOffset(x+u,y+v,c); \
-            picture[p]=uint((DEQUANT[off+t]+16)>>5)<<16; \
+            picture[p]=pendingValue((DEQUANT[off+t]+16)>>5); \
         }else{ \
             [loop]for(uint k=0;k<freq;k++){ \
                 sum+=weight(k,v,L,sine)*DEQUANT[off+k*freq+u]; \
@@ -429,12 +448,19 @@ void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
     } \
  \
     GroupMemoryBarrierWithGroupSync(); \
-    [loop]for(uint t=lane;t<(skip?0:end);t+=stepSize){ \
-        uint u=t&(n-1),v=t>>L; \
-        int sum=2048; \
-        if(dcOnly)sum+=64*VSTAGE[off+0]; \
-        else{[loop]for(uint j=0;j<freq;j++)sum+=weight(j,u,L,sine)*VSTAGE[off+v*freq+j];} \
-        picture[sampleOffset(x+u,y+v,c)]=uint(clamp(sum>>12,-32768,32767))<<16; \
+    uint pairShift=uint(L>=4); \
+    [loop]for(uint t=lane;t<(skip?0:(end>>pairShift));t+=stepSize){ \
+        uint u=t&((n>>pairShift)-1),v=t>>(L-pairShift); \
+        int evenSum=2048,oddSum=0; \
+        if(dcOnly)evenSum+=64*VSTAGE[off]; \
+        else if(L>=4){ \
+            [loop]for(uint j=0;j<freq;j+=2){ \
+                evenSum+=weight(j,u,L,false)*VSTAGE[off+v*freq+j]; \
+                oddSum+=weight(j+1,u,L,false)*VSTAGE[off+v*freq+j+1]; \
+            } \
+        }else{[loop]for(uint j=0;j<freq;j++)evenSum+=weight(j,u,L,sine)*VSTAGE[off+v*freq+j];} \
+        picture[sampleOffset(x+u,y+v,c)]=pendingValue((evenSum+oddSum)>>12); \
+        if(L>=4)picture[sampleOffset(x+n-1-u,y+v,c)]=pendingValue((evenSum-oddSum)>>12); \
     } \
 }
 INVERSE_KERNEL(inverse4,2,64,64,inverse4V,inverse4D)
@@ -477,6 +503,8 @@ void deblock(uint3 id,bool verticalEdge){
     uint factor=uint(c!=0);
     uint x=id.x*(verticalEdge?8:4),y=id.y*(verticalEdge?4:8);
     uint w=wide()>>factor;
+    // Chroma planes share a single dispatch layer, stacked vertically.
+    if(c==1 && y>=highY()/2){c=2;y-=highY()/2;}
     if((verticalEdge?x:y)==0 || x>=w || y>=(highY()>>factor))return;
     uint lx=x<<factor,ly=y<<factor;
     uint flags=edgeFlags(lx,ly);
@@ -560,11 +588,12 @@ int correction(uint x,uint y,uint c,uint params){
 [numthreads(8,8,1)]
 void movieClassify(uint3 id:SV_DispatchThreadID){
     uint c=id.z,x=id.x*8,y=id.y,shift=uint(c!=0);
+    if(c==1 && y>=highY()/2){c=2;y-=highY()/2;}
     if(x>=(wide()>>shift) || y>=(highY()>>shift))return;
     uint ctu=((y<<shift)>>5)*columns()+((x<<shift)>>5);
     uint params=uint(jobs[256+ctu*3+c]);
     uint packedDelta=0;
-    if(params!=0){
+    if((params&65535)!=0){
         [unroll]for(uint j=0;j<8;j++)packedDelta|=(uint(correction(x+j,y,c,params))&15)<<(4*j);
     }
     jobs[descBase()+sampleOffset(x,y,c)/8]=int(packedDelta);
@@ -616,8 +645,16 @@ uint motionInfo(){
             }
             uint mv=packVector(unpackVector(spatialVector(x,y,w,h,idx,merge,excluded))+diff);
             if(mv==0x80008000u)return 102;
+            // The CPU emits a partition of each 32x32 CTU. At most
+            // 16 cells per CTU and 32640 groups per picture at 1080p.
+            bool filtered=all((uint2(unpackVector(mv))&7)!=0);
+            uint dst=0;
+            if(filtered){
+                InterlockedAdd(workSize[17],(w*h)>>6,dst);
+            }
             [loop]for(uint py=y;py<y+h;py+=8){
                 [loop]for(uint px=x;px<x+w;px+=8){
+                    if(filtered)jobs[fractionBase()+dst++]=int(px|(py<<16));
                     jobs[vectorAt(px,py)]=int(mv);
                     jobs[edgeAt(px,py)]=(token&16384)!=0?8192:4096;
                 }
@@ -686,7 +723,7 @@ void cpuBlocks(uint3 id:SV_DispatchThreadID){
                 uint k=firstbithigh(mask);mask^=1u<<k;
                 uint2 xy=startXY+scanCoord(k,4,order);
                 maxAxis=max(maxAxis,max(xy.x-sx,xy.y-sy));
-                picture[sampleOffset(xy.x,xy.y,c)]=syntaxWords[p++]<<16;
+                picture[sampleOffset(xy.x,xy.y,c)]=pendingValue(int(syntaxWords[p++]<<16)>>16);
             }
             if(g==0)break;
         }

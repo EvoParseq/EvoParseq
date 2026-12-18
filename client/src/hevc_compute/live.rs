@@ -56,7 +56,107 @@ const STAGES: [&str; 13] = [
     "finish",
     "display",
 ];
+// Reuse the two completion slots. Detailed samples use the existing
+// stage timestamps. The other P pictures need just two timestamps.
+struct Span {
+    clock: ID3D11Query,
+    start: ID3D11Query,
+    end: ID3D11Query,
+    active: bool,
+}
+impl Span {
+    fn new(gpu: &Gpu) -> Result<Self> {
+        Ok(Self {
+            clock: gpu.query(D3D11_QUERY_TIMESTAMP_DISJOINT)?,
+            start: gpu.query(D3D11_QUERY_TIMESTAMP)?,
+            end: gpu.query(D3D11_QUERY_TIMESTAMP)?,
+            active: false,
+        })
+    }
+    fn take(&mut self, ctx: &ID3D11DeviceContext) -> Option<f64> {
+        if !std::mem::take(&mut self.active) {
+            return None;
+        }
+        let mut clock = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
+        let (mut a, mut b) = (0u64, 0u64);
+        // SAFETY: the corresponding DXGI completion has already signalled.
+        // Metadata only. Missing timestamps never trigger a poll, wait or flush.
+        unsafe {
+            let flag = D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32;
+            ctx.GetData(
+                &self.clock,
+                Some(std::ptr::from_mut(&mut clock).cast()),
+                std::mem::size_of_val(&clock) as u32,
+                flag,
+            )
+            .ok()?;
+            if clock.Disjoint.as_bool() || clock.Frequency == 0 {
+                return None;
+            }
+            ctx.GetData(
+                &self.start,
+                Some(std::ptr::from_mut(&mut a).cast()),
+                8,
+                flag,
+            )
+            .ok()?;
+            ctx.GetData(&self.end, Some(std::ptr::from_mut(&mut b).cast()), 8, flag)
+                .ok()?;
+        }
+        (a != 0 && b > a).then(|| (b - a) as f64 * 1e6 / clock.Frequency as f64)
+    }
+}
+const WINDOW: usize = 120;
+struct Tail {
+    times: [u32; WINDOW],
+    count: usize,
+    missing: usize,
+}
+impl Tail {
+    fn new() -> Self {
+        Self {
+            times: [0; WINDOW],
+            count: 0,
+            missing: 0,
+        }
+    }
+    fn push(&mut self, value: Option<f64>) -> Option<serde_json::Value> {
+        let Some(us) = value.filter(|v| v.is_finite() && *v > 0.) else {
+            self.missing += 1;
+            return None;
+        };
+        self.times[self.count] = us.round() as u32;
+        self.count += 1;
+        if self.count < WINDOW {
+            return None;
+        }
+        self.times.sort_unstable();
+        let at = |p: usize| self.times[(WINDOW * p).div_ceil(100) - 1];
+        let result = serde_json::json!({"samples":WINDOW,"missing":self.missing,"p50_us":at(50),"p95_us":at(95),"p99_us":at(99),"max_us":at(100)});
+        self.count = 0;
+        self.missing = 0;
+        Some(result)
+    }
+}
+#[test]
+fn tails_keep_stalls_and_exclude_missing() {
+    let mut t = Tail::new();
+    assert!(t.push(None).is_none());
+    for v in (2..=WINDOW).rev() {
+        assert!(t.push(Some(v as f64)).is_none());
+    }
+    let r = t.push(Some(1.)).unwrap();
+    assert_eq!(r["p50_us"], 60);
+    assert_eq!(r["p95_us"], 114);
+    assert_eq!(r["p99_us"], 119);
+    assert_eq!(r["max_us"], 120);
+    assert_eq!(r["missing"], 1);
+    assert_eq!((t.count, t.missing), (0, 0));
+}
 struct Timing {
+    spans: [Span; 2],
+    tail: Tail,
+    probe: Option<Option<serde_json::Value>>,
     clock: ID3D11Query,
     stamps: Vec<ID3D11Query>,
     pending: Option<usize>,
@@ -80,6 +180,9 @@ fn intervals(ticks: &[u64], frequency: u64) -> Option<Vec<f64>> {
 impl Timing {
     fn new(gpu: &Gpu) -> Result<Self> {
         Ok(Self {
+            spans: [Span::new(gpu)?, Span::new(gpu)?],
+            tail: Tail::new(),
+            probe: None,
             clock: gpu.query(D3D11_QUERY_TIMESTAMP_DISJOINT)?,
             stamps: (0..=STAGES.len())
                 .map(|_| gpu.query(D3D11_QUERY_TIMESTAMP))
@@ -103,8 +206,15 @@ impl Timing {
     ) -> bool {
         self.waits += u32::from(waited);
         if self.pending == Some(slot) {
-            self.log(ctx);
+            let total = self.log(ctx);
+            if !self.key && self.output {
+                self.observe(total);
+            }
             self.pending = None;
+        }
+        if self.spans[slot].active {
+            let total = self.spans[slot].take(ctx);
+            self.observe(total);
         }
         let now = Instant::now();
         if self.pending.is_some() || now < self.next {
@@ -122,7 +232,16 @@ impl Timing {
         }
         true
     }
-    fn log(&self, ctx: &ID3D11DeviceContext) {
+    fn observe(&mut self, total: Option<f64>) {
+        if let Some(report) = self.tail.push(total) {
+            if let Some(latest) = &mut self.probe {
+                *latest = Some(report)
+            } else {
+                crate::event_log::record("INFO", "evohevc_p_gpu_window", report);
+            }
+        }
+    }
+    fn log(&self, ctx: &ID3D11DeviceContext) -> Option<f64> {
         let mut clock = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
         let mut ticks = [0u64; STAGES.len() + 1];
         // SAFETY: only timestamp metadata, after the corresponding DXGI
@@ -140,19 +259,20 @@ impl Timing {
                 || clock.Disjoint.as_bool()
                 || clock.Frequency == 0
             {
-                return;
+                return None;
             }
             for (q, v) in self.stamps.iter().zip(&mut ticks) {
                 if ctx
                     .GetData(q, Some(std::ptr::from_mut(v).cast()), 8, flag)
                     .is_err()
                 {
-                    return;
+                    return None;
                 }
             }
         }
         if let Some(us) = intervals(&ticks, clock.Frequency) {
-            let mut fields = serde_json::json!({"idr":self.key,"output":self.output,"total_us":us.iter().sum::<f64>(),"queue_waits":self.waits,"picture_cleared":self.picture_cleared});
+            let us_total = us.iter().sum::<f64>();
+            let mut fields = serde_json::json!({"idr":self.key,"output":self.output,"total_us":us_total,"queue_waits":self.waits,"picture_cleared":self.picture_cleared});
             for (name, t) in STAGES.iter().zip(us) {
                 if (*name != "clear_picture" || self.picture_cleared)
                     && (*name != "motion" || !self.key)
@@ -162,7 +282,9 @@ impl Timing {
                 }
             }
             crate::event_log::record("INFO", "evohevc_gpu_us", fields);
+            return Some(us_total);
         }
+        None
     }
 }
 #[test]
@@ -182,13 +304,115 @@ fn gpu_intervals_reject_missing_or_reversed_ticks() {
 
 const MAX: usize = crate::video_output::MAX_BYTES;
 type View = Option<ID3D11UnorderedAccessView>;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT,
+};
+fn compact_supported(device: &ID3D11Device) -> bool {
+    let mut features = D3D11_FEATURE_DATA_D3D11_OPTIONS2::default();
+    let mut support = D3D11_FEATURE_DATA_FORMAT_SUPPORT2 {
+        InFormat: DXGI_FORMAT_R16_UINT,
+        ..Default::default()
+    };
+    let mask =
+        (D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD.0 | D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE.0) as u32;
+    // SAFETY: documented feature/structure pairs with exact sizes.
+    unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D11_FEATURE_D3D11_OPTIONS2,
+                std::ptr::from_mut(&mut features).cast(),
+                std::mem::size_of_val(&features) as u32,
+            )
+            .is_ok()
+            && features.TypedUAVLoadAdditionalFormats.as_bool()
+            && device
+                .CheckFeatureSupport(
+                    D3D11_FEATURE_FORMAT_SUPPORT2,
+                    std::ptr::from_mut(&mut support).cast(),
+                    std::mem::size_of_val(&support) as u32,
+                )
+                .is_ok()
+            && support.OutFormatSupport2 & mask == mask
+    }
+}
+fn picture_view(
+    device: &ID3D11Device,
+    samples: u32,
+    format: DXGI_FORMAT,
+) -> Result<ID3D11UnorderedAccessView> {
+    let mut buffer = None;
+    let mut view = None;
+    let bytes = if format == DXGI_FORMAT_R16_UINT { 2 } else { 4 };
+    // SAFETY: each typed view spans one complete allocation. Width/height
+    // were bounded before computing the padded 4:2:0 plane sizes.
+    unsafe {
+        device.CreateBuffer(
+            &D3D11_BUFFER_DESC {
+                ByteWidth: samples * bytes,
+                BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+                ..Default::default()
+            },
+            None,
+            Some(&mut buffer),
+        )?;
+        let buffer = buffer.context("picture storage")?;
+        device.CreateUnorderedAccessView(
+            &buffer,
+            Some(&D3D11_UNORDERED_ACCESS_VIEW_DESC {
+                Format: format,
+                ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D11_BUFFER_UAV {
+                        NumElements: samples,
+                        ..Default::default()
+                    },
+                },
+            }),
+            Some(&mut view),
+        )?;
+    }
+    view.context("picture view")
+}
+fn references(
+    device: &ID3D11Device,
+    samples: u32,
+) -> Result<([ID3D11UnorderedAccessView; 2], u32)> {
+    let pair = |format| -> Result<_> {
+        Ok([
+            picture_view(device, samples, format)?,
+            picture_view(device, samples, format)?,
+        ])
+    };
+    if compact_supported(device) {
+        if let Ok(views) = pair(DXGI_FORMAT_R16_UINT) {
+            return Ok((views, 16));
+        }
+    }
+    Ok((pair(DXGI_FORMAT_R32_UINT)?, 32))
+}
+#[test]
+fn compact_coefficients_preserve_inverse_quantization() {
+    for q in 0usize..=29 {
+        let scale = [40i32, 45, 51, 57, 64, 72][q % 6] * (16i32 << (q / 6));
+        for shift in 5u32..=8 {
+            let inverse = |x: i32| ((x * scale + (1 << (shift - 1))) >> shift).clamp(-32768, 32767);
+            for level in [-32767i32, -16385, -16384, 16383, 16384, 32767] {
+                let stored = level.clamp(-16384, 16383) + 32768;
+                assert!((256..=65535).contains(&stored));
+                assert_eq!(inverse(level), inverse(stored - 32768));
+            }
+        }
+    }
+}
+
 pub(crate) struct Decoder {
+    pub(super) reference_bits: u32,
     dxgi: IDXGIDevice2,
     done: [Completion; 2],
     slot: Option<usize>,
     timing: Option<Timing>,
     gpu: Gpu,
-    shaders: [ID3D11ComputeShader; 16],
+    shaders: [ID3D11ComputeShader; 17],
     cpu: super::cpu_probe::Upload,
     data: ID3D11Buffer,
     args: ID3D11Buffer,
@@ -299,6 +523,7 @@ impl Decoder {
                 kernel!("inverse32")
             },
             kernel!("nativeDisplay"),
+            kernel!("fractionalMotion"),
         ];
         let rows = height.div_ceil(32);
         let cpu = super::cpu_probe::Upload::new(&gpu, (width / 32 * rows * 2048) as usize)?;
@@ -311,12 +536,12 @@ impl Decoder {
         }
         let mut args = None;
         let mut limits = None;
-        // SAFETY: the four GPU-generated records are DispatchIndirect XYZ
-        // and a uniform loop bound. Neither buffer is CPU accessible.
+        // SAFETY: the GPU-generated records are DispatchIndirect XYZ
+        // and per-row uniform loop bounds. Neither buffer is CPU accessible.
         unsafe {
             device.CreateBuffer(
                 &D3D11_BUFFER_DESC {
-                    ByteWidth: 64,
+                    ByteWidth: 224,
                     BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
                     MiscFlags: D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS.0 as u32,
                     ..Default::default()
@@ -326,7 +551,7 @@ impl Decoder {
             )?;
             device.CreateBuffer(
                 &D3D11_BUFFER_DESC {
-                    ByteWidth: 64,
+                    ByteWidth: 224,
                     BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
                     ..Default::default()
                 },
@@ -336,7 +561,7 @@ impl Decoder {
         }
         let args = args.context("EvoHEVC dispatch arguments")?;
         let mut work = None;
-        // SAFETY: sixteen typed u32 entries span both 64-byte buffers.
+        // SAFETY: 56 typed u32 entries span both 224-byte buffers.
         unsafe {
             device.CreateUnorderedAccessView(
                 &args,
@@ -345,7 +570,7 @@ impl Decoder {
                     ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
                     Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
                         Buffer: D3D11_BUFFER_UAV {
-                            NumElements: 16,
+                            NumElements: 56,
                             ..Default::default()
                         },
                     },
@@ -356,14 +581,16 @@ impl Decoder {
         let columns = width / 32;
         let chunks = (96 * columns).div_ceil(64);
         let view = |n| gpu.view(&gpu.buffer(n, None)?).map(Some);
+        let ([picture, prior], reference_bits) = references(device, pixels * 3 / 2)?;
         let views = [
-            view(256 + rows * ((3 + 192 + 32) * columns + 4 * chunks))?,
-            view(pixels * 3 / 2)?,
+            view(256 + rows * ((3 + 192 + 32 + 16) * columns + 4 * chunks))?,
+            Some(picture),
             view(257)?,
-            view(pixels * 3 / 2)?,
+            Some(prior),
         ];
         Ok(Self {
             dxgi,
+            reference_bits,
             done: [Completion::new()?, Completion::new()?],
             slot: Some(0),
             timing: None,
@@ -380,6 +607,22 @@ impl Decoder {
             height,
             sequence: None,
         })
+    }
+    pub(super) fn measure_probe(&mut self) -> Result<()> {
+        let mut timer = Timing::new(&self.gpu)?;
+        timer.probe = Some(None);
+        self.timing = Some(timer);
+        Ok(())
+    }
+    pub(super) fn probe_window(&mut self) -> Option<serde_json::Value> {
+        self.timing.as_mut()?.probe.as_mut()?.take()
+    }
+    pub(super) fn finish_probe(self) -> Result<()> {
+        // Consume the decoder so these auto-reset events cannot be reused.
+        for slot in &self.done {
+            slot.acquire()?;
+        }
+        Ok(())
     }
     pub(crate) fn enable_timing(&mut self) {
         if crate::event_log::enabled() {
@@ -443,6 +686,16 @@ impl Decoder {
             .as_mut()
             .is_some_and(|t| t.begin(ctx, slot, idr, output.is_some(), waited, reset_picture));
 
+        let brief = !measure && !idr && output.is_some() && self.timing.is_some();
+        if brief {
+            let span = &mut self.timing.as_mut().unwrap().spans[slot];
+            // SAFETY: disjoint from the detailed interval and the prior slot use.
+            unsafe {
+                ctx.Begin(&span.clock);
+                ctx.End(&span.start);
+            }
+            span.active = true;
+        }
         let stamp = |i: usize| {
             if measure {
                 // SAFETY: indices correspond to the sampled stage boundaries.
@@ -463,15 +716,15 @@ impl Decoder {
             self.dispatch(0, (rows * (w / 32) * 16).div_ceil(128), 1, 1);
             stamp(2);
             // The IDR and first P overwrite both destinations after any
-            // malformed chain. Further valid pictures consume signed high
-            // halves and leave reconstructed 8-bit samples in every slot.
+            // malformed chain. Further valid pictures consume the tagged
+            // residuals and leave reconstructed 8-bit samples in every slot.
             if reset_picture {
                 ctx.ClearUnorderedAccessViewUint(self.views[1].as_ref().unwrap(), &[0; 4]);
             }
         }
         stamp(3);
         // SAFETY: the work UAV is unbound before indirect dispatch.
-        // Only 64 bytes of scheduling metadata are copied on the GPU.
+        // Only 224 bytes of scheduling metadata are copied on the GPU.
         unsafe {
             ctx.CSSetShaderResources(1, Some(std::slice::from_ref(&self.cpu.view)));
             self.dispatch(1, rows, 1, 1);
@@ -491,15 +744,20 @@ impl Decoder {
         }
         if !idr {
             self.dispatch(3, w / 8, rows * 4, 1);
+            // SAFETY: fifth indirect record, no bound work UAV.
+            unsafe {
+                ctx.CSSetShader(&self.shaders[16], None);
+                ctx.DispatchIndirect(&self.args, 64);
+            }
         }
         stamp(6);
         self.dispatch(4, rows, 3, 1);
         stamp(7);
-        self.dispatch(5, w.div_ceil(64), rows, 3);
+        self.dispatch(5, w.div_ceil(64), rows, 2);
         stamp(8);
-        self.dispatch(6, w / 32, rows.div_ceil(2), 3);
+        self.dispatch(6, w / 32, rows.div_ceil(2), 2);
         stamp(9);
-        self.dispatch(7, w.div_ceil(64), 4 * rows, 3);
+        self.dispatch(7, w.div_ceil(64), 4 * rows, 2);
         stamp(10);
         self.dispatch(8, (area * 3 / 2).div_ceil(1024), 1, 1);
         stamp(11);
@@ -518,6 +776,14 @@ impl Decoder {
             self.dispatch(stage, width.div_ceil(16), height.div_ceil(8), 1);
         }
         stamp(13);
+        if brief {
+            let span = &self.timing.as_ref().unwrap().spans[slot];
+            // SAFETY: exact pair for the short interval above.
+            unsafe {
+                ctx.End(&span.end);
+                ctx.End(&span.clock);
+            }
+        }
         if measure {
             // SAFETY: matches the single Begin for this batch.
             unsafe {
@@ -546,7 +812,7 @@ impl Decoder {
             crate::event_log::record(
                 "INFO",
                 "evohevc_cpu_cabac",
-                serde_json::json!({"uma":self.cpu.uma(),"workers":workers,"packed_bytes":packed,"elapsed_us":elapsed.as_micros(),"gpu_slot_wait_us":wait_us,"picture_cleared":reset_picture,"native_output":output.map(|(_,size)|size==(w,self.height)),"idr":idr}),
+                serde_json::json!({"uma":self.cpu.uma(),"workers":workers,"packed_bytes":packed,"elapsed_us":elapsed.as_micros(),"gpu_slot_wait_us":wait_us,"picture_cleared":reset_picture,"reference_bits":self.reference_bits,"native_output":output.map(|(_,size)|size==(w,self.height)),"idr":idr}),
             );
         }
         self.slot = Some(slot ^ 1);
@@ -580,6 +846,22 @@ fn gpu_timing_waits_for_the_original_slot() -> Result<()> {
     assert!(!timer.begin(&gpu.ctx, 0, false, true, waited, true));
     assert!(timer.pending.is_none());
     assert!(!timer.picture_cleared);
+    let span = &mut timer.spans[1];
+    // SAFETY: exercise the short timestamps in isolation, using the same
+    // completion event as the renderer. No pixel resource is involved.
+    unsafe {
+        gpu.ctx.Begin(&span.clock);
+        gpu.ctx.End(&span.start);
+        gpu.ctx.End(&span.end);
+        gpu.ctx.End(&span.clock);
+        dxgi.EnqueueSetEvent(event.0)?;
+    }
+    span.active = true;
+    let waited = event.acquire()?;
+    assert!(!timer.begin(&gpu.ctx, 1, false, true, waited, false));
+    assert!(!timer.spans[1].active);
+    assert_eq!(timer.tail.count + timer.tail.missing, 2);
+    picture_view(&gpu.device, 256 * 128, DXGI_FORMAT_R32_UINT)?;
     Ok(())
 }
 #[test]

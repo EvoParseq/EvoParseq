@@ -55,13 +55,13 @@ pub(super) fn distribution(mut times: Vec<f64>) -> serde_json::Value {
     }
     times.sort_by(f64::total_cmp);
     let at = |p: usize| times[(times.len() * p).div_ceil(100) - 1];
-    json!({"samples":times.len(),"p50_us":at(50),"p95_us":at(95),"max_us":at(100)})
+    json!({"samples":times.len(),"p50_us":at(50),"p95_us":at(95),"p99_us":at(99),"max_us":at(100)})
 }
 
 pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Result<()> {
     let v = match target {
-        "intel" | "intel-live" | "intel-cpu" | "intel-hybrid" => INTEL,
-        "amd" | "amd-live" | "amd-cpu" | "amd-hybrid" => AMD,
+        "intel-60" | "intel" | "intel-live" | "intel-cpu" | "intel-hybrid" => INTEL,
+        "amd-60" | "amd" | "amd-live" | "amd-cpu" | "amd-hybrid" => AMD,
         _ => anyhow::bail!("choose intel or amd"),
     };
     let adapter = crate::gpu_windows::enumerate()?
@@ -78,9 +78,74 @@ pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Re
     if matches!(target, "amd-cpu" | "intel-cpu") {
         return super::cpu_probe::run(&gpu, input, log);
     }
+    if matches!(target, "amd-60" | "intel-60") {
+        return paced(&gpu, input, log);
+    }
     let mut usage = crate::logging::load::Sampler::new();
     replay(&gpu, input, log)?;
     writeln!(log, "{}", json!({"offline_process_load":usage.sample()}))?;
+    Ok(())
+}
+fn output_texture(gpu: &Gpu, w: u32, h: u32) -> Result<ID3D11Texture2D> {
+    // SAFETY: dimensions are validated and the isolated texture is UAV-only.
+    unsafe {
+        let mut texture = None;
+        gpu.device.CreateTexture2D(
+            &D3D11_TEXTURE2D_DESC {
+                Width: w,
+                Height: h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+                ..Default::default()
+            },
+            None,
+            Some(&mut texture),
+        )?;
+        texture.context("output")
+    }
+}
+// Diagnostic playback only. No verification pass, readback, network or Present.
+// Use absolute deadlines, keeping the live decoder's existing two-slot bound.
+fn paced(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
+    use std::time::{Duration, Instant};
+    let (w, h, profile) = size(input)?;
+    ensure!(profile == b'5', "paced replay needs EVH5");
+    let mut decoder = super::Decoder::create(&gpu.device, &gpu.ctx, w, h)?;
+    let texture = output_texture(gpu, w, h)?;
+    decoder.measure_probe()?;
+    let mut buf = vec![0u32; 5 + crate::video_output::MAX_BYTES / 4];
+    let mut frames = 0usize;
+    let mut load = crate::logging::load::Sampler::new();
+    let start = Instant::now();
+    while packet(input, &mut buf, frames)? {
+        // SAFETY: the initialized payload length is checked by packet.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(buf[5..].as_ptr().cast::<u8>(), buf[0] as usize) };
+        let key = crate::video_stream::hevc_configuration(bytes).is_some();
+        let due = start + Duration::from_secs_f64(frames as f64 / 60.);
+        if let Some(wait) = due.checked_duration_since(Instant::now()) {
+            std::thread::sleep(wait)
+        }
+        decoder.submit(bytes, key, Some((&texture, (w, h))))?;
+        if let Some(window) = decoder.probe_window() {
+            writeln!(log, "{}", json!({"evohevc_p_gpu_window":window}))?;
+        }
+        frames += 1;
+    }
+    ensure!(frames > 0, "empty replay");
+    decoder.finish_probe()?;
+    let elapsed = start.elapsed().as_secs_f64();
+    writeln!(
+        log,
+        "{}",
+        json!({"offline_process_load":load.sample(),"frames":frames,"reference_bits":decoder.reference_bits,"target_fps":60,"elapsed_s":elapsed,"presented":false,"verified":false})
+    )?;
     Ok(())
 }
 // Offline EVH5 replay through the actual live decoder and RGBA output.
@@ -116,25 +181,7 @@ fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
         let mut srv = None;
         gpu.device
             .CreateShaderResourceView(&data, None, Some(&mut srv))?;
-        let mut texture = None;
-        gpu.device.CreateTexture2D(
-            &D3D11_TEXTURE2D_DESC {
-                Width: w,
-                Height: h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM,
-                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
-                    Count: 1,
-                    Quality: 0,
-                },
-                BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
-                ..Default::default()
-            },
-            None,
-            Some(&mut texture),
-        )?;
-        let texture = texture.context("output")?;
+        let texture = output_texture(gpu, w, h)?;
         ctx.Begin(&timer);
         while packet(input, &mut packet_buf, frames)? {
             let bytes = std::slice::from_raw_parts(
@@ -222,7 +269,7 @@ fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
     writeln!(
         log,
         "{}",
-        json!({"exact_samples":reference_words*4*frames,"frames":frames,"keys":keys,"p_gpu":distribution(delta),"idr_gpu":distribution(intra),"verified":status[..frames].iter().filter(|v|**v==0x80000000).count(),"first_failed":first,"code":first.map(|i|status[i]&0x7fff_ffff)})
+        json!({"reference_bits":decoder.reference_bits,"exact_samples":reference_words*4*frames,"frames":frames,"keys":keys,"p_gpu":distribution(delta),"idr_gpu":distribution(intra),"verified":status[..frames].iter().filter(|v|**v==0x80000000).count(),"first_failed":first,"code":first.map(|i|status[i]&0x7fff_ffff)})
     )?;
     if let Some(frame) = first {
         anyhow::bail!(
@@ -296,6 +343,15 @@ mod tests {
         assert_eq!(report["keys"], 1);
         assert_eq!(report["first_failed"], serde_json::Value::Null);
         assert_eq!(report["frames"], 6);
+        let mut paced_log = Vec::new();
+        paced(
+            &gpu,
+            &mut &include_bytes!("fixtures/motion_qp.evh")[..],
+            &mut paced_log,
+        )?;
+        let sample: serde_json::Value = serde_json::from_slice(&paced_log)?;
+        assert_eq!(sample["frames"], 6);
+        assert_eq!(sample["verified"], false);
         let mut corrupt = include_bytes!("fixtures/motion_qp.evh").to_vec();
         // Alter only the expected checksum of the IDR. All references must
         // still decode correctly, independent of the diagnostic comparison.

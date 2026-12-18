@@ -36,6 +36,7 @@ fn compile_evohevc() {
         "inverse32Xe",
         "nativeDisplay",
         "movieMotion",
+        "fractionalMotion",
         "moviePredict",
         "movieVertical",
         "movieHorizontal",
