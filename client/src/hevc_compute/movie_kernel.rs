@@ -134,7 +134,7 @@ static const uint initP[147]={
 };
 #endif
 groupshared uint states[147];
-groupshared uint nzAt[16],magnitudes[16],cg[64];
+groupshared uint nzAt[16];
 groupshared uint puMode[16],chromaFlags[5];
 static uint rowId,blockCount;
 #ifdef EVO_LIVE
@@ -144,6 +144,15 @@ RWBuffer<uint> workSize:register(u5);
 uint chunkBase(){return edgeBase()+32*ctuCount();}
 cbuffer WorkLimits:register(b0){uint4 limits;}
 #endif
+// The entropy lane advances monotonically. Fetch each aligned input
+// word once, including across emulation-prevention byte boundaries.
+static uint inputWord;
+uint entropyByte(){
+    if(cursor>=lengthBytes){failed=1;return 0;}
+    uint byteIndex=cursor++;
+    if((byteIndex&3)==0)inputWord=stream[5+(byteIndex>>2)];
+    return (inputWord>>(8*(byteIndex&3)))&255;
+}
 // Hold the nine CABAC offset bits above a 16-bit lookahead. A regular
 // decision consumes at most seven bits. Keep 7..14 buffered between
 // decisions so the common path only shifts, without a per-bit reader.
@@ -152,9 +161,9 @@ void movieAdvance(uint n){
     if(bitsLeft<n){failed=1;bitsLeft=0;return;}
     bitsLeft-=n;
     if(bitsLeft<7 && cursor<lengthBytes){
-        uint v=octet(cursor++);
+        uint v=entropyByte();
         if(zeros==2 && v==3){
-            v=octet(cursor++);
+            v=entropyByte();
             if(v>3)failed=1;
             zeros=0;
         }
@@ -199,7 +208,12 @@ uint bypassBits(uint n){
     [loop]while(n!=0){
         uint bits=min(7u,n);
         movieAdvance(bits);
-        uint quotient=(offset>>16)/span;
+        // The numerator is below 65536. A float estimate plus an exact
+        // integer correction avoids a variable integer divide per batch.
+        uint numerator=offset>>16;
+        uint quotient=uint(float(numerator)/float(span));
+        quotient-=uint(quotient*span>numerator);
+        quotient+=uint((quotient+1)*span<=numerator);
         offset-=(quotient*span)<<16;
         value=(value<<bits)|quotient;
         n-=bits;
@@ -281,18 +295,21 @@ void residual(uint L,uint c,uint mode,uint addr){
     uint high=scanRank(x>>2,y>>2,side,order);
     uint tail=scanRank(x&3,y&3,4,order);
     uint one=1;
-    [loop]for(uint h=0;h<side*side;h++)cg[h]=0;
+    // At most 8x8 coefficient groups. Keep significance in registers
+    // instead of clearing a shared array before every transform.
+    uint2 significant=0;
     [loop]for(int gi=int(high);gi>=0;gi--){
         uint g=uint(gi);
         uint2 groupXY=scanCoord(g,side,order);
         uint k=groupXY.y*side+groupXY.x;
         uint mask=0;
-        if(groupXY.x+1<side)mask=cg[k+1];
-        if(groupXY.y+1<side)mask+=2*cg[k+side];
+        if(groupXY.x+1<side)mask=((k+1<32?significant.x:significant.y)>>((k+1)&31))&1;
+        if(groupXY.y+1<side)mask|=2*(((k+side<32?significant.x:significant.y)>>((k+side)&31))&1);
         if(g!=0 && g!=high){
             if(ctxBin(56+(chroma?2:0)+uint(mask!=0))==0)continue;
         }
-        cg[k]=1;
+        uint flag=1u<<(k&31);
+        if(k<32)significant.x|=flag;else significant.y|=flag;
         uint nz=0;
         [loop]for(int si=(g==high?int(tail):15);si>=0;si--){
             uint2 p=scanCoord(uint(si),4,order);
@@ -300,26 +317,28 @@ void residual(uint L,uint c,uint mode,uint addr){
             if(!infer){if(ctxBin(60+sigIndex(L,chroma,order,g,mask,p))==0)continue;}
             p+=groupXY*4;
             nzAt[nz]=addr+p.x+p.y*(wide()>>uint(chroma));
-            magnitudes[nz]=1;
             nz++;
         }
         if(failed!=0)return;
         if(nz==0)continue;
         uint setId=uint(one==0)+((g>0&&!chroma)?2:0);
         uint firstBig=16;
+        // Only the first eight nonzero levels carry greater-than-one flags.
+        uint greater=0;
         one=1;
         [loop]for(uint j=0;j<min(8u,nz);j++){
             if(ctxBin(102+(chroma?16:0)+4*setId+one)!=0){
-                magnitudes[j]=2;
+                greater|=1u<<j;
                 firstBig=min(firstBig,j);
                 one=0;
             }else if(one!=0)one=min(one+1,3u);
         }
-        if(firstBig<8)magnitudes[firstBig]+=ctxBin(126+(chroma?4:0)+setId);
+        uint extra=0;
+        if(firstBig<8)extra=ctxBin(126+(chroma?4:0)+setId);
         uint signs=bypassBits(nz);
         uint rice=0;
         [loop]for(uint j=0;j<nz;j++){
-            uint value=magnitudes[j];
+            uint value=1+((greater>>j)&1)+(j==firstBig?extra:0);
             if(value==(j>=8?1:(j==firstBig?3:2))){
                 value+=movieRice(rice);
                 if(value>(3u<<rice))rice=min(4u,rice+1);
@@ -625,6 +644,8 @@ uint movieRow(){
     if(offset>=span || failed!=0)return 84;
     // take(9) leaves the low seven bits of the second RBSP byte.
     offset=(offset<<16)|((cached&127)<<9);
+    inputWord=0;
+    if((cursor&3)!=0 && cursor<lengthBytes)inputWord=stream[5+(cursor>>2)];
     qp=int(unpackQ(rowId));
 #if MOVIE_IP
     if(predictive()){
