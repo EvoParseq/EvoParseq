@@ -1861,10 +1861,12 @@ impl Session {
             let Some(Hardware::Evo(decoder, _)) = &self.hardware else {
                 return Err(unavailable("video-evohevc-deferred"));
             };
+            // Consume the deferral before any fallible operation. Only a
+            // successful conversion makes this back buffer presentable.
+            renderer.pending_present = false;
             renderer.deferred_compute = None;
             let size = renderer.compute_size()?;
             if size.0 == 0 || size.1 == 0 {
-                renderer.pending_present = false;
                 update(shared, |s| s.presentations_not_visible += 1);
                 return Ok(true);
             }
@@ -1872,6 +1874,7 @@ impl Session {
             decoder
                 .display_latest(&back, size)
                 .map_err(|_| unavailable("video-evohevc-output"))?;
+            renderer.pending_present = true;
             if crate::event_log::enabled()
                 && renderer
                     .compute_log

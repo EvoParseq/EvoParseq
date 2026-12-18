@@ -103,8 +103,10 @@ pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Re
         );
     })?;
     let v = match target {
-        "intel-60" | "intel" | "intel-live" | "intel-cpu" | "intel-hybrid" => INTEL,
-        "amd-60" | "amd" | "amd-live" | "amd-cpu" | "amd-hybrid" => AMD,
+        "intel-window" | "intel-60" | "intel" | "intel-live" | "intel-cpu" | "intel-hybrid" => {
+            INTEL
+        }
+        "amd-window" | "amd-60" | "amd" | "amd-live" | "amd-cpu" | "amd-hybrid" => AMD,
         _ => anyhow::bail!("choose intel or amd"),
     };
     let adapter = crate::gpu_windows::enumerate()?
@@ -125,7 +127,14 @@ pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Re
         return paced(&gpu, input, log);
     }
     let mut usage = crate::logging::load::Sampler::new();
-    replay(&gpu, input, log, bits).inspect_err(|error| {
+    replay_output(
+        &gpu,
+        input,
+        log,
+        bits,
+        matches!(target, "intel-window" | "amd-window"),
+    )
+    .inspect_err(|error| {
         // Only report known classification and numeric HRESULT, never paths or driver text.
         let reason = error
             .downcast_ref::<super::live::CompactFailure>()
@@ -203,7 +212,17 @@ fn paced(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
 }
 // Offline EVH5 replay through the actual live decoder and RGBA output.
 // Only a separate array of pass/fail words is staged after all frames.
+#[cfg(test)]
 fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write, bits: Option<u32>) -> Result<()> {
+    replay_output(gpu, input, log, bits, false)
+}
+fn replay_output(
+    gpu: &Gpu,
+    input: &mut dyn Read,
+    log: &mut dyn Write,
+    bits: Option<u32>,
+    windowed: bool,
+) -> Result<()> {
     let (w, h, profile) = size(input)?;
     ensure!(matches!(profile, b'5' | b'6'), "replay needs EVH5 or EVH6");
     // Only EVH6 contains independent reference pixels. Offline only.
@@ -234,7 +253,8 @@ fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write, bits: Option<u32
         let mut srv = None;
         gpu.device
             .CreateShaderResourceView(&data, None, Some(&mut srv))?;
-        let texture = output_texture(gpu, w, h)?;
+        let size = if windowed { (1936, 1133) } else { (w, h) };
+        let texture = output_texture(gpu, size.0, size.1)?;
         ctx.Begin(&timer);
         while packet(input, &mut packet_buf, frames)? {
             let bytes = std::slice::from_raw_parts(
@@ -246,7 +266,13 @@ fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write, bits: Option<u32
             let start = gpu.query(D3D11_QUERY_TIMESTAMP)?;
             let finish = gpu.query(D3D11_QUERY_TIMESTAMP)?;
             ctx.End(&start);
-            let submitted = decoder.submit(bytes, key, Some((&texture, (w, h))), None);
+            let submitted = if windowed {
+                decoder
+                    .submit(bytes, key, None, None)
+                    .and_then(|()| decoder.display_latest(&texture, size))
+            } else {
+                decoder.submit(bytes, key, Some((&texture, size)), None)
+            };
             ctx.End(&finish);
             submitted?;
             stamps.push((start, finish, key));
@@ -402,7 +428,8 @@ mod tests {
         {
             let mut input = &include_bytes!("fixtures/motion_qp.evh")[..];
             let (w, h, _) = size(&mut input)?;
-            let mut decoder = super::Decoder::create(&gpu.device, &gpu.ctx, w, h, None)?;
+            let mut decoder =
+                crate::hevc_compute::Decoder::create(&gpu.device, &gpu.ctx, w, h, None)?;
             let target = output_texture(&gpu, 193, 101)?;
             assert!(decoder.display_latest(&target, (193, 101)).is_err());
             let mut buf = vec![0u32; 5 + crate::video_output::MAX_BYTES / 4];
