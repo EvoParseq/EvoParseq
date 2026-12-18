@@ -623,6 +623,32 @@ fn full_partition_expansion_matches_scalar_addresses() {
     }
 }
 #[test]
+fn interpolation_tiles_respect_visible_and_padded_extents() {
+    for (width, height) in [(1920i32, 1080), (1280, 720), (256, 128)] {
+        let area = width * ((height + 31) & !31);
+        for (shift, w, h) in [(0, 17, 9), (1, 10, 6)] {
+            let pitch = width >> shift;
+            let rows = height >> shift;
+            for x in [-1, 0, pitch - w, pitch - w + 1] {
+                for y in [-1, 0, rows - h, rows - h + 1] {
+                    let inside = x >= 0 && y >= 0 && x + w <= pitch && y + h <= rows;
+                    for k in 0..w * h {
+                        let xx = x + k % w;
+                        let yy = y + k / w;
+                        let expected = yy.clamp(0, rows - 1) * pitch + xx.clamp(0, pitch - 1);
+                        let actual = if inside { yy * pitch + xx } else { expected };
+                        assert_eq!(actual, expected);
+                        if shift == 1 {
+                            assert!(actual + area + area / 4 < area * 3 / 2);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn integer_motion_keeps_each_chroma_plane_inside_its_own_extent() {
     for width in [1280i32, 1920] {
         let height = if width == 1280 { 736 } else { 1088 };

@@ -1572,7 +1572,19 @@ impl Capture {
                                 .as_ref()
                                 .context("missing capture backend")?;
                             let mut resource = None;
-                            match duplication.AcquireNextFrame(100, &mut info, &mut resource) {
+                            // An explicit recovery can reuse the retained allocator
+                            // surface immediately if the desktop is unchanged.
+                            let timeout = if self.video.evohevc
+                                && recovery_ready(
+                                    self.retained.is_some(),
+                                    self.submitted.len(),
+                                    self.refresh.get(),
+                                ) {
+                                0
+                            } else {
+                                100
+                            };
+                            match duplication.AcquireNextFrame(timeout, &mut info, &mut resource) {
                                 Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                                     self.meters.capture_progress.timeout();
                                     return self.recover_idle();

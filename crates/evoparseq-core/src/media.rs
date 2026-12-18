@@ -39,6 +39,7 @@ pub trait Source {
 }
 #[derive(Debug)]
 pub struct Frame {
+    pub ready_at: Option<std::time::Instant>,
     pub timestamp_us: Option<u64>,
     pub bytes: Vec<u8>,
     pub configuration: Option<LiveVideo>,
@@ -160,6 +161,36 @@ pub struct Worker {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
+fn wait_for_space<T>(runtime: &tokio::runtime::Handle, tx: &tokio::sync::mpsc::Sender<T>) -> bool {
+    runtime.block_on(tx.reserve()).is_ok()
+}
+#[test]
+fn full_slot_wakes_on_consume_or_close() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    for close in [true, false] {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        tx.try_send(1).unwrap();
+        let handle = rt.handle().clone();
+        let join = std::thread::spawn(move || {
+            let available = wait_for_space(&handle, &tx);
+            if available {
+                tx.try_send(2).unwrap();
+            }
+            available
+        });
+        if close {
+            rx.close();
+        } else {
+            assert_eq!(rx.blocking_recv(), Some(1));
+        }
+        assert_eq!(join.join().unwrap(), !close);
+        if !close {
+            assert_eq!(rx.blocking_recv(), Some(2));
+        }
+    }
+}
 impl Worker {
     pub fn spawn<S: Source + 'static>(open: impl FnOnce() -> Result<S> + Send + 'static) -> Self {
         Self::spawn_config(open, None)
@@ -173,6 +204,11 @@ impl Worker {
         let force = Arc::new(AtomicBool::new(false));
         let bitrate = Arc::new(AtomicU32::new(0));
         let worker_bitrate = bitrate.clone();
+        // Only fixed-QP full pictures. A subframe producer must drain all
+        // pieces without interposing another wait between slices.
+        let runtime = initial
+            .filter(|v| v.video.evohevc)
+            .and_then(|_| tokio::runtime::Handle::try_current().ok());
         let worker_stop = stop.clone();
         let worker_force = force.clone();
         let configuration = Arc::new(Configuration::default());
@@ -195,6 +231,14 @@ impl Worker {
                     status.rejected = false;
                 }
                 while !worker_stop.load(Ordering::Relaxed) {
+                    // One producer. Once space is available no competing
+                    // sender can take it. Channel closure wakes shutdown.
+                    if runtime
+                        .as_ref()
+                        .is_some_and(|rt| tx.capacity() == 0 && !wait_for_space(rt, &tx))
+                    {
+                        return Ok(());
+                    }
                     if requested.dirty.swap(false, Ordering::Acquire) {
                         if let Some(next) = requested.status().requested {
                             if current != Some(next) {
@@ -254,6 +298,7 @@ impl Worker {
                     while let Some(bytes) = piece {
                         if tx
                             .blocking_send(Ok(Frame {
+                                ready_at: (runtime.is_some() && log::log_enabled!(target:crate::diagnostics::TARGET,log::Level::Info)).then(std::time::Instant::now),
                                 timestamp_us: source.timestamp_us(),
                                 bytes,
                                 configuration: current,
