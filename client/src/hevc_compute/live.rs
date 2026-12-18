@@ -174,7 +174,7 @@ type View = Option<ID3D11UnorderedAccessView>;
 pub(crate) struct Decoder {
     dxgi: IDXGIDevice2,
     done: [Completion; 2],
-    slot: usize,
+    slot: Option<usize>,
     timing: Option<Timing>,
     gpu: Gpu,
     shaders: [ID3D11ComputeShader; 11],
@@ -325,7 +325,7 @@ impl Decoder {
         Ok(Self {
             dxgi: device.cast()?,
             done: [Completion::new()?, Completion::new()?],
-            slot: 0,
+            slot: Some(0),
             timing: None,
             gpu,
             shaders,
@@ -395,7 +395,20 @@ impl Decoder {
             w,
             self.height,
         ];
-        let waited = self.done[self.slot].acquire()?;
+        let slot = self.slot.context("EvoHEVC completion queue lost")?;
+        let mut target = None;
+        // SAFETY: prepare the transient view before consuming any event.
+        if let Some((back, _)) = output {
+            unsafe {
+                self.gpu
+                    .device
+                    .CreateUnorderedAccessView(back, None, Some(&mut target))?;
+            }
+        }
+        let waited = self.done[slot].acquire()?;
+        // Never reuse an unsignalled slot after a device/queue failure.
+        self.slot = None;
+        self.views[4] = target;
         self.upload(0, header.map(u32::to_le_bytes).as_flattened());
         let aligned = bytes.len() & !3;
         self.upload(20, &bytes[..aligned]);
@@ -404,18 +417,10 @@ impl Decoder {
             end[..bytes.len() - aligned].copy_from_slice(&bytes[aligned..]);
             self.upload(20 + aligned as u32, &end);
         }
-        // SAFETY: the backbuffer view is unbound before returning or resizing.
-        if let Some((back, _)) = output {
-            unsafe {
-                self.gpu
-                    .device
-                    .CreateUnorderedAccessView(back, None, Some(&mut self.views[4]))?;
-            }
-        }
         let measure = self
             .timing
             .as_mut()
-            .is_some_and(|t| t.begin(ctx, self.slot, idr, output.is_some(), waited));
+            .is_some_and(|t| t.begin(ctx, slot, idr, output.is_some(), waited));
         let stamp = |i: usize| {
             if measure {
                 // SAFETY: indices correspond to the twelve dispatch boundaries.
@@ -489,13 +494,44 @@ impl Decoder {
         }
         self.views[4] = None;
         // SAFETY: completion covers compute commands, not scanout or Present.
-        unsafe {
-            self.dxgi.EnqueueSetEvent(self.done[self.slot].0)?;
+        if let Err(error) = unsafe { self.dxgi.EnqueueSetEvent(self.done[slot].0) } {
+            // The interval is closed, but completion cannot be proven.
+            // Retire this decoder; a CPU signal would permit unsafe reuse.
+            self.timing = None;
+            self.sequence = None;
+            return Err(error.into());
         }
-        self.slot ^= 1;
+        self.slot = Some(slot ^ 1);
         self.sequence = Some(seq);
         Ok(())
     }
+}
+#[test]
+fn gpu_timing_waits_for_the_original_slot() -> Result<()> {
+    let gpu = Gpu::new(
+        None,
+        windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
+    )?;
+    let dxgi: IDXGIDevice2 = gpu.device.cast()?;
+    let event = Completion::new()?;
+    assert!(!event.acquire()?);
+    let mut timer = Timing::new(&gpu)?;
+    assert!(timer.begin(&gpu.ctx, 0, false, true, false));
+    // SAFETY: close an isolated interval with the real timestamp layout.
+    unsafe {
+        for stamp in &timer.stamps[1..] {
+            gpu.ctx.End(stamp);
+        }
+        gpu.ctx.End(&timer.clock);
+        dxgi.EnqueueSetEvent(event.0)?;
+    }
+    assert!(!timer.begin(&gpu.ctx, 1, false, true, false));
+    assert_eq!(timer.pending, Some(0));
+    let waited = event.acquire()?;
+    timer.next = Instant::now() + Duration::from_secs(60);
+    assert!(!timer.begin(&gpu.ctx, 0, false, true, waited));
+    assert!(timer.pending.is_none());
+    Ok(())
 }
 #[test]
 fn live_reference_chain_wraps_without_aliasing_idr() {
