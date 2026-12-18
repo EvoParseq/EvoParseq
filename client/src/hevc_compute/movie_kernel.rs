@@ -1,5 +1,5 @@
 pub(super) const SOURCE: &str = r#"
-// NVENC Main 4:2:0, one independent lossless slice per CTU row.
+// NVENC Main 4:2:0, one independent intra slice per CTU row.
 // Width and visible height come from the bounded diagnostic envelope.
 // The SPS must agree before the first CABAC bin can be decoded.
 uint wide(){return stream[3];}
@@ -109,10 +109,36 @@ uint ctxBin(uint k){
     states[k]=st;
     return flag;
 }
+// For consecutive bypass bins the interval is constant. Dividing the
+// extended offset once yields the same bins and the next offset. The
+// largest call is 16 signs (or 19 Rice suffix bits), so offset fits u32.
 uint bypassBits(uint n){
-    uint value=0;
-    [loop]for(uint j=0;j<n;j++)value=(value<<1)|bypass();
-    return value;
+    if(n==0)return 0;
+    if(n==1)return bypass();
+    [loop]while(bitsLeft<n){
+        uint v=octet(cursor++);
+        if(zeros==2 && v==3){
+            v=octet(cursor++);
+            if(v>3)failed=1;
+            zeros=0;
+        }
+        zeros=v==0?zeros+1:0;
+        cached=(cached<<8)|v;
+        bitsLeft+=8;
+    }
+    bitsLeft-=n;
+    uint combined=(offset<<n)|((cached>>bitsLeft)&((1u<<n)-1));
+    uint quotient=combined/span;
+    offset=combined-quotient*span;
+    return quotient;
+}
+uint movieRice(uint rice){
+    uint prefix=0;
+    [loop]while(prefix<18){if(bypass()==0)break;prefix++;}
+    if(prefix==18){failed=2;return 0;}
+    uint extra=prefix>3?prefix-3:0;
+    uint base=prefix<3?prefix:2+(1u<<extra);
+    return (base<<rice)+bypassBits(rice+extra);
 }
 uint lastPos(uint prefix){
     if(prefix<=3)return prefix;
@@ -221,7 +247,7 @@ void residual(uint L,uint c,uint mode,uint addr){
         [loop]for(uint j=0;j<nz;j++){
             uint value=magnitudes[j];
             if(value==(j>=8?1:(j==firstBig?3:2))){
-                value+=uint(remainder(rice));
+                value+=movieRice(rice);
                 if(value>(3u<<rice))rice=min(4u,rice+1);
             }
             if(value>(MOVIE_QUANTIZED?32767:255)){failed=91;return;}
@@ -546,7 +572,7 @@ void movieCheck(uint lane:SV_GroupIndex){
 #if MOVIE_QUANTIZED
 // Separable HEVC integer transforms. The vertical result is confined to
 // this group. The second pass writes the residual back into its own slot.
-groupshared int verticalStage[1024];
+groupshared int levels[1024],verticalStage[1024];
 static const int basis[33]={90,90,90,90,89,88,87,85,83,82,80,78,75,73,70,67,64,61,57,54,50,46,43,38,36,31,25,22,18,13,9,4,0};
 static const int dst4[16]={29,55,74,84,74,74,0,-74,84,-29,-74,55,55,-84,74,-29};
 int weight(uint k,uint pos,uint L,bool sine){
@@ -567,27 +593,28 @@ void movieInverse(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){
     bool sine=c==0 && L==2;
     int q=int(unpackQ(r));
     uint end=coded?n*n:0;
-    [loop]for(uint t=lane;t<end;t+=64){
+    // Dequantize each coefficient once. The shared tile is private
+    // to this transform, never a second frame or a new GPU surface.
+    [loop]for(uint p=lane;p<end;p+=64){
+        uint addr=sampleOffset(x+(p&(n-1)),y+(p>>L),c);
+        int level=inverseQ(int(picture[addr]),q,8,L);
+        if(skip)picture[addr]=uint((level+16)>>5);
+        else levels[p]=level;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint samples=skip?0:end;
+    [loop]for(uint t=lane;t<samples;t+=64){
         uint u=t&(n-1),v=t>>L;
         int sum=64;
-        if(skip){
-            uint p=sampleOffset(x+u,y+v,c);
-            picture[p]=uint((inverseQ(int(picture[p]),q,8,L)+16)>>5);
-        }else{
-            [loop]for(uint k=0;k<n;k++){
-                int level=int(picture[sampleOffset(x+u,y+k,c)]);
-                sum+=weight(k,v,L,sine)*inverseQ(level,q,8,L);
-            }
-            verticalStage[t]=clamp(sum>>7,-32768,32767);
-        }
+        [loop]for(uint k=0;k<n;k++)sum+=weight(k,v,L,sine)*levels[u+k*n];
+        verticalStage[t]=clamp(sum>>7,-32768,32767);
     }
-    // A group sync alone does not order UAV reads before UAV writes.
     AllMemoryBarrierWithGroupSync();
-    [loop]for(uint t=lane;t<(skip?0:end);t+=64){
-        uint u=t&(n-1),v=t>>L;
-        int sum=2048;
-        [loop]for(uint k=0;k<n;k++)sum+=weight(k,u,L,sine)*verticalStage[v*n+k];
-        picture[sampleOffset(x+u,y+v,c)]=uint(clamp(sum>>12,-32768,32767));
+    [loop]for(uint pos=lane;pos<samples;pos+=64){
+        uint col=pos&(n-1),lineY=pos>>L;
+        int result=2048;
+        [loop]for(uint j=0;j<n;j++)result+=weight(j,col,L,sine)*verticalStage[lineY*n+j];
+        picture[sampleOffset(x+col,y+lineY,c)]=uint(clamp(result>>12,-32768,32767));
     }
 }
 // Intra-only pictures have bS=2 on aligned TU edges. Each lane

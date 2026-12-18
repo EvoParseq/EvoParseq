@@ -332,11 +332,7 @@ impl Gpu {
                 None,
                 entry,
                 s!("cs_5_0"),
-                if extra.is_empty() {
-                    0
-                } else {
-                    windows::Win32::Graphics::Direct3D::Fxc::D3DCOMPILE_OPTIMIZATION_LEVEL0
-                },
+                0,
                 0,
                 &mut blob,
                 Some(&mut diagnostic),
