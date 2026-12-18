@@ -262,6 +262,16 @@ This profile uses 8-bit SDR 4:2:0 and full-picture transport. It requires NVENC 
 
 D3D11 compute performs CABAC, reconstruction, motion compensation, filtering and the final BT.709 conversion with scaling directly into the swap-chain backbuffer. Two GPU reconstruction buffers alternate roles. This GPU-resident mode has no application-side decoded-frame copy or pixel readback. It is separate from original-surface Zero copy mode. The CPU handles transport, access-unit metadata, compressed uploads, dispatch and DXGI presentation. Decoder submissions are not GPU completion measurements. A rejected slice invalidates prediction until an IDR. Reconnect if the screen remains black.
 
+### Experimental CPU entropy path
+
+Start `EvoParseq.exe --evohevc-cpu` and select the EvoHEVC preview. Stats identifies this path with **CPU CABAC**. Start normally to restore GPU CABAC. Ordinary HEVC and other codecs ignore the switch.
+
+Rust reads the slice syntax and writes packed transform, SAO and motion data into a dynamic D3D11 input buffer. One to four CPU workers handle independent rows. The GPU resolves motion vectors, reconstructs the picture, applies filters and converts to the output format. No decoded image crosses to the CPU. Driver-managed transfers remain possible on shared-memory adapters.
+
+With logging enabled, compare `evohevc_cpu_cabac` (elapsed microseconds, worker count, bytes written and reported UMA capability) with `evohevc_gpu_us` (sampled GPU stages). These stages can overlap across pictures. Neither counter measures scanout.
+
+For an isolated EVH5 sample use `--evohevc-video intel-hybrid sample.evh` to verify reconstructed pictures, or `--evohevc-video intel-cpu sample.evh` to compare CPU worker counts without reconstruction. Replace `intel` with `amd` for Radeon. The CPU percentage at 60 FPS is extrapolated from process CPU time and logical processor count.
+
 ## EvoHEVC compute probe
 
 Run `EvoParseq.exe --evohevc-probe intel` or `EvoParseq.exe --evohevc-probe amd` in a separate process. The default `all` runs each matching hardware adapter. The probe exits without opening a session and writes `%LOCALAPPDATA%\EvoParseq\evohevc.jsonl`. A successful run returns zero. Ordinary codec selections never select this experimental backend.

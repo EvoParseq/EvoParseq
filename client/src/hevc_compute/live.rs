@@ -469,11 +469,11 @@ impl Decoder {
             .as_mut()
             .is_some_and(|t| t.begin(ctx, slot, idr, output.is_some(), waited));
         if measure {
-            if let Some((elapsed, packed, uma)) = cpu_sample {
+            if let Some((elapsed, (packed, workers), uma)) = cpu_sample {
                 crate::event_log::record(
                     "INFO",
                     "evohevc_cpu_cabac",
-                    serde_json::json!({"uma":uma,"packed_bytes":packed,"elapsed_us":elapsed.as_micros(),"idr":idr}),
+                    serde_json::json!({"uma":uma,"workers":workers,"packed_bytes":packed,"elapsed_us":elapsed.as_micros(),"idr":idr}),
                 );
             }
         }

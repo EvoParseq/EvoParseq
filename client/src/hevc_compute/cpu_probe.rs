@@ -774,6 +774,20 @@ pub(super) struct Upload {
     buf: ID3D11Buffer,
     words: usize,
     uma: Option<bool>,
+    parallelism: usize,
+}
+fn live_workers(bytes: usize, parallelism: usize) -> usize {
+    // At most one worker per 8 KiB of compressed data. This is a work
+    // estimate, never a quality or bitrate adjustment.
+    bytes.div_ceil(8192).clamp(1, parallelism.clamp(1, 4))
+}
+#[test]
+fn entropy_worker_budget() {
+    assert_eq!(live_workers(100, 16), 1);
+    assert_eq!(live_workers(8192, 16), 1);
+    assert_eq!(live_workers(8193, 16), 2);
+    assert_eq!(live_workers(65536, 2), 2);
+    assert_eq!(live_workers(65536, 16), 4);
 }
 impl Upload {
     pub(super) fn new(gpu: &super::Gpu, words: usize) -> Result<Self> {
@@ -827,6 +841,7 @@ impl Upload {
             buf,
             words,
             uma,
+            parallelism: std::thread::available_parallelism().map_or(1, usize::from),
         })
     }
     pub(super) fn prepare(
@@ -836,11 +851,14 @@ impl Upload {
         idr: bool,
         cols: usize,
         rows: usize,
-    ) -> Result<usize> {
+    ) -> Result<(usize, usize)> {
         let (key, parts) = slices(bytes, rows)?;
         ensure!(key == idr, "EvoHEVC IDR mismatch");
-        let (_, words) = self.fill(gpu, |out| decode(&parts, key, cols, 2, cols * 2048, out))?;
-        Ok(words * 2)
+        let workers = live_workers(bytes.len(), self.parallelism);
+        let (_, words) = self.fill(gpu, |out| {
+            decode(&parts, key, cols, workers, cols * 2048, out)
+        })?;
+        Ok((words * 2, workers))
     }
     pub(super) fn uma(&self) -> Option<bool> {
         self.uma
@@ -876,6 +894,7 @@ fn decode(
     let chunk = count.div_ceil(workers);
     std::thread::scope(|scope| {
         let mut tasks = Vec::new();
+        let mut total = (0, 0);
         for (i, (slices, dst)) in rows
             .chunks(chunk)
             .zip(out.chunks_mut(chunk * stride))
@@ -899,12 +918,13 @@ fn decode(
                 }
                 Ok::<_, anyhow::Error>((bins, written))
             };
-            if workers == 1 {
-                return work();
+            // The last partition runs on the existing decode worker.
+            if (i + 1) * chunk >= count {
+                total = work()?;
+            } else {
+                tasks.push(std::thread::Builder::new().spawn_scoped(scope, work)?);
             }
-            tasks.push(std::thread::Builder::new().spawn_scoped(scope, work)?);
         }
-        let mut total = (0, 0);
         for task in tasks {
             let (n, w) = task.join().map_err(|_| anyhow::anyhow!("CABAC worker"))??;
             total.0 += n;

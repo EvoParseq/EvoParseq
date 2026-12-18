@@ -215,11 +215,12 @@ fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write, hybrid: bool) ->
         "{}",
         json!({"frames":frames,"keys":keys,"p_gpu":distribution(delta),"idr_gpu":distribution(intra),"verified":status[..frames].iter().filter(|v|**v==0x80000000).count(),"first_failed":first,"code":first.map(|i|status[i]&0x7fff_ffff)})
     )?;
-    ensure!(
-        first.is_none(),
-        "live decoder mismatch hybrid={hybrid} first={first:?} status={:?}",
-        &status[..frames.min(8)]
-    );
+    if let Some(frame) = first {
+        anyhow::bail!(
+            "live decoder mismatch hybrid={hybrid} frame={frame} status={:#x}",
+            status[frame]
+        );
+    }
     Ok(())
 }
 
