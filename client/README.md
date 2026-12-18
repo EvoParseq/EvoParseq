@@ -270,4 +270,6 @@ For an isolated EVH5 sample use `--evohevc-video intel-hybrid sample.evh` to ver
 
 The CPU log separates slot waits from parsing and packing. GPU samples distinguish resource binding, metadata reset and conditional picture clears. GPU timestamps include scheduling delays. For a built-in six-frame verification use `--evohevc-probe intel` or `--evohevc-probe amd`. The offline replay compares reconstructed YUV on the GPU and reads verification status only. It does not test display timing.
 
+For offline sample-by-sample comparison, EVH6 adds a tightly packed visible YUV420p8 reference immediately after each compressed access unit. The GPU checks every reconstructed sample before color conversion. Code 96 indicates a sample mismatch even if the checksum matched. Reference uploads are confined to offline diagnostics.
+
 EVH5 files contain the ASCII magic EVH5, little-endian u32 width and height, then up to 300 records with little-endian u32 payload length and reference checksum followed by a complete Annex B access unit. Use locally prepared test input with independent checksums. The host command `evoparseq-host.exe evohevc-live-sample sample.epq` produces length-prefixed synthetic NVENC input with a forced IDR at frame 40. EPQ requires separate reference checksums and EVH5 framing before replay.

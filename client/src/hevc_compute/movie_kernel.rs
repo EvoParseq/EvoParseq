@@ -309,16 +309,17 @@ void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
 }
 // Adler-32 with zero seed as used by framecrc. Reduce weighted
 // contributions on device. No frame or digest leaves the GPU.
-groupshared uint2 sums[128];
+groupshared uint3 sums[128];
 [numthreads(128,1,1)]
 void movieCheck(uint lane:SV_GroupIndex){
-    uint2 sum=0;
+    uint3 sum=0;
     uint ySize=wide()*stream[4];
     uint total=ySize+ySize/2;
     uint pad=wide()*(highY()-stream[4]);
     [loop]for(uint j=lane;j<total;j+=128){
         uint v=picture[j+(j<ySize?0:(j<ySize+ySize/4?pad:pad+pad/4))];
-        sum+=uint2(v,((total-j)*v)%65521);
+        sum.xy+=uint2(v,((total-j)*v)%65521);
+        [branch]if(stream[0]!=0)sum.z|=v^((stream[5+(j>>2)]>>(8*(j&3)))&255);
     }
     sums[lane]=sum%65521;
     GroupMemoryBarrierWithGroupSync();
@@ -327,10 +328,11 @@ void movieCheck(uint lane:SV_GroupIndex){
         GroupMemoryBarrierWithGroupSync();
     }
     if(lane==0){
-        uint2 check=sums[0]%65521;
+        uint2 check=sums[0].xy%65521;
         uint code=0;
         [loop]for(uint row=0;row<slices();row++)if(jobs[row+80]!=0)code=uint(jobs[row+80]);
         if(code==0 && (check.x|(check.y<<16))!=stream[1])code=95;
+        if(code==0 && sums[0].z!=0)code=96;
         report[stream[2]]=0x80000000u|code;
     }
 }

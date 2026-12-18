@@ -1006,17 +1006,20 @@ use windows_sys::Win32::System::Threading::{
 };
 struct Worker {
     handle: PTP_WORK,
-    slot: Box<AtomicPtr<()>>,
+    slot: std::sync::Arc<AtomicPtr<()>>,
 }
 unsafe extern "system" fn entropy_callback(
     _: PTP_CALLBACK_INSTANCE,
     ctx: *mut std::ffi::c_void,
     _: PTP_WORK,
 ) {
-    // SAFETY: the owner keeps the boxed slot alive until CloseThreadpoolWork.
+    // SAFETY: the owner keeps the shared slot alive until CloseThreadpoolWork.
     // Each invocation has exclusive access to one partition until the join.
     let slot = unsafe { &*ctx.cast::<AtomicPtr<()>>() };
     let ptr = slot.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return;
+    }
     // SAFETY: decode publishes a unique, stable element before submitting,
     // then drains every submitted callback before releasing any borrowed data.
     let part = unsafe { &mut *ptr.cast::<Partition<'_>>() };
@@ -1028,12 +1031,12 @@ unsafe extern "system" fn entropy_callback(
 }
 impl Worker {
     fn new() -> Option<Self> {
-        let slot = Box::new(AtomicPtr::<()>::new(std::ptr::null_mut()));
-        // SAFETY: stable boxed callback context, default Windows thread pool.
+        let slot = std::sync::Arc::new(AtomicPtr::<()>::new(std::ptr::null_mut()));
+        // SAFETY: stable shared callback context, default Windows thread pool.
         let handle = unsafe {
             CreateThreadpoolWork(
                 Some(entropy_callback),
-                std::ptr::from_ref(&*slot).cast_mut().cast(),
+                std::sync::Arc::as_ptr(&slot).cast_mut().cast(),
                 std::ptr::null(),
             )
         };
@@ -1057,6 +1060,29 @@ impl Drop for Batch<'_> {
             unsafe { WaitForThreadpoolWorkCallbacks(worker.handle, 0) }
         }
     }
+}
+fn execute_batch(parts: &mut [Partition<'_>], pool: &mut [Worker]) -> Result<()> {
+    let (last, parallel) = parts.split_last_mut().context("missing CABAC partition")?;
+    let batch = Batch(
+        pool.get(..parallel.len())
+            .context("missing CABAC workers")?,
+    );
+    for (worker, part) in batch.0.iter().zip(parallel.iter_mut()) {
+        worker
+            .slot
+            .store(std::ptr::from_mut(part).cast(), Ordering::Release);
+        // SAFETY: the private batch guard always joins before parts is used
+        // again or dropped. Each partition owns a separate mapped output slab.
+        unsafe { SubmitThreadpoolWork(worker.handle) }
+    }
+    last.result = Some(last.execute());
+    drop(batch);
+    ensure!(
+        pool.iter()
+            .all(|w| w.slot.load(Ordering::Acquire).is_null()),
+        "CABAC callback did not finish"
+    );
+    Ok(())
 }
 fn decode(
     rows: &[&[u8]],
@@ -1100,21 +1126,7 @@ fn decode(
             result: None,
         })
         .collect();
-    let (last, parallel) = parts.split_last_mut().context("missing CABAC partition")?;
-    let batch = Batch(&pool[..parallel.len()]);
-    for (worker, part) in batch.0.iter().zip(parallel.iter_mut()) {
-        worker
-            .slot
-            .store(std::ptr::from_mut(part).cast(), Ordering::Release);
-        // SAFETY: the private batch guard always joins before parts is used
-        // again or dropped. Each partition owns a separate mapped output slab.
-        unsafe { SubmitThreadpoolWork(worker.handle) }
-    }
-    last.result = Some(last.execute());
-    drop(batch);
-    debug_assert!(pool
-        .iter()
-        .all(|w| w.slot.load(Ordering::Acquire).is_null()));
+    execute_batch(&mut parts, pool)?;
     parts.into_iter().try_fold((0, 0), |(n, w), part| {
         let (bins, words) = part.result.context("missing CABAC result")??;
         Ok((n + bins, w + words))
@@ -1286,6 +1298,42 @@ mod tests {
             assert!(decode(&parts, poc, 8, &mut pool, stride, &mut out).is_ok());
             assert!(decode(&parts, poc, 8, &mut pool, stride, &mut out[..stride]).is_err());
         }
+        Ok(())
+    }
+    #[test]
+    fn callback_panics_and_inline_unwind_drain_before_reuse() -> Result<()> {
+        let mut pool = [Worker::new().context("test worker")?];
+        let mut slabs = [MaybeUninit::uninit(); 8];
+        let (a, b) = slabs.split_at_mut(4);
+        // Deliberately invalid internal strides exercise panic containment
+        // independently of the untrusted syntax checks in decode().
+        let mut parts = [a, b].map(|dst| Partition {
+            slices: &[],
+            dst,
+            first: 0,
+            count: 0,
+            cols: 0,
+            stride: 1,
+            poc: None,
+            result: None,
+        });
+        parts[0].stride = 0;
+        execute_batch(&mut parts, &mut pool)?;
+        assert_eq!(
+            parts[0].result.take().unwrap().unwrap_err().to_string(),
+            "CABAC worker panicked"
+        );
+        parts[0].stride = 1;
+        parts[1].stride = 0;
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            execute_batch(&mut parts, &mut pool)
+        }));
+        assert!(panic.is_err());
+        assert!(pool[0].slot.load(Ordering::Acquire).is_null());
+        assert_eq!(parts[0].result.take().unwrap()?, (0, 0));
+        parts[1].stride = 1;
+        execute_batch(&mut parts, &mut pool)?;
+        assert!(parts.iter().all(|p| matches!(&p.result, Some(Ok((0, 0))))));
         Ok(())
     }
     #[test]

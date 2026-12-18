@@ -17,7 +17,7 @@ pub(super) fn size(input: &mut dyn Read) -> Result<(u32, u32, u8)> {
     let h = u32::from_le_bytes(header[8..].try_into()?);
     ensure!(
         &header[..3] == b"EVH"
-            && matches!(header[3], b'2'..=b'5')
+            && matches!(header[3], b'2'..=b'6')
             && matches!(
                 (w, h),
                 (256, 128) | (512, 288) | (1024, 576) | (1280, 720) | (1920, 1080)
@@ -84,13 +84,22 @@ pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Re
 // Only a separate array of pass/fail words is staged after all frames.
 fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
     let (w, h, profile) = size(input)?;
-    ensure!(profile == b'5', "live replay needs EVH5");
+    ensure!(matches!(profile, b'5' | b'6'), "replay needs EVH5 or EVH6");
+    // Only EVH6 contains independent reference pixels. Offline only.
+    let reference_words = if profile == b'6' {
+        (w * h * 3 / 8) as usize
+    } else {
+        0
+    };
     let mut decoder = super::Decoder::create(&gpu.device, &gpu.ctx, w, h)?;
     let verify = gpu.compile(s!("movieCheck"))?;
-    let data = gpu.buffer(5, Some(&[0; 5]))?;
+    let mut packet_buf = vec![0u32; 5 + crate::video_output::MAX_BYTES / 4];
+    let init = packet_buf
+        .get(..5 + reference_words)
+        .context("oversized reference")?;
+    let data = gpu.buffer(init.len() as u32, Some(init))?;
     let result = gpu.buffer(MAX_FRAMES as u32, None)?;
     let mut views = [None, None, Some(gpu.view(&result)?)];
-    let mut packet_buf = vec![0u32; 5 + crate::video_output::MAX_BYTES / 4];
     let mut frames = 0usize;
     let mut keys = 0usize;
     let timer = gpu.query(D3D11_QUERY_TIMESTAMP_DISJOINT)?;
@@ -138,6 +147,16 @@ fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
             ctx.End(&finish);
             submitted?;
             stamps.push((start, finish, key));
+            // The compressed payload has been consumed. Reuse its bounded
+            // offline storage for the independent visible YUV420p8 reference.
+            if reference_words != 0 {
+                let dst = &mut packet_buf[5..5 + reference_words];
+                input.read_exact(std::slice::from_raw_parts_mut(
+                    dst.as_mut_ptr().cast::<u8>(),
+                    reference_words * 4,
+                ))?;
+            }
+            packet_buf[0] = reference_words as u32;
             packet_buf[3] = w;
             packet_buf[4] = h;
             ctx.UpdateSubresource(&data, 0, None, packet_buf.as_ptr().cast(), 0, 0);
@@ -200,7 +219,7 @@ fn replay(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
     writeln!(
         log,
         "{}",
-        json!({"frames":frames,"keys":keys,"p_gpu":distribution(delta),"idr_gpu":distribution(intra),"verified":status[..frames].iter().filter(|v|**v==0x80000000).count(),"first_failed":first,"code":first.map(|i|status[i]&0x7fff_ffff)})
+        json!({"exact_samples":reference_words*4*frames,"frames":frames,"keys":keys,"p_gpu":distribution(delta),"idr_gpu":distribution(intra),"verified":status[..frames].iter().filter(|v|**v==0x80000000).count(),"first_failed":first,"code":first.map(|i|status[i]&0x7fff_ffff)})
     )?;
     if let Some(frame) = first {
         anyhow::bail!(
@@ -284,6 +303,17 @@ mod tests {
         assert_eq!(report["first_failed"], 0);
         assert_eq!(report["code"], 95);
         assert_eq!(report["verified"], 5);
+        // Keep the correct IDR checksum but provide a wrong independent image.
+        let mut exact = include_bytes!("fixtures/motion_qp.evh").to_vec();
+        exact[3] = b'6';
+        let size = u32::from_le_bytes(exact[12..16].try_into()?) as usize;
+        exact.truncate(20 + size);
+        exact.resize(20 + size + 256 * 128 * 3 / 2, 0);
+        log.clear();
+        assert!(replay(&gpu, &mut exact.as_slice(), &mut log).is_err());
+        let report: serde_json::Value = serde_json::from_slice(&log)?;
+        assert_eq!(report["code"], 96);
+        assert_eq!(report["exact_samples"], 49152);
         Ok(())
     }
 }
