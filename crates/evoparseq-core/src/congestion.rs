@@ -112,6 +112,7 @@ pub struct Controller {
     pacing_sends: u64,
     pacing_at: Option<u64>,
     queue_since: Option<u64>,
+    rejected_key_since: Option<u64>,
     audio_bps: u64,
     audio_sample: u64,
     audio_updated: u64,
@@ -152,6 +153,7 @@ impl Controller {
             pacing_sends: 0,
             pacing_at: None,
             queue_since: None,
+            rejected_key_since: None,
             audio_bps: 0,
             audio_sample: 0,
             audio_updated: 0,
@@ -483,6 +485,13 @@ impl Controller {
                     self.rate = self.rate.min(
                         (delivered * 5 / 6)
                             .max(u64::from(self.min))
+                            // Delayed ACKs alone can undercount a whole burst.
+                            // Require more evidence before cutting again.
+                            .max(if !send_pressure && !self.pressure {
+                                u64::from(previous_rate) * 7 / 10
+                            } else {
+                                0
+                            })
                             .min(u64::from(u32::MAX)) as u32,
                     );
                 }
@@ -503,6 +512,30 @@ impl Controller {
             self.pacing_sends = 0;
         }
         Ok(())
+    }
+    // Fixed-QP encoders cannot shrink an IDR to follow a sudden rate cut.
+    // Without an admitted picture there are no new ACKs to resume growth.
+    // Probe only after repeated local rejection, with the normal pacer, FEC
+    // and deadline still in force. Never exceed the configured rate.
+    pub fn key_budget(&mut self, rejected: bool, now: u64) -> bool {
+        if !rejected {
+            self.rejected_key_since = None;
+            return false;
+        }
+        let since = self.rejected_key_since.get_or_insert(now);
+        if now.saturating_sub(*since) < 250_000 || self.rate == self.cap {
+            return false;
+        }
+        *since = now;
+        if self.feedback_deadline.is_some() {
+            return false;
+        }
+        self.rate = self.rate.saturating_mul(2).min(self.cap);
+        self.delivery_bps = None;
+        self.delivered_bytes = 0;
+        self.queue_since = None;
+        log::info!(target:crate::diagnostics::TARGET,"idr_budget_probe rate_bps={}",self.rate);
+        true
     }
     pub fn tick(&mut self, now: u64) {
         if now >= self.audio_until {
@@ -928,6 +961,28 @@ mod tests {
         c.sent(65, 1000, 450_000).unwrap();
         c.feedback(report(65), 460_000).unwrap();
         assert_eq!(c.delivery_bps, None);
+    }
+    #[test]
+    fn rejected_keys_reopen_a_paced_path_without_new_acks() {
+        let mut c = Controller::new(30_000_000, 0).unwrap();
+        c.rate = 1_500_000;
+        let fits =
+            |c: &Controller| frame_budget_10ms(270_000, 1068, c.wire_budget(), 17_152).is_ok();
+        assert!(!fits(&c));
+        assert!(!c.key_budget(true, 0));
+        assert!(!c.key_budget(true, 249_999));
+        c.feedback_deadline = Some(300_000);
+        assert!(!c.key_budget(true, 250_000));
+        c.feedback_deadline = None;
+        c.pressure = true; // stale loss flags cannot require an ACK when no picture fits
+        assert!(c.key_budget(true, 500_000));
+        assert!(fits(&c));
+        assert!(!c.key_budget(false, 550_000));
+        assert!(!c.key_budget(true, 900_000));
+        c.rate = 24_000_000;
+        assert!(c.key_budget(true, 1_150_000));
+        assert_eq!(c.rate, c.cap);
+        assert!(!c.key_budget(true, 1_400_000));
     }
     #[test]
     fn sustained_delivery_still_limits_real_queue_pressure() {

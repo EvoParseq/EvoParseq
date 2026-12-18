@@ -726,9 +726,15 @@ async fn send_worker(
                 let old=controller.bitrate();controller.protection_cost(bytes.len()+parts*(crate::protocol::HEADER+64),repair_wire,queued_at_us);
                 if old!=controller.bitrate(){worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);}
                 let charged=base+repair_wire;
-                let Some(budget_10ms)=adaptive_frame_budget(base,payload_limit,controller.wire_budget(),u64::from(video.bitrate)*12/10,controller.rtt_us().unwrap_or(50_000))?.and_then(|_|crate::congestion::frame_budget_10ms(charged,payload_limit,controller.wire_budget(),controller.rtt_us().unwrap_or(50_000)).ok()) else{budget_requests+=1;need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;};
+                let Some(budget_10ms)=adaptive_frame_budget(base,payload_limit,controller.wire_budget(),u64::from(video.bitrate)*12/10,controller.rtt_us().unwrap_or(50_000))?.and_then(|_|crate::congestion::frame_budget_10ms(charged,payload_limit,controller.wire_budget(),controller.rtt_us().unwrap_or(50_000)).ok()) else{
+                    if keyframe && controller.key_budget(true,queued_at_us){
+                        worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);
+                        pacer.set_bitrate(controller.wire_budget())?;
+                    }
+                    budget_requests+=1;need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;};
                 let source_now=if encoded.timestamp_us.is_some(){crate::clock::now_100ns().ok().map(|now|now/10)}else{None};
                 let Some(budget_10ms)=crate::deadline::after_capture(budget_10ms,encoded.timestamp_us,source_now)else{capture_requests+=1;need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;};
+                controller.key_budget(false,queued_at_us);
                 pending=Some(Sending{queued_at_us,bytes,ends,retry_bits:Vec::new(),parity_rows:controller.parity_rows(),header:Header{channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:encoded.generation,budget_10ms},offset:0});
                 wake=Instant::now();frame=frame.wrapping_add(1);
             }

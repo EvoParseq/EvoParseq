@@ -353,8 +353,31 @@ impl Drop for InputWorker {
         }
     }
 }
+// Declaration order matters: release the virtual driver before checking
+// the physical source. Never save a temporary mode in the registry.
+struct PhysicalGuard(Option<(String, crate::display_mode::Timing)>);
+impl PhysicalGuard {
+    fn snapshot() -> Self {
+        let state = physical_output_inner(None, true)
+            .ok()
+            .flatten()
+            .and_then(|name| crate::display_mode::saved_physical(&name).map(|mode| (name, mode)));
+        Self(state)
+    }
+}
+impl Drop for PhysicalGuard {
+    fn drop(&mut self) {
+        let Some((name, mode)) = &self.0 else {
+            return;
+        };
+        if physical_output_inner(None, true).ok().flatten().as_ref() == Some(name) {
+            crate::display_mode::repair_physical(name, *mode);
+        }
+    }
+}
 struct Monitor {
     driver: Driver,
+    _physical: PhysicalGuard,
     added: Target,
     last_ping: Instant,
     pending_mode: Option<(u32, u32, u32)>,
@@ -387,6 +410,7 @@ impl Monitor {
             hz
         };
         log::info!(target:crate::diagnostics::TARGET,"vdd_mode_arrival width={w} height={h} preferred_hz={initial} requested_hz={hz}");
+        let physical = PhysicalGuard::snapshot();
         let added = match driver.add(gpu.luid, w, h, initial) {
             Err(_) if initial != hz => {
                 drop(driver);
@@ -397,6 +421,7 @@ impl Monitor {
         };
         Ok(Self {
             driver,
+            _physical: physical,
             added,
             last_ping: Instant::now(),
             pending_mode: Some((w, h, hz)),
@@ -744,6 +769,12 @@ fn physical_technology(
 fn physical_output(
     preferred: Option<&crate::connection_settings::GpuPreference>,
 ) -> Result<Option<String>> {
+    physical_output_inner(preferred, false)
+}
+fn physical_output_inner(
+    preferred: Option<&crate::connection_settings::GpuPreference>,
+    exclusive: bool,
+) -> Result<Option<String>> {
     let selected = if let Some(preferred) = preferred {
         let adapters = crate::gpu_windows::enumerate()?;
         let identities: Vec<_> = adapters.into_iter().map(|a| a.preference).collect();
@@ -799,6 +830,9 @@ fn physical_output(
                     | u64::from(path.sourceInfo.adapterId.LowPart);
                 if selected.is_some_and(|wanted| wanted != luid) {
                     other_physical = true;
+                    continue;
+                }
+                if exclusive && !crate::vdd::exclusive_source(&paths[..path_count as usize], path) {
                     continue;
                 }
                 let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();

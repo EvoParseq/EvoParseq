@@ -156,6 +156,34 @@ fn matches_target(path: &dc::DISPLAYCONFIG_PATH_INFO, target: &Target) -> bool {
     let luid = (i64::from(t.adapterId.HighPart) << 32) | i64::from(t.adapterId.LowPart);
     luid == target.adapter_luid && t.id == target.target_id
 }
+pub(super) fn exclusive_source(
+    paths: &[dc::DISPLAYCONFIG_PATH_INFO],
+    path: &dc::DISPLAYCONFIG_PATH_INFO,
+) -> bool {
+    let source = &path.sourceInfo;
+    paths
+        .iter()
+        .filter(|other| {
+            let candidate = &other.sourceInfo;
+            source.id == candidate.id
+                && source.adapterId.LowPart == candidate.adapterId.LowPart
+                && source.adapterId.HighPart == candidate.adapterId.HighPart
+        })
+        .count()
+        == 1
+}
+#[test]
+fn cloned_sources_are_not_safe_mode_targets() {
+    let first = dc::DISPLAYCONFIG_PATH_INFO::default();
+    let mut other = first;
+    other.targetInfo.id = 1;
+    assert!(!exclusive_source(&[first, other], &first));
+    other.sourceInfo.adapterId.LowPart = 1;
+    assert!(exclusive_source(&[first, other], &first));
+    other.sourceInfo.adapterId.LowPart = 0;
+    other.sourceInfo.id = 1;
+    assert!(exclusive_source(&[first, other], &first));
+}
 fn active_output(target: &Target) -> Result<Option<String>> {
     let _desktop = crate::desktop_access::Binding::attach()
         .map_err(|e| e.context(crate::windows::DesktopUnavailable))?;
@@ -188,6 +216,11 @@ fn active_output(target: &Target) -> Result<Option<String>> {
         else {
             return Ok(None);
         };
+        // GDI changes the entire source, including every cloned target.
+        if !exclusive_source(&paths[..count as usize], path) {
+            log::warn!(target:crate::diagnostics::TARGET,"vdd_mode_blocked=shared_source");
+            return Ok(None);
+        }
         let mut name = dc::DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
         name.header = dc::DISPLAYCONFIG_DEVICE_INFO_HEADER {
             r#type: dc::DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,

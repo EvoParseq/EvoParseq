@@ -101,6 +101,63 @@ fn read(name: &[u16], index: ENUM_DISPLAY_SETTINGS_MODE) -> Option<DEVMODEW> {
             .then_some(mode)
     }
 }
+pub(super) type Timing = (u32, u32, u32);
+pub(super) fn saved_physical(device: &str) -> Option<Timing> {
+    let _desktop = crate::desktop_access::Binding::attach().ok()?;
+    let name: Vec<u16> = device.encode_utf16().chain(Some(0)).collect();
+    let mode = values(&read(&name, ENUM_CURRENT_SETTINGS)?);
+    let saved = values(&read(&name, ENUM_REGISTRY_SETTINGS)?);
+    (mode == saved && mode.0 > 640 && mode.1 > 480).then_some(mode)
+}
+fn fallback_changed(before: Timing, current: Timing, saved: Timing) -> bool {
+    before == saved && current.0 == 640 && current.1 == 480 && before.0 > 640 && before.1 > 480
+}
+#[test]
+fn only_restore_confirmed_vga_fallback() {
+    let normal = (2560, 1440, 165);
+    let vga = (640, 480, 60);
+    assert!(fallback_changed(normal, vga, normal));
+    assert!(!fallback_changed(normal, vga, vga));
+    assert!(!fallback_changed(normal, (1920, 1080, 60), normal));
+    assert!(!fallback_changed(vga, vga, vga));
+}
+pub(super) fn repair_physical(device: &str, before: Timing) {
+    let Ok(_desktop) = crate::desktop_access::Binding::attach() else {
+        return;
+    };
+    let name: Vec<u16> = device.encode_utf16().chain(Some(0)).collect();
+    let Some(current) = read(&name, ENUM_CURRENT_SETTINGS) else {
+        return;
+    };
+    let Some(saved) = read(&name, ENUM_REGISTRY_SETTINGS) else {
+        return;
+    };
+    let actual = values(&current);
+    if !fallback_changed(before, actual, values(&saved)) {
+        return;
+    }
+    let result = select_apply(
+        actual,
+        before,
+        |i| read(&name, ENUM_DISPLAY_SETTINGS_MODE(i)),
+        |mode, flags| {
+            // SAFETY: the source name and enumerated timing live through this call.
+            unsafe {
+                ChangeDisplaySettingsExW(
+                    windows::core::PCWSTR(name.as_ptr()),
+                    Some(mode as *const DEVMODEW),
+                    None,
+                    flags,
+                    None,
+                )
+            }
+        },
+    );
+    let restored =
+        result.is_ok() && read(&name, ENUM_CURRENT_SETTINGS).is_some_and(|m| values(&m) == before);
+    log::info!(target:crate::diagnostics::TARGET,"physical_mode_fallback current={actual:?} expected={before:?} restored={restored}");
+}
+
 pub(super) fn confirmed(device: &str, requested: (u32, u32, u32)) -> Result<bool> {
     let _desktop =
         crate::desktop_access::Binding::attach().context(crate::windows::DesktopUnavailable)?;
