@@ -14,7 +14,17 @@ uint descBase(){return 256+3*ctuCount();}
 uint blockIndex(uint r,uint b){return descBase()+maxBlocks()*r+b;}
 uint metaBase(){return descBase()+96*ctuCount();}
 uint edgeBase(){return metaBase()+96*ctuCount();}
-uint edgeAt(uint x,uint y){return edgeBase()+(y/4)*(wide()/4)+x/4;}
+// NVENC profile: even asymmetric prediction units start and end on
+// the 8x8 grid. Keep four independent 4x4 deblock fields per motion cell.
+uint edgeAt(uint x,uint y){return edgeBase()+(y/8)*(wide()/8)+x/8;}
+uint edgeShift(uint x,uint y){return ((x&4)+2*(y&4))*3/4;}
+uint edgeFlags(uint x,uint y){
+    uint v=uint(jobs[edgeAt(x,y)]);
+    return ((v>>edgeShift(x,y))&7)|((v>>12)<<3);
+}
+void markEdge(uint x,uint y,uint flag){
+    jobs[edgeAt(x,y)]|=int(flag<<edgeShift(x,y));
+}
 uint unpackQ(uint row){return uint(jobs[208+row]);}
 // jobs: 40 slots each for slice offsets, counts, status and TU counts,
 // then SPS, PPS and error counters. Each CTU can describe 96 4x4 blocks.
@@ -130,7 +140,8 @@ static uint rowId,blockCount;
 #ifdef EVO_LIVE
 // One bounded pair of lists per independent slice. No atomics per TU.
 static uint codedCount;
-RWStructuredBuffer<uint> workSize:register(u5);
+RWBuffer<uint> workSize:register(u5);
+uint chunkBase(){return edgeBase()+32*ctuCount();}
 cbuffer WorkLimits:register(b0){uint4 limits;}
 #endif
 // Hold the nine CABAC offset bits above a 16-bit lookahead. A regular
@@ -390,8 +401,8 @@ void saoParameters(uint address,bool inherited){
 void tagEdges(uint x,uint y,uint logN){
     uint n=1u<<logN;
     [loop]for(uint i=0;i<n;i+=4){
-        jobs[edgeAt(x,y+i)]|=1;
-        jobs[edgeAt(x+i,y)]|=2;
+        markEdge(x,y+i,1);
+        markEdge(x+i,y,2);
     }
 }
 static bool interCU,deltaSeen;
@@ -450,7 +461,7 @@ void tree(uint ox,uint oy,uint rootL,bool nx,uint chromaMode){
                 tagEdges(sx,sy,logN);
                 if(interCU && coded!=0){
                     [loop]for(uint ry=0;ry<(1u<<logN);ry+=4){
-                        [loop]for(uint rx=0;rx<(1u<<logN);rx+=4)jobs[edgeAt(sx+rx,sy+ry)]|=4;
+                        [loop]for(uint rx=0;rx<(1u<<logN);rx+=4)markEdge(sx+rx,sy+ry,4);
                     }
                 }
             }
@@ -480,10 +491,10 @@ void tree(uint ox,uint oy,uint rootL,bool nx,uint chromaMode){
 // An independent slice spans one CTU row. A zero tag indicates an
 // unavailable neighbour (including intra). The cleared map also
 // excludes future partitions. Skip flags are separate from vectors.
-uint vectorAt(uint x,uint y){return edgeAt(x,y)+64*ctuCount();}
+uint vectorAt(uint x,uint y){return edgeAt(x,y)+16*ctuCount();}
 uint tagAt(int x,int y){
     if(x<0 || x>=int(wide()) || (y>>5)!=int(rowId))return 0;
-    return uint(jobs[edgeAt(x,y)])>>3;
+    return uint(jobs[edgeAt(x,y)])>>12;
 }
 int2 unpackVector(uint v){return int2(int(v<<16)>>16,int(v)>>16);}
 uint packVector(int2 mv){return (uint(mv.x)&65535u)|(uint(mv.y)<<16);}
@@ -551,10 +562,10 @@ void motionUnit(uint x,uint y,uint w,uint h,bool mergeMode,uint excluded,bool sk
     }
     uint mv=packVector(unpackVector(spatialVector(x,y,w,h,idx,mergeMode,excluded))+diff);
     if(mv==0x80008000u){failed=102;return;}
-    [loop]for(uint py=y;py<y+h;py+=4){
-        [loop]for(uint px=x;px<x+w;px+=4){
+    [loop]for(uint py=y;py<y+h;py+=8){
+        [loop]for(uint px=x;px<x+w;px+=8){
             jobs[vectorAt(px,py)]=int(mv);
-            jobs[edgeAt(px,py)]=skipped?16:8;
+            jobs[edgeAt(px,py)]=skipped?8192:4096;
         }
     }
 }
@@ -690,9 +701,16 @@ void movieEntropy(uint3 tid:SV_DispatchThreadID){
 #endif
     uint code=movieRow();
 #ifdef EVO_LIVE
-    if(rowId==0){workSize[1]=slices();workSize[2]=1;}
+    if(rowId==0){workSize[0]=64;workSize[2]=1;}
     if(code==0){
-        InterlockedMax(workSize[0],codedCount);
+        // One allocation per active row. At most 90 chunks per 1080p slice.
+        if(codedCount!=0){
+            uint chunks=(codedCount+63)>>6;
+            uint firstChunk;
+            InterlockedAdd(workSize[1],chunks,firstChunk);
+            [loop]for(uint j=0;j<chunks;j++)
+                jobs[chunkBase()+firstChunk+j]=int((rowId<<16)|(j<<6));
+        }
         InterlockedMax(workSize[3],blockCount);
     }
 #endif
@@ -718,41 +736,62 @@ static const int chromaFilter[32]={
 int tap(uint c,uint phase,uint i){
     return c==0?lumaFilter[8*phase+i]:chromaFilter[4*phase+i];
 }
-int compensate(int2 pos,int2 mv,uint c){
-    uint shift=uint(c!=0);
-    uint precisionBits=2+shift;
-    int2 origin=pos+(mv>>precisionBits);
-    uint2 frac=uint2(mv)&((1u<<precisionBits)-1);
-    int2 limit=int2(wide()>>shift,highY()>>shift)-1;
-    if((frac.x|frac.y)==0){
-        int2 xy=clamp(origin,0,limit);
-        return int(priorFrame[sampleOffset(xy.x,xy.y,c)]);
-    }
-    uint lengthTap=8>>shift;
-    int bias=int(lengthTap/2)-1;
-    int acc=0;
-    [loop]for(uint j=0;j<(frac.y==0?1:lengthTap);j++){
-        int y=clamp(origin.y+(frac.y==0?0:int(j)-bias),0,limit.y);
-        int sum=0;
-        [loop]for(uint i=0;i<(frac.x==0?1:lengthTap);i++){
-            int x=clamp(origin.x+(frac.x==0?0:int(i)-bias),0,limit.x);
-            int value=int(priorFrame[sampleOffset(x,y,c)]);
-            sum+=value*(frac.x==0?64:tap(c,frac.x,i));
-        }
-        acc+=sum*(frac.y==0?64:tap(c,frac.y,j));
-    }
-    return clamp((acc+2048)>>12,0,255);
-}
-[numthreads(16,8,1)]
-void movieMotion(uint3 id:SV_DispatchThreadID){
-    uint c=id.z,shift=uint(c!=0);
-    if(id.x>=(wide()>>shift) || id.y>=(highY()>>shift))return;
-    uint2 luma=id.xy<<shift;
-    if(jobs[80+(luma.y>>5)]!=0 || jobs[edgeAt(luma.x,luma.y)]<8)return;
-    int2 mv=unpackVector(uint(jobs[vectorAt(luma.x,luma.y)]));
-    uint index=sampleOffset(id.x,id.y,c);
-    int pred=compensate(int2(id.xy),mv,c);
+// One prediction cell shares its vector across 8x8 Y and two 4x4 chroma tiles.
+// The filter halo is 15x15 for Y and 7x7 for each chroma plane.
+groupshared int refTile[323];
+groupshared int horizontalTap[176];
+void reconstructMotion(uint index,int pred){
     picture[index]=uint(clamp(pred+int(picture[index]),0,255));
+}
+[numthreads(8,8,1)]
+void movieMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
+    uint2 base=gid.xy*8;
+    bool activeCell=jobs[80+(base.y>>5)]==0 && jobs[edgeAt(base.x,base.y)]>=4096;
+    int2 mv=unpackVector(uint(jobs[vectorAt(base.x,base.y)]));
+    [unroll]for(uint c=0;c<3;c++){
+        uint shift=uint(c!=0),bits=2+shift;
+        uint n=8>>shift, stride=2*n-1;
+        uint2 pos=base>>shift;
+        uint2 phase=uint2(mv)&((1u<<bits)-1);
+        int2 origin=int2(pos)+(mv>>bits);
+        int2 limit=int2(wide()>>shift,highY()>>shift)-1;
+        uint tile=c==0?0:(c==1?225:274);
+        uint partial=c==0?0:(c==1?120:148);
+        bool useTaps=activeCell && (phase.x|phase.y)!=0;
+        if(useTaps){
+            int bias=int(n/2)-1;
+            [loop]for(uint j=lane;j<stride*stride;j+=64){
+                int2 src=clamp(origin+int2(j%stride,j/stride)-bias,0,limit);
+                refTile[tile+j]=int(priorFrame[sampleOffset(src.x,src.y,c)]);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if(useTaps){
+            [loop]for(uint t=lane;t<n*stride;t+=64){
+                uint addr=tile+(t/n)*stride+t%n;
+                int sum=0;
+                [loop]for(uint k=0;k<n;k++)sum+=refTile[addr+k]*tap(c,phase.x,k);
+                horizontalTap[partial+t]=sum;
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if(activeCell && lane<n*n){
+            uint2 xy=uint2(lane%n,lane/n);
+            uint index=sampleOffset(pos.x+xy.x,pos.y+xy.y,c);
+            int pred;
+            if(useTaps){
+                int acc=0;
+                [loop]for(uint i=0;i<n;i++)acc+=horizontalTap[partial+lane+i*n]*tap(c,phase.y,i);
+                pred=clamp((acc+2048)>>12,0,255);
+            }else if(all(mv==0)){
+                pred=int(priorFrame[index]);
+            }else{
+                int2 src=clamp(origin+int2(xy),0,limit);
+                pred=int(priorFrame[sampleOffset(src.x,src.y,c)]);
+            }
+            reconstructMotion(index,pred);
+        }
+    }
 }
 #endif
 // The row is an independent slice. Samples from a later transform
@@ -898,6 +937,7 @@ void movieCheck(uint lane:SV_GroupIndex){
 // Separable HEVC integer transforms. The vertical result is confined to
 // this group. The second pass writes the residual back into its own slot.
 groupshared int verticalStage[1024];
+groupshared int dequantized[1024];
 static const int basis[33]={90,90,90,90,89,88,87,85,83,82,80,78,75,73,70,67,64,61,57,54,50,46,43,38,36,31,25,22,18,13,9,4,0};
 static const int dst4[16]={29,55,74,84,74,74,0,-74,84,-29,-74,55,55,-84,74,-29};
 int weight(uint k,uint pos,uint L,bool sine){
@@ -911,9 +951,12 @@ int weight(uint k,uint pos,uint L,bool sine){
 void movieInverse(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){
     uint r=id.y,i=id.x;
 #ifdef EVO_LIVE
+    uint chunk=uint(jobs[chunkBase()+id.y]);
+    r=chunk>>16;
+    i+=(chunk&65535);
     // Cleared padding has no descriptor. A real top-left 4x4 intra TU
     // may also be zero, so use the row count instead of a sentinel.
-    uint d=uint(jobs[metaBase()+r*maxBlocks()+i]);
+    uint d=uint(jobs[metaBase()+r*maxBlocks()+min(i,maxBlocks()-1)]);
     bool coded=jobs[80+r]==0 && i<(uint(jobs[120+r])>>16);
     bool skip=(d&(1u<<22))!=0;
 #else
@@ -930,16 +973,21 @@ void movieInverse(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){
 #endif
     int q=int(unpackQ(r));
     uint end=coded?n*n:0;
+    // Each coefficient is fetched and dequantized once for the whole column.
+    [loop]for(uint j=lane;j<end;j+=64){
+        uint p=sampleOffset(x+(j&(n-1)),y+(j>>L),c);
+        dequantized[j]=inverseQ(int(picture[p]),q,8,L);
+    }
+    GroupMemoryBarrierWithGroupSync();
     [loop]for(uint t=lane;t<end;t+=64){
         uint u=t&(n-1),v=t>>L;
         int sum=64;
         if(skip){
             uint p=sampleOffset(x+u,y+v,c);
-            picture[p]=uint((inverseQ(int(picture[p]),q,8,L)+16)>>5);
+            picture[p]=uint((dequantized[t]+16)>>5);
         }else{
             [loop]for(uint k=0;k<n;k++){
-                int level=int(picture[sampleOffset(x+u,y+k,c)]);
-                sum+=weight(k,v,L,sine)*inverseQ(level,q,8,L);
+                sum+=weight(k,v,L,sine)*dequantized[k*n+u];
             }
             verticalStage[t]=clamp(sum>>7,-32768,32767);
         }
@@ -989,13 +1037,13 @@ void deblock(uint3 id,bool verticalEdge){
     uint w=wide()>>factor;
     if((verticalEdge?x:y)==0 || x>=w || y>=(highY()>>factor))return;
     uint lx=x<<factor,ly=y<<factor;
-    uint flags=uint(jobs[edgeAt(lx,ly)]);
+    uint flags=edgeFlags(lx,ly);
     bool edge=(flags&(verticalEdge?1:2))!=0;
     bool weak=false;
 #if MOVIE_IP
     if(predictive()){
         uint px=lx-(verticalEdge?1:0),py=ly-(verticalEdge?0:1);
-        uint other=uint(jobs[edgeAt(px,py)]);
+        uint other=edgeFlags(px,py);
         // H.265 8.7.2.4, one common reference. Inter/inter has bS=1
         // only for a coded transform edge or >=1 luma sample of motion.
         if(flags>=8 && other>=8){
@@ -1153,7 +1201,10 @@ void liveDisplay(uint3 id:SV_DispatchThreadID){
     float2 pixel=(float2(id.xy)+0.5-(dst-scale*src)*0.5)/scale;
     float3 rgb=0;
     if(all(pixel>=0) && all(pixel<src) && report[stream[2]]!=0){
-        float y=(planeValue(pixel-0.5,0)-16.0)/219.0;
+        float luma;
+        [branch]if(w==wide() && h==stream[4])luma=float(picture[id.y*w+id.x]);
+        else luma=planeValue(pixel-0.5,0);
+        float y=(luma-16.0)/219.0;
         float2 uv=pixel*0.5-0.5;
         float u=(planeValue(uv,1)-128.0)/224.0;
         float v=(planeValue(uv,2)-128.0)/224.0;

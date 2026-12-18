@@ -2077,9 +2077,10 @@ impl Session {
                 {
                     return Err(unavailable("video-evohevc-format"));
                 }
-                let decoder =
+                let mut decoder =
                     crate::hevc_compute::Decoder::new(device, &renderer.cleanup.0, width, height)
                         .map_err(|_| unavailable("video-evohevc-init"))?;
+                decoder.enable_timing();
                 Some(Hardware::Evo(Box::new(decoder), label))
             } else {
                 open_native(

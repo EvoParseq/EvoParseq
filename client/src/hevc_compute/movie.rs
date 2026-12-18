@@ -273,9 +273,9 @@ fn execute(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
     buf[3] = w;
     buf[4] = h;
     let data = gpu.buffer(buf.len() as u32, Some(&buf))?;
-    // Each inter CTU adds one packed quarter-sample vector per 4x4
+    // Each inter CTU adds one packed quarter-sample vector per 8x8
     // region. Tags share the low-cost edge map. No reference blit.
-    let per_ctu = 3 + 192 + 64 + if ip { 64 } else { 0 };
+    let per_ctu = 3 + 192 + 16 + if ip { 16 } else { 0 };
     let jobs = gpu.buffer(256 + rows * per_ctu * (w / 32), None)?;
     let image = gpu.buffer(area * 3 / 2, None)?;
     let report = gpu.buffer(words as u32, None)?;
@@ -363,7 +363,7 @@ fn execute(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
                 }
                 if let Some(compensate) = motion.as_ref().filter(|_| frames != 0) {
                     ctx.CSSetShader(compensate, None);
-                    ctx.Dispatch(w / 16, rows * 4, 3);
+                    ctx.Dispatch(w / 8, rows * 4, 1);
                 }
                 ctx.CSSetShader(&predict, None);
                 ctx.Dispatch(rows, 1, 1);
