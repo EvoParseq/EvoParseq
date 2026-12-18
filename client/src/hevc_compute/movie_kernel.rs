@@ -1,52 +1,76 @@
 pub(super) const SOURCE: &str = r#"
-// Independent NVENC intra rows, 8-bit Main 4:2:0, no sign hiding.
-// The constrained source uses transquant bypass. No approximation of
-// unsupported transform, prediction or filtering tools is permitted.
-// jobs: 0..3 slice starts, 4..7 counts, 8..11 status, 12..15 TU counts,
-// 16..17 parameter-set counts, then up to 768 descriptors per slice.
+// NVENC Main 4:2:0, one independent lossless slice per CTU row.
+// Width and visible height come from the bounded diagnostic envelope.
+// The SPS must agree before the first CABAC bin can be decoded.
+uint wide(){return stream[3];}
+uint highY(){return (stream[4]+31)&~31u;}
+uint columns(){return wide()/32;}
+uint slices(){return highY()/32;}
+uint maxBlocks(){return columns()*96;}
+// jobs: 40 slots each for slice offsets, counts, status and TU counts,
+// then SPS, PPS and error counters. Each CTU can describe 96 4x4 blocks.
 [numthreads(128,1,1)]
 void movieIndex(uint3 tid:SV_DispatchThreadID){
-    baseWord=3;lengthBytes=stream[0];failed=0;
+    baseWord=5;lengthBytes=stream[0];failed=0;
     uint j=tid.x;
     if(j+8>=lengthBytes)return;
     if(octet(j)!=0 || octet(j+1)!=0 || octet(j+2)!=1)return;
     uint typeByte=octet(j+3);
-    if(octet(j+4)!=1){InterlockedAdd(jobs[18],1);return;}
+    if(octet(j+4)!=1){InterlockedAdd(jobs[162],1);return;}
     uint a=j+5;
     if(typeByte==38){
-        uint rowBits=octet(a);
-        uint r=rowBits==175?0:((rowBits>>3)&3);
-        if((r==0 && (rowBits!=175 || octet(a+1)!=6 || octet(a+2)!=184)) ||
-           (r!=0 && (rowBits!=32+8*r || octet(a+1)!=120 || octet(a+2)!=53 || octet(a+3)!=192))){
-            InterlockedAdd(jobs[18],1);return;
-        }
-        InterlockedAdd(jobs[r],int(a+(r==0?3:4)));
-        InterlockedAdd(jobs[4+r],1);
+        start(a);
+        uint first=bitIn();
+        bitIn();
+        if(ue()!=0){InterlockedAdd(jobs[162],1);return;}
+        uint address=0;
+        if(first==0)address=take(firstbithigh(columns()*slices()-1)+1);
+        uint r=address/columns();
+        if(r>=slices() || address!=r*columns() || (r==0)!=(first==1)){InterlockedAdd(jobs[162],1);return;}
+        if(ue()!=2){InterlockedAdd(jobs[162],1);return;}
+        if(take(2)!=3){InterlockedAdd(jobs[162],1);return;}
+        if(se()!=-26){InterlockedAdd(jobs[162],1);return;}
+        if(take(2)!=3){InterlockedAdd(jobs[162],1);return;}
+        if(take(bitsLeft)!=0 || failed!=0){InterlockedAdd(jobs[162],1);return;}
+        InterlockedAdd(jobs[r],int(cursor));
+        InterlockedAdd(jobs[40+r],1);
     }else if(typeByte==66){
         // Fixed profile through the coding-tool flags. VUI is not consumed.
         start(a);
-        if(take(8)!=1){InterlockedAdd(jobs[18],1);return;}
+        if(take(8)!=1){InterlockedAdd(jobs[162],1);return;}
         take(32);take(32);take(32);
-        if(ue()!=0){InterlockedAdd(jobs[18],1);return;}
-        if(ue()!=1){InterlockedAdd(jobs[18],1);return;}
-        if(ue()!=256){InterlockedAdd(jobs[18],1);return;}
-        if(ue()!=128){InterlockedAdd(jobs[18],1);return;}
-        if(take(3)!=3){InterlockedAdd(jobs[18],1);return;}
-        if(ue()!=4){InterlockedAdd(jobs[18],1);return;}
+        if(ue()!=0){InterlockedAdd(jobs[162],1);return;}
+        if(ue()!=1){InterlockedAdd(jobs[162],1);return;}
+        if(ue()!=wide()){InterlockedAdd(jobs[162],1);return;}
+        if(ue()!=highY()){InterlockedAdd(jobs[162],1);return;}
+        uint crop=0;
+        if(bitIn()!=0){
+            [loop]for(uint side=0;side<3;side++){
+                if(ue()!=0){InterlockedAdd(jobs[162],1);return;}
+            }
+            crop=2*ue();
+        }
+        if(crop!=highY()-stream[4]){InterlockedAdd(jobs[162],1);return;}
+        if(take(2)!=3){InterlockedAdd(jobs[162],1);return;}
+        if(ue()!=4){InterlockedAdd(jobs[162],1);return;}
         bitIn();ue();ue();ue();
-        if(take(6)!=18){InterlockedAdd(jobs[18],1);return;}
-        if(ue()!=0){InterlockedAdd(jobs[18],1);return;}
-        if(ue()!=3){InterlockedAdd(jobs[18],1);return;}
-        if(ue()!=3){InterlockedAdd(jobs[18],1);return;}
-        if(ue()!=3){InterlockedAdd(jobs[18],1);return;}
-        if(take(4)!=6 || failed!=0){InterlockedAdd(jobs[18],1);return;}
-        InterlockedAdd(jobs[16],1);
+        if(take(6)!=18){InterlockedAdd(jobs[162],1);return;}
+        if(ue()!=0){InterlockedAdd(jobs[162],1);return;}
+        if(ue()!=3){InterlockedAdd(jobs[162],1);return;}
+        if(ue()!=3){InterlockedAdd(jobs[162],1);return;}
+        if(ue()!=3){InterlockedAdd(jobs[162],1);return;}
+        if(take(4)!=6){InterlockedAdd(jobs[162],1);return;}
+        if(ue()!=1){InterlockedAdd(jobs[162],1);return;}
+        if(ue()!=4){InterlockedAdd(jobs[162],1);return;}
+        if(ue()!=0){InterlockedAdd(jobs[162],1);return;}
+        if(take(11)!=2000 || failed!=0){InterlockedAdd(jobs[162],1);return;}
+        InterlockedAdd(jobs[160],1);
     }else if(typeByte==68){
         start(a);
-        if(take(32)!=0xc0adf133u){InterlockedAdd(jobs[18],1);return;}
-        if(take(8)!=0x24 || failed!=0){InterlockedAdd(jobs[18],1);return;}
-        InterlockedAdd(jobs[17],1);
-    }else if(typeByte<64)InterlockedAdd(jobs[18],1);
+        if(take(32)!=0xc0adf133u){InterlockedAdd(jobs[162],1);return;}
+        if(take(8)!=0x24 || failed!=0){InterlockedAdd(jobs[162],1);return;}
+        InterlockedAdd(jobs[161],1);
+    }else if(typeByte<64)InterlockedAdd(jobs[162],1);
 }
 
 // H.265 section 9.3 context initializers for I slices, in local syntax order.
@@ -128,7 +152,7 @@ uint sigIndex(uint L,bool chroma,uint order,uint g,uint mask,uint2 p){
     return off+(coord<2?2-coord:0);
 }
 uint sampleOffset(uint x,uint y,uint c){
-    return c==0?y*256+x:32768+(c-1)*8192+y*128+x;
+    return c==0?y*wide()+x:wide()*highY()+(c-1)*(wide()*highY()/4)+y*(wide()/2)+x;
 }
 // Decode signed residual levels directly into their output slots.
 // The reconstruction group consumes each slot before replacing it.
@@ -163,7 +187,7 @@ void residual(uint L,uint c,uint mode,uint addr){
             bool infer=(g==high && si==int(tail))||(si==0 && g!=0 && g!=high && nz==0);
             if(!infer){if(ctxBin(60+sigIndex(L,chroma,order,g,mask,p))==0)continue;}
             p+=groupXY*4;
-            nzAt[nz]=addr+p.x+p.y*(chroma?128:256);
+            nzAt[nz]=addr+p.x+p.y*(wide()>>uint(chroma));
             magnitudes[nz]=1;
             nz++;
         }
@@ -266,8 +290,8 @@ void tree(uint ox,uint oy,uint rootL,bool nx,uint chromaMode){
             uint logN=max(2u,L-scale);
             uint sx=((x>>scale)>>logN)<<logN,sy=((y>>scale)>>logN)<<logN;
             uint pred=c==0?mode:chromaMode;
-            if(blockCount>=768){failed=93;return;}
-            jobs[64+768*rowId+blockCount]=int(sx|(sy<<8)|(pred<<16)|(logN<<22)|(c<<25));
+            if(blockCount>=maxBlocks()){failed=93;return;}
+            jobs[192+maxBlocks()*rowId+blockCount]=int(sx|(sy<<11)|(pred<<22)|((logN-2)<<28)|(c<<30));
             blockCount++;
             uint coded=c==0?luma:(bits>>(c-1))&1;
             if(coded!=0)residual(logN,c,pred,sampleOffset(sx,sy,c));
@@ -279,14 +303,16 @@ void tree(uint ox,uint oy,uint rootL,bool nx,uint chromaMode){
     if(z!=total)failed=94;
 }
 uint movieRow(){
-    if(jobs[16]!=1 || jobs[17]!=1 || jobs[18]!=0)return 81;
-    [unroll]for(uint i=0;i<4;i++){if(jobs[4+i]!=1)return 82;}
-    baseWord=3;
+    if(jobs[160]!=1 || jobs[161]!=1 || jobs[162]!=0)return 81;
+    [loop]for(uint i=0;i<slices();i++){if(jobs[40+i]!=1)return 82;}
+    baseWord=5;
     lengthBytes=stream[0];
-    if(rowId<3){
+    if(rowId+1<slices()){
         uint next=uint(jobs[rowId+1]);
         if(next<10+uint(jobs[rowId]))return 83;
-        lengthBytes=next-9;
+        // Stop just before the next start code. Header plus NAL fields
+        // consume up to ten bytes, depending on the address width.
+        lengthBytes=next-(5+((21+firstbithigh(columns()*slices()-1)+1+7)/8));
     }
     start(uint(jobs[rowId]));
     span=510; offset=take(9);
@@ -294,7 +320,7 @@ uint movieRow(){
     qp=0;
     [loop]for(uint i=0;i<132;i++)states[i]=initial(int(initI[i]));
     uint leftSplit=0;
-    [loop]for(uint col=0;col<8;col++){
+    [loop]for(uint col=0;col<columns();col++){
         uint inherit=0;
         if(col!=0)inherit=ctxBin(0);
         if(inherit==0){
@@ -312,7 +338,7 @@ uint movieRow(){
             tree(col*32+ox*8,rowId*32+oy*8,5-leftSplit,nx,mc);
             if(failed!=0)return failed;
         }
-        if(endNV()!=(col==7))return 87;
+        if(endNV()!=(col+1==columns()))return 87;
     }
     return failed;
 }
@@ -320,8 +346,8 @@ uint movieRow(){
 void movieEntropy(uint3 tid:SV_DispatchThreadID){
     rowId=tid.x;blockCount=0;failed=0;
     uint code=movieRow();
-    jobs[8+rowId]=int(code);
-    jobs[12+rowId]=int(blockCount);
+    jobs[80+rowId]=int(code);
+    jobs[120+rowId]=int(blockCount);
 }
 // The row is an independent slice. Samples from a later transform
 // block in Z order are unavailable even if they are in the same row.
@@ -381,18 +407,21 @@ int predictSample(uint mode,int i,int j,int n,uint L,uint c){
 [numthreads(64,1,1)]
 void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
     uint row=groupId.x;
-    uint count=jobs[8+row]==0?min(768u,uint(jobs[12+row])):0;
-    [loop]for(uint block=0;block<count;block++){
-        uint d=uint(jobs[64+768*row+block]);
-        uint x=d&255,y=(d>>8)&255,mode=(d>>16)&63,L=(d>>22)&7,c=d>>25;
+    uint count=jobs[80+row]==0?min(maxBlocks(),uint(jobs[120+row])):0;
+    // FXC cannot prove a UAV count is uniform. Every lane visits
+    // the same compile-time number of barriers, even on failed rows.
+    [loop]for(uint block=0;block<MOVIE_COLUMNS*96;block++){
+        bool validBlock=block<count;
+        uint d=uint(jobs[192+maxBlocks()*row+block]);
+        uint x=d&2047,y=(d>>11)&2047,mode=(d>>22)&63,L=2+((d>>28)&3),c=d>>30;
         uint n=1u<<L;
         uint rowHeight=c==0?32:16;
         bool top=(y&(rowHeight-1))!=0,left=x!=0;
         uint startZ=zOrder(x,y,c);
         uint availTop=n,availLeft=n;
-        if(top && x+n<rowHeight*8 && zOrder(x+n,y-1,c)<startZ)availTop=2*n;
+        if(top && x+n<(wide()>>uint(c!=0)) && zOrder(x+n,y-1,c)<startZ)availTop=2*n;
         if(left && (y&(rowHeight-1))+n<rowHeight && zOrder(x-1,y+n,c)<startZ)availLeft=2*n;
-        if(lane<2*n){
+        if(validBlock && lane<2*n){
             int above=128,beside=128;
             if(top)above=int(picture[sampleOffset(x+min(lane,availTop-1),y-1,c)]);
             else if(left)above=int(picture[sampleOffset(x-1,y,c)]);
@@ -407,13 +436,13 @@ void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
             }
         }
         GroupMemoryBarrierWithGroupSync();
-        if(lane==0 && mode==1){
+        if(validBlock && lane==0 && mode==1){
             int sum=int(n);
             [loop]for(uint r=1;r<=n;r++)sum+=edgeData[64+r]+edgeData[64-r];
             avgDC=sum>>(L+1);
         }
         GroupMemoryBarrierWithGroupSync();
-        [loop]for(uint t=lane;t<n*n;t+=64){
+        [loop]for(uint t=lane;t<(validBlock?n*n:0);t+=64){
             uint dx=t&(n-1),dy=t>>L;
             uint loc=sampleOffset(x+dx,y+dy,c);
             int sampleYuv=predictSample(mode,int(dx),int(dy),int(n),L,c);
@@ -428,9 +457,12 @@ groupshared uint2 sums[128];
 [numthreads(128,1,1)]
 void movieCheck(uint lane:SV_GroupIndex){
     uint2 sum=0;
-    [loop]for(uint j=lane;j<49152;j+=128){
-        uint v=picture[j];
-        sum+=uint2(v,(49152-j)*v);
+    uint ySize=wide()*stream[4];
+    uint total=ySize+ySize/2;
+    uint pad=wide()*(highY()-stream[4]);
+    [loop]for(uint j=lane;j<total;j+=128){
+        uint v=picture[j+(j<ySize?0:(j<ySize+ySize/4?pad:pad+pad/4))];
+        sum+=uint2(v,((total-j)*v)%65521);
     }
     sums[lane]=sum%65521;
     GroupMemoryBarrierWithGroupSync();
@@ -441,7 +473,7 @@ void movieCheck(uint lane:SV_GroupIndex){
     if(lane==0){
         uint2 check=sums[0]%65521;
         uint code=0;
-        [unroll]for(uint row=0;row<4;row++)if(jobs[row+8]!=0)code=uint(jobs[row+8]);
+        [loop]for(uint row=0;row<slices();row++)if(jobs[row+80]!=0)code=uint(jobs[row+80]);
         if(code==0 && (check.x|(check.y<<16))!=stream[1])code=95;
         report[stream[2]]=0x80000000u|code;
     }

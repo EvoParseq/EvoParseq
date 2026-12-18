@@ -1,4 +1,4 @@
-//! Isolated four-slice lossless NVENC video conformance run.
+//! Isolated row-sliced lossless NVENC video conformance run.
 //! The CPU reads transport lengths and reference checksums, never samples.
 //! Bound the local test to 300 frames. Reuse resources across all frames.
 use super::{layouts, Gpu, AMD, INTEL};
@@ -13,8 +13,18 @@ use windows::{
     Win32::Graphics::{Direct3D::D3D_DRIVER_TYPE_UNKNOWN, Direct3D11::*, Dxgi::IDXGIAdapter},
 };
 const MAX_FRAMES: usize = 300;
-const MAX_BYTES: usize = 128 * 1024;
-const PIXELS: u32 = 256 * 128 * 3 / 2;
+fn size(input: &mut dyn Read) -> Result<(u32, u32)> {
+    let mut header = [0; 12];
+    input.read_exact(&mut header)?;
+    let w = u32::from_le_bytes(header[4..8].try_into()?);
+    let h = u32::from_le_bytes(header[8..].try_into()?);
+    ensure!(
+        &header[..4] == b"EVH2"
+            && matches!((w, h), (256, 128) | (512, 288) | (1024, 576) | (1920, 1080)),
+        "unsupported video probe dimensions"
+    );
+    Ok((w, h))
+}
 
 fn packet(input: &mut dyn Read, buf: &mut [u32], index: usize) -> Result<bool> {
     let mut prefix = [0; 8];
@@ -22,13 +32,10 @@ fn packet(input: &mut dyn Read, buf: &mut [u32], index: usize) -> Result<bool> {
         return Ok(false);
     }
     input.read_exact(&mut prefix[1..])?;
-    ensure!(
-        index < MAX_FRAMES && buf.len() == 3 + MAX_BYTES / 4,
-        "video probe limit"
-    );
+    ensure!(index < MAX_FRAMES && buf.len() >= 5, "video probe limit");
     let len = u32::from_le_bytes(prefix[..4].try_into()?);
     ensure!(
-        (128..=MAX_BYTES as u32).contains(&len),
+        len >= 128 && (len as usize) <= (buf.len() - 5) * 4,
         "invalid access unit size"
     );
     buf[0] = len;
@@ -37,7 +44,7 @@ fn packet(input: &mut dyn Read, buf: &mut [u32], index: usize) -> Result<bool> {
     // SAFETY: all bit patterns are valid in the exclusively borrowed word
     // slice and the length is checked against its exact capacity above.
     let payload =
-        unsafe { std::slice::from_raw_parts_mut(buf[3..].as_mut_ptr().cast::<u8>(), len as usize) };
+        unsafe { std::slice::from_raw_parts_mut(buf[5..].as_mut_ptr().cast::<u8>(), len as usize) };
     input.read_exact(payload)?;
     Ok(true)
 }
@@ -64,13 +71,21 @@ pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Re
     writeln!(
         log,
         "{}",
-        json!({"stage":"prepare_video","vendor":target,"width":256,"height":128,"codec":"hevc","mode":"intra_lossless","slices":4})
+        json!({"stage":"prepare_video","vendor":target,"codec":"hevc","mode":"intra_lossless"})
     )?;
     execute(&Gpu::new(Some(&dxgi), D3D_DRIVER_TYPE_UNKNOWN)?, input, log)
 }
 fn execute(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
+    let (w, h) = size(input)?;
+    let rows = h.div_ceil(32);
+    let area = rows * 32 * w;
     let start = Instant::now();
-    let shader = |entry| gpu.compile(layouts(INTEL)[0], entry, super::movie_kernel::SOURCE);
+    let src = format!(
+        "#define MOVIE_COLUMNS {}\n{}",
+        w / 32,
+        super::movie_kernel::SOURCE
+    );
+    let shader = |entry| gpu.compile(layouts(INTEL)[0], entry, &src);
     let index = shader(s!("movieIndex")).context("index")?;
     let decode = shader(s!("movieEntropy")).context("entropy")?;
     let predict = shader(s!("moviePredict")).context("prediction")?;
@@ -78,12 +93,14 @@ fn execute(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
     writeln!(
         log,
         "{}",
-        json!({"stage":"video_ready","setup_ms":start.elapsed().as_millis()})
+        json!({"stage":"video_ready","width":w,"height":h,"slices":rows,"setup_ms":start.elapsed().as_millis()})
     )?;
-    let mut buf = vec![0u32; 3 + MAX_BYTES / 4];
+    let mut buf = vec![0u32; 5 + area as usize];
+    buf[3] = w;
+    buf[4] = h;
     let data = gpu.buffer(buf.len() as u32, Some(&buf))?;
-    let jobs = gpu.buffer(64 + 768 * 4, None)?;
-    let image = gpu.buffer(PIXELS, None)?;
+    let jobs = gpu.buffer(192 + rows * 96 * (w / 32), None)?;
+    let image = gpu.buffer(area * 3 / 2, None)?;
     let report = gpu.buffer(MAX_FRAMES as u32, None)?;
     let job_view = gpu.view(&jobs)?;
     let image_view = gpu.view(&image)?;
@@ -127,17 +144,25 @@ fn execute(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
                     gpu.query(D3D11_QUERY_TIMESTAMP)?,
                     gpu.query(D3D11_QUERY_TIMESTAMP)?,
                 ];
-                ctx.UpdateSubresource(&data, 0, None, buf.as_ptr().cast(), 0, 0);
+                let region = D3D11_BOX {
+                    left: 0,
+                    top: 0,
+                    front: 0,
+                    right: 20 + buf[0].next_multiple_of(4),
+                    bottom: 1,
+                    back: 1,
+                };
+                ctx.UpdateSubresource(&data, 0, Some(&region), buf.as_ptr().cast(), 0, 0);
                 ctx.End(&stamps[0]);
                 ctx.ClearUnorderedAccessViewUint(&job_view, &[0; 4]);
                 ctx.ClearUnorderedAccessViewUint(&image_view, &[0; 4]);
                 ctx.CSSetShader(&index, None);
                 ctx.Dispatch(buf[0].div_ceil(128), 1, 1);
                 ctx.CSSetShader(&decode, None);
-                ctx.Dispatch(4, 1, 1);
+                ctx.Dispatch(rows, 1, 1);
                 ctx.End(&stamps[1]);
                 ctx.CSSetShader(&predict, None);
-                ctx.Dispatch(4, 1, 1);
+                ctx.Dispatch(rows, 1, 1);
                 ctx.End(&stamps[2]);
                 ctx.CSSetShader(&check, None);
                 ctx.Dispatch(1, 1, 1);
@@ -208,7 +233,23 @@ mod tests {
     use super::*;
     #[test]
     fn framing_and_statistics() -> Result<()> {
-        let mut buf = vec![0; 3 + MAX_BYTES / 4];
+        assert!(size(&mut &[0; 12][..]).is_err());
+        for (w, h) in [
+            (256u32, 128u32),
+            (512, 288),
+            (1024, 576),
+            (1920, 1080),
+            (1920, 1088),
+        ] {
+            let mut input = b"EVH2".to_vec();
+            input.extend(w.to_le_bytes());
+            input.extend(h.to_le_bytes());
+            assert_eq!(
+                size(&mut input.as_slice()).ok(),
+                (h != 1088).then_some((w, h))
+            );
+        }
+        let mut buf = vec![0; 37];
         assert!(!packet(&mut &[][..], &mut buf, 0)?);
         assert!(packet(&mut &[1u8][..], &mut buf, 0).is_err());
         assert!(packet(&mut &[0u8; 8][..], &mut buf, 0).is_err());
