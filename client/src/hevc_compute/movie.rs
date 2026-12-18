@@ -241,7 +241,12 @@ fn execute(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
     #[cfg(test)]
     if audit {
         let expected = include_bytes!("fixtures/detail.fnv");
-        for (row, data) in status[MAX_FRAMES..].chunks_exact(3 * 768).enumerate() {
+        for (row, data) in status[MAX_FRAMES..]
+            .as_chunks::<{ 3 * 768 }>()
+            .0
+            .iter()
+            .enumerate()
+        {
             for field in 0..3 {
                 for i in 0..768 {
                     let idx = i * 3 + field;
