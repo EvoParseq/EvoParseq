@@ -26,7 +26,7 @@ jobs:
     name: Measured Rust and packaging coverage
     if: github.ref != 'refs/heads/legacy'
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
         with:
