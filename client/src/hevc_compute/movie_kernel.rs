@@ -477,25 +477,27 @@ void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){
         uint d=uint(jobs[blockIndex(row,block)]);
         uint x=d&2047,y=(d>>11)&2047,mode=(d>>22)&63,L=2+((d>>28)&3),c=d>>30;
         uint n=1u<<L;
-        uint rowHeight=c==0?32:16;
-        bool top=(y&(rowHeight-1))!=0,left=x!=0;
+        // Slice origins are known from dispatch, including chroma rows.
+        // Never substitute grey at an internal CU or transform boundary.
+        uint shift=c==0?0u:1u;
+        uint firstY=(row*32u)>>shift;
+        uint endY=((row+1u)*32u)>>shift;
         uint startZ=zOrder(x,y,c);
         uint availTop=n,availLeft=n;
-        if(top && x+n<(wide()>>uint(c!=0)) && zOrder(x+n,y-1,c)<startZ)availTop=2*n;
-        if(left && (y&(rowHeight-1))+n<rowHeight && zOrder(x-1,y+n,c)<startZ)availLeft=2*n;
+        if(x+n<(wide()>>shift) && zOrder(x+n,y-1,c)<startZ)availTop=2*n;
+        if(y+n<endY && zOrder(x-1,y+n,c)<startZ)availLeft=2*n;
         if(validBlock && lane<2*n){
-            int above=128,beside=128;
-            if(top)above=int(picture[sampleOffset(x+min(lane,availTop-1),y-1,c)]);
-            else if(left)above=int(picture[sampleOffset(x-1,y,c)]);
-            if(left)beside=int(picture[sampleOffset(x-1,y+min(lane,availLeft-1),c)]);
-            else if(top)beside=int(picture[sampleOffset(x,y-1,c)]);
-            edgeData[65+lane]=above;
-            edgeData[63-lane]=beside;
-            if(lane==0){
-                int corner=above;
-                if(left && top)corner=int(picture[sampleOffset(x-1,y-1,c)]);
-                edgeData[64]=corner;
-            }
+            uint lastX=x-uint(x>0u);
+            uint lastY=y-uint(y>firstY);
+            uint topX=x+min(lane,availTop-1u);
+            uint leftY=y+min(lane,availLeft-1u);
+            // Edge substitution uses the nearest available sample.
+            uint a=sampleOffset(y>firstY?topX:lastX,lastY,c);
+            uint b=sampleOffset(lastX,x>0u?leftY:lastY,c);
+            bool origin=x==0u && y==firstY;
+            edgeData[65+lane]=origin?128:int(picture[a]);
+            edgeData[63-lane]=origin?128:int(picture[b]);
+            if(lane==0)edgeData[64]=origin?128:int(picture[sampleOffset(lastX,lastY,c)]);
         }
         GroupMemoryBarrierWithGroupSync();
         if(validBlock && lane==0 && mode==1){

@@ -346,15 +346,16 @@ mod tests {
             windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
         )?;
         let mut log = Vec::new();
+        let mut outcome = Ok(());
         for mut fixture in [
             &include_bytes!("fixtures/detail.evh")[..],
             &include_bytes!("fixtures/quantized.evh")[..],
         ] {
             let result = execute(&gpu, &mut fixture, &mut log);
             eprintln!("{}", String::from_utf8_lossy(&log));
-            result?;
+            outcome = outcome.and(result);
             log.clear();
         }
-        Ok(())
+        outcome
     }
 }
