@@ -398,7 +398,10 @@ int weight(uint k,uint pos,uint L,bool sine){
     if(k==0)return 64;
     uint a=(k*(2*pos+1)<<(5-L))&127;
     if(a>64)a=128-a;
-    return a>32?-basis[64-a]:basis[a];
+    // Fold the index before loading. Both operands of a shader select
+    // can be evaluated, including in statically unrolled specializations.
+    int magnitude=basis[min(a,64u-a)];
+    return a>32?-magnitude:magnitude;
 }
 // Each 4x4 workgroup handles four independent blocks. Larger kernels
 // reserve only their own transform size, with a separate 32x32 Xe variant.
