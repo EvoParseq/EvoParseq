@@ -28,8 +28,13 @@ impl Control {
     pub fn new() -> Self {
         Self(watch::channel(State::Gathering).0)
     }
-    pub fn selected(&self, local: SocketAddr) {
-        self.0.send_replace(State::Selected(local));
+    pub fn selected(&self, local: SocketAddr, remote: SocketAddr) {
+        let needed = matches!(remote,std::net::SocketAddr::V4(a) if super::public_v4(*a.ip()));
+        self.0.send_replace(if needed {
+            State::Selected(local)
+        } else {
+            State::Stop
+        });
     }
     pub async fn stop(&self) {
         self.0.send_replace(State::Stop);
@@ -190,6 +195,8 @@ impl Lease {
         .flatten()
     }
     async fn open(socket: UdpSocket, base: SocketAddrV4, nonce: [u8; 12]) -> Option<Self> {
+        // Arm before awaiting the first send. Cancellation during either MAP
+        // exchange drops this guard and requests deletion on the same socket.
         let mut l = Self {
             socket,
             base,
@@ -201,7 +208,8 @@ impl Lease {
         };
         let mut r = l.exchange(&l.packet(TTL)).await?;
         // Only a legacy gateway's explicit unsupported-version response permits downgrade.
-        if r.len() == 8 && r[..4] == [0, 128, 0, 1] {
+        // RFC 6886 uses opcode zero. Some gateways set the response bit.
+        if r.len() == 8 && matches!(r[..4], [0, 0 | 128, 0, 1]) {
             l.armed = false;
             let ip = l.exchange(&[0, 0]).await?;
             if ip.len() != 12 || ip[..4] != [0, 128, 0, 0] {
@@ -249,21 +257,48 @@ impl Lease {
         true
     }
     async fn maintain(mut self, state: &mut watch::Receiver<State>) {
+        let mut expiry = tokio::time::Instant::now() + Duration::from_secs(self.seconds.into());
+        let mut failures = 0;
         loop {
             match *state.borrow_and_update() {
                 State::Stop => return,
                 State::Selected(a) if a != SocketAddr::V4(self.base) => return,
                 _ => {}
             }
-            tokio::select! {
-            changed=state.changed()=>if changed.is_err(){return},
-            _=tokio::time::sleep(Duration::from_secs(u64::from(self.seconds)/2))=>{
-            let packet=self.packet(TTL);let reply=tokio::select!{_=state.changed()=>continue,r=self.exchange(&packet)=>r};
-            let Some((addr,ttl))=reply.and_then(|r|self.parse(&r))else{log::info!(target:crate::diagnostics::TARGET,"nat_gateway_renew=failed");return};
-            if addr!=self.external{return}
-            self.seconds=ttl;
+            // Renew halfway through the remaining lifetime. Losing one reply
+            // must not delete the live mapping. Bound retries even on a dead gateway.
+            let remaining = expiry.saturating_duration_since(tokio::time::Instant::now());
+            if failures >= 3 || remaining < Duration::from_secs(2) {
+                log::info!(target:crate::diagnostics::TARGET,"nat_gateway_renew=unconfirmed");
+                tokio::select! {
+                    _=tokio::time::sleep(remaining)=>self.armed=false,
+                    _=state.changed()=>{}
+                }
+                return;
             }
+            let packet = self.packet(TTL);
+            let renew = async {
+                tokio::time::sleep(remaining / 2).await;
+                self.exchange(&packet).await
+            };
+            let reply = tokio::select! {
+                changed=state.changed()=> {
+                    if changed.is_err(){return}
+                    continue;
+                },
+                result=renew=>result,
+            };
+            let Some((addr, ttl)) = reply.and_then(|r| self.parse(&r)) else {
+                failures += 1;
+                continue;
+            };
+            if addr != self.external {
+                log::info!(target:crate::diagnostics::TARGET,"nat_gateway_renew=endpoint_changed");
+                self.external = addr;
+                return;
             }
+            expiry = tokio::time::Instant::now() + Duration::from_secs(ttl.into());
+            failures = 0;
         }
     }
 }
@@ -305,7 +340,7 @@ mod tests {
                 assert_eq!(r.len(), 60);
                 assert_eq!(&r[24..36], &[7; 12]);
                 if legacy {
-                    b.send(&[0, 128, 0, 1, 0, 0, 0, 5]).await.unwrap();
+                    b.send(&[0, 0, 0, 1, 0, 0, 0, 5]).await.unwrap();
                     assert_eq!(packet(&b).await, [0, 0]);
                     b.send(&[0, 128, 0, 0, 0, 0, 0, 5, 11, 12, 13, 14])
                         .await
@@ -348,6 +383,56 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn cancellation_while_waiting_for_router_sends_matching_delete() {
+        let (a, b) = sockets().await;
+        let request = tokio::select! {
+            _=Lease::open(a,"192.168.3.8:45454".parse().unwrap(),[9;12])=>panic!("router has not replied"),
+            p=packet(&b)=>p
+        };
+        let mut expected = request;
+        expected[4..8].fill(0);
+        assert_eq!(packet(&b).await, expected);
+    }
+    #[tokio::test]
+    async fn lost_renewal_is_retried_without_deleting_live_mapping() {
+        let (a, b) = sockets().await;
+        let base = "192.168.3.8:45454".parse().unwrap();
+        let lease = Lease {
+            socket: a,
+            base,
+            nonce: [3; 12],
+            pmp: false,
+            external: "11.12.13.14:45555".parse().unwrap(),
+            seconds: 6,
+            armed: true,
+        };
+        let (tx, mut rx) = watch::channel(State::Selected(SocketAddr::V4(base)));
+        let mut response = lease.packet(TTL);
+        response[1] = 129;
+        let worker = tokio::spawn(async move {
+            lease.maintain(&mut rx).await;
+        });
+        let mut first = [0; 60];
+        let size = timeout(Duration::from_secs(6), b.recv(&mut first))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(size, 60);
+        let mut retry = [0; 60];
+        let n = timeout(Duration::from_secs(4), b.recv(&mut retry))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, size);
+        assert_eq!(first, retry);
+        b.send(&response).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!worker.is_finished());
+        tx.send_replace(State::Stop);
+        worker.await.unwrap();
+        assert_eq!(&packet(&b).await[4..8], &[0; 4]);
+    }
+    #[tokio::test]
     async fn no_downgrade_on_denial() {
         let (a, b) = sockets().await;
         let (lease, ()) = tokio::join!(
@@ -360,7 +445,10 @@ mod tests {
         assert!(lease.is_none());
         assert_eq!(packet(&b).await[0], 2);
         let c = Control::new();
-        c.selected("127.0.0.1:1234".parse().unwrap());
+        c.selected(
+            "127.0.0.1:1234".parse().unwrap(),
+            "192.168.1.1:1234".parse().unwrap(),
+        );
         let (tx, mut rx) = watch::channel(Snapshot::default());
         c.start(tx, Arc::new(AtomicBool::new(true)));
         rx.changed().await.unwrap();

@@ -229,6 +229,7 @@ impl Endpoint {
         Ok(())
     }
     pub(crate) fn allow_mapping(&mut self, enabled: bool) {
+        log::info!(target:crate::diagnostics::TARGET,"nat_gateway_permitted={enabled}");
         if enabled
             && self.peer_p384.is_some()
             && self
@@ -556,7 +557,7 @@ impl Endpoint {
     pub fn report_selection(&self, attempt: Attempt) -> Option<crate::control::IcePath> {
         let pair = self.agent.get_selected_candidate_pair()?;
         if let Some(g) = &self.gateway {
-            g.selected(pair.local.addr());
+            g.selected(pair.local.addr(), pair.remote.addr());
         }
         log::info!(target:crate::diagnostics::TARGET,"nat_selected measured_socket={} peer_probe_rank={} ipv6={}",pair.local.measured_socket(),pair.remote.coordinated_rank(),pair.local.addr().is_ipv6());
         let path = crate::control::IcePath {
@@ -677,6 +678,38 @@ mod tests {
             );
             endpoint.close().await;
         }
+    }
+    #[tokio::test]
+    async fn paired_predictions_are_single_use_and_router_permission_is_explicit() {
+        let mut e = Endpoint::new(Attempt::Direct, None, false).await.unwrap();
+        e.allow_mapping(true);
+        assert!(e.gateway.is_none());
+        e.peer_p384 = Some(vec![0; 97]);
+        e.allow_mapping(false);
+        assert!(e.gateway.is_none());
+        e.allow_mapping(true);
+        assert!(e.gateway.is_some());
+        let raw="a 1 udp 123 11.12.13.14 40000 typ srflx raddr 0.0.0.0 rport 1234 epq-sync 1 epq-step 2";
+        e.add_candidates(&[
+            raw.into(),
+            raw.into(),
+            "b 1 udp 123 11.12.13.15 41000 typ srflx raddr 0.0.0.0 rport 4321 epq-map pcp".into(),
+        ])
+        .unwrap();
+        assert_eq!(e.remote_mapping.get().unwrap().1, "PCP");
+        assert!(!e.probe_available.load(std::sync::atomic::Ordering::Relaxed));
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if e.agent.get_remote_candidates_stats().await.len() >= 5 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(e.agent.get_remote_candidates_stats().await.len(), 5);
+        e.close().await;
     }
     #[test]
     fn coordinated_lanes_and_measurement_reasons() {

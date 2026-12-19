@@ -102,6 +102,7 @@ mod tests {
             Request::Disconnect {},
             Request::Reconnect {},
             Request::Autostart { enabled: true },
+            Request::PortMapping { enabled: true },
             Request::Diagnostics { enabled: false },
         ] {
             let bytes = serde_json::to_vec(&request).unwrap();

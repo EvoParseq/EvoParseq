@@ -121,6 +121,36 @@ cross-GPU desktop transfers are not implemented. Session-created virtual
 displays are cleaned up on disconnect/error; unrelated displays are preserved.
 See the [media/VDD audit](docs/EVOPARSEQ_MEDIA_VDD_AUDIT.md) for API limits.
 
+## Direct connections and router permissions
+
+In **Settings → Network**, Automatic keeps IPv4 and IPv6 ICE checks running
+alongside discovery. A paired peer may advertise a consistent port step measured
+on a single socket across three STUN destinations. Two capable endpoints use
+their existing UDP sockets for one ordered round with at most three predicted
+ports and two checks per tentative pair within the first 1.2 seconds of ICE.
+Inconsistent observations do not trigger prediction. Direct connectivity is
+not guaranteed. TURN-only modes bypass these extensions.
+
+**Allow temporary UDP port mapping** is off by default. Enabling it requests
+an inbound UDP mapping on the client's router for one ICE socket. The host can
+make the same request only if its local controller also enables it in the tray
+Settings window. Changes apply on the next connection. Use matching builds.
+The service checks the local permission for every authenticated direct request.
+This feature does not modify Windows Firewall or install permanent forwarding rules.
+
+On Windows the optional request goes to a private IPv4 default gateway via PCP,
+with NAT-PMP attempted only after an explicit unsupported-version response.
+The requested lease is 120 seconds. The router controls the actual lifetime.
+The app renews the lease while using the base socket and requests deletion
+on close. If cleanup is lost the mapping can remain until router expiry.
+A private upstream mapping, a disabled router service or carrier NAT may
+prevent a usable result. Initial signaling and ordinary ICE do not wait for it.
+
+Diagnostic logs separate interface counts, STUN observations, scheduled rounds,
+router replies and the authenticated selected pair. A reported router candidate
+is peer-supplied information. Only a selected candidate is shown in Stats.
+A stable port observation alone says nothing about inbound filtering.
+
 ## Protocol and security
 
 EvoParseq uses its own framing, capability negotiation and media/control

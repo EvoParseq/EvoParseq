@@ -974,6 +974,13 @@ mod tests {
         assert!(!unsafe { GetDlgItem(hwnd, VDD as i32) }.is_null());
         assert!(open_release(hwnd, "https://untrusted.invalid").is_err());
         for expected in [BST_CHECKED, BST_UNCHECKED] {
+            state.action(PORT_MAPPING).unwrap();
+            assert_eq!(
+                unsafe { SendMessageW(GetDlgItem(hwnd, PORT_MAPPING as i32), BM_GETCHECK, 0, 0) },
+                expected as isize
+            );
+        }
+        for expected in [BST_CHECKED, BST_UNCHECKED] {
             state.action(DIAGNOSTICS).unwrap();
             assert_eq!(
                 unsafe { SendMessageW(GetDlgItem(hwnd, DIAGNOSTICS as i32), BM_GETCHECK, 0, 0) },
