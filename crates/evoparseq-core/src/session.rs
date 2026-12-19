@@ -243,7 +243,6 @@ async fn receive_attempts(
                 remote:crate::candidate_exchange::Remote::new(description.candidates.clone())?,session:&id};
             let control=driver.run();tokio::pin!(control);
             active=Some(tokio::select!{result=standby::connect(endpoint.establish_prepared(&description,true),standby,provider,&plan)=>result?,_=&mut control=>bail!("candidate driver stopped")});
-            remember(&endpoint);
             // Release an unused relay alongside media reception. Never block first video on cleanup.
             if let Some(unused)=standby.take(){tokio::spawn(unused.close());}
             endpoint.require_receiver_route(attempt)?;
@@ -251,6 +250,7 @@ async fn receive_attempts(
             let datagram=agreed.max_datagram;
             if let Some(p)=sink.panel(){p.absolute.store(agreed.features.contains(&crate::negotiation::FEATURE_ABSOLUTE),std::sync::atomic::Ordering::Relaxed);}
             plan.selected(attempt)?;
+            remember(&endpoint);
             println!("Authenticated EvoParseq {}; route={}",settings.video.codec.label(),endpoint.selected_route().unwrap_or("Unknown"));
             let path=endpoint.report_selection(attempt);
             if let Some(p)=sink.panel(){*p.ice.lock().unwrap()=path;*p.route.lock().unwrap()=format!("{} ({attempt:?})",endpoint.selected_route().unwrap_or("Unknown"));}
@@ -535,7 +535,6 @@ impl HostSession {
         let control = driver.run();
         tokio::pin!(control);
         let connection=&*self.active.insert(tokio::select!{result=endpoint.establish_prepared(&description,false)=>result?,_=&mut control=>bail!("candidate driver stopped")});
-        remember(endpoint);
         let remote_hello = crate::negotiation::Hello::decode(&description.hello)?;
         ensure!(
             video.codec == crate::config::VideoCodec::H264 || remote_hello.minor >= 1,
@@ -549,6 +548,9 @@ impl HostSession {
             video.codec.label(),
             crate::route::host_route_evidence(endpoint.selected_route(), attempt)
         );
+        if attempt == Attempt::Direct && endpoint.selected_route() == Some("Direct") {
+            remember(endpoint);
+        }
         let path = endpoint.report_selection(attempt);
         let mut worker = start(stream);
         worker.host_probe = path.map(|p| p.predicted);

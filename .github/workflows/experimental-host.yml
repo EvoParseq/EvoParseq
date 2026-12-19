@@ -69,7 +69,7 @@ jobs:
           $result | Write-Output
           if ($exit -ne 0) { throw 'NAT regression suite failed' }
           $metrics = @($result | ForEach-Object { if ($_ -match '(NAT-(MODEL|LOOPBACK) .+)$') { $Matches[1] } })
-          if ($metrics.Count -lt 9) { throw 'Incomplete NAT measurement output' }
+          if ($metrics.Count -lt 10) { throw 'Incomplete NAT measurement output' }
           '### NAT coordination' >> $env:GITHUB_STEP_SUMMARY
           'MODEL measures synthetic mapping and timing overlap, not Internet success. LOOPBACK measures real local ICE and DTLS.' >> $env:GITHUB_STEP_SUMMARY
           $metrics | ForEach-Object { "- $_" >> $env:GITHUB_STEP_SUMMARY }

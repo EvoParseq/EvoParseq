@@ -34,6 +34,7 @@ impl Window {
         answer_to: Option<(&[String], Instant)>,
         now: Instant,
     ) {
+        *self = Self::default();
         self.tag = match answer_to {
             None => OFFER.into(),
             Some((offer, received)) if offer.first().is_some_and(|s| s.ends_with(OFFER)) => {
@@ -54,6 +55,7 @@ impl Window {
         peer: &[u8],
         now: Instant,
     ) -> ProbeSchedule {
+        self.scope = None;
         let Some(sent) = self.sent else {
             return ProbeSchedule::default();
         };

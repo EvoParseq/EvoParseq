@@ -321,7 +321,12 @@ impl Agent {
 
     pub fn schedule_probes(&self, schedule: ProbeSchedule) {
         if self.internal.mapping_servers.is_some() {
-            *self.internal.schedule.lock() = schedule;
+            // Freeze before connectivity starts. A late signaling update must
+            // never change the checklist deadline behind the timer's back.
+            let started = self.internal.probe_started.lock();
+            if started.is_none() {
+                *self.internal.schedule.lock() = schedule;
+            }
         }
     }
 

@@ -641,16 +641,20 @@ impl Agent {
                 tokio::spawn(async move {
                     let _worker = worker;
                     // Only one auxiliary allocator-sensitive measurement at a time.
-                    // Never queue a new gathering behind a previous session.
+                    // Contention counts against the same 850 ms budget as the
+                    // STUN requests. Ordinary gathering never takes this lock.
                     static MEASURING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-                    let Ok(_lease) = MEASURING.try_lock() else {
-                        log::info!(target:"evoparseq.connection","nat_mapping=busy");
-                        return;
-                    };
                     let began = Instant::now();
                     let mut samples = 0;
-                    let mut mapping = "unknown";
+                    let mut mapping = "waiting";
                     let observe = async {
+                        let _lease = MEASURING.lock().await;
+                        if ai.agent_conn.get_selected_pair().is_some()
+                            || ai.done_tx.lock().await.is_none()
+                        {
+                            mapping = "cancelled";
+                            return None;
+                        }
                         let socket: Arc<dyn Conn + Send + Sync> = listen_udp_in_port_range(
                             &network,
                             port_max,
