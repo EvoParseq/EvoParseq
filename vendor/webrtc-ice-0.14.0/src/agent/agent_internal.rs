@@ -29,6 +29,7 @@ pub struct AgentInternal {
 
     // State for closing
     pub(crate) done_tx: Mutex<Option<mpsc::Sender<()>>>,
+    pub(crate) relay_stop: tokio::sync::Notify,
     // force candidate to be contacted immediately (instead of waiting for task ticker)
     pub(crate) force_candidate_contact_tx: mpsc::Sender<bool>,
     pub(crate) done_and_force_candidate_contact_rx:
@@ -109,6 +110,7 @@ impl AgentInternal {
             on_connected_rx: Mutex::new(Some(on_connected_rx)),
 
             done_tx: Mutex::new(Some(done_tx)),
+            relay_stop: Default::default(),
             force_candidate_contact_tx,
             done_and_force_candidate_contact_rx: Mutex::new(Some((
                 done_rx,
@@ -687,6 +689,7 @@ impl AgentInternal {
                 return Err(Error::ErrClosed);
             }
             done_tx.take();
+            self.relay_stop.notify_waiters();
         };
         self.delete_all_candidates().await;
         {

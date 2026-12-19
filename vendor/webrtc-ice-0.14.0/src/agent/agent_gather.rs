@@ -1027,7 +1027,24 @@ impl Agent {
                     return Ok(());
                 }
 
-                let relay_conn: Arc<dyn Conn + Send + Sync> = match client.allocate().await {
+                // Register before checking close so cancellation cannot be missed.
+                let closed = agent_internal2.relay_stop.notified();
+                tokio::pin!(closed);
+                closed.as_mut().enable();
+                let stopped = agent_internal2.done_tx.lock().await.is_none();
+                let allocation = if stopped {
+                    None
+                } else {
+                    tokio::select! {biased;result=client.allocate()=>Some(result),_=&mut closed=>None}
+                };
+                let Some(allocation) = allocation else {
+                    let _ = client.close().await;
+                    if let Some(transport) = &stream_transport {
+                        let _ = transport.close().await;
+                    }
+                    return Ok(());
+                };
+                let relay_conn: Arc<dyn Conn + Send + Sync> = match allocation {
                     Ok(conn) => Arc::new(conn),
                     Err(err) => {
                         let _ = client.close().await;
@@ -1091,6 +1108,13 @@ impl Agent {
                     };
 
                 {
+                    let open = agent_internal2.done_tx.lock().await;
+                    if open.is_none() {
+                        let _ = relay_conn.close().await;
+                        let _ = client.close().await;
+                        return Ok(());
+                    }
+
                     if let Err(err) = agent_internal2.add_candidate(&candidate).await {
                         if let Err(close_err) = candidate.close().await {
                             log::warn!(

@@ -1,6 +1,8 @@
 //! Authenticated EvoParseq media, controls and session diagnostics.
 #[path = "session_candidates.rs"]
 pub(crate) mod candidates;
+#[path = "turn_standby.rs"]
+mod standby;
 #[cfg(test)]
 #[path = "session_tests.rs"]
 mod tests;
@@ -143,23 +145,42 @@ pub(crate) async fn request_offer(
     } else {
         Some(step("turn_credentials", provider.credentials(attempt)).await?)
     };
+    Ok((signal_offer(mailbox, id, attempt, stream).await?, turn))
+}
+async fn signal_offer(
+    mailbox: &mut Inbox,
+    id: &str,
+    attempt: Attempt,
+    stream: crate::config::Stream,
+) -> Result<Signal> {
     step(
         "nostr_connect_request",
         mailbox.request(id, route_id(attempt), stream.clone()),
     )
     .await?;
-    let offer = step(
+    step(
         "nostr_offer_wait",
         mailbox.offer(id, route_id(attempt), stream),
     )
-    .await?;
-    Ok((offer, turn))
+    .await
 }
 pub async fn receive_into_with_turn(
     settings: &Settings,
     sink: &mut impl VideoSink,
     stop: impl std::future::Future<Output = Result<()>>,
     provider: &mut impl TurnProvider,
+) -> Result<()> {
+    let mut standby = None;
+    let result = receive_attempts(settings, sink, stop, provider, &mut standby).await;
+    standby::discard(&mut standby).await;
+    result
+}
+async fn receive_attempts(
+    settings: &Settings,
+    sink: &mut impl VideoSink,
+    stop: impl std::future::Future<Output = Result<()>>,
+    provider: &mut impl TurnProvider,
+    standby: &mut Option<standby::Ready>,
 ) -> Result<()> {
     tokio::pin!(stop);
     let mut mailbox =
@@ -168,8 +189,17 @@ pub async fn receive_into_with_turn(
     while let Some(attempt) = plan.current() {
         let id = session_id()?;
         log::info!(target:crate::diagnostics::TARGET,"connect_request=started");
-        let (offer, turn) = tokio::select! {result=&mut stop=>return result,
-        result=request_offer(&mut mailbox,&id,attempt,settings.stream(),provider)=>result?};
+        if standby
+            .as_ref()
+            .is_some_and(|s| attempt != Attempt::TurnUdp || !s.fresh())
+        {
+            standby::discard(standby).await;
+        }
+        let (offer, turn) = if standby.is_some() {
+            tokio::select! {result=&mut stop=>return result, result=signal_offer(&mut mailbox,&id,attempt,settings.stream())=>(result?,None)}
+        } else {
+            tokio::select! {result=&mut stop=>return result,result=request_offer(&mut mailbox,&id,attempt,settings.stream(),provider)=>result?}
+        };
         let id = offer.session.clone();
         if matches!(offer.body, Body::Unavailable) {
             log::warn!(target:crate::diagnostics::TARGET,"host_reported_route_unavailable=true");
@@ -182,13 +212,25 @@ pub async fn receive_into_with_turn(
         if let Some(panel) = sink.panel() {
             *panel.gpus.lock().unwrap() = description.gpus.clone();
         }
-        let mut endpoint = tokio::select! { result=&mut stop=>return result,
-        result=step("ice_agent_create",Endpoint::new(attempt,turn.as_ref(),false))=>result?};
-        endpoint.secure(mailbox.protection())?;
+        let (mut endpoint, started) = if let Some(mut ready) = standby.take() {
+            let snapshot = ready.gathering.snapshot();
+            log::info!(target:crate::diagnostics::TARGET,"turn_prepare=reused carrier=udp relay_ready={}",!snapshot.candidates.is_empty());
+            (ready.endpoint, Some(ready.gathering))
+        } else {
+            (
+                tokio::select! { result=&mut stop=>return result,
+                result=step("ice_agent_create",Endpoint::new(attempt,turn.as_ref(),false))=>result?},
+                None,
+            )
+        };
+        if let Err(e) = endpoint.secure(mailbox.protection()) {
+            endpoint.close().await;
+            return Err(e);
+        }
         endpoint.allow_mapping(attempt == Attempt::Direct && provider.port_mapping());
         let mut active = None;
         let result = tokio::select! {result=&mut stop=>result,result=async {
-            let mut gathering=endpoint.start_gathering()?;
+            let mut gathering=match started {Some(g)=>g,None=>endpoint.start_gathering()?};
             let local=step("ice_initial_candidates",gathering.initial(&endpoint)).await?;
             let local_candidates=local.candidates.clone();
             step("nostr_answer_publish",mailbox.send(&Signal::new(id.clone(),Body::Answer {description:local})?)).await?;
@@ -197,7 +239,9 @@ pub async fn receive_into_with_turn(
                 local:crate::candidate_exchange::Snapshot{candidates:local_candidates,complete:false},
                 remote:crate::candidate_exchange::Remote::new(description.candidates.clone())?,session:&id};
             let control=driver.run();tokio::pin!(control);
-            active=Some(tokio::select!{result=endpoint.establish_prepared(&description,true)=>result?,_=&mut control=>bail!("candidate driver stopped")});
+            active=Some(tokio::select!{result=standby::connect(endpoint.establish_prepared(&description,true),standby,provider,&plan)=>result?,_=&mut control=>bail!("candidate driver stopped")});
+            // Release an unused relay alongside media reception. Never block first video on cleanup.
+            if let Some(unused)=standby.take(){tokio::spawn(unused.close());}
             endpoint.require_receiver_route(attempt)?;
             let agreed=crate::negotiation::Hello::implemented().negotiate(&crate::negotiation::Hello::decode(&description.hello)?,settings.video.codec as u16)?;
             let datagram=agreed.max_datagram;

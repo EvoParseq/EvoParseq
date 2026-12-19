@@ -131,6 +131,13 @@ ports and two checks per tentative pair within the first 1.2 seconds of ICE.
 Inconsistent observations do not trigger prediction. Direct connectivity is
 not guaranteed. TURN-only modes bypass these extensions.
 
+When Automatic and TURN fallback are enabled, a direct check taking longer
+than 120 ms can overlap with credential acquisition and a separate TURN/UDP
+allocation. This can contact Cloudflare even if direct ICE eventually succeeds.
+The relay never enters the direct checklist. Only initial unreachability permits
+a new authenticated connection attempt using the prepared allocation. A direct
+success releases the unused allocation. Existing TCP and TLS retries stay serial.
+
 **Allow temporary UDP port mapping** is off by default. Enabling it requests
 an inbound UDP mapping on the client's router for one ICE socket. The host can
 make the same request only if its local controller also enables it in the tray

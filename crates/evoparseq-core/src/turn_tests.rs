@@ -176,6 +176,22 @@ async fn exercise_carrier(directory: &Path, attempt: Attempt) -> Result<()> {
     url.password = "fixture-password".into();
     let mut client =
         Endpoint::configured(vec![url], vec![CandidateType::Relay], true, false).await?;
+    // The automatic path can finish allocating UDP before the fallback
+    // receives its own offer. No remote candidates or peer pin are set yet.
+    let standby = if attempt == Attempt::TurnUdp {
+        let mut g = client.start_gathering()?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while g.snapshot().candidates.is_empty() {
+                g.changed().await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert!(client.selected_route().is_none());
+        Some(g)
+    } else {
+        None
+    };
     let mut host = Endpoint::new(Attempt::Direct, None, true).await?;
     let a = crate::secure::Identity::generate();
     let b = crate::secure::Identity::generate();
@@ -191,6 +207,9 @@ async fn exercise_carrier(directory: &Path, attempt: Attempt) -> Result<()> {
     })))?;
     let (cd, hd) = tokio::try_join!(
         async {
+            if let Some(mut g) = standby {
+                return g.initial(&client).await;
+            }
             client
                 .description()
                 .await
