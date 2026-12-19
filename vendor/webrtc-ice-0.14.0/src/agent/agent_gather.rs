@@ -640,6 +640,13 @@ impl Agent {
                 let worker = wg.worker();
                 tokio::spawn(async move {
                     let _worker = worker;
+                    // Only one auxiliary allocator-sensitive measurement at a time.
+                    // Never queue a new gathering behind a previous session.
+                    static MEASURING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+                    let Ok(_lease) = MEASURING.try_lock() else {
+                        log::info!(target:"evoparseq.connection","nat_mapping=busy");
+                        return;
+                    };
                     let began = Instant::now();
                     let mut samples = 0;
                     let mut mapping = "unknown";
@@ -676,9 +683,7 @@ impl Agent {
                         mapping = super::mapping_evidence(observed);
                         let step = super::mapping_step(observed)?;
 
-                        if step == 0 {
-                            return None;
-                        }
+                        // A stable measurement is a concrete anchor, never a predicted port.
                         let local = socket.local_addr().ok()?;
                         let mut candidate = CandidateServerReflexiveConfig {
                             base_config: CandidateBaseConfig {

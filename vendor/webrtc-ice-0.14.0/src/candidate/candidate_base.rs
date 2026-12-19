@@ -345,6 +345,11 @@ impl CandidateBase {
         self.priority_override = 1;
         self
     }
+    /// A peer-reported stable endpoint. Keep its normal ICE priority.
+    pub fn stable_anchor(mut self) -> Self {
+        self.mapping_step = Some(0);
+        self
+    }
     pub fn coordinated(mut self, rank: u8) -> Self {
         self.coordinated_rank = rank;
         self.tentative()
@@ -518,7 +523,12 @@ pub fn unmarshal_candidate(raw: &str) -> Result<impl Candidate> {
                 rel_addr,
                 rel_port,
             };
-            config.new_candidate_server_reflexive()
+            let c = config.new_candidate_server_reflexive()?;
+            Ok(if raw.ends_with(" epq-sync 1 epq-step 0") {
+                c.stable_anchor()
+            } else {
+                c
+            })
         }
         "prflx" => {
             let config = CandidatePeerReflexiveConfig {

@@ -131,6 +131,30 @@ pub fn round_order(measured: bool, rank: u8) -> u8 {
         _ => 2,
     }
 }
+/// The second check reuses the existing budget. Rank zero means a stable
+/// anchor. A preference changes send order only, never ICE pair priority.
+#[derive(Clone, Copy, Default)]
+pub struct ProbeSchedule {
+    pub retry: Option<Instant>,
+    pub expires: Option<Instant>,
+    pub preferred: Option<(bool, u8)>,
+}
+impl ProbeSchedule {
+    pub fn eligible(self, now: Instant, count: u16) -> bool {
+        count < 2
+            && self.expires.is_none_or(|end| now < end)
+            && (count == 0 || self.retry.is_none_or(|at| now >= at))
+    }
+    pub fn order(self, measured: bool, rank: u8, anchor: bool) -> u8 {
+        if (anchor || rank != 0) && self.preferred == Some((measured, rank)) {
+            return 0;
+        }
+        if anchor {
+            return if measured { 2 } else { 1 };
+        }
+        3 + round_order(measured, rank)
+    }
+}
 /// Represents the ICE agent.
 pub struct Agent {
     pub(crate) internal: Arc<AgentInternal>,
@@ -293,6 +317,12 @@ impl Agent {
         self.internal
             .on_candidate_hdlr
             .store(Some(Arc::new(Mutex::new(f))));
+    }
+
+    pub fn schedule_probes(&self, schedule: ProbeSchedule) {
+        if self.internal.mapping_servers.is_some() {
+            *self.internal.schedule.lock() = schedule;
+        }
     }
 
     /// Register the paired peer’s bounded, ordered ICE probes in one round.

@@ -60,6 +60,19 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Host release build failed' }
           & ./host/target/x86_64-pc-windows-msvc/release/evoparseq-host.exe --version
           if ($LASTEXITCODE -ne 0) { throw 'Host executable failed' }
+      - name: Measure NAT coordination and verify direct and relay paths
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $result = cargo test --locked --manifest-path crates/evoparseq-core/Cargo.toml --lib -- nat_window:: real_ice_dtls_connects independent_protocol_uses_real_ice one_sided_turn_carriers_run preparation_never_selects_the_route --nocapture --test-threads=1
+          $exit = $LASTEXITCODE
+          $result | Write-Output
+          if ($exit -ne 0) { throw 'NAT regression suite failed' }
+          $metrics = @($result | ForEach-Object { if ($_ -match '(NAT-(MODEL|LOOPBACK) .+)$') { $Matches[1] } })
+          if ($metrics.Count -lt 9) { throw 'Incomplete NAT measurement output' }
+          '### NAT coordination' >> $env:GITHUB_STEP_SUMMARY
+          'MODEL measures synthetic mapping and timing overlap, not Internet success. LOOPBACK measures real local ICE and DTLS.' >> $env:GITHUB_STEP_SUMMARY
+          $metrics | ForEach-Object { "- $_" >> $env:GITHUB_STEP_SUMMARY }
       - name: Package and exercise Windows installer lifecycle
         shell: pwsh
         env:

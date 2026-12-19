@@ -25,6 +25,8 @@ use webrtc_ice::{
 use zeroize::ZeroizeOnDrop;
 #[path = "gateway.rs"]
 mod gateway;
+#[path = "nat_window.rs"]
+mod nat_window;
 #[cfg(test)]
 #[path = "turn_tests.rs"]
 mod turn_tests;
@@ -161,11 +163,52 @@ pub struct Endpoint {
     peer_p384: Option<Vec<u8>>,
 }
 pub(crate) struct Gathering {
+    window: nat_window::Window,
     updates: watch::Receiver<crate::candidate_exchange::Snapshot>,
 }
 impl Gathering {
     pub(crate) fn snapshot(&mut self) -> crate::candidate_exchange::Snapshot {
-        self.updates.borrow_and_update().clone()
+        let mut snapshot = self.updates.borrow_and_update().clone();
+        self.window.decorate(&mut snapshot.candidates);
+        snapshot
+    }
+    pub(crate) fn ready(
+        &mut self,
+        endpoint: &Endpoint,
+        local: &mut Description,
+        offer: Option<(&[String], tokio::time::Instant)>,
+    ) {
+        if endpoint.peer_p384.is_some()
+            && endpoint
+                .probe_available
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.window
+                .prepare(&mut local.candidates, offer, tokio::time::Instant::now());
+        }
+    }
+    pub(crate) fn coordinate(
+        &mut self,
+        endpoint: &Endpoint,
+        local: &[String],
+        remote: &Description,
+    ) -> impl FnOnce(&Endpoint) + use<> {
+        if let Some(peer) = &endpoint.peer_p384 {
+            let plan =
+                self.window
+                    .schedule(local, &remote.candidates, peer, tokio::time::Instant::now());
+            endpoint.agent.schedule_probes(plan);
+        }
+        let history = self.window.clone();
+        move |endpoint| {
+            if let Some(pair) = endpoint.agent.get_selected_candidate_pair() {
+                history.remember(
+                    pair.local.measured_socket(),
+                    pair.remote.coordinated_rank(),
+                    pair.remote.measured_socket(),
+                );
+            }
+        }
     }
     pub(crate) async fn changed(&mut self) -> Result<()> {
         self.updates.changed().await.map_err(Into::into)
@@ -259,7 +302,10 @@ impl Endpoint {
             Box::pin(async {})
         }));
         self.agent.gather_candidates()?;
-        Ok(Gathering { updates })
+        Ok(Gathering {
+            updates,
+            window: Default::default(),
+        })
     }
     pub async fn new(attempt: Attempt, turn: Option<&Turn>, loopback: bool) -> Result<Self> {
         Self::for_route(attempt, turn, loopback, attempt == Attempt::Direct).await
@@ -671,7 +717,12 @@ mod tests {
             .await
             .unwrap();
             let candidates = description.unwrap().candidates;
-            assert_eq!(candidates.len(), 1 + usize::from(expected));
+            let stable = ports == [41000; 3];
+            assert_eq!(candidates.len(), 1 + usize::from(expected || stable));
+            assert_eq!(
+                candidates.iter().any(|c| c.ends_with(" epq-step 0")),
+                stable
+            );
             assert_eq!(
                 candidates.iter().any(|c| c.ends_with(" epq-step 2")),
                 expected

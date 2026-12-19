@@ -200,6 +200,7 @@ async fn receive_attempts(
         } else {
             tokio::select! {result=&mut stop=>return result,result=request_offer(&mut mailbox,&id,attempt,settings.stream(),provider)=>result?}
         };
+        let received = tokio::time::Instant::now();
         let id = offer.session.clone();
         if matches!(offer.body, Body::Unavailable) {
             log::warn!(target:crate::diagnostics::TARGET,"host_reported_route_unavailable=true");
@@ -231,15 +232,18 @@ async fn receive_attempts(
         let mut active = None;
         let result = tokio::select! {result=&mut stop=>result,result=async {
             let mut gathering=match started {Some(g)=>g,None=>endpoint.start_gathering()?};
-            let local=step("ice_initial_candidates",gathering.initial(&endpoint)).await?;
+            let mut local=step("ice_initial_candidates",gathering.initial(&endpoint)).await?;
+            gathering.ready(&endpoint,&mut local,Some((&description.candidates,received)));
             let local_candidates=local.candidates.clone();
             step("nostr_answer_publish",mailbox.send(&Signal::new(id.clone(),Body::Answer {description:local})?)).await?;
+            let remember=gathering.coordinate(&endpoint,&local_candidates,&description);
             endpoint.prepare_remote(&description)?;
             let driver=candidates::Driver {endpoint:&endpoint,mailbox:&mut mailbox,gathering,
                 local:crate::candidate_exchange::Snapshot{candidates:local_candidates,complete:false},
                 remote:crate::candidate_exchange::Remote::new(description.candidates.clone())?,session:&id};
             let control=driver.run();tokio::pin!(control);
             active=Some(tokio::select!{result=standby::connect(endpoint.establish_prepared(&description,true),standby,provider,&plan)=>result?,_=&mut control=>bail!("candidate driver stopped")});
+            remember(&endpoint);
             // Release an unused relay alongside media reception. Never block first video on cleanup.
             if let Some(unused)=standby.take(){tokio::spawn(unused.close());}
             endpoint.require_receiver_route(attempt)?;
@@ -504,11 +508,13 @@ impl HostSession {
         description.gpus = crate::gpu_windows::enumerate()
             .ok()
             .map(|gpus| gpus.into_iter().map(|g| g.preference).collect());
+        gathering.ready(endpoint, &mut description, None);
         let local_candidates = description.candidates.clone();
         let offer = Signal::new(request.session.clone(), Body::Offer { description })?;
         step("nostr_offer_publish", mailbox.send(&offer)).await?;
         let (description, pending) =
             step("nostr_answer_wait", candidates::answer(mailbox, &offer)).await?;
+        let remember = gathering.coordinate(endpoint, &local_candidates, &description);
         endpoint.prepare_remote(&description)?;
         let mut remote = crate::candidate_exchange::Remote::new(description.candidates.clone())?;
         if let Some(snapshot) = pending {
@@ -529,6 +535,7 @@ impl HostSession {
         let control = driver.run();
         tokio::pin!(control);
         let connection=&*self.active.insert(tokio::select!{result=endpoint.establish_prepared(&description,false)=>result?,_=&mut control=>bail!("candidate driver stopped")});
+        remember(endpoint);
         let remote_hello = crate::negotiation::Hello::decode(&description.hello)?;
         ensure!(
             video.codec == crate::config::VideoCodec::H264 || remote_hello.minor >= 1,
