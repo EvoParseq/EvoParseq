@@ -9,7 +9,7 @@ client, Windows host and extensible EvoParseq protocol. The client manages
 paired host public keys through an Iced interface, with light/dark themes and
 translucent session controls. No account login is required.
 
-This README describes `codex/experimental-windows-host`, the foundation for
+This README describes `evoparsec-next`, the foundation for
 EvoParseq's next evolution. The products on this branch are the **Windows client
 and host**. Earlier Parsec/Phaze clients and Linux/Android applications belong
 to the previous product direction; they are being retired here as part of the
@@ -47,7 +47,7 @@ settings, confirmed applied state and unavailable measurements.
 
 ## Try the Windows client and host
 
-Download matching artifacts from successful [GitHub Actions runs](https://github.com/EvoParseq/EvoParseq/actions)
+Download the matching client ZIP and host MSI from the [public preview](https://github.com/EvoParseq/EvoParseq/releases/tag/v1.0.0-pre-alpha.1). For development builds, download matching artifacts from successful [GitHub Actions runs](https://github.com/EvoParseq/EvoParseq/actions)
 for this branch/PR:
 
 | Artifact | Executable | Guide |
@@ -227,8 +227,8 @@ The Windows client and host share the independent product version in [VERSION_NE
 
 A background, metadata-only GitHub check runs once when the client or ordinary-user tray starts; Check for updates retries manually. Checks never install, execute or replace files, and do not run in the service/media path. Downloads and release notes open in the browser. Close the client before replacing its ZIP installation. Run the new host MSI to upgrade while preserving identities, pairing, settings and logs; uninstall remains destructive as documented.
 
-Next releases use `next-v<version>` tags and GitHub prerelease status, with **EvoParseq-Client-v<version>-win64.zip** and **EvoParseq-Host-v<version>-win64.msi**. The first release-body line must be `<!-- evoparseq-native-release:1 -->`. The current CI prepares both versioned packages, release metadata, SHA-256 files and [native changelog](CHANGELOG_NEXT.md); publishing a GitHub Release is a separate approved operation. Until publication the UI explicitly reports that no native package is available. The old VERSION, legacy package names and release stream remain separate.
+Native previews use `v1.0.0-pre-alpha.1`-style tags and GitHub prerelease status. The first release-body line must be `<!-- evoparseq-native-release:1 -->`. Use **EvoParseq-Client-v<version>-win64.zip** and **EvoParseq-Host-v<version>-win64.msi**. Users of next.38 need a one-time manual upgrade.
 
-When native EvoParseq becomes stable, use a plain `v<semver>` tag without prerelease status, preserving the native marker and asset names. Next installations can discover newer native stable releases; stable installations ignore Next prereleases. SemVer ordering is used, not lexicographic sorting. Failed requests, rate limits and truncated catalogs remain an unknown check result. HTTPS uses Windows WinHTTP with certificate validation, bounded metadata and no redirects. GitHub API calls are unauthenticated public requests.
+For the same numeric version the updater orders Next, pre-alpha, alpha, beta, rc and stable in that sequence. Preview numbers are compared numerically. Stable installations ignore previews. Legacy releases remain separate. Failed requests, rate limits and truncated catalogs remain an unknown check result. HTTPS uses Windows WinHTTP with certificate validation, bounded metadata and no redirects. GitHub API calls are unauthenticated public requests.
 
 Windows Installer requires a three-part numeric version. Its monotonic **1.0.<CI revision>** is an installation/upgrade revision, separate from the displayed product SemVer. The upgrade identity is unchanged, so previous 0.1.x host installations can upgrade. Packages are built, tested and prepared only in GitHub CI; this adds no automatic publication or installer download service.

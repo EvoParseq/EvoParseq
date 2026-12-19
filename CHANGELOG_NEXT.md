@@ -1,3 +1,46 @@
+EvoParseq 1.0.0-pre-alpha.1
+
+First public pre-alpha of the native Windows client and host
+
+What changed since v0.9.9-dev.5
+
+The previous preview focused on compatibility with existing streaming systems. This release pairs a new Windows x64 client with an EvoParseq host and a dedicated protocol. Both ends are now developed together. Existing Parsec and Phaze hosts cannot accept these connections. The earlier Linux and Android TV packages remain separate and are not part of this release.
+
+Pairing and unattended access
+
+• Exchange public keys instead of signing in to an account. The host can authorize up to six clients and accepts one active session at a time.
+• The MSI installs a Windows service that can start before sign-in. Manage pairing, service startup, connection state and diagnostics from the tray. Test unattended access on your hardware before relying on it.
+• The host list distinguishes online, busy, offline and unknown states. Presence is exchanged privately over Nostr. An online status indicates recent signaling activity and does not guarantee a working media route.
+
+Connectivity and recovery
+
+• Automatic mode tries direct IPv4 and IPv6 connections across LAN, VPN and Internet. Paired endpoints can coordinate a bounded set of ICE checks when STUN measurements reveal a predictable port sequence.
+• Optional Cloudflare TURN fallback prepares UDP during slower direct checks. Direct connections retain priority. TCP and TLS remain available for restricted networks. Cloudflare credentials are configured on the client.
+• PCP and NAT-PMP can request temporary inbound UDP mappings on compatible routers. Both switches default to off. Mapping on the host requires permission from its local controller as well as a client request.
+• The transport combines bounded frame reassembly, adaptive error correction, retransmission deadlines and congestion feedback to limit stalls and outdated video on lossy links.
+
+Video, audio and displays
+
+• Select the host encoder and client decoder GPU independently. Hardware encoding uses NVIDIA NVENC, AMD AMF or Intel Quick Sync. H.264, HEVC and AV1 availability depends on the selected hardware and drivers.
+• Supported paths can use 10-bit SDR, HDR and 4:4:4 chroma. The overlay distinguishes bit depth from HDR state and reports the decoder and subframe transport in use. Subframe delivery depends on encoder support. Decoding still consumes complete pictures.
+• EvoHEVC is an experimental alternative for selected Intel and AMD systems without usable native HEVC decoding. It uses CPU entropy decoding and GPU reconstruction. It currently requires an NVIDIA host and HEVC 8-bit SDR 4:2:0 at 720p or 1080p. Performance varies with GPU and content.
+• Physical capture requires an encoder on the GPU driving the monitor. The optional Rubylight virtual display supports headless use and live resolution and refresh-rate changes. Host audio supports AAC-LC and stereo PCM.
+
+Interaction and diagnostics
+
+• Save session defaults, adjust live controls from the draggable overlay and inspect route, video, audio and recovery statistics. Changing the host GPU requires reconnecting.
+• The optional Rubylight input driver enables remote keyboard and mouse control with absolute desktop and relative camera modes. Use Ctrl+Shift+G to release captured input and Ctrl+Shift+H to hide or restore the overlay. Unicode text clipboard sharing works in both directions.
+• Client and host diagnostic logging can be turned off. Connection logs distinguish attempted routes from the authenticated route selected for the session.
+
+Installing and updating
+
+1. Install the Windows x64 host MSI on the computer to control. Choose the optional display and input components you need. Windows may require driver approval.
+2. Extract the client ZIP on the other computer and run EvoParseq.exe. The separate EXE is also available for portable use. Exchange the public keys through Add host and the host tray Settings.
+3. Users of next.38 must download this first pre-alpha manually. Close the client before replacing its files. Run the new host MSI over the current installation to preserve keys, pairing, settings and logs. Uninstalling first deletes host data.
+4. The client and host tray check GitHub at startup. Open Settings to review and download a newer release. Updates are installed manually. Keep both machines on matching builds.
+
+This is a testing release. Keep a second way to access the host while evaluating drivers, HDR and unattended sign-in. The previous stable release remains available.
+
 EvoParseq Next — 1.0.0-next.38
 
 • Add a separate compute test for detailed NVENC lossless intra clips. Live decoder selection is unchanged.

@@ -130,32 +130,46 @@ struct Asset {
     state: String,
     size: u64,
 }
-pub fn tag_version(tag: &str, prerelease: bool) -> Option<Version> {
-    let (text, next) = if let Some(v) = tag.strip_prefix("next-v") {
-        (v, true)
-    } else {
-        (tag.strip_prefix('v')?, false)
-    };
-    let v = Version::parse(text).ok()?;
-    if !v.build.is_empty() || next != prerelease {
+// The native preview channel progresses through named phases. SemVer alone
+// sorts "alpha" before "pre-alpha" for the same numeric version.
+fn phase(v: &Version) -> Option<u8> {
+    if v.pre.is_empty() {
+        return Some(5);
+    }
+    let (label, n) = v.pre.as_str().split_once('.')?;
+    if n.parse::<u64>().ok()? == 0 || !n.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    if next {
-        let n = v.pre.as_str().strip_prefix("next.")?;
-        if n.parse::<u64>().ok()? == 0 || !n.bytes().all(|b| b.is_ascii_digit()) {
-            return None;
-        }
-    } else if !v.pre.is_empty() {
+    match label {
+        "next" => Some(0),
+        "pre-alpha" => Some(1),
+        "alpha" => Some(2),
+        "beta" => Some(3),
+        "rc" => Some(4),
+        _ => None,
+    }
+}
+fn order(v: &Version) -> (u64, u64, u64, Option<u8>, &semver::Prerelease) {
+    (v.major, v.minor, v.patch, phase(v), &v.pre)
+}
+pub fn tag_version(tag: &str, prerelease: bool) -> Option<Version> {
+    let next = tag.starts_with("next-v");
+    let v = Version::parse(tag.strip_prefix(if next { "next-v" } else { "v" })?).ok()?;
+    let stage = phase(&v)?;
+    if !v.build.is_empty() || next != (stage == 0) || prerelease == v.pre.is_empty() {
         return None;
     }
     Some(v)
+}
+fn link_version(tag: &str) -> Option<Version> {
+    tag_version(tag, tag.contains('-'))
 }
 pub fn allowed_url(url: &str) -> bool {
     if matches!(url, NEXT_NOTES | STABLE_NOTES) {
         return true;
     }
     if let Some(tag) = url.strip_prefix(&format!("{REPOSITORY}/releases/tag/")) {
-        return tag_version(tag, tag.starts_with("next-v")).is_some();
+        return link_version(tag).is_some();
     }
     let Some(tail) = url.strip_prefix(&format!("{REPOSITORY}/releases/download/")) else {
         return false;
@@ -163,7 +177,7 @@ pub fn allowed_url(url: &str) -> bool {
     let Some((tag, name)) = tail.split_once('/') else {
         return false;
     };
-    let Some(v) = tag_version(tag, tag.starts_with("next-v")) else {
+    let Some(v) = link_version(tag) else {
         return false;
     };
     [Component::Client, Component::Host]
@@ -216,7 +230,11 @@ pub fn check_with(
                 "Invalid native asset"
             );
             matched = true;
-            if v <= installed || best.as_ref().is_some_and(|(old, _)| *old >= v) {
+            if order(&v) <= order(&installed)
+                || best
+                    .as_ref()
+                    .is_some_and(|(old, _)| order(old) >= order(&v))
+            {
                 continue;
             }
             let body = release.body.unwrap_or_default();
@@ -224,6 +242,7 @@ pub fn check_with(
             let notes = body
                 .lines()
                 .skip(1)
+                .take_while(|line| !line.starts_with("<!-- evoparseq-security-scan:start -->"))
                 .collect::<Vec<_>>()
                 .join("\n")
                 .trim()
@@ -259,7 +278,7 @@ mod tests {
     use super::*;
     const INSTALLED: &str = "1.0.0-next.1";
     fn release(tag: &str) -> serde_json::Value {
-        let pre = tag.starts_with("next-v");
+        let pre = tag.contains('-');
         let v = tag_version(tag, pre).unwrap();
         let assets=[Component::Client,Component::Host].into_iter().map(|c|serde_json::json!({"name":c.asset(&v),"browser_download_url":format!("{REPOSITORY}/releases/download/{tag}/{}",c.asset(&v)),"state":"uploaded","size":100})).collect::<Vec<_>>();
         serde_json::json!({"tag_name":tag,"draft":false,"prerelease":pre,"body":format!("{MARKER}\nNew native features"),"html_url":format!("{REPOSITORY}/releases/tag/{tag}"),"assets":assets})
@@ -272,6 +291,63 @@ mod tests {
         check_with(component, installed, |_| {
             Ok(serde_json::to_vec(&releases).unwrap())
         })
+    }
+    #[test]
+    fn public_preview_updates_both_packages_in_release_order() {
+        for component in [Component::Client, Component::Host] {
+            let mut first = release("v1.0.0-pre-alpha.1");
+            first["body"] = format!(
+                "{MARKER}\r\nPreview notes\r\n<!-- evoparseq-security-scan:start -->report"
+            )
+            .into();
+            let Outcome::Available(found) =
+                run(vec![first.clone()], "1.0.0-next.38", component).unwrap()
+            else {
+                panic!("missing preview")
+            };
+            assert_eq!(found.notes, "Preview notes");
+            assert!(allowed_url(&found.download_url) && allowed_url(&found.release_url));
+            assert_eq!(
+                run(vec![first.clone()], "1.0.0-pre-alpha.1", component).unwrap(),
+                Outcome::Current
+            );
+            assert_eq!(
+                run(vec![first], "1.0.0", component).unwrap(),
+                Outcome::NotPublished
+            );
+            for (installed, next) in [
+                ("1.0.0-pre-alpha.1", "1.0.0-pre-alpha.2"),
+                ("1.0.0-pre-alpha.2", "1.0.0-pre-alpha.10"),
+                ("1.0.0-pre-alpha.10", "1.0.0-alpha.1"),
+                ("1.0.0-alpha.3", "1.0.0-beta.1"),
+                ("1.0.0-beta.9", "1.0.0-rc.1"),
+                ("1.0.0-rc.1", "1.0.0"),
+            ] {
+                let Outcome::Available(a) = run(
+                    vec![
+                        release(&format!("v{next}")),
+                        release(&format!("v{installed}")),
+                    ],
+                    installed,
+                    component,
+                )
+                .unwrap() else {
+                    panic!("missing update")
+                };
+                assert_eq!(a.version, next);
+                assert!(allowed_url(&a.download_url));
+            }
+        }
+        for tag in [
+            "v1.0.0-next.1",
+            "v1.0.0-pre-alpha.0",
+            "v1.0.0-pre-alpha",
+            "v1.0.0-dev.5",
+            "next-v1.0.0-alpha.1",
+        ] {
+            assert!(tag_version(tag, true).is_none());
+        }
+        assert!(tag_version("v1.0.0-pre-alpha.1", false).is_none());
     }
     #[test]
     fn native_channels_are_isolated_and_stable_migration_is_ordered() {
@@ -331,7 +407,7 @@ mod tests {
             assert!(!allowed_url(bad));
         }
         for tag in ["v1.0.0", "next-v1.0.0-next.2"] {
-            let v = tag_version(tag, tag.starts_with("next-v")).unwrap();
+            let v = link_version(tag).unwrap();
             for c in [Component::Client, Component::Host] {
                 assert!(allowed_url(&format!(
                     "{REPOSITORY}/releases/download/{tag}/{}",

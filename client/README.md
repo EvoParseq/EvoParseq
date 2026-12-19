@@ -1,6 +1,6 @@
 # EvoParseq Iced client
 
-This is the next EvoParseq client on `codex/experimental-windows-host`. It
+This is the next EvoParseq client on `evoparsec-next`. It
 connects only to the independent EvoParseq host. Pairing uses public keys only.
 
 Run **EvoParseq.exe**, select **Add host**, and enter the host's public key
