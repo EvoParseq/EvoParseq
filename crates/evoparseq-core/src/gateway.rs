@@ -120,7 +120,7 @@ struct Lease {
     nonce: [u8; 12],
     pmp: bool,
     external: SocketAddrV4,
-    seconds: u32,
+    expiry: tokio::time::Instant,
     armed: bool,
 }
 impl Lease {
@@ -203,7 +203,7 @@ impl Lease {
             nonce,
             pmp: false,
             external: SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0),
-            seconds: 0,
+            expiry: tokio::time::Instant::now(),
             armed: true,
         };
         let mut r = l.exchange(&l.packet(TTL)).await?;
@@ -224,7 +224,9 @@ impl Lease {
             l.armed = true;
             r = l.exchange(&l.packet(TTL)).await?;
         }
-        (l.external, l.seconds) = l.parse(&r)?;
+        let (external, seconds) = l.parse(&r)?;
+        l.external = external;
+        l.expiry = tokio::time::Instant::now() + Duration::from_secs(seconds.into());
         Some(l)
     }
     fn publish(&self, s: &mut Snapshot) -> bool {
@@ -257,7 +259,7 @@ impl Lease {
         true
     }
     async fn maintain(mut self, state: &mut watch::Receiver<State>) {
-        let mut expiry = tokio::time::Instant::now() + Duration::from_secs(self.seconds.into());
+        let mut expiry = self.expiry;
         let mut failures = 0;
         loop {
             match *state.borrow_and_update() {
@@ -325,8 +327,8 @@ mod tests {
         let mut buf = vec![0; 128];
         let n = timeout(Duration::from_secs(2), s.recv(&mut buf))
             .await
-            .unwrap()
-            .unwrap();
+            .expect("timed out waiting for the expected router datagram")
+            .expect("could not receive the router datagram");
         buf.truncate(n);
         buf
     }
@@ -403,7 +405,7 @@ mod tests {
             nonce: [3; 12],
             pmp: false,
             external: "11.12.13.14:45555".parse().unwrap(),
-            seconds: 6,
+            expiry: tokio::time::Instant::now() + Duration::from_secs(6),
             armed: true,
         };
         let (tx, mut rx) = watch::channel(State::Selected(SocketAddr::V4(base)));
