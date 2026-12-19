@@ -32,8 +32,7 @@ impl Loading {
             animation_unavailable: false,
         }
     }
-    /// Terminal until a new session owns a new Loading. Renegotiation must not
-    /// turn a stalled/failed live stream into a reassuring startup animation.
+    /// Request at most one redraw per 60 Hz slot, skipping missed slots.
     pub fn tick(&mut self, now: Instant) -> bool {
         let slot = now.saturating_duration_since(self.started).as_nanos() * FPS / 1_000_000_000;
         if slot <= self.last_slot || self.finished || self.animation_unavailable {
@@ -42,6 +41,7 @@ impl Loading {
         self.last_slot = slot;
         true
     }
+    /// Keep a failed animation static until a new session owns a new Loading.
     pub fn disable_animation(&mut self) {
         self.animation_unavailable = true;
     }

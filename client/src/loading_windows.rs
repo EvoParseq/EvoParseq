@@ -91,7 +91,8 @@ unsafe fn paint(dc: HDC, rect: RECT, dirty: RECT, frame: Frame) -> bool {
         }
         label(dc, rect, frame);
     }
-    if draw(dc, area, frame) {
+    // A partial exposure outside the logo can legitimately blit zero lines.
+    if RectVisible(dc, &area) == 0 || draw(dc, area, frame) {
         return true;
     }
     background(dc, &area);
@@ -287,8 +288,16 @@ unsafe extern "system" fn tile_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 #[cfg(test)]
 mod tests {
     use super::*;
+    struct RestorePalette((u32, u32));
+    impl Drop for RestorePalette {
+        fn drop(&mut self) {
+            COLORS.with(|c| c.set(self.0));
+        }
+    }
+
     #[test]
     fn tile_tracks_client_and_retires_permanently_after_first_video() {
+        let _palette = RestorePalette(COLORS.with(|c| c.get()));
         let window = crate::gui::video_window::Window::create_native().unwrap();
         unsafe {
             let parent = window.handle();
@@ -331,6 +340,7 @@ mod tests {
 
     #[test]
     fn raster_blit_respects_both_window_palettes() {
+        let _palette = RestorePalette(COLORS.with(|c| c.get()));
         unsafe {
             let screen = GetDC(std::ptr::null_mut());
             let dc = CreateCompatibleDC(screen);
@@ -360,6 +370,10 @@ mod tests {
                 assert!(paint(dc, rect, region(rect), frame));
             }
             LOGO.with(|s| s.take());
+            let saved = SaveDC(dc);
+            IntersectClipRect(dc, 0, 0, 20, 20);
+            assert!(paint(dc, rect, rect, loading.frame(now).unwrap()));
+            RestoreDC(dc, saved);
             assert!(!paint(dc, rect, rect, loading.frame(now).unwrap()));
             SelectObject(dc, old);
             DeleteObject(bitmap);
