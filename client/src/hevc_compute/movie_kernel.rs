@@ -837,7 +837,7 @@ void movieApply(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
 // Prefix counts let separate CTUs populate the same ordered descriptor lists.
 Buffer<uint> syntaxWords:register(t1);
 uint slab(uint row){return row*columns()*2048;}
-uint motionInfo(bool xe){
+uint motionInfo(){
     if(predictive()&&report[stream[1]]!=0x80000000u)return 100;
     uint root=slab(rowId);
     blockCount=uint2(syntaxWords[root],syntaxWords[root+1]);
@@ -901,9 +901,7 @@ uint motionInfo(bool xe){
                 }
             }
         }
-        if(xe)previousRight=nextRight;
-        else if(fullTags[col]==0)previousRight=rowVectors[3*(wide()>>3)+4*col+3];
-        else previousRight=nextRight;
+        previousRight=nextRight;
     }
     // Reserve all two-axis interpolation records with one atomic per row.
     uint offset=0;
@@ -913,7 +911,8 @@ uint motionInfo(bool xe){
 }
 // One ordered AMVP/merge walk per row. Only the producer accesses
 // rowTags for valid entries until the second group barrier.
-void cpuRowsImpl(uint3 id,uint lane,bool xe){
+[numthreads(32,1,1)]
+void cpuRows(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){
     rowId=id.x;
     uint cells=16*columns();
     [loop]for(uint col=lane;col<columns();col+=32)fullTags[col]=0;
@@ -922,7 +921,7 @@ void cpuRowsImpl(uint3 id,uint lane,bool xe){
     if(lane==0){
         blockCount=0;codedCount=0;
         jobs[208+rowId]=int(syntaxWords[slab(rowId)+2]);
-        uint code=motionInfo(xe);
+        uint code=motionInfo();
         rowValid=uint(code==0);
         scheduleRow(code);
     }
@@ -949,10 +948,6 @@ void cpuRowsImpl(uint3 id,uint lane,bool xe){
         }
     }
 }
-[numthreads(32,1,1)]
-void cpuRows(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){cpuRowsImpl(id,lane,false);}
-[numthreads(32,1,1)]
-void cpuRowsXe(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){cpuRowsImpl(id,lane,true);}
 // At most six records and one reservation per CTU. Invalid rows must
 // clear even their inactive planes before this surface can be reused.
 void scheduleSao(uint ctu,uint active){

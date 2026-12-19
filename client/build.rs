@@ -27,7 +27,6 @@ fn compile_evohevc() {
     let source = format!("{}\n{}", kernel::SOURCE, movie_kernel::SOURCE);
     for entry in [
         "cpuRows",
-        "cpuRowsXe",
         "cpuBlocks",
         "cpuBlocksXe",
         "resetFrame",

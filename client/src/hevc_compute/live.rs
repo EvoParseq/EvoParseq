@@ -898,11 +898,7 @@ impl Decoder {
         let vendor = if force_xe { super::INTEL } else { vendor };
         let shaders = [
             kernel!("resetFrame"),
-            if vendor == super::INTEL {
-                kernel!("cpuRowsXe")
-            } else {
-                kernel!("cpuRows")
-            },
+            kernel!("cpuRows"),
             kernel!("inverse4"),
             if vendor == super::INTEL {
                 kernel!("movieMotionXe")
