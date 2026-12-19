@@ -963,7 +963,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 if down {
                     SetFocus(hwnd);
-                    SetCapture(hwnd);
+                    // Repeating SetCapture on the same HWND can synchronously
+                    // clear the held buttons via WM_CAPTURECHANGED.
+                    if GetCapture() != hwnd {
+                        SetCapture(hwnd);
+                    }
                     if absolute {
                         window.capture.lock().unwrap().update(window);
                     }
@@ -1084,7 +1088,9 @@ mod tests {
                 let back = window.panel.state();
                 assert!(back.x < edge.x && back.y < edge.y);
                 SendMessageW(hwnd, WM_RBUTTONDOWN, 3, center);
+                assert_eq!(window.panel.state().buttons, 3);
                 SendMessageW(hwnd, WM_LBUTTONUP, 2, center);
+                assert_eq!(window.panel.state().buttons, 2);
                 assert_eq!(GetCapture(), hwnd);
                 assert_eq!(clip()[0], origin.x + l);
                 SendMessageW(hwnd, WM_RBUTTONUP, 0, center);
