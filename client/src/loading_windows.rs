@@ -370,10 +370,21 @@ mod tests {
                 assert!(paint(dc, rect, region(rect), frame));
             }
             LOGO.with(|s| s.take());
+            // Synthetic bitmap only. The clipped update must change the exposed
+            // corner without touching the marker in the centre of the icon.
+            let marker = 0x00ff00ff;
+            assert_ne!(SetPixelV(dc, 320, 200, marker), 0);
+            assert_ne!(SetPixelV(dc, 5, 5, marker), 0);
+            let frame = loading.frame(now).unwrap();
             let saved = SaveDC(dc);
+            assert_ne!(saved, 0);
             IntersectClipRect(dc, 0, 0, 20, 20);
-            assert!(paint(dc, rect, rect, loading.frame(now).unwrap()));
-            RestoreDC(dc, saved);
+            let painted = paint(dc, rect, rect, frame);
+            let restored = RestoreDC(dc, saved);
+            assert_ne!(restored, 0);
+            assert!(painted);
+            assert_eq!(GetPixel(dc, 320, 200), marker);
+            assert_eq!(GetPixel(dc, 5, 5), COLORS.with(|c| c.get().0));
             assert!(!paint(dc, rect, rect, loading.frame(now).unwrap()));
             SelectObject(dc, old);
             DeleteObject(bitmap);
