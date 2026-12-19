@@ -65,6 +65,7 @@ impl Route {
 pub struct Settings {
     pub route: Route,
     pub enabled: bool,
+    pub port_mapping: bool,
     pub turn_key_id: String,
     pub protected_api_token: Vec<u8>,
     pub ttl: u32,
@@ -75,6 +76,7 @@ impl Default for Settings {
         Self {
             route: Route::Automatic,
             enabled: false,
+            port_mapping: false,
             turn_key_id: String::new(),
             protected_api_token: Vec::new(),
             ttl: 3600,
@@ -126,6 +128,7 @@ impl Settings {
         let mut next = Self {
             route: draft.route,
             enabled: draft.enabled,
+            port_mapping: draft.port_mapping,
             turn_key_id: draft.key_id.trim().into(),
             ttl: draft
                 .ttl
@@ -154,6 +157,7 @@ impl Settings {
 pub struct Draft {
     pub route: Route,
     pub enabled: bool,
+    pub port_mapping: bool,
     pub key_id: String,
     pub token: Zeroizing<String>,
     pub ttl: String,
@@ -165,6 +169,7 @@ impl Draft {
         Self {
             route: settings.route,
             enabled: settings.enabled,
+            port_mapping: settings.port_mapping,
             key_id: settings.turn_key_id.clone(),
             token: Zeroizing::new(String::new()),
             ttl: settings.ttl.to_string(),
@@ -177,6 +182,8 @@ pub const KEY_LABEL: &str = "Cloudflare TURN Key ID";
 pub const TOKEN_LABEL: &str = "TURN key API token";
 pub const TOKEN_HELP: &str = "The secret for this TURN key. Leave blank to keep your saved token.";
 pub const TTL_LABEL: &str = "Credential lifetime (seconds, 120–86400)";
+pub const MAP_LABEL: &str = "Allow temporary UDP port mapping (PCP / NAT-PMP)";
+pub const MAP_HELP:&str="Direct connections only. Requests a temporary opening on this router and, if allowed locally, on the host router.";
 pub const ENABLE_LABEL: &str = "Use Cloudflare TURN fallback";
 pub const CACHE_LABEL: &str = "Reuse unexpired credentials until EvoParseq closes";
 pub const FORGET_LABEL: &str = "Forget saved token";
@@ -268,6 +275,9 @@ fn parse(raw: &[u8], url: &str, expires: u64, now: u64) -> Result<(Turn, Vec<Str
     bail!("Cloudflare did not return the selected TURN carrier")
 }
 impl TurnProvider for Provider {
+    fn port_mapping(&self) -> bool {
+        self.settings.route == Route::Automatic && self.settings.port_mapping
+    }
     fn available(&self) -> bool {
         self.settings.enabled
     }
@@ -341,6 +351,18 @@ fn unprotect_token(raw: &[u8]) -> Result<Zeroizing<String>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mapping_requires_explicit_automatic_opt_in() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert!(!old.port_mapping);
+        let mut draft = Draft::new(&old);
+        draft.port_mapping = true;
+        let mut next = old.updated(draft, |_| unreachable!()).unwrap();
+        let service = Service::default();
+        assert!(service.provider(next.clone()).port_mapping());
+        next.route = Route::TurnUdp;
+        assert!(!service.provider(next).port_mapping());
+    }
     use super::*;
     #[cfg(windows)]
     #[tokio::test]

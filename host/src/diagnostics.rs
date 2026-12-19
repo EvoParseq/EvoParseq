@@ -18,18 +18,21 @@ pub(super) fn enabled(profile: &Profile) -> std::io::Result<bool> {
     marker(profile).try_exists()
 }
 pub(super) fn set_enabled(profile: &Profile, enabled: bool) -> Result<()> {
+    set_marker(&marker(profile), enabled)
+}
+pub(super) fn set_marker(path: &std::path::Path, enabled: bool) -> Result<()> {
     if enabled {
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(marker(profile))
+            .open(path)
         {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
         }
     } else {
-        match std::fs::remove_file(marker(profile)) {
+        match std::fs::remove_file(path) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),

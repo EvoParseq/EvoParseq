@@ -717,6 +717,13 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
             route_control
         ]
         .align_y(Alignment::Center),
+        toggler(draft.port_mapping)
+            .label(crate::network::MAP_LABEL)
+            .on_toggle_maybe(
+                (enabled && draft.route == crate::network::Route::Automatic)
+                    .then_some(Message::PortMapping)
+            ),
+        subtitle(crate::network::MAP_HELP, p),
         toggler(draft.enabled)
             .label(crate::network::ENABLE_LABEL)
             .on_toggle_maybe(enabled.then_some(Message::Turn)),

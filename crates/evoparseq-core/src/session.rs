@@ -136,7 +136,8 @@ pub(crate) async fn request_offer(
     stream: impl Into<crate::config::Stream>,
     provider: &mut impl TurnProvider,
 ) -> Result<(Signal, Option<Turn>)> {
-    let stream = stream.into();
+    let mut stream = stream.into();
+    stream.port_mapping = attempt == Attempt::Direct && provider.port_mapping();
     let turn = if attempt == Attempt::Direct {
         None
     } else {
@@ -184,6 +185,7 @@ pub async fn receive_into_with_turn(
         let mut endpoint = tokio::select! { result=&mut stop=>return result,
         result=step("ice_agent_create",Endpoint::new(attempt,turn.as_ref(),false))=>result?};
         endpoint.secure(mailbox.protection())?;
+        endpoint.allow_mapping(attempt == Attempt::Direct && provider.port_mapping());
         let mut active = None;
         let result = tokio::select! {result=&mut stop=>result,result=async {
             let mut gathering=endpoint.start_gathering()?;
@@ -436,6 +438,11 @@ impl HostSession {
             Endpoint::for_route(Attempt::Direct, None, loopback, attempt == Attempt::Direct)
                 .await?;
         transport.secure(mailbox.protection())?;
+        transport.allow_mapping(
+            attempt == Attempt::Direct
+                && stream.port_mapping
+                && mailbox.observer().is_some_and(|s| s.allows_mapping()),
+        );
         let endpoint = &*self.transport.insert(transport);
         let failed = ice_failure(endpoint);
         let mut gathering = endpoint.start_gathering()?;

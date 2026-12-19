@@ -424,6 +424,7 @@ fn reply(profile: &Profile, shared: &Shared) -> Reply {
         desired: shared.policy.connect,
         startup: startup().ok(),
         diagnostics: super::diagnostics::enabled(profile).ok(),
+        port_mapping: profile.mapping_permission().try_exists().ok(),
         known,
         public_key: shared.public.clone(),
         peer: shared.peer.clone(),
@@ -474,6 +475,13 @@ fn request(
                 shared.revision = shared.revision.saturating_add(1);
             }
             Request::Autostart { enabled } => set_startup(enabled)?,
+            Request::PortMapping { enabled } => {
+                ensure!(
+                    client.sid == shared.policy.owner,
+                    "Only the host controller can allow router mappings"
+                );
+                super::diagnostics::set_marker(&profile.mapping_permission(), enabled)?;
+            }
             Request::Diagnostics { enabled } => {
                 ensure!(
                     client.sid == shared.policy.owner,
@@ -781,6 +789,23 @@ mod observation_tests {
                 Request::Diagnostics { enabled },
             )
         };
+        let mapping = |sid, enabled| {
+            request(
+                &profile,
+                &state,
+                wake.0 as usize,
+                ipc::Client { sid, pid: 3 },
+                Request::PortMapping { enabled },
+            )
+        };
+        assert!(mapping("untrusted".into(), true).error.is_some());
+        assert!(!profile.mapping_permission().exists());
+        for enabled in [true, false] {
+            assert_eq!(
+                mapping(ipc::current_sid().unwrap(), enabled).port_mapping,
+                Some(enabled)
+            );
+        }
         assert!(change("untrusted".into(), true).error.is_some());
         assert_eq!(
             change(ipc::current_sid().unwrap(), true).diagnostics,

@@ -482,6 +482,7 @@ impl QueuedState {
 }
 #[derive(Clone, Copy, Debug)]
 pub struct IcePath {
+    pub mapped: Option<&'static str>,
     pub local: webrtc_ice::candidate::CandidateType,
     pub remote: webrtc_ice::candidate::CandidateType,
     pub predicted: bool,
@@ -494,6 +495,7 @@ impl IcePath {
             (Relay, _) | (_, Relay) => "TURN",
             (Unspecified, _) | (_, Unspecified) => "N/A",
             _ if self.predicted || host_probe == Some(true) => "Predicted port",
+            _ if self.mapped.is_some() => self.mapped.unwrap_or("N/A"),
             (Host, Host) => "Host ↔ Host",
             (PeerReflexive, _) | (_, PeerReflexive) => "Peer-reflexive",
             _ => "STUN mapping",
@@ -762,6 +764,7 @@ mod tests {
     fn selected_ice_evidence_distinguishes_probes_and_relay() {
         use webrtc_ice::candidate::CandidateType::*;
         let mut p = IcePath {
+            mapped: None,
             local: Host,
             remote: ServerReflexive,
             predicted: false,
@@ -770,6 +773,9 @@ mod tests {
         assert_eq!(p.method(None), "STUN mapping");
         assert_eq!(p.method(Some(true)), "Predicted port");
         assert!(p.pair().contains("IPv4"));
+        p.mapped = Some("PCP");
+        assert_eq!(p.method(None), "PCP");
+        p.mapped = None;
         p.remote = PeerReflexive;
         assert_eq!(p.method(Some(false)), "Peer-reflexive");
         p.predicted = true;

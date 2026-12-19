@@ -18,8 +18,20 @@ pub struct Snapshot {
 pub struct HostStatus {
     signaling: AtomicU8,
     active: AtomicBool,
+    mapping_permission: Option<std::path::PathBuf>,
 }
 impl HostStatus {
+    pub fn with_mapping_permission(path: std::path::PathBuf) -> Self {
+        Self {
+            mapping_permission: Some(path),
+            ..Self::default()
+        }
+    }
+    pub fn allows_mapping(&self) -> bool {
+        self.mapping_permission
+            .as_ref()
+            .is_some_and(|p| p.is_file())
+    }
     pub fn snapshot(&self) -> Snapshot {
         let signaling = match self.signaling.load(Ordering::Acquire) {
             1 => Signaling::Connecting,

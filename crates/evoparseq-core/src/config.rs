@@ -49,6 +49,7 @@ pub fn validate_peers(first: &str, additional: &[String]) -> Result<()> {
 impl Settings {
     pub fn stream(&self) -> Stream {
         Stream {
+            port_mapping: false,
             display: self.defaults.display,
             video: self.video,
             slice_rows: self.slice_rows,
@@ -160,10 +161,15 @@ impl Settings {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Stream {
+    #[serde(default, skip_serializing_if = "mapping_off")]
+    pub port_mapping: bool,
     pub display: u8,
     pub video: Video,
     pub slice_rows: u32,
     pub encoder: Option<crate::connection_settings::GpuPreference>,
+}
+fn mapping_off(v: &bool) -> bool {
+    !*v
 }
 impl From<Video> for Stream {
     fn from(video: Video) -> Self {

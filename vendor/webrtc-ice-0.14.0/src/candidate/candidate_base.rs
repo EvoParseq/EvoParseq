@@ -34,6 +34,7 @@ pub struct CandidateBaseConfig {
 pub struct CandidateBase {
     pub(crate) mapping_step: Option<i16>,
     pub(crate) probe: bool,
+    pub(crate) coordinated_rank: u8,
     pub(crate) relay_url: String,
     pub(crate) relay_protocol: String,
     pub(crate) id: String,
@@ -68,6 +69,7 @@ impl Default for CandidateBase {
         Self {
             mapping_step: None,
             probe: false,
+            coordinated_rank: 0,
             relay_url: String::new(),
             relay_protocol: String::new(),
             id: String::new(),
@@ -213,6 +215,12 @@ impl Candidate for CandidateBase {
         self.candidate_type
     }
 
+    fn measured_socket(&self) -> bool {
+        self.mapping_step.is_some()
+    }
+    fn coordinated_rank(&self) -> u8 {
+        self.coordinated_rank
+    }
     fn is_probe(&self) -> bool {
         self.probe
     }
@@ -246,7 +254,7 @@ impl Candidate for CandidateBase {
         }
 
         if let Some(step) = self.mapping_step {
-            val.push_str(&format!(" epq-step {step}"));
+            val.push_str(&format!(" epq-sync 1 epq-step {step}"));
         }
         val
     }
@@ -336,6 +344,10 @@ impl CandidateBase {
         self.probe = true;
         self.priority_override = 1;
         self
+    }
+    pub fn coordinated(mut self, rank: u8) -> Self {
+        self.coordinated_rank = rank;
+        self.tentative()
     }
     pub fn set_last_received(&self, d: Duration) {
         #[allow(clippy::cast_possible_truncation)]

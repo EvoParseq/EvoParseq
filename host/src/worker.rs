@@ -32,7 +32,11 @@ pub fn run(event: &str) -> Result<()> {
     let settings = profile
         .load()?
         .ok_or_else(|| anyhow::anyhow!("Host has not been paired"))?;
-    let status = Arc::<evoparseq_core::host_status::HostStatus>::default();
+    let status = Arc::new(
+        evoparseq_core::host_status::HostStatus::with_mapping_permission(
+            profile.mapping_permission(),
+        ),
+    );
     let notify = Arc::new(tokio::sync::Notify::new());
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

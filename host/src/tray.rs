@@ -38,6 +38,7 @@ const CHECK_UPDATE: usize = 109;
 const DOWNLOAD_UPDATE: usize = 110;
 const CHANGELOG: usize = 111;
 const VDD: usize = 112;
+const PORT_MAPPING: usize = 114;
 const DIAGNOSTICS: usize = 113;
 const VDD_URL: &str =
     "https://github.com/RamazanKara/Rubylight/tree/v7.9.6/rust/drivers/rubylight-vdisplay";
@@ -222,6 +223,10 @@ impl State {
             }
             for (id, value) in [
                 (STARTUP, self.last.as_ref().and_then(|r| r.startup)),
+                (
+                    PORT_MAPPING,
+                    self.last.as_ref().and_then(|r| r.port_mapping),
+                ),
                 (DIAGNOSTICS, self.last.as_ref().and_then(|r| r.diagnostics)),
             ] {
                 let control = GetDlgItem(self.hwnd, id as i32);
@@ -313,6 +318,11 @@ impl State {
                 }
             }
             DISCONNECT => self.apply(Request::Disconnect {})?,
+            PORT_MAPPING => {
+                if let Some(current) = self.last.as_ref().and_then(|r| r.port_mapping) {
+                    self.apply(Request::PortMapping { enabled: !current })?;
+                }
+            }
             DIAGNOSTICS => {
                 if let Some(current) = self.last.as_ref().and_then(|r| r.diagnostics) {
                     self.apply(Request::Diagnostics { enabled: !current })?;
@@ -555,7 +565,7 @@ unsafe fn form(context: &Context, class: &[u16]) -> Result<HWND> {
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         760,
-        570,
+        608,
         null_mut(),
         null_mut(),
         instance,
@@ -689,6 +699,16 @@ unsafe fn form(context: &Context, class: &[u16]) -> Result<HWND> {
         30,
         VDD,
     );
+    child(
+        "BUTTON",
+        "Allow paired clients to request temporary UDP ports on this router (PCP / NAT-PMP)",
+        BS_3STATE as u32,
+        20,
+        514,
+        700,
+        30,
+        PORT_MAPPING,
+    );
     if !state.managed {
         child(
             "BUTTON",
@@ -806,6 +826,7 @@ mod tests {
             configured: true,
             desired: !matches!(request, Request::Disconnect {}),
             startup: Some(!matches!(request, Request::Autostart { enabled: false })),
+            port_mapping: Some(matches!(request, Request::PortMapping { enabled: true })),
             diagnostics: Some(matches!(request, Request::Diagnostics { enabled: true })),
             known: true,
             public_key: "public fixture only".into(),

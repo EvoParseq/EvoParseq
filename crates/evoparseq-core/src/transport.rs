@@ -23,6 +23,8 @@ use webrtc_ice::{
     url::Url,
 };
 use zeroize::ZeroizeOnDrop;
+#[path = "gateway.rs"]
+mod gateway;
 #[cfg(test)]
 #[path = "turn_tests.rs"]
 mod turn_tests;
@@ -79,6 +81,9 @@ impl Turn {
 }
 /// Credentials belong to the allocating receiver, never to the capture host.
 pub trait TurnProvider {
+    fn port_mapping(&self) -> bool {
+        false
+    }
     fn available(&self) -> bool;
     fn credentials(&mut self, attempt: Attempt) -> impl std::future::Future<Output = Result<Turn>>;
 }
@@ -97,14 +102,9 @@ impl TurnProvider for EnvironmentTurn {
         Turn::from_environment()
     }
 }
-// Only a paired peer's fresh, measured server-reflexive address may supply
-// a hint. No arbitrary ranges or additional target addresses are accepted.
-fn predicted_ports(address: std::net::SocketAddr, raw: &str) -> Vec<u16> {
-    let std::net::IpAddr::V4(ip) = address.ip() else {
-        return vec![];
-    };
-    let [a, b, ..] = ip.octets();
-    if a == 0
+fn public_v4(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, c, _] = ip.octets();
+    !(a == 0
         || a >= 224
         || ip.is_private()
         || ip.is_loopback()
@@ -112,8 +112,26 @@ fn predicted_ports(address: std::net::SocketAddr, raw: &str) -> Vec<u16> {
         || ip.is_documentation()
         || (a == 100 && (64..=127).contains(&b))
         || (a == 198 && (18..=19).contains(&b))
-        || address.port() < 1024
-    {
+        || (a == 192 && b == 0 && c == 0))
+}
+fn usable_direct_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(_) => true,
+        std::net::IpAddr::V6(v) => {
+            !v.is_unspecified()
+                && !v.is_multicast()
+                && !v.is_unicast_link_local()
+                && v.to_ipv4_mapped().is_none()
+        }
+    }
+}
+// Only a paired peer's fresh, measured server-reflexive address may supply
+// a hint. No arbitrary ranges or additional target addresses are accepted.
+fn predicted_ports(address: std::net::SocketAddr, raw: &str) -> Vec<u16> {
+    let std::net::IpAddr::V4(ip) = address.ip() else {
+        return vec![];
+    };
+    if !public_v4(ip) || address.port() < 1024 {
         return vec![];
     }
     let Some(step) = raw
@@ -135,6 +153,8 @@ fn predicted_ports(address: std::net::SocketAddr, raw: &str) -> Vec<u16> {
     ports
 }
 pub struct Endpoint {
+    gateway: Option<gateway::Control>,
+    remote_mapping: std::sync::OnceLock<(std::net::SocketAddr, &'static str)>,
     probe_available: std::sync::atomic::AtomicBool,
     pub agent: Agent,
     certificate: Certificate,
@@ -208,18 +228,32 @@ impl Endpoint {
         );
         Ok(())
     }
+    pub(crate) fn allow_mapping(&mut self, enabled: bool) {
+        if enabled
+            && self.peer_p384.is_some()
+            && self
+                .probe_available
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            self.gateway = Some(gateway::Control::new());
+        }
+    }
     pub(crate) fn start_gathering(&self) -> Result<Gathering> {
         let (sender, updates) = watch::channel(crate::candidate_exchange::Snapshot::default());
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(self.gateway.is_none()));
+        if let Some(g) = &self.gateway {
+            g.start(sender.clone(), done.clone());
+        }
         self.agent.on_candidate(Box::new(move |candidate| {
             sender.send_modify(|snapshot| match candidate {
                 Some(candidate) => {
                     log::info!(target:crate::diagnostics::TARGET,"ice_candidate side=local type={} network={}",candidate.candidate_type(),candidate.network_type());
                     let candidate = candidate.marshal();
-                    if snapshot.candidates.len() < 33 && !snapshot.candidates.contains(&candidate) {
+                    if snapshot.candidates.len() < 32 && !snapshot.candidates.contains(&candidate) {
                         snapshot.candidates.push(candidate);
                     }
                 }
-                None => snapshot.complete = true,
+                None => snapshot.complete = done.swap(true,std::sync::atomic::Ordering::AcqRel),
             });
             Box::pin(async {})
         }));
@@ -274,6 +308,9 @@ impl Endpoint {
             && !loopback
             && candidate_types.contains(&CandidateType::ServerReflexive);
         let agent = Agent::new(AgentConfig {
+            ip_filter: Arc::new(direct.then(|| {
+                Box::new(usable_direct_ip) as webrtc_ice::agent::agent_config::IpFilterFn
+            })),
             mapping_servers: direct.then(|| {
                 [
                     "stun.l.google.com:19302".into(),
@@ -289,6 +326,8 @@ impl Endpoint {
         .await?;
         let certificate = Certificate::generate_self_signed(vec!["evoparseq.invalid".into()])?;
         Ok(Self {
+            gateway: None,
+            remote_mapping: Default::default(),
             probe_available: direct.into(),
             agent,
             certificate,
@@ -375,6 +414,13 @@ impl Endpoint {
                 && candidate.component() == 1
                 && self.agent.get_selected_candidate_pair().is_none()
             {
+                if let Some(kind) = raw
+                    .strip_suffix(" epq-map pcp")
+                    .map(|_| "PCP")
+                    .or_else(|| raw.strip_suffix(" epq-map nat-pmp").map(|_| "NAT-PMP"))
+                {
+                    let _ = self.remote_mapping.set((candidate.addr(), kind));
+                }
                 let ports = predicted_ports(candidate.addr(), raw);
                 if !ports.is_empty()
                     && self
@@ -386,7 +432,9 @@ impl Endpoint {
                         candidate_server_reflexive::CandidateServerReflexiveConfig,
                     };
                     log::info!(target:crate::diagnostics::TARGET,"nat_prediction=sequential candidates={}",ports.len());
-                    for port in ports {
+                    let coordinated = raw.contains(" epq-sync 1 epq-step ");
+                    let mut round = Vec::with_capacity(ports.len());
+                    for (i, port) in ports.into_iter().enumerate() {
                         let cfg = CandidateServerReflexiveConfig {
                             base_config: CandidateBaseConfig {
                                 network: "udp4".into(),
@@ -399,12 +447,15 @@ impl Endpoint {
                         };
                         if let Ok(hint) = cfg.new_candidate_server_reflexive() {
                             let probe: Arc<dyn webrtc_ice::candidate::Candidate + Send + Sync> =
-                                Arc::new(hint.tentative());
-                            if self.agent.add_remote_candidate(&probe).is_err() {
-                                log::warn!(target:crate::diagnostics::TARGET,"nat_candidate=registration_failed");
-                            }
+                                Arc::new(if coordinated {
+                                    hint.coordinated(1 + i as u8)
+                                } else {
+                                    hint.tentative()
+                                });
+                            round.push(probe);
                         }
                     }
+                    self.agent.add_probe_round(round);
                 }
             }
         }
@@ -504,7 +555,19 @@ impl Endpoint {
     }
     pub fn report_selection(&self, attempt: Attempt) -> Option<crate::control::IcePath> {
         let pair = self.agent.get_selected_candidate_pair()?;
+        if let Some(g) = &self.gateway {
+            g.selected(pair.local.addr());
+        }
+        log::info!(target:crate::diagnostics::TARGET,"nat_selected measured_socket={} peer_probe_rank={} ipv6={}",pair.local.measured_socket(),pair.remote.coordinated_rank(),pair.local.addr().is_ipv6());
         let path = crate::control::IcePath {
+            mapped: self
+                .remote_mapping
+                .get()
+                .filter(|(addr, _)| {
+                    *addr == pair.remote.addr()
+                        && pair.remote.candidate_type() == CandidateType::ServerReflexive
+                })
+                .map(|(_, kind)| *kind),
             local: pair.local.candidate_type(),
             remote: pair.remote.candidate_type(),
             predicted: pair.remote.is_probe(),
@@ -525,6 +588,9 @@ impl Endpoint {
         })
     }
     pub async fn close(&self) {
+        if let Some(g) = &self.gateway {
+            g.stop().await;
+        }
         let _ = self.agent.close().await;
     }
 }
@@ -532,6 +598,15 @@ impl Endpoint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ipv6_scope_is_not_lost_on_the_wire() {
+        for addr in ["::", "ff02::1", "fe80::a", "::ffff:127.0.0.1"] {
+            assert!(!usable_direct_ip(addr.parse().unwrap()));
+        }
+        for addr in ["2606:4700::1", "fd01::2", "192.168.1.3"] {
+            assert!(usable_direct_ip(addr.parse().unwrap()));
+        }
+    }
     #[tokio::test]
     async fn auxiliary_mapping_uses_one_socket_and_only_trickles_a_consistent_step() {
         use tokio::net::UdpSocket;
@@ -562,6 +637,8 @@ mod tests {
                 certificate: Certificate::generate_self_signed(vec!["fixture.invalid".into()])
                     .unwrap(),
                 peer_p384: None,
+                gateway: None,
+                remote_mapping: Default::default(),
                 probe_available: false.into(),
             };
             let fixture = async {
@@ -600,6 +677,32 @@ mod tests {
             );
             endpoint.close().await;
         }
+    }
+    #[test]
+    fn coordinated_lanes_and_measurement_reasons() {
+        use webrtc_ice::agent::{mapping_evidence, round_order};
+        let addr = |p| std::net::SocketAddr::from(([11, 12, 13, 14], p));
+        for (ports, why) in [
+            ([1, 1, 1], "stable"),
+            ([3, 2, 1], "sequential"),
+            ([0, 2, 3], "invalid_endpoint"),
+            ([1, 2, 5], "inconsistent_step"),
+            ([2, 12, 22], "step_out_of_range"),
+        ] {
+            assert_eq!(mapping_evidence(ports.map(addr)), why);
+        }
+        assert_eq!(
+            mapping_evidence([addr(2), addr(3), "11.12.13.15:4".parse().unwrap()]),
+            "address_changed"
+        );
+        assert_eq!(round_order(true, 1), 0);
+        assert_eq!(round_order(false, 2), 1);
+        assert!(round_order(false, 1) > 1);
+        assert!(round_order(true, 0) > 1);
+        assert_eq!(
+            predicted_ports(addr(5000), "x epq-sync 1 epq-step -2"),
+            [4998, 4996, 4997]
+        );
     }
     #[test]
     fn mapping_observations_are_socket_scoped_and_predictions_are_bounded() {
@@ -694,6 +797,8 @@ mod tests {
         .await
         .unwrap();
         let a = Endpoint {
+            gateway: None,
+            remote_mapping: Default::default(),
             probe_available: false.into(),
             peer_p384: None,
             agent,

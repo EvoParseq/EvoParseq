@@ -359,6 +359,7 @@ mod tests {
                 desired: true,
                 startup: Some(false),
                 diagnostics: Some(false),
+                port_mapping: Some(false),
                 known: true,
                 public_key: "public fixture".into(),
                 peer: String::new(),

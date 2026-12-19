@@ -109,6 +109,28 @@ pub fn mapping_step(samples: [std::net::SocketAddr; 3]) -> Option<i16> {
     let step = i32::from(b.port()) - i32::from(a.port());
     (step.abs() <= 8 && i32::from(c.port()) - i32::from(b.port()) == step).then_some(step as i16)
 }
+pub fn mapping_evidence(samples: [SocketAddr; 3]) -> &'static str {
+    match mapping_step(samples) {
+        Some(0) => "stable",
+        Some(_) => "sequential",
+        None if samples.iter().any(|a| !a.is_ipv4() || a.port() == 0) => "invalid_endpoint",
+        None if samples.iter().any(|a| a.ip() != samples[0].ip()) => "address_changed",
+        None if i32::from(samples[2].port()) + i32::from(samples[0].port())
+            == 2 * i32::from(samples[1].port()) =>
+        {
+            "step_out_of_range"
+        }
+        None => "inconsistent_step",
+    }
+}
+pub fn round_order(measured: bool, rank: u8) -> u8 {
+    match (measured, rank) {
+        (true, 1) => 0,
+        (false, 2) => 1,
+        (_, 0) => 3,
+        _ => 2,
+    }
+}
 /// Represents the ICE agent.
 pub struct Agent {
     pub(crate) internal: Arc<AgentInternal>,
@@ -273,6 +295,26 @@ impl Agent {
             .store(Some(Arc::new(Mutex::new(f))));
     }
 
+    /// Register the paired peer’s bounded, ordered ICE probes in one round.
+    pub fn add_probe_round(&self, probes: Vec<Arc<dyn Candidate + Send + Sync>>) {
+        if self.internal.mapping_servers.is_none()
+            || probes.len() > 3
+            || probes.iter().any(|c| !c.is_probe())
+        {
+            return;
+        }
+        let ai = self.internal.clone();
+        tokio::spawn(async move {
+            for probe in probes {
+                if ai.agent_conn.get_selected_pair().is_some() || ai.done_tx.lock().await.is_none()
+                {
+                    return;
+                }
+                ai.register_remote(&probe).await;
+            }
+            ai.request_connectivity_check();
+        });
+    }
     /// Adds a new remote candidate.
     pub fn add_remote_candidate(&self, c: &Arc<dyn Candidate + Send + Sync>) -> Result<()> {
         // cannot check for network yet because it might not be applied

@@ -73,6 +73,7 @@ pub enum Message {
     Audio(bool),
     Display(String),
     Route(String),
+    PortMapping(bool),
     Turn(bool),
     KeyId(String),
     Token(Zeroizing<String>),
@@ -464,6 +465,7 @@ impl App {
         if matches!(
             &message,
             Message::Route(_)
+                | Message::PortMapping(_)
                 | Message::Turn(_)
                 | Message::KeyId(_)
                 | Message::Token(_)
@@ -970,6 +972,11 @@ impl App {
                     }
                 }
             }
+            Message::PortMapping(value) => {
+                if !self.busy() {
+                    self.edit.network.port_mapping = value
+                }
+            }
             Message::Turn(value) => {
                 if !self.busy() {
                     self.edit.network.enabled = value
@@ -1308,6 +1315,7 @@ mod tests {
             Message::Navigate(Page::Settings),
             Message::Route("invalid".into()),
             Message::Route(crate::desktop::ROUTES[3].into()),
+            Message::PortMapping(true),
             Message::Turn(true),
             Message::KeyId("fixture".into()),
             Message::Token(Zeroizing::new("isolated-secret".into())),
@@ -1325,6 +1333,7 @@ mod tests {
             "EvoParseq UI event"
         );
         assert!(app.edit.network.enabled);
+        assert!(app.edit.network.port_mapping);
         assert!(!app.edit.network.cache);
         assert!(app.edit.network.forget);
         let _ = app.update(Message::Turn(false));

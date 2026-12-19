@@ -243,6 +243,21 @@ impl Agent {
             include_loopback,
         )
         .await;
+        let mut ips: Vec<_> = ips.into_iter().collect();
+        if agent_internal.mapping_servers.is_some() {
+            let v6 = ips.iter().filter(|ip| ip.is_ipv6()).count();
+            log::info!(target:"evoparseq.connection","ice_interfaces ipv6={v6} ipv4={}",ips.len()-v6);
+            // Advertise a usable global IPv6 address early without starving IPv4 on multihomed machines.
+            if let Some(i) = ips
+                .iter()
+                .position(|ip| matches!(ip,std::net::IpAddr::V6(v) if v.segments()[0]>>13==1))
+            {
+                ips.swap(0, i);
+                if let Some(i) = ips.iter().position(|a| a.is_ipv4()) {
+                    ips.swap(1, i);
+                }
+            }
+        }
         for ip in ips {
             let mut mapped_ip = ip;
 
@@ -640,7 +655,9 @@ impl Agent {
                         let mut observed = [SocketAddr::from(([0, 0, 0, 0], 0)); 3];
                         let mut destinations = observed;
                         for (i, name) in servers.iter().enumerate() {
+                            mapping = "resolution_failed";
                             let addr = network.resolve_addr(true, name).await.ok()?;
+                            mapping = "incomplete";
                             if destinations[..i].contains(&addr)
                                 || ai.agent_conn.get_selected_pair().is_some()
                                 || ai.done_tx.lock().await.is_none()
@@ -648,6 +665,7 @@ impl Agent {
                                 return None;
                             }
                             destinations[i] = addr;
+                            mapping = "no_valid_reply";
                             let mapped =
                                 get_xormapped_addr(&socket, addr, Duration::from_millis(250))
                                     .await
@@ -655,8 +673,9 @@ impl Agent {
                             observed[i] = SocketAddr::new(mapped.ip, mapped.port);
                             samples += 1;
                         }
+                        mapping = super::mapping_evidence(observed);
                         let step = super::mapping_step(observed)?;
-                        mapping = if step == 0 { "stable" } else { "sequential" };
+
                         if step == 0 {
                             return None;
                         }
@@ -763,6 +782,9 @@ impl Agent {
 
                     let (ip, port) = (xoraddr.ip, xoraddr.port);
 
+                    if ip.is_ipv4() != is_ipv4 || port == 0 {
+                        return Ok(());
+                    }
                     let laddr = conn.local_addr()?;
                     let srflx_config = CandidateServerReflexiveConfig {
                         base_config: CandidateBaseConfig {

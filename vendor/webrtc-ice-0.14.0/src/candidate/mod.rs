@@ -79,6 +79,12 @@ pub trait Candidate: fmt::Display {
     fn relay_protocol(&self) -> String {
         String::new()
     }
+    fn measured_socket(&self) -> bool {
+        false
+    }
+    fn coordinated_rank(&self) -> u8 {
+        0
+    }
     fn is_probe(&self) -> bool {
         false
     }

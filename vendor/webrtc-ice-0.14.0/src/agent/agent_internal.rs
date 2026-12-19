@@ -393,7 +393,21 @@ impl AgentInternal {
                     self.get_name(),
                 );
             }
+            let age = self
+                .probe_started
+                .lock()
+                .as_ref()
+                .map(Instant::elapsed)
+                .unwrap_or_default();
+            // Reserve only the auxiliary measurement socket briefly. Ordinary host,
+            // STUN and relay checks never wait for the other peer’s hint.
             for p in &mut *checklist {
+                if p.local.measured_socket()
+                    && !p.remote.is_probe()
+                    && age < Duration::from_millis(400)
+                {
+                    continue;
+                }
                 let p_state = p.state.load(Ordering::SeqCst);
                 if p.remote.is_probe()
                     && p_state != CandidatePairState::Succeeded as u8
@@ -430,6 +444,17 @@ impl AgentInternal {
             }
         }
 
+        // With two consistent observations use complementary lanes: measured
+        // socket to the next port, primary STUN socket to the second port.
+        if pairs
+            .iter()
+            .any(|(l, r)| l.measured_socket() && r.coordinated_rank() != 0)
+        {
+            pairs.sort_by_key(|(l, r)| {
+                super::round_order(l.measured_socket(), r.coordinated_rank())
+            });
+            log::info!(target:"evoparseq.connection","nat_round=coordinated window_ms=1200");
+        }
         for (local, remote) in pairs {
             if remote.is_probe() {
                 log::info!(target:"evoparseq.connection","nat_probe=check_scheduled");
@@ -553,12 +578,16 @@ impl AgentInternal {
         }
     }
 
-    fn request_connectivity_check(&self) {
+    pub(super) fn request_connectivity_check(&self) {
         let _ = self.force_candidate_contact_tx.try_send(true);
     }
 
     /// Assumes you are holding the lock (must be execute using a.run).
     pub(crate) async fn add_remote_candidate(&self, c: &Arc<dyn Candidate + Send + Sync>) {
+        self.register_remote(c).await;
+        self.request_connectivity_check();
+    }
+    pub(super) async fn register_remote(&self, c: &Arc<dyn Candidate + Send + Sync>) {
         let network_type = c.network_type();
 
         {
@@ -589,8 +618,6 @@ impl AgentInternal {
         for cand in local_cands {
             self.add_pair(cand, c.clone()).await;
         }
-
-        self.request_connectivity_check();
     }
 
     pub(crate) async fn add_candidate(

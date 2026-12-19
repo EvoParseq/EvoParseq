@@ -24,6 +24,9 @@ pub struct Profile {
     pub root: PathBuf,
 }
 impl Profile {
+    pub fn mapping_permission(&self) -> PathBuf {
+        self.root.join("port-mapping.enabled")
+    }
     pub fn identity(&self) -> PathBuf {
         self.root.join("host-identity-p384.dpapi")
     }
