@@ -61,6 +61,16 @@ pub fn relative(input: u8) -> bool {
 pub fn confine(controls: Controls, input: u8, focused: bool) -> bool {
     focused && input != 0 && (controls.capture.mouse() || relative(input))
 }
+/// During an absolute drag the local hotspot must stop at exactly the
+/// same pixels as the remote pointer. Relative desktop pointing still
+/// needs vertical access to the session controls outside the image.
+pub fn pointer_bounds(client: [i32; 4], video: Option<[i32; 4]>, absolute_drag: bool) -> [i32; 4] {
+    match video {
+        Some(rect) if absolute_drag => rect,
+        Some([l, _, r, _]) => [l, client[1], r, client[3]],
+        None => client,
+    }
+}
 /// Keep capture inside the stream client area. The native caption is outside
 /// it; the inset excludes resize hit zones only while the camera cursor hides.
 pub fn capture_rect(client: (i32, i32), inset: i32) -> Option<[i32; 4]> {
@@ -144,6 +154,24 @@ pub fn release_capture(controls: &mut Controls, state: &mut evoparseq_core::cont
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn drag_matches_video_on_both_axes_and_preserves_relative_overlay_access() {
+        let client = [0, 0, 800, 600];
+        for source in [(1920, 1080), (600, 900), (800, 600)] {
+            let rect = crate::viewport::Viewport {
+                source,
+                client: (800, 600),
+            }
+            .rect()
+            .unwrap();
+            assert_eq!(pointer_bounds(client, Some(rect), true), rect);
+            assert_eq!(
+                pointer_bounds(client, Some(rect), false),
+                [rect[0], 0, rect[2], 600]
+            );
+        }
+        assert_eq!(pointer_bounds(client, None, true), client);
+    }
     #[test]
     fn camera_capture_excludes_caption_and_resize_edges_for_both_preferences() {
         let controls = Controls::default();

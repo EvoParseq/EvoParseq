@@ -784,6 +784,14 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             {
                 if lp as usize & (1 << 30) == 0 {
                     window.panel.release();
+                    // ReleaseCapture synchronously sends WM_CAPTURECHANGED.
+                    // Do not hold a capture or control lock across it.
+                    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                        GetCapture, ReleaseCapture,
+                    };
+                    if GetCapture() == hwnd {
+                        ReleaseCapture();
+                    }
                     if wp == 0x4f {
                         window.toggle_overlay();
                     } else {
@@ -839,6 +847,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_CAPTURECHANGED => {
                 window.panel.change(|s| s.buttons = 0);
+                window.capture.lock().unwrap().capture_lost(window, lp != 0);
             }
             WM_KILLFOCUS | WM_CANCELMODE => {
                 window.resumed_mouse.store(false, Ordering::Release);
@@ -955,6 +964,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if down {
                     SetFocus(hwnd);
                     SetCapture(hwnd);
+                    if absolute {
+                        window.capture.lock().unwrap().update(window);
+                    }
                 }
                 if msg == WM_MOUSEWHEEL {
                     window.panel.wheel((wp >> 16) as i16);
@@ -1005,6 +1017,91 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn absolute_drag_stops_the_windows_cursor_at_video_edges() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
+        struct Restore(Arc<Window>, RECT, POINT);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    self.0.close();
+                    ClipCursor(&self.1);
+                    SetCursorPos(self.2.x, self.2.y);
+                }
+            }
+        }
+        unsafe {
+            let mut original = RECT::default();
+            let mut point = POINT::default();
+            assert_ne!(GetClipCursor(&mut original), 0);
+            assert_ne!(GetCursorPos(&mut point), 0);
+            let window = Window::create_native().unwrap();
+            let _guard = Restore(window.clone(), original, point);
+            let hwnd = window.handle();
+            SetWindowPos(hwnd, null_mut(), 0, 0, 640, 480, SWP_NOZORDER);
+            SetForegroundWindow(hwnd);
+            window.manual_input(evoparseq_core::control::ABSOLUTE);
+            let mut origin = POINT::default();
+            ClientToScreen(hwnd, &mut origin);
+            let mut bounds = RECT::default();
+            GetClientRect(hwnd, &mut bounds);
+            let coords = |x: i32, y: i32| ((y << 16) | x) as isize;
+            let center = coords(bounds.right / 2, bounds.bottom / 2);
+            let clip = || {
+                let mut r = RECT::default();
+                assert_ne!(GetClipCursor(&mut r), 0);
+                [r.left, r.top, r.right, r.bottom]
+            };
+            for (width, height) in [(1920, 1080), (600, 900)] {
+                *window.video_report.lock().unwrap() = Some(Snapshot {
+                    width: Some(width),
+                    height: Some(height),
+                    ..Default::default()
+                });
+                let [l, t, r, b] = crate::viewport::Viewport {
+                    source: (width, height),
+                    client: (bounds.right as u32, bounds.bottom as u32),
+                }
+                .rect()
+                .unwrap();
+                let before = clip();
+                SendMessageW(hwnd, WM_LBUTTONDOWN, 1, center);
+                assert_eq!(GetCapture(), hwnd);
+                assert_eq!(
+                    clip(),
+                    [origin.x + l, origin.y + t, origin.x + r, origin.y + b]
+                );
+                let mut actual = POINT::default();
+                SetCursorPos(origin.x + l - 100, origin.y + t - 100);
+                GetCursorPos(&mut actual);
+                assert_eq!((actual.x, actual.y), (origin.x + l, origin.y + t));
+                SetCursorPos(origin.x + r + 100, origin.y + b + 100);
+                GetCursorPos(&mut actual);
+                assert_eq!((actual.x, actual.y), (origin.x + r - 1, origin.y + b - 1));
+                SendMessageW(hwnd, WM_MOUSEMOVE, 1, coords(r - 1, b - 1));
+                let edge = window.panel.state();
+                SendMessageW(hwnd, WM_MOUSEMOVE, 1, coords(r - 2, b - 2));
+                let back = window.panel.state();
+                assert!(back.x < edge.x && back.y < edge.y);
+                SendMessageW(hwnd, WM_RBUTTONDOWN, 3, center);
+                SendMessageW(hwnd, WM_LBUTTONUP, 2, center);
+                assert_eq!(GetCapture(), hwnd);
+                assert_eq!(clip()[0], origin.x + l);
+                SendMessageW(hwnd, WM_RBUTTONUP, 0, center);
+                assert_eq!(clip(), before);
+                GetCursorPos(&mut actual);
+                assert_eq!((actual.x, actual.y), (origin.x + r - 1, origin.y + b - 1));
+                SendMessageW(hwnd, WM_LBUTTONDOWN, 1, center);
+                ReleaseCapture();
+                assert_eq!(clip(), before);
+                assert_eq!(window.panel.state().buttons, 0);
+                SendMessageW(hwnd, WM_LBUTTONDOWN, 1, center);
+                SendMessageW(hwnd, WM_CANCELMODE, 0, 0);
+                assert_eq!(clip(), before);
+            }
+        }
+    }
+
     #[test]
     fn native_video_surface_generation_fullscreen_and_close_keep_ui_ownership() {
         unsafe {
