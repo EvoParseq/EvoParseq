@@ -393,7 +393,15 @@ mod tests {
         };
         let mut expected = request;
         expected[4..8].fill(0);
-        assert_eq!(packet(&b).await, expected);
+        let mut deletion = [0; 128];
+        let n=timeout(Duration::from_secs(2), b.recv(&mut deletion)).await
+            .expect("cancelling an in-flight PCP MAP did not send a lifetime-zero delete within 2 seconds")
+            .expect("fixture could not receive the PCP delete after cancellation");
+        assert_eq!(
+            &deletion[..n],
+            expected.as_slice(),
+            "PCP delete must preserve the original nonce, protocol and internal port"
+        );
     }
     #[tokio::test]
     async fn lost_renewal_is_retried_without_deleting_live_mapping() {
