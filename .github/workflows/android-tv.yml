@@ -1,6 +1,7 @@
 name: EvoParseq Android TV preview
 
 on:
+  workflow_call:
   workflow_dispatch:
   push:
     branches: [main, dev]
@@ -13,7 +14,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: android-tv-${{ github.ref }}
+  # The Next caller owns cancellation across revisions. Isolate nested runs.
+  group: android-tv-${{ github.base_ref == 'evoparsec-next' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -21,6 +23,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
