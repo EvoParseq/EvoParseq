@@ -1,5 +1,6 @@
 name: WebRTC cryptography and TURN interoperability
 on:
+  workflow_call:
   workflow_dispatch:
   push:
     branches: [dev]
@@ -14,6 +15,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           components: rustfmt

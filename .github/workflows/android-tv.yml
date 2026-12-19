@@ -1,6 +1,7 @@
 name: EvoParseq Android TV preview
 
 on:
+  workflow_call:
   workflow_dispatch:
   push:
     branches: [main, dev]
@@ -21,6 +22,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

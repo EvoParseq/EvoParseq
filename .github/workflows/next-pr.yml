@@ -1,0 +1,26 @@
+name: EvoParseq Next PR checks
+
+on:
+  pull_request:
+    branches: [evoparsec-next]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: next-pr-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+# Run the platform suites regardless of changed paths on this target only.
+# Keep the original PR event and do not forward signing or release secrets.
+jobs:
+  android:
+    uses: ./.github/workflows/android-tv.yml
+  linux:
+    uses: ./.github/workflows/linux-flatpak.yml
+  backends:
+    uses: ./.github/workflows/native-backends.yml
+  crypto:
+    uses: ./.github/workflows/webrtc-crypto.yml
+  qos:
+    uses: ./.github/workflows/qos-measurement.yml

@@ -1,6 +1,7 @@
 name: EvoParseq Linux Flatpak
 
 on:
+  workflow_call:
   workflow_dispatch:
   pull_request:
     branches: [dev]
