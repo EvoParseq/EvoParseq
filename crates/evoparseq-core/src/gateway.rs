@@ -207,12 +207,7 @@ impl Lease {
         (super::public_v4(ip) && external.port() >= 1024 && (30..=86400).contains(&seconds))
             .then_some((external, seconds))
     }
-    async fn exchange(&self, p: &[u8]) -> Option<Vec<u8>> {
-        let operation = match p {
-            [0, 0] => "pmp_address",
-            [0, 1, ..] => "pmp_map",
-            _ => "pcp_map",
-        };
+    async fn exchange(&self, operation: &'static str, p: &[u8]) -> Option<Vec<u8>> {
         let result = timeout(WAIT, async {
             self.socket.send(p).await.map_err(|_| "send_error")?;
             let mut r = vec![0; 1101];
@@ -241,12 +236,12 @@ impl Lease {
             expiry: tokio::time::Instant::now(),
             armed: true,
         };
-        let mut r = l.exchange(&l.packet(TTL)).await?;
+        let mut r = l.exchange("pcp_map", &l.packet(TTL)).await?;
         // Only a legacy gateway's explicit unsupported-version response permits downgrade.
         // RFC 6886 uses opcode zero. Some gateways set the response bit.
         if r.len() == 8 && matches!(r[..4], [0, 0 | 128, 0, 1]) {
             l.armed = false;
-            let ip = l.exchange(&[0, 0]).await?;
+            let ip = l.exchange("pmp_address", &[0, 0]).await?;
             if ip.len() != 12 || ip[..4] != [0, 128, 0, 0] {
                 return None;
             }
@@ -258,7 +253,7 @@ impl Lease {
             l.external.set_ip(ip);
             l.pmp = true;
             l.armed = true;
-            r = l.exchange(&l.packet(TTL)).await?;
+            r = l.exchange("pmp_map", &l.packet(TTL)).await?;
         }
         let (external,seconds)=l.parse(&r).or_else(|| {
             log::info!(target:crate::diagnostics::TARGET,"nat_gateway_stage=validation protocol={} outcome=unusable_reply",l.kind());
@@ -320,7 +315,8 @@ impl Lease {
             let packet = self.packet(TTL);
             let renew = async {
                 tokio::time::sleep(remaining / 2).await;
-                self.exchange(&packet).await
+                self.exchange(if self.pmp { "pmp_renew" } else { "pcp_renew" }, &packet)
+                    .await
             };
             let reply = tokio::select! {
                 changed=state.changed()=> {
