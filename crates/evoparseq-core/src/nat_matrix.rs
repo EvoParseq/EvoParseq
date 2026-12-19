@@ -140,12 +140,11 @@ async fn translated_pair_with_outbound_filters() {
     assert!(dropped > 0 && to_left > 0 && to_right > 0);
     for side in [&a, &b] {
         side.require_receiver_route(Attempt::Direct).unwrap();
-        assert!(side
-            .agent
-            .get_selected_candidate_pair()
-            .unwrap()
-            .remote
-            .measured_socket());
+        let pair = side.agent.get_selected_candidate_pair().unwrap();
+        assert!(pair.remote.measured_socket());
+        let (_, responses, rtt) = pair.check_evidence();
+        assert!(responses > 0 && rtt.is_some());
+        assert!(!side.report_selection(Attempt::Direct).unwrap().predicted);
     }
     println!(
         "NAT-LOOPBACK translated_filtered ice_dtls_us={} dropped={dropped} to_left={to_left} to_right={to_right}",

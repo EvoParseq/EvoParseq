@@ -685,6 +685,10 @@ impl Agent {
                             samples += 1;
                         }
                         mapping = super::mapping_evidence(observed);
+                        log::info!(target:"evoparseq.connection","nat_observation same_ip={} equal_ports={} strategy={} filtering=unknown",
+                            observed.iter().all(|a|a.ip()==observed[0].ip()),
+                            observed.iter().all(|a|a.port()==observed[0].port()),
+                            match super::mapping_step(observed){ Some(0)=>"anchor_candidate", Some(_)=>"prediction_candidate", None=>"ordinary_ice" });
                         let step = super::mapping_step(observed)?;
 
                         // A stable measurement is a concrete anchor, never a predicted port.

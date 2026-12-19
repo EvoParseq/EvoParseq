@@ -605,7 +605,10 @@ impl Endpoint {
         if let Some(g) = &self.gateway {
             g.selected(pair.local.addr(), pair.remote.addr());
         }
-        log::info!(target:crate::diagnostics::TARGET,"nat_selected measured_socket={} peer_probe_rank={} ipv6={}",pair.local.measured_socket(),pair.remote.coordinated_rank(),pair.local.addr().is_ipv6());
+        if log::log_enabled!(target:crate::diagnostics::TARGET,log::Level::Info) {
+            let (scheduled, validated, last_rtt_us) = pair.check_evidence();
+            log::info!(target:crate::diagnostics::TARGET,"nat_selected measured_socket={} peer_probe_rank={} ipv6={} remote_anchor={} fixed_anchor_lane={} checks_scheduled={} validated_responses={} last_ice_rtt_us={:?}",pair.local.measured_socket(),pair.remote.coordinated_rank(),pair.local.addr().is_ipv6(),pair.remote.measured_socket(),pair.local.measured_socket() && pair.remote.measured_socket(),scheduled,validated,last_rtt_us);
+        }
         let path = crate::control::IcePath {
             mapped: self
                 .remote_mapping

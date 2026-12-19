@@ -70,6 +70,7 @@ impl Window {
             else {
                 return ProbeSchedule::default();
             };
+            log::info!(target:crate::diagnostics::TARGET,"nat_signaling offer_answer_ms={} estimated_rtt_ms={} estimated_one_way_ms={}", elapsed.as_millis(),processing.as_millis(),processing.as_millis()/2);
             processing / 2
         } else {
             Duration::ZERO
@@ -93,7 +94,7 @@ impl Window {
             .checked_sub(half)
             .map(|d| if self.tag == OFFER { now + d } else { sent + d })
             .filter(|at| *at > now && *at < expires);
-        log::info!(target:crate::diagnostics::TARGET,"nat_window=negotiated role={} retry={} learned={}",if self.tag==OFFER {"host"} else {"client"},retry.is_some(),preferred.is_some());
+        log::info!(target:crate::diagnostics::TARGET,"nat_window=negotiated role={} retry={} learned={} retry_in_ms={:?} remaining_ms={} preferred_rank={:?} preferred_auxiliary={:?}",if self.tag==OFFER {"host"} else {"client"},retry.is_some(),preferred.is_some(),retry.map(|at|at.duration_since(now).as_millis()),expires.saturating_duration_since(now).as_millis(),preferred.map(|(_,rank)|rank),preferred.map(|(aux,_)|aux));
         ProbeSchedule {
             retry,
             expires: Some(expires),

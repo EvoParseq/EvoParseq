@@ -497,7 +497,7 @@ impl AgentInternal {
                     r.measured_socket(),
                 )
             });
-            log::info!(target:"evoparseq.connection","nat_round=coordinated window_ms=1200");
+            log::info!(target:"evoparseq.connection","nat_round=coordinated window_ms=1200 timer_wakeup={} predictions={} anchor_checks={} fixed_anchor_checks={}",retry_only,pairs.iter().filter(|(_,r)|r.is_probe()).count(),pairs.iter().filter(|(_,r)|r.measured_socket()).count(),pairs.iter().filter(|(l,r)|l.measured_socket() && r.measured_socket()).count());
         }
         for (local, remote) in pairs {
             if remote.is_probe() {
@@ -506,7 +506,7 @@ impl AgentInternal {
                 {
                     continue;
                 }
-                log::info!(target:"evoparseq.connection","nat_probe=check_scheduled");
+                log::info!(target:"evoparseq.connection","nat_probe=check_scheduled rank={} auxiliary={} timer_wakeup={}",remote.coordinated_rank(),local.measured_socket(),retry_only);
             }
             self.ping_candidate(&local, &remote).await;
         }
@@ -1141,7 +1141,15 @@ impl AgentInternal {
         if !self.allows_connectivity(local) {
             return;
         }
-        if let Err(err) = local.write_to(&msg.raw, &**remote).await {
+        let result = local.write_to(&msg.raw, &**remote).await;
+        if (remote.is_probe() || remote.measured_socket())
+            && msg.typ.method == METHOD_BINDING
+            && msg.typ.class == CLASS_REQUEST
+            && self.agent_conn.get_selected_pair().is_none()
+        {
+            log::info!(target:"evoparseq.connection","nat_binding write_complete={} anchor={} rank={} auxiliary={} nomination={}",matches!(&result,Ok(n) if *n==msg.raw.len()),remote.measured_socket(),remote.coordinated_rank(),local.measured_socket(),msg.contains(ATTR_USE_CANDIDATE));
+        }
+        if let Err(err) = result {
             log::trace!(
                 "[{}]: failed to send STUN message: {}",
                 self.get_name(),
