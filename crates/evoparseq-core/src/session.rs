@@ -200,6 +200,7 @@ async fn receive_attempts(
         } else {
             tokio::select! {result=&mut stop=>return result,result=request_offer(&mut mailbox,&id,attempt,settings.stream(),provider)=>result?}
         };
+        let received = tokio::time::Instant::now();
         let id = offer.session.clone();
         if matches!(offer.body, Body::Unavailable) {
             log::warn!(target:crate::diagnostics::TARGET,"host_reported_route_unavailable=true");
@@ -231,9 +232,11 @@ async fn receive_attempts(
         let mut active = None;
         let result = tokio::select! {result=&mut stop=>result,result=async {
             let mut gathering=match started {Some(g)=>g,None=>endpoint.start_gathering()?};
-            let local=step("ice_initial_candidates",gathering.initial(&endpoint)).await?;
+            let mut local=step("ice_initial_candidates",gathering.initial(&endpoint)).await?;
+            gathering.ready(&endpoint,&mut local,Some((&description.candidates,received)));
             let local_candidates=local.candidates.clone();
             step("nostr_answer_publish",mailbox.send(&Signal::new(id.clone(),Body::Answer {description:local})?)).await?;
+            let remember=gathering.coordinate(&endpoint,&local_candidates,&description);
             endpoint.prepare_remote(&description)?;
             let driver=candidates::Driver {endpoint:&endpoint,mailbox:&mut mailbox,gathering,
                 local:crate::candidate_exchange::Snapshot{candidates:local_candidates,complete:false},
@@ -247,6 +250,9 @@ async fn receive_attempts(
             let datagram=agreed.max_datagram;
             if let Some(p)=sink.panel(){p.absolute.store(agreed.features.contains(&crate::negotiation::FEATURE_ABSOLUTE),std::sync::atomic::Ordering::Relaxed);}
             plan.selected(attempt)?;
+            if attempt==Attempt::Direct && endpoint.selected_route()==Some("Direct"){
+                remember(&endpoint);
+            }
             println!("Authenticated EvoParseq {}; route={}",settings.video.codec.label(),endpoint.selected_route().unwrap_or("Unknown"));
             let path=endpoint.report_selection(attempt);
             if let Some(p)=sink.panel(){*p.ice.lock().unwrap()=path;*p.route.lock().unwrap()=format!("{} ({attempt:?})",endpoint.selected_route().unwrap_or("Unknown"));}
@@ -504,11 +510,13 @@ impl HostSession {
         description.gpus = crate::gpu_windows::enumerate()
             .ok()
             .map(|gpus| gpus.into_iter().map(|g| g.preference).collect());
+        gathering.ready(endpoint, &mut description, None);
         let local_candidates = description.candidates.clone();
         let offer = Signal::new(request.session.clone(), Body::Offer { description })?;
         step("nostr_offer_publish", mailbox.send(&offer)).await?;
         let (description, pending) =
             step("nostr_answer_wait", candidates::answer(mailbox, &offer)).await?;
+        let remember = gathering.coordinate(endpoint, &local_candidates, &description);
         endpoint.prepare_remote(&description)?;
         let mut remote = crate::candidate_exchange::Remote::new(description.candidates.clone())?;
         if let Some(snapshot) = pending {
@@ -542,6 +550,9 @@ impl HostSession {
             video.codec.label(),
             crate::route::host_route_evidence(endpoint.selected_route(), attempt)
         );
+        if attempt == Attempt::Direct && endpoint.selected_route() == Some("Direct") {
+            remember(endpoint);
+        }
         let path = endpoint.report_selection(attempt);
         let mut worker = start(stream);
         worker.host_probe = path.map(|p| p.predicted);

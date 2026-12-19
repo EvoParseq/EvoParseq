@@ -22,6 +22,7 @@ pub(crate) struct UfragPwd {
 
 pub struct AgentInternal {
     pub(crate) mapping_servers: Option<[String; 2]>,
+    pub(crate) schedule: SyncMutex<ProbeSchedule>,
     pub(crate) probe_started: SyncMutex<Option<Instant>>,
     // State owned by the taskLoop
     pub(crate) on_connected_tx: Mutex<Option<mpsc::Sender<()>>>,
@@ -105,6 +106,7 @@ impl AgentInternal {
 
         let ai = AgentInternal {
             mapping_servers: config.mapping_servers.clone(),
+            schedule: SyncMutex::new(ProbeSchedule::default()),
             probe_started: SyncMutex::new(None),
             on_connected_tx: Mutex::new(Some(on_connected_tx)),
             on_connected_rx: Mutex::new(Some(on_connected_rx)),
@@ -273,6 +275,7 @@ impl AgentInternal {
             done_and_force_candidate_contact_rx
         {
             let ai = Arc::clone(self);
+            let mut retry = self.schedule.lock().retry;
             tokio::spawn(async move {
                 loop {
                     let mut interval = DEFAULT_CHECK_INTERVAL;
@@ -300,6 +303,23 @@ impl AgentInternal {
                     let t = tokio::time::sleep(interval);
                     tokio::pin!(t);
 
+                    if let Some(at) = retry {
+                        if at < t.deadline() {
+                            tokio::select! {
+                                _ = done_rx.recv() => return,
+                                _ = force_candidate_contact_rx.recv() => {
+                                    ai.contact(&mut last_connection_state, &mut checking_duration).await;
+                                    continue;
+                                }
+                                _ = tokio::time::sleep_until(at) => {
+                                    retry = None;
+                                    if ai.agent_conn.get_selected_pair().is_none() {
+                                        ai.ping_round(true).await;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     tokio::select! {
                         _ = t.as_mut() => {
                             ai.contact(&mut last_connection_state, &mut checking_duration).await;
@@ -380,6 +400,10 @@ impl AgentInternal {
     }
 
     pub(crate) async fn ping_all_candidates(&self) {
+        self.ping_round(false).await;
+    }
+
+    async fn ping_round(&self, retry_only: bool) {
         log::trace!("[{}]: pinging all candidates", self.get_name(),);
 
         let mut pairs: Vec<(
@@ -387,6 +411,8 @@ impl AgentInternal {
             Arc<dyn Candidate + Send + Sync>,
         )> = vec![];
 
+        let schedule = *self.schedule.lock();
+        let now = Instant::now();
         {
             let mut checklist = self.agent_conn.checklist.lock().await;
             if checklist.is_empty() {
@@ -404,8 +430,20 @@ impl AgentInternal {
             // Reserve only the auxiliary measurement socket briefly. Ordinary host,
             // STUN and relay checks never wait for the other peer’s hint.
             for p in &mut *checklist {
+                // Fixed anchor: check the stable remote tuple immediately on
+                // ordinary sockets. Use the existing auxiliary socket for the
+                // synchronized second wave, without changing normal ICE pacing.
+                let anchor_lane = p.local.measured_socket() && p.remote.measured_socket();
+                let count = p.binding_request_count.load(Ordering::SeqCst);
+                if anchor_lane && count == 0 && schedule.retry.is_some_and(|t| now < t) {
+                    continue;
+                }
+                if retry_only && !(anchor_lane && count == 0 || p.remote.is_probe() && count == 1) {
+                    continue;
+                }
                 if p.local.measured_socket()
                     && !p.remote.is_probe()
+                    && !p.remote.measured_socket()
                     && age < Duration::from_millis(400)
                 {
                     continue;
@@ -413,7 +451,7 @@ impl AgentInternal {
                 let p_state = p.state.load(Ordering::SeqCst);
                 if p.remote.is_probe()
                     && p_state != CandidatePairState::Succeeded as u8
-                    && (p.binding_request_count.load(Ordering::SeqCst) >= 2
+                    && (!schedule.eligible(now, p.binding_request_count.load(Ordering::SeqCst))
                         || self
                             .probe_started
                             .lock()
@@ -450,16 +488,25 @@ impl AgentInternal {
         // socket to the next port, primary STUN socket to the second port.
         if pairs
             .iter()
-            .any(|(l, r)| l.measured_socket() && r.coordinated_rank() != 0)
+            .any(|(_, r)| r.measured_socket() || r.coordinated_rank() != 0)
         {
             pairs.sort_by_key(|(l, r)| {
-                super::round_order(l.measured_socket(), r.coordinated_rank())
+                schedule.order(
+                    l.measured_socket(),
+                    r.coordinated_rank(),
+                    r.measured_socket(),
+                )
             });
-            log::info!(target:"evoparseq.connection","nat_round=coordinated window_ms=1200");
+            log::info!(target:"evoparseq.connection","nat_round=coordinated window_ms=1200 timer_wakeup={} predictions={} anchor_checks={} fixed_anchor_checks={}",retry_only,pairs.iter().filter(|(_,r)|r.is_probe()).count(),pairs.iter().filter(|(_,r)|r.measured_socket()).count(),pairs.iter().filter(|(l,r)|l.measured_socket() && r.measured_socket()).count());
         }
         for (local, remote) in pairs {
             if remote.is_probe() {
-                log::info!(target:"evoparseq.connection","nat_probe=check_scheduled");
+                if self.agent_conn.get_selected_pair().is_some()
+                    || schedule.expires.is_some_and(|end| Instant::now() >= end)
+                {
+                    continue;
+                }
+                log::info!(target:"evoparseq.connection","nat_probe=check_scheduled rank={} auxiliary={} timer_wakeup={}",remote.coordinated_rank(),local.measured_socket(),retry_only);
             }
             self.ping_candidate(&local, &remote).await;
         }
@@ -1094,7 +1141,15 @@ impl AgentInternal {
         if !self.allows_connectivity(local) {
             return;
         }
-        if let Err(err) = local.write_to(&msg.raw, &**remote).await {
+        let result = local.write_to(&msg.raw, &**remote).await;
+        if (remote.is_probe() || remote.measured_socket())
+            && msg.typ.method == METHOD_BINDING
+            && msg.typ.class == CLASS_REQUEST
+            && self.agent_conn.get_selected_pair().is_none()
+        {
+            log::info!(target:"evoparseq.connection","nat_binding write_complete={} anchor={} rank={} auxiliary={} nomination={}",matches!(&result,Ok(n) if *n==msg.raw.len()),remote.measured_socket(),remote.coordinated_rank(),local.measured_socket(),msg.contains(ATTR_USE_CANDIDATE));
+        }
+        if let Err(err) = result {
             log::trace!(
                 "[{}]: failed to send STUN message: {}",
                 self.get_name(),

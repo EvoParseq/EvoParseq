@@ -308,6 +308,17 @@ impl PartialEq for CandidatePair {
 }
 
 impl CandidatePair {
+    /// Scheduled checks include attempts which may have failed to write.
+    /// The response count includes only validated binding successes.
+    pub fn check_evidence(&self) -> (u16, u64, Option<u64>) {
+        let responses = self.responses_received.load(Ordering::Relaxed);
+        let ns = self.rtt_ns.load(Ordering::Relaxed);
+        (
+            self.binding_request_count.load(Ordering::Relaxed),
+            responses,
+            (responses > 0 && ns > 0).then_some(ns / 1000),
+        )
+    }
     #[must_use]
     pub fn new(
         local: Arc<dyn Candidate + Send + Sync>,

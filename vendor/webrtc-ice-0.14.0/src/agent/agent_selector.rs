@@ -329,7 +329,10 @@ impl ControllingSelector for AgentInternal {
                     .unwrap_or(u64::MAX);
                 p.rtt_ns.store(ns, Ordering::Relaxed);
                 p.total_rtt_ns.fetch_add(ns, Ordering::Relaxed);
-                p.responses_received.fetch_add(1, Ordering::Relaxed);
+                let first = p.responses_received.fetch_add(1, Ordering::Relaxed) == 0;
+                if first && (remote.is_probe() || remote.measured_socket()) {
+                    log::info!(target:"evoparseq.connection","nat_binding validated=true anchor={} rank={} auxiliary={} rtt_us={} nomination={}",remote.measured_socket(),remote.coordinated_rank(),local.measured_socket(),ns/1000,pending_request.is_use_candidate);
+                }
                 p.state
                     .store(CandidatePairState::Succeeded as u8, Ordering::SeqCst);
                 log::trace!(
@@ -485,7 +488,10 @@ impl ControlledSelector for AgentInternal {
                     .unwrap_or(u64::MAX);
                 p.rtt_ns.store(ns, Ordering::Relaxed);
                 p.total_rtt_ns.fetch_add(ns, Ordering::Relaxed);
-                p.responses_received.fetch_add(1, Ordering::Relaxed);
+                let first = p.responses_received.fetch_add(1, Ordering::Relaxed) == 0;
+                if first && (remote.is_probe() || remote.measured_socket()) {
+                    log::info!(target:"evoparseq.connection","nat_binding validated=true anchor={} rank={} auxiliary={} rtt_us={} nomination={}",remote.measured_socket(),remote.coordinated_rank(),local.measured_socket(),ns/1000,pending_request.is_use_candidate);
+                }
                 p.state
                     .store(CandidatePairState::Succeeded as u8, Ordering::SeqCst);
                 log::trace!("Found valid candidate pair: {p}");

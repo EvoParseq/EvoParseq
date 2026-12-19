@@ -640,10 +640,21 @@ impl Agent {
                 let worker = wg.worker();
                 tokio::spawn(async move {
                     let _worker = worker;
+                    // Only one auxiliary allocator-sensitive measurement at a time.
+                    // Contention counts against the same 850 ms budget as the
+                    // STUN requests. Ordinary gathering never takes this lock.
+                    static MEASURING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
                     let began = Instant::now();
                     let mut samples = 0;
-                    let mut mapping = "unknown";
+                    let mut mapping = "waiting";
                     let observe = async {
+                        let _lease = MEASURING.lock().await;
+                        if ai.agent_conn.get_selected_pair().is_some()
+                            || ai.done_tx.lock().await.is_none()
+                        {
+                            mapping = "cancelled";
+                            return None;
+                        }
                         let socket: Arc<dyn Conn + Send + Sync> = listen_udp_in_port_range(
                             &network,
                             port_max,
@@ -674,11 +685,13 @@ impl Agent {
                             samples += 1;
                         }
                         mapping = super::mapping_evidence(observed);
+                        log::info!(target:"evoparseq.connection","nat_observation same_ip={} equal_ports={} strategy={} filtering=unknown",
+                            observed.iter().all(|a|a.ip()==observed[0].ip()),
+                            observed.iter().all(|a|a.port()==observed[0].port()),
+                            match super::mapping_step(observed){ Some(0)=>"anchor_candidate", Some(_)=>"prediction_candidate", None=>"ordinary_ice" });
                         let step = super::mapping_step(observed)?;
 
-                        if step == 0 {
-                            return None;
-                        }
+                        // A stable measurement is a concrete anchor, never a predicted port.
                         let local = socket.local_addr().ok()?;
                         let mut candidate = CandidateServerReflexiveConfig {
                             base_config: CandidateBaseConfig {

@@ -49,15 +49,20 @@ impl Control {
                 if !started {
                     return None;
                 }
-                let gateway = gateway()?;
+                let gateway = gateway().or_else(|| {
+                    log::info!(target:crate::diagnostics::TARGET,"nat_gateway_stage=route outcome=no_eligible_private_gateway");
+                    None
+                })?;
                 let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await.ok()?;
                 socket.connect((gateway, 5351)).await.ok()?;
                 let SocketAddr::V4(source) = socket.local_addr().ok()? else {
                     return None;
                 };
                 if !source.ip().is_private() {
+                    log::info!(target:crate::diagnostics::TARGET,"nat_gateway_stage=source outcome=non_private");
                     return None;
                 }
+                log::info!(target:crate::diagnostics::TARGET,"nat_gateway_stage=wait_ice_base");
                 loop {
                     let base = base_address(&candidates.borrow_and_update(), *source.ip());
                     if let Some(base) = base {
@@ -68,7 +73,13 @@ impl Control {
                     candidates.changed().await.ok()?;
                 }
             };
-            let lease = tokio::select! {biased;_=state.changed()=>None,result=timeout(Duration::from_millis(800),pending)=>result.ok().flatten()};
+            let lease = tokio::select! {biased;
+                _=state.changed()=>{log::info!(target:crate::diagnostics::TARGET,"nat_gateway_stage=cancelled");None},
+                result=timeout(Duration::from_millis(800),pending)=>match result{
+                    Ok(lease)=>lease,
+                    Err(_)=>{log::info!(target:crate::diagnostics::TARGET,"nat_gateway_stage=budget_elapsed");None},
+                }
+            };
             let mut published = false;
             out.send_modify(|s| {
                 if let Some(l) = &lease {
@@ -112,6 +123,20 @@ fn gateway() -> Option<Ipv4Addr> {
 #[cfg(not(windows))]
 fn gateway() -> Option<Ipv4Addr> {
     None
+}
+
+// Report only protocol categories. A response code is not proof of a lease.
+fn reply_note(r: &[u8]) -> &'static str {
+    match r {
+        [0, 0 | 128, 0, 1, _, _, _, _] => "legacy_version",
+        [0, 128 | 129, 0, 0, ..] | [2, 129, 0, 0, ..] => "success_code",
+        [0, 128 | 129, 0, 2, ..] | [2, 129, 0, 2, ..] => "not_authorized",
+        [0, 128 | 129, 0, 4, ..] | [2, 129, 0, 8, ..] => "no_resources",
+        [2, 129, 0, 4, ..] => "unsupported_opcode",
+        [2, 129, 0, 1, ..] => "unsupported_version",
+        [0, 128 | 129, _, _, ..] | [2, 129, 0, _, ..] => "other_result",
+        _ => "unknown_reply",
+    }
 }
 
 struct Lease {
@@ -182,17 +207,22 @@ impl Lease {
         (super::public_v4(ip) && external.port() >= 1024 && (30..=86400).contains(&seconds))
             .then_some((external, seconds))
     }
-    async fn exchange(&self, p: &[u8]) -> Option<Vec<u8>> {
-        timeout(WAIT, async {
-            self.socket.send(p).await.ok()?;
+    async fn exchange(&self, operation: &'static str, p: &[u8]) -> Option<Vec<u8>> {
+        let result = timeout(WAIT, async {
+            self.socket.send(p).await.map_err(|_| "send_error")?;
             let mut r = vec![0; 1101];
-            let n = self.socket.recv(&mut r).await.ok()?;
+            let n = self
+                .socket
+                .recv(&mut r)
+                .await
+                .map_err(|_| "receive_error")?;
             r.truncate(n);
-            Some(r)
+            Ok(r)
         })
         .await
-        .ok()
-        .flatten()
+        .unwrap_or(Err("timeout"));
+        log::info!(target:crate::diagnostics::TARGET,"nat_gateway_stage={} outcome={}",operation,match &result { Ok(r)=>reply_note(r),Err(reason)=>*reason });
+        result.ok()
     }
     async fn open(socket: UdpSocket, base: SocketAddrV4, nonce: [u8; 12]) -> Option<Self> {
         // Arm before awaiting the first send. Cancellation during either MAP
@@ -206,25 +236,29 @@ impl Lease {
             expiry: tokio::time::Instant::now(),
             armed: true,
         };
-        let mut r = l.exchange(&l.packet(TTL)).await?;
+        let mut r = l.exchange("pcp_map", &l.packet(TTL)).await?;
         // Only a legacy gateway's explicit unsupported-version response permits downgrade.
         // RFC 6886 uses opcode zero. Some gateways set the response bit.
         if r.len() == 8 && matches!(r[..4], [0, 0 | 128, 0, 1]) {
             l.armed = false;
-            let ip = l.exchange(&[0, 0]).await?;
+            let ip = l.exchange("pmp_address", &[0, 0]).await?;
             if ip.len() != 12 || ip[..4] != [0, 128, 0, 0] {
                 return None;
             }
             let ip = Ipv4Addr::new(ip[8], ip[9], ip[10], ip[11]);
             if !super::public_v4(ip) {
+                log::info!(target:crate::diagnostics::TARGET,"nat_gateway_stage=pmp_address outcome=non_public_mapping");
                 return None;
             }
             l.external.set_ip(ip);
             l.pmp = true;
             l.armed = true;
-            r = l.exchange(&l.packet(TTL)).await?;
+            r = l.exchange("pmp_map", &l.packet(TTL)).await?;
         }
-        let (external, seconds) = l.parse(&r)?;
+        let (external,seconds)=l.parse(&r).or_else(|| {
+            log::info!(target:crate::diagnostics::TARGET,"nat_gateway_stage=validation protocol={} outcome=unusable_reply",l.kind());
+            None
+        })?;
         l.external = external;
         l.expiry = tokio::time::Instant::now() + Duration::from_secs(seconds.into());
         Some(l)
@@ -281,7 +315,8 @@ impl Lease {
             let packet = self.packet(TTL);
             let renew = async {
                 tokio::time::sleep(remaining / 2).await;
-                self.exchange(&packet).await
+                self.exchange(if self.pmp { "pmp_renew" } else { "pcp_renew" }, &packet)
+                    .await
             };
             let reply = tokio::select! {
                 changed=state.changed()=> {
@@ -316,6 +351,26 @@ impl Drop for Lease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn router_notes_are_categories_only() {
+        for (r, expected) in [
+            (&[0, 128, 0, 1, 0, 0, 0, 5][..], "legacy_version"),
+            (&[0, 129, 0, 0], "success_code"),
+            (&[2, 129, 0, 0], "success_code"),
+            (&[0, 128, 0, 2], "not_authorized"),
+            (&[2, 129, 0, 2], "not_authorized"),
+            (&[0, 129, 0, 4], "no_resources"),
+            (&[2, 129, 0, 8], "no_resources"),
+            (&[2, 129, 0, 4], "unsupported_opcode"),
+            (&[2, 129, 0, 1], "unsupported_version"),
+            (&[2, 129, 0, 64], "other_result"),
+            (&[0, 129, 0, 3], "other_result"),
+            (&[1, 2], "unknown_reply"),
+        ] {
+            assert_eq!(reply_note(r), expected);
+        }
+    }
+
     async fn sockets() -> (UdpSocket, UdpSocket) {
         let a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
