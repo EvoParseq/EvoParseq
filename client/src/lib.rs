@@ -37,6 +37,8 @@ pub mod nvidia_vsr;
 pub mod presentation;
 #[cfg(windows)]
 pub mod session;
+#[cfg(windows)]
+mod startup_logo;
 #[cfg(any(windows, test))]
 #[path = "../../shared/src/stream_loading.rs"]
 mod stream_loading;

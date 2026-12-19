@@ -1168,6 +1168,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tiny-skia",
  "tokio",
  "windows 0.62.2",
  "windows-core 0.62.2",

@@ -23,6 +23,7 @@ use windows_sys::Win32::{
 
 const FULLSCREEN: u32 = WM_APP + 13;
 const READY: u32 = WM_APP + 10;
+const UNCOVER_VIDEO: u32 = WM_APP + 17;
 const CURSOR_CHANGED: u32 = WM_APP + 12;
 const APPEARANCE_CHANGED: u32 = WM_APP + 15;
 const OVERLAY_CHANGED: u32 = WM_APP + 14;
@@ -465,6 +466,11 @@ impl Window {
             }
         }
     }
+    pub(crate) fn uncover_video(&self) {
+        unsafe {
+            PostMessageW(self.handle(), UNCOVER_VIDEO, 0, 0);
+        }
+    }
     pub(crate) fn ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
     }
@@ -655,6 +661,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
             }
             WM_NCPAINT | APPEARANCE_CHANGED => {
+                if msg == APPEARANCE_CHANGED {
+                    crate::loading_windows::appearance(
+                        hwnd,
+                        window.caption_dark.load(Ordering::Acquire),
+                    );
+                }
                 super::caption::paint(window);
                 return 0;
             }
@@ -955,6 +967,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP) {
                     window.refresh_cursor();
                 }
+                return 0;
+            }
+            UNCOVER_VIDEO => {
+                crate::loading_windows::finish(hwnd);
                 return 0;
             }
             READY => {

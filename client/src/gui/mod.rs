@@ -1,6 +1,7 @@
 //! Iced owns every application widget. Native code only adapts Windows media.
 mod app;
 mod caption;
+pub(crate) use caption::startup_colors;
 mod icons;
 mod input_capture;
 mod platform;

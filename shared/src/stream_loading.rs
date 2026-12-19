@@ -2,7 +2,7 @@
 use std::time::{Duration, Instant};
 
 pub const SIZE: f32 = 96.;
-pub const FRAME_MS: u64 = 33;
+const FPS: u128 = 60;
 pub const FONT_SIZE: f32 = 14.;
 pub const TEXT_OFFSET: f32 = 88.;
 pub const MAX_WAIT: Duration = Duration::from_secs(120);
@@ -12,6 +12,7 @@ const STALLED: &str =
 
 pub struct Loading {
     started: Instant,
+    last_slot: u128,
     finished: bool,
     animation_unavailable: bool,
 }
@@ -26,12 +27,21 @@ impl Loading {
     pub fn new(now: Instant) -> Self {
         Self {
             started: now,
+            last_slot: 0,
             finished: false,
             animation_unavailable: false,
         }
     }
     /// Terminal until a new session owns a new Loading. Renegotiation must not
     /// turn a stalled/failed live stream into a reassuring startup animation.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        let slot = now.saturating_duration_since(self.started).as_nanos() * FPS / 1_000_000_000;
+        if slot <= self.last_slot || self.finished || self.animation_unavailable {
+            return false;
+        }
+        self.last_slot = slot;
+        true
+    }
     pub fn disable_animation(&mut self) {
         self.animation_unavailable = true;
     }
@@ -81,6 +91,23 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cadence_skips_missed_ticks_without_accelerating_motion() {
+        let start = Instant::now();
+        let mut loading = Loading::new(start);
+        let ticks = (1..=1000)
+            .filter(|ms| loading.tick(start + Duration::from_millis(*ms)))
+            .count();
+        assert_eq!(ticks, 60);
+        let late = start + Duration::from_secs(3);
+        assert!(loading.tick(late));
+        assert!(!loading.tick(late));
+        let f = loading.frame(late).unwrap();
+        assert!((f.angle - 3. * std::f32::consts::FRAC_PI_2).abs() < 0.0001);
+        assert!((f.scale - 0.94).abs() < 0.0001);
+        loading.finish();
+        assert!(!loading.tick(late + Duration::from_secs(1)));
+    }
     #[test]
     fn startup_rotates_and_pulses_with_bounded_shared_geometry() {
         let start = Instant::now();
