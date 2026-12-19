@@ -67,13 +67,14 @@ class Fixtures(unittest.TestCase):
 
     def test_native_versioned_packages_are_in_the_unchanged_publication_gate(self):
         names = ["EvoParseq-Client-v1.0.0-next.1-win64.zip",
+                 "EvoParseq-Client-v1.0.0-pre-alpha.1-win64.zip",
                  "EvoParseq-Client-v1.0.0-win64.zip",
                  "EvoParseq-Host-v1.0.0-next.1-win64.msi"]
         self.assertEqual([a["name"] for a in scan.select_assets(release([asset(n) for n in names]))], names)
-        for name in ["EvoParseq-Client-v1.0.0-next.0-win64.zip", "unrelated.zip"]:
+        for name in ["EvoParseq-Client-v1.0.0-next.0-win64.zip", "EvoParseq-Client-v1.0.0-pre-alpha.0-win64.zip", "unrelated.zip"]:
             with self.assertRaises(scan.ScanError):
                 scan.select_assets(release([asset(name)]))
-        rows = [asset(names[0]), asset(names[2])]
+        rows = [asset(names[0]), asset(names[-1])]
         changed = [rows[0], rows[1] | {"digest": "sha256:" + "0" * 64}]
         self.assertNotEqual(scan.asset_identity(rows),scan.asset_identity(changed))
 

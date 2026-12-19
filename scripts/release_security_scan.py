@@ -52,7 +52,7 @@ def sha256(path):
 def select_assets(release):
     assets = [a for a in release["assets"]
               if a["name"].lower().endswith((".exe", ".apk", ".flatpak", ".msi"))
-              or re.fullmatch(r"EvoParseq-Client-v[0-9]+\.[0-9]+\.[0-9]+(?:-next\.[1-9][0-9]*)?-win64\.zip", a["name"])]
+              or re.fullmatch(r"EvoParseq-Client-v[0-9]+\.[0-9]+\.[0-9]+(?:-(?:next|pre-alpha|alpha|beta|rc)\.[1-9][0-9]*)?-win64\.zip", a["name"])]
     if not assets or len(assets) > 20:
         raise ScanError("Expected between 1 and 20 executable or native installer/package assets")
     for asset in assets:
