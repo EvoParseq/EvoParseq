@@ -545,6 +545,7 @@ unsafe fn layout(window: &Window) {
     if GetClientRect(window.handle(), &mut r) == 0 || r.right <= 0 || r.bottom <= 0 {
         return;
     }
+    crate::loading_windows::resize(window.handle());
     MoveWindow(
         window.surface.load(Ordering::Acquire) as HWND,
         0,
@@ -741,6 +742,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 return 0;
             }
             WM_CLOSE => {
+                crate::loading_windows::finish(hwnd);
                 window.capture.lock().unwrap().release();
                 window.request_stop();
                 ShowWindow(hwnd, SW_HIDE);
@@ -957,6 +959,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             READY => {
                 if wp != 0 {
+                    crate::loading_windows::finish(hwnd);
                     SetWindowTextW(hwnd, wide("EvoParseq").as_ptr());
                     window.refresh_capture();
                     window.refresh_cursor();

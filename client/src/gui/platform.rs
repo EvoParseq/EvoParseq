@@ -810,6 +810,9 @@ impl Session {
                             }
                         };
                         unsafe {
+                            // Networking already runs independently. This guard owns
+                            // GDI+ on the existing stream UI thread only.
+                            let _startup = crate::loading_windows::start(window.handle());
                             let mut message = std::mem::zeroed();
                             while !window.handle().is_null() {
                                 let n = GetMessageW(&mut message, std::ptr::null_mut(), 0, 0);
