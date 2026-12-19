@@ -14,7 +14,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: android-tv-${{ github.ref }}
+  # The Next caller owns cancellation across revisions. Isolate nested runs.
+  group: android-tv-${{ github.base_ref == 'evoparsec-next' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:

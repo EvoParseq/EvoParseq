@@ -8,7 +8,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: webrtc-crypto-${{ github.ref }}
+  # The Next caller owns cancellation across revisions. Isolate nested runs.
+  group: webrtc-crypto-${{ github.base_ref == 'evoparsec-next' && github.run_id || github.ref }}
   cancel-in-progress: true
 jobs:
   verify:
