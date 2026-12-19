@@ -250,7 +250,9 @@ async fn receive_attempts(
             let datagram=agreed.max_datagram;
             if let Some(p)=sink.panel(){p.absolute.store(agreed.features.contains(&crate::negotiation::FEATURE_ABSOLUTE),std::sync::atomic::Ordering::Relaxed);}
             plan.selected(attempt)?;
-            remember(&endpoint);
+            if attempt==Attempt::Direct && endpoint.selected_route()==Some("Direct"){
+                remember(&endpoint);
+            }
             println!("Authenticated EvoParseq {}; route={}",settings.video.codec.label(),endpoint.selected_route().unwrap_or("Unknown"));
             let path=endpoint.report_selection(attempt);
             if let Some(p)=sink.panel(){*p.ice.lock().unwrap()=path;*p.route.lock().unwrap()=format!("{} ({attempt:?})",endpoint.selected_route().unwrap_or("Unknown"));}

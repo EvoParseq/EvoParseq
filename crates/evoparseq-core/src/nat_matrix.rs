@@ -101,7 +101,7 @@ async fn translated_pair_with_outbound_filters() {
     };
     ad.candidates = mapped(&x);
     bd.candidates = mapped(&y);
-    let mut packets = 0u32;
+    let (mut dropped, mut to_left, mut to_right) = (0u32, 0u32, 0u32);
     let start = Instant::now();
     let (ac, bc) = {
         let forward = async {
@@ -114,16 +114,21 @@ async fn translated_pair_with_outbound_filters() {
                         let (n,from)=event.unwrap();
                         assert_eq!(from,right);
                         r=true;
-                        if l {y.send_to(&first[..n],left).await.unwrap();}
+                        if l {
+                            assert_eq!(y.send_to(&first[..n],left).await.unwrap(),n);
+                            to_left+=1;
+                        } else {dropped+=1;}
                     }
                     event=y.recv_from(&mut second)=>{
                         let (n,from)=event.unwrap();
                         assert_eq!(from,left);
                         l=true;
-                        if r {x.send_to(&second[..n],right).await.unwrap();}
+                        if r {
+                            assert_eq!(x.send_to(&second[..n],right).await.unwrap(),n);
+                            to_right+=1;
+                        } else {dropped+=1;}
                     }
                 }
-                packets += 1;
             }
         };
         tokio::select! {
@@ -132,7 +137,7 @@ async fn translated_pair_with_outbound_filters() {
         }
     };
     let (ac, bc) = (ac.unwrap(), bc.unwrap());
-    assert!(packets > 1);
+    assert!(dropped > 0 && to_left > 0 && to_right > 0);
     for side in [&a, &b] {
         side.require_receiver_route(Attempt::Direct).unwrap();
         assert!(side
@@ -143,7 +148,7 @@ async fn translated_pair_with_outbound_filters() {
             .measured_socket());
     }
     println!(
-        "NAT-LOOPBACK translated_filtered ice_dtls_us={} datagrams={packets}",
+        "NAT-LOOPBACK translated_filtered ice_dtls_us={} dropped={dropped} to_left={to_left} to_right={to_right}",
         start.elapsed().as_micros()
     );
     let _ = ac.close().await;
