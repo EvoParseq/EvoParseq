@@ -810,6 +810,13 @@ impl Session {
                             }
                         };
                         unsafe {
+                            // The session worker is already running.
+                            crate::loading_windows::start(
+                                window.handle(),
+                                window
+                                    .caption_dark
+                                    .load(std::sync::atomic::Ordering::Acquire),
+                            );
                             let mut message = std::mem::zeroed();
                             while !window.handle().is_null() {
                                 let n = GetMessageW(&mut message, std::ptr::null_mut(), 0, 0);

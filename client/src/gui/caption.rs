@@ -9,6 +9,14 @@ fn wide(s: &str) -> Vec<u16> {
 fn color(c: iced::Color) -> u32 {
     (c.r * 255.) as u32 | ((c.g * 255.) as u32) << 8 | ((c.b * 255.) as u32) << 16
 }
+pub(crate) fn startup_colors(dark: bool) -> (u32, u32) {
+    let palette = Palette::new(if dark {
+        Appearance::Dark
+    } else {
+        Appearance::Light
+    });
+    (color(palette.bg), color(palette.fg))
+}
 unsafe fn dpi(hwnd: HWND) -> f32 {
     windows_sys::Win32::UI::HiDpi::GetDpiForWindow(hwnd).max(96) as f32 / 96.
 }

@@ -138,7 +138,7 @@ pub fn run(
         let mut video=Video{submit:|bytes:&[u8],info,at|pipeline.submit_at(bytes,info,at),request:||pipeline.take_keyframe_request().is_some(),rebuild:||pipeline.encoder_rebuilt(),inspector:Inspector::default(),av1:Default::default(),codec:settings.video.codec,need_sequence:true,panel:Some(window.panel.clone())};
         let stop=async {
             if window.closing.load(Ordering::Acquire){return Ok(())}
-            let mut tick=tokio::time::interval(Duration::from_millis(50));let mut reported=false;let mut last=Instant::now();let mut cursor=None;let mut dimensions=None;
+            let mut tick=tokio::time::interval(Duration::from_millis(50));let mut reported=false;let mut uncovered=false;let mut last=Instant::now();let mut cursor=None;let mut dimensions=None;
             loop{tick.tick().await;
                 if window.closing.load(Ordering::Acquire){return Ok(())}
                 let shape=window.panel.stats.lock().unwrap().as_ref().map(|s|crate::session_controls::cursor_signature(s,window.panel.cursor_ack.load(Ordering::Acquire)));
@@ -146,6 +146,12 @@ pub fn run(
                 if let Some(stage)=pipeline.failure(){decoder_diagnostics(&pipeline.snapshot());anyhow::bail!("{}",crate::presentation::video_error(stage));}
                 if last.elapsed()>=Duration::from_secs(1){
                     let snapshot=pipeline.snapshot();
+                    // A covered swapchain can report NotVisible instead of
+                    // first presentation. Never let the startup tile hold it there.
+                    if !reported && !uncovered && snapshot.presentations_not_visible>0{
+                        window.uncover_video();
+                        uncovered=true;
+                    }
                     let size=snapshot.width.zip(snapshot.height);
                     if size!=dimensions {dimensions=size;window.refresh_capture();}
                     decoder_diagnostics(&snapshot);
