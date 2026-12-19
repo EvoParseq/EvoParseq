@@ -38,7 +38,7 @@ The user's standing requirement is to keep current and future development standa
 
 ## Pull requests and Gitar OSS review
 
-- Keep one open GitHub pull request into `dev` for each active feature branch. Push follow-up changes to the same feature branch.
+- For each new issue, create a separate branch from `evoparsec-next` and open a dedicated GitHub pull request with `evoparsec-next` as its base. Never target `dev` for these pull requests. Keep follow-up changes for the same issue on its existing branch and pull request.
 - Keep an open `dev` → `main` pull request for the next stable release. Merge it only with explicit release approval after the required checks pass. Open the next pull request when new release changes are available.
 - Gitar OSS may review changes and apply small, unambiguous fixes within the repository criteria in `.gitar/config/apply.md`. Eligible fixes include mechanical compilation errors, formatting, behavior-preserving Clippy findings, unused imports/variables and straightforward static-analysis or code-related CI findings. Preserve side effects, resource lifetimes and application behavior.
 - Manual approval is required for changes affecting protocols; WebRTC/ICE/STUN/TURN; connection policy, routing, retries or transport timing; unsafe Rust or memory/resource management; concurrency or synchronization; platform APIs, media or input capture; dependencies; architecture or public interfaces; authentication, credentials or security; CI/release/deployment configuration; and agent instructions or automation permissions. These boundaries override the small-fix allowlist. Gitar must leave such findings open and propose a correction for review.
