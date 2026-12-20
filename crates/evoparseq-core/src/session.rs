@@ -608,6 +608,9 @@ struct KeyRequests {
     last: Option<u64>,
     next_tile: Option<u8>,
     sent_key: Option<u32>,
+    last_complete: Option<u64>,
+    burst_guard: bool,
+    coalesced: u64,
 }
 #[cfg(any(feature = "host-capture", test))]
 impl KeyRequests {
@@ -641,8 +644,18 @@ impl KeyRequests {
     // Receiver retries after 100 ms. Allow a round trip for the first
     // response, but never block local recovery after a missed send deadline.
     fn admit_video(&mut self, now: u64, rtt: Option<u64>, recovering: bool) -> bool {
-        !recovering && self.admit(now, rtt, false)
+        self.fixed_feedback(now, rtt, recovering, Default::default())
     }
+    // A transmitted HEVC/H.264 IDR supersedes the old reference chain.
+    // Time the guard from the last successful send, never a partial frame.
+    fn completed(&mut self, now: u64, sequence: u32) {
+        self.burst_guard = self
+            .last_complete
+            .is_some_and(|last| now.saturating_sub(last) < 500_000);
+        self.last_complete = Some(now);
+        self.sent_key = Some(sequence);
+    }
+
     fn fixed_feedback(
         &mut self,
         now: u64,
@@ -651,6 +664,17 @@ impl KeyRequests {
         ack: crate::recovery::Ack,
     ) -> bool {
         if recovering {
+            return false;
+        }
+        // Keep the first fresh rejection responsive. During a burst give
+        // the decoder time to consume a complete replacement before retrying.
+        let guard = if self.burst_guard { 200_000 } else { 0 };
+        if self.last_complete.is_some_and(|last| {
+            let age = now.saturating_sub(last);
+            age < guard
+                || (age < rtt.unwrap_or(0).min(100_000)
+                    && self.sent_key.is_some_and(|seq| !ack.contains(seq)))
+        }) {
             return false;
         }
         // Feedback covering the last packet is actionable immediately.
@@ -668,6 +692,24 @@ impl KeyRequests {
         true
     }
 }
+#[test]
+fn completed_idrs_coalesce_bursts_without_suppressing_later_recovery() {
+    let mut keys = KeyRequests::default();
+    let mut ack = crate::recovery::Ack::default();
+    let rtt = Some(50_000);
+    keys.completed(500_000, u32::MAX);
+    assert!(!keys.fixed_feedback(510_000, rtt, false, ack));
+    ack.observe(u32::MAX);
+    assert!(keys.fixed_feedback(515_000, rtt, false, ack));
+    keys.completed(610_000, 0);
+    ack.observe(0);
+    assert!(!keys.fixed_feedback(720_000, rtt, false, ack));
+    assert!(keys.fixed_feedback(810_000, rtt, false, ack));
+    keys.completed(1_500_000, 1);
+    ack.observe(1);
+    assert!(keys.fixed_feedback(1_510_000, rtt, false, ack));
+}
+
 #[test]
 fn av1_request_tracks_complete_response_not_first_tile() {
     let mut requests = KeyRequests::default();
@@ -831,6 +873,11 @@ async fn send_worker(
                             handoff_peak_us=None;source_peak_us=None;
                         }
                         encoder_window=(queued_at_us,0,0,0);
+                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={} redundant_retries={} stale_repairs={} primary_priority={} retries_total={}",key_requests.coalesced,outbox.acknowledged,outbox.stale,outbox.yielded,repair.retries);
+                        key_requests.coalesced=0;
+                        outbox.acknowledged=0;
+                        outbox.stale=0;
+                        outbox.yielded=0;
                         (feedback_requests,budget_requests,capture_requests,send_requests)=(0,0,0,0);
                     }
                 }else{encoder_window=(queued_at_us,0,0,0);(feedback_requests,budget_requests,capture_requests,send_requests)=(0,0,0,0);}
@@ -859,8 +906,8 @@ async fn send_worker(
                 // socket write fails or the sender misses its pacing wake.
                 if keyframe{
                     controller.key_admitted();
-                    if video.evohevc {
-                        // A complete independent HEVC picture replaces the
+                    if chunk.is_none() && video.codec!=crate::config::VideoCodec::Av1 {
+                        // A complete independent picture replaces the
                         // old reference chain. Don't pace stale parity ahead of it.
                         repair.clear();outbox.clear();
                     }
@@ -870,7 +917,7 @@ async fn send_worker(
             }
             _=async{if wake>Instant::now(){tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;}},if pending.is_some()||!outbox.is_empty()||services.cursor_pending()=>{
                 let now=start.elapsed().as_micros() as u64;
-                if let Some(queued)=outbox.next(now){
+                if let Some(queued)=outbox.ready(now,controller.rtt_us().unwrap_or(50_000),&pacer,pending.as_ref()){
                     let at=pacer.schedule(now,queued.bytes().len()+64)?;
                     if at>now{wake=start+Duration::from_micros(at.min(queued.expires));continue;}
                     queued.update_budget(now);
@@ -907,7 +954,7 @@ async fn send_worker(
                 let sent_at=start.elapsed().as_micros() as u64;
                 let sent=crate::deadline::host_send(connection,&packet,start+Duration::from_micros(sending.expires())).await?;
                 controller.queued(began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,start.elapsed().as_micros() as u64);
-                if sent{controller.sent(sequence,packet.len()+64,sent_at)?;}else{controller.abandoned(sequence)?;}
+                if sent{controller.sent(sequence,packet.len()+64,sent_at)?;outbox.original_sent(packet.len()+64);}else{controller.abandoned(sequence)?;}
                 sequence=sequence.wrapping_add(1);
                 if !sent{
                     if sent_at>=expiry_log_at{
@@ -923,9 +970,8 @@ async fn send_worker(
                 if end==sending.bytes.len(){
                     if first_sent{log::info!(target:crate::diagnostics::TARGET,"first_frame_sent bytes={} keyframe={}",sending.bytes.len(),sending.header.keyframe);first_sent=false;}
                     if video.codec==crate::config::VideoCodec::Av1 {key_requests.sent_av1(crate::subframe::flags(&sending.bytes)?,sending.header.keyframe,sending.header.sequence);}
-                    if video.evohevc && sending.header.keyframe {
-                        // A slow send must not extend the request holdoff.
-                        key_requests.sent_key=Some(sending.header.sequence);
+                    if video.codec!=crate::config::VideoCodec::Av1 && sending.header.keyframe {
+                        key_requests.completed(now,sending.header.sequence);
                     }
                     repair.finish(pending.take().unwrap());
                 }
@@ -943,18 +989,19 @@ async fn send_worker(
                         log::warn!(target:crate::diagnostics::TARGET,"av1_recovery=full_frame_requested");
                     }
                     let now=start.elapsed().as_micros() as u64;
-                    let admitted=if video.codec==crate::config::VideoCodec::Av1 {key_requests.av1_request(now,Default::default(),controller.rtt_us(),urgent)}else{key_requests.admit_video(now,controller.rtt_us(),video.evohevc && (need_idr || pending.as_ref().is_some_and(|s|s.header.keyframe)))};
-                    if admitted{feedback_requests+=1;worker.force.store(true,Ordering::Release);}
+                    let admitted=if video.codec==crate::config::VideoCodec::Av1 {key_requests.av1_request(now,Default::default(),controller.rtt_us(),urgent)}else{key_requests.admit_video(now,controller.rtt_us(),need_idr || pending.as_ref().is_some_and(|s|s.header.keyframe))};
+                    if admitted{feedback_requests+=1;worker.force.store(true,Ordering::Release);}else{key_requests.coalesced+=1;}
                     continue;
                 }
                 let report=Feedback::decode(payload)?;let old=controller.bitrate();let now=start.elapsed().as_micros() as u64;
                 controller.feedback(report,now).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=feedback_window"))?;repair.level(controller.parity_rows(),now);
+                outbox.acknowledge(report.ack);
                 if !report.request_idr {for _ in 0..4{if outbox.is_full() || !repair.retry_requested(pending.as_mut(),Request{ack:report.ack,missing:report.nacks(),now,rtt:controller.rtt_us().unwrap_or(50_000)},payload_limit,&mut extra)?{break;}outbox.push(&extra,repair.deadline(),Kind::Retry)?;wake=Instant::now();}}
                 if report.request_idr {
-                    let admitted=if video.codec==crate::config::VideoCodec::Av1 {key_requests.av1_request(now,report.ack,controller.rtt_us(),false)}else if video.evohevc {
+                    let admitted=if video.codec==crate::config::VideoCodec::Av1 {key_requests.av1_request(now,report.ack,controller.rtt_us(),false)}else{
                         key_requests.fixed_feedback(now,controller.rtt_us(),need_idr || pending.as_ref().is_some_and(|s|s.header.keyframe),report.ack)
-                    }else{key_requests.admit(now,controller.rtt_us(),false)};
-                    if admitted{feedback_requests+=1;worker.force.store(true,Ordering::Release);}
+                    };
+                    if admitted{feedback_requests+=1;worker.force.store(true,Ordering::Release);}else{key_requests.coalesced+=1;}
                 }
                 if old!=controller.bitrate(){worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);pacer.set_bitrate(controller.wire_budget())?;wake=Instant::now();}
             }

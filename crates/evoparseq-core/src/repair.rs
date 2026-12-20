@@ -259,11 +259,19 @@ impl Queued {
 /// Four inline datagrams, no per-packet heap allocation, shared sender pacing.
 pub struct Outbox {
     queue: VecDeque<Queued>,
+    retry_credit: usize,
+    pub acknowledged: u64,
+    pub stale: u64,
+    pub yielded: u64,
 }
 impl Default for Outbox {
     fn default() -> Self {
         Self {
             queue: VecDeque::with_capacity(4),
+            retry_credit: MAX_DATAGRAM + 64,
+            acknowledged: 0,
+            stale: 0,
+            yielded: 0,
         }
     }
 }
@@ -301,12 +309,68 @@ impl Outbox {
         );
         Ok(true)
     }
+    // The existing pacer charges all wire bytes. While primary data is
+    // pending, allow one initial retry and earn one retry byte per four
+    // original bytes. Don't delay the last repair of an idle desktop.
+    pub fn original_sent(&mut self, wire: usize) {
+        self.retry_credit = self
+            .retry_credit
+            .saturating_add(wire / 4)
+            .min(MAX_DATAGRAM + 64);
+    }
+
+    pub fn acknowledge(&mut self, ack: Ack) {
+        let before = self.queue.len();
+        self.queue
+            .retain(|p| p.kind != Kind::Retry || !ack.contains(p.sequence));
+        self.acknowledged += (before - self.queue.len()) as u64;
+    }
+
+    pub fn ready(
+        &mut self,
+        now: u64,
+        rtt: u64,
+        pacer: &crate::recovery::Pacer,
+        pending: Option<&Sending>,
+    ) -> Option<&mut Queued> {
+        while let Some(p) = self.queue.front() {
+            let wire = p.len + 64;
+            let arrival = now
+                .saturating_add(pacer.serialization_us(now, wire))
+                .saturating_add(rtt.div_ceil(2))
+                .saturating_add(3_000);
+            if now >= p.expires || (p.kind == Kind::Retry && arrival >= p.expires) {
+                self.stale += 1;
+                self.queue.pop_front();
+                continue;
+            }
+            if let Some(frame) = pending {
+                let parts = usize::from(frame.header.parts.saturating_sub(frame.header.part));
+                let remaining = frame.bytes.len().saturating_sub(frame.offset)
+                    + parts * (crate::protocol::HEADER + 64);
+                if (p.kind == Kind::Retry && self.retry_credit < wire)
+                    || now.saturating_add(pacer.serialization_us(now, remaining + wire))
+                        >= frame.expires()
+                {
+                    self.yielded += 1;
+                    return None;
+                }
+            }
+            return self.queue.front_mut();
+        }
+        None
+    }
+
     pub fn next(&mut self, now: u64) -> Option<&mut Queued> {
         self.queue.retain(|p| now < p.expires);
         self.queue.front_mut()
     }
     pub fn pop(&mut self) {
-        self.queue.pop_front();
+        if let Some(p) = self.queue.pop_front() {
+            if p.kind == Kind::Retry {
+                self.retry_credit = self.retry_credit.saturating_sub(p.len + 64);
+            }
+        }
     }
 }
 #[cfg(test)]
@@ -450,6 +514,44 @@ mod tests {
         r.clear();
         assert!(r.history.is_empty());
     }
+    #[test]
+    fn recovery_shares_wire_credit_and_rechecks_delivery() {
+        let mut q = Outbox::default();
+        let mut frame = sending(0, 3);
+        frame.header.part = 0;
+        frame.offset = 0;
+        let mut packet = Vec::new();
+        frame.header.encode(&[1; 900], &mut packet).unwrap();
+        let pacer = crate::recovery::Pacer::new(8_000_000).unwrap();
+        let mut ack = Ack::default();
+        ack.observe(frame.header.sequence);
+        for kind in [Kind::Retry, Kind::Parity] {
+            q.push(&packet, 100_000, kind).unwrap();
+        }
+        q.acknowledge(ack);
+        assert_eq!(q.acknowledged, 1);
+        assert!(q.ready(0, 5000, &pacer, Some(&frame)).unwrap().kind == Kind::Parity);
+        q.pop();
+        for expiry in [1, 5500, 100_000, 100_000] {
+            q.push(&packet, expiry, Kind::Retry).unwrap();
+        }
+        assert!(q.ready(2, 5000, &pacer, Some(&frame)).is_some());
+        assert_eq!(q.stale, 2);
+        q.pop();
+        assert!(q.ready(3, 5000, &pacer, Some(&frame)).is_none());
+        assert_eq!(q.yielded, 1);
+        assert!(q.ready(3, 5000, &pacer, None).is_some());
+        for _ in 0..4 {
+            q.original_sent(1164);
+        }
+        assert!(q.ready(4, 5000, &pacer, Some(&frame)).is_some());
+        frame.queued_at_us = 0;
+        frame.header.budget_10ms = 1;
+        assert!(q.ready(10_000, 5000, &pacer, Some(&frame)).is_none());
+        q.pop();
+        assert!(q.ready(10_000, 5000, &pacer, None).is_none());
+    }
+
     #[test]
     fn inline_outbox_is_bounded_and_expired_repairs_do_not_hold_up_fresh_packets() {
         let mut q = Outbox::default();
