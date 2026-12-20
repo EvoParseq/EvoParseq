@@ -25,6 +25,9 @@ impl Load {
     }
     #[cfg(any(windows, test))]
     pub(crate) fn record(&mut self, kind: &str, percent: f64) {
+        if !percent.is_finite() || percent < 0.0 {
+            return;
+        }
         let index = match kind {
             "3d" => 0,
             "compute" => 1,
@@ -35,7 +38,10 @@ impl Load {
             _ => 6,
         };
         let slot = &mut self.engines[index];
-        *slot = Some(slot.unwrap_or_default().max((percent * 10.).round() as u16));
+        *slot = Some(
+            slot.unwrap_or_default()
+                .max((percent.min(100.0) * 10.).round() as u16),
+        );
     }
 }
 
@@ -57,7 +63,7 @@ pub struct Latest(Arc<Mutex<Option<Sample>>>);
 impl Latest {
     pub fn get(&self, now: Instant) -> Option<Sample> {
         self.0
-            .try_lock()
+            .lock()
             .ok()?
             .filter(|s| now.saturating_duration_since(s.at) < Duration::from_secs(3))
     }
@@ -67,7 +73,7 @@ impl Latest {
     }
     #[cfg(any(all(windows, feature = "host-capture"), test))]
     pub(crate) fn take(&self) -> Option<Load> {
-        let sample = self.0.try_lock().ok()?.take()?;
+        let sample = self.0.lock().ok()?.take()?;
         (sample.at.elapsed() < Duration::from_secs(3)).then_some(sample.load)
     }
 }
@@ -98,6 +104,11 @@ mod tests {
         assert_eq!(load.gpu(), Some(600));
         load.engines[6] = Some(1001);
         assert_eq!(load.gpu(), Some(500));
+        load.record("compute", 100.1);
+        load.record("copy", f64::INFINITY);
+        load.record("copy", -3.);
+        assert_eq!(load.gpu(), Some(1000));
+        assert_eq!(load.engines[2], Some(200));
     }
     #[test]
     fn freshness_and_one_shot_delivery() {

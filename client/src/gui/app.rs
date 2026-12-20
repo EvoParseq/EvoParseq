@@ -1445,6 +1445,12 @@ mod tests {
         assert_eq!(app.engines, [true, false]);
         let _ = app.update(Message::Engines(crate::presentation::Side::Client));
         assert_eq!(app.engines, [true, true]);
+        for theme in Appearance::ALL {
+            app.book.appearance = theme;
+            let _ = super::super::view::view(&app, flyout);
+        }
+        let _ = app.update(Message::Engines(crate::presentation::Side::Host));
+        assert_eq!(app.engines, [false, true]);
         let before = app.edit.video.fps.clone();
         let _ = app.update(Message::Fps("240".into()));
         assert_eq!(before, app.edit.video.fps);

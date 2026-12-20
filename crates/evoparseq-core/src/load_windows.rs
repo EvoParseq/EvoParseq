@@ -68,8 +68,9 @@ impl Drop for Engines {
 fn valid_engine(name: &[u16], prefix: &[u16], status: u32, value: f64) -> Option<f64> {
     (name.starts_with(prefix)
         && matches!(status, PDH_CSTATUS_NEW_DATA | PDH_CSTATUS_VALID_DATA)
-        && (0.0..=100.0).contains(&value))
-    .then_some(value)
+        && value.is_finite()
+        && value >= 0.0)
+        .then_some(value)
 }
 impl Engines {
     fn open() -> Option<Self> {
@@ -237,6 +238,8 @@ mod tests {
             ("pid_420_luid", 0, 1., None),
             ("pid_42_", 2, 50., None),
             ("pid_42_", 0, f64::NAN, None),
+            ("pid_42_", 0, -0.5, None),
+            ("pid_42_", 0, 100.1, Some(100.1)),
         ] {
             assert_eq!(valid_engine(&wide(name), &p, status, v), expected);
         }
