@@ -178,6 +178,43 @@ impl Window {
         self.overlay_collapsed.fetch_xor(true, Ordering::AcqRel);
         self.refresh_overlay();
     }
+    unsafe fn resume_click(&self) {
+        if GetForegroundWindow() != self.handle() || self.panel.state().input == 0 {
+            return;
+        }
+        if self.released_input.lock().unwrap().is_none() {
+            return;
+        }
+        // Restore keyboard focus before consuming the saved policy. SetFocus
+        // may synchronously dispatch focus messages.
+        windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.handle());
+        let resume = self.released_input.lock().unwrap().take();
+        if let Some((capture, automatic, mode)) = resume {
+            self.panel.release();
+            self.cursor_anchor.lock().unwrap().reset();
+            self.controls.lock().unwrap().capture = capture;
+            if mode == evoparseq_core::control::RELATIVE {
+                self.panel.change(|s| {
+                    if s.input == evoparseq_core::control::ABSOLUTE {
+                        s.input = mode;
+                        s.x = 0;
+                        s.y = 0;
+                    }
+                });
+            }
+            self.automatic_input.store(automatic, Ordering::Release);
+            self.follow_host_input();
+            self.resumed_mouse.store(
+                automatic
+                    && !capture.mouse()
+                    && self.panel.state().input == evoparseq_core::control::ABSOLUTE,
+                Ordering::Release,
+            );
+            self.capture.lock().unwrap().update(self);
+            self.select_cursor();
+            self.refresh_overlay();
+        }
+    }
     pub fn manual_input(&self, mode: u8) {
         self.resumed_mouse.store(false, Ordering::Release);
         self.released_input.lock().unwrap().take();
@@ -767,7 +804,21 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 window.capture.lock().unwrap().update(window);
                 super::platform::follow(window);
             }
+            WM_MOUSEACTIVATE
+                if (lp as u32 & 0xffff) == HTCLIENT && (lp as u32 >> 16) == WM_LBUTTONDOWN =>
+            {
+                return MA_ACTIVATE as LRESULT
+            }
             WM_SHOWWINDOW | WM_ACTIVATE | OVERLAY_CHANGED => {
+                if msg == WM_ACTIVATE && wp as u32 & 0xffff == WA_CLICKACTIVE {
+                    let mut point = POINT::default();
+                    if GetCursorPos(&mut point) != 0
+                        && map_pointer_screen(window, hwnd, point).is_some()
+                        && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(1) < 0
+                    {
+                        window.resume_click();
+                    }
+                }
                 if msg == WM_ACTIVATE && wp as u32 & 0xffff != WA_INACTIVE {
                     window.refresh_cursor();
                 }
@@ -899,30 +950,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     window.select_cursor();
                 }
                 if msg == WM_LBUTTONDOWN {
-                    let resume = window.released_input.lock().unwrap().take();
-                    if let Some((capture, automatic, mode)) = resume {
-                        window.controls.lock().unwrap().capture = capture;
-                        if mode == evoparseq_core::control::RELATIVE {
-                            window.panel.change(|s| {
-                                if s.input == evoparseq_core::control::ABSOLUTE {
-                                    s.input = mode;
-                                    s.x = 0;
-                                    s.y = 0;
-                                }
-                            });
-                        }
-                        window.automatic_input.store(automatic, Ordering::Release);
-                        window.follow_host_input();
-                        window.resumed_mouse.store(
-                            automatic
-                                && !capture.mouse()
-                                && window.panel.state().input == evoparseq_core::control::ABSOLUTE,
-                            Ordering::Release,
-                        );
-                        window.capture.lock().unwrap().update(window);
-                        window.select_cursor();
-                        window.refresh_overlay();
-                    }
+                    window.resume_click();
                 }
                 let state = window.panel.state();
                 let absolute = state.input == evoparseq_core::control::ABSOLUTE;
@@ -1477,6 +1505,30 @@ mod tests {
                 assert!(GetCursor().is_null());
                 SendMessageW(hwnd, WM_LBUTTONUP, 0, (100 << 16) | 100);
             }
+            for capture in [
+                crate::session_controls::Capture::Keyboard,
+                crate::session_controls::Capture::Both,
+            ] {
+                window.controls.lock().unwrap().capture = capture;
+                SendMessageW(hwnd, super::super::input_capture::SHORTCUT, 0x47, 0);
+                assert!(!window.controls().capture.keyboard());
+                SendMessageW(hwnd, WM_KILLFOCUS, 0, 0);
+                SendMessageW(hwnd, WM_SETFOCUS, 0, 0);
+                assert_eq!(
+                    SendMessageW(
+                        hwnd,
+                        WM_MOUSEACTIVATE,
+                        0,
+                        ((WM_LBUTTONDOWN << 16) | HTCLIENT) as isize
+                    ),
+                    MA_ACTIVATE as isize
+                );
+                SendMessageW(hwnd, WM_LBUTTONDOWN, 1, (100 << 16) | 100);
+                assert_eq!(window.controls().capture, capture);
+                SendMessageW(hwnd, WM_LBUTTONUP, 0, (100 << 16) | 100);
+            }
+            window.controls.lock().unwrap().capture = crate::session_controls::Capture::None;
+            window.refresh_capture();
             // Both native preferences confine camera input to the client,
             // strictly inside the same resize zones used by native hit testing.
             let mut previous_clip = RECT::default();
