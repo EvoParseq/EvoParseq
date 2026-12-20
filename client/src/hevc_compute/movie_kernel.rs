@@ -13,17 +13,8 @@ uint descBase(){return 256+3*ctuCount();}
 uint blockIndex(uint r,uint b){return descBase()+maxBlocks()*r+b;}
 uint metaBase(){return descBase()+96*ctuCount();}
 uint edgeBase(){return metaBase()+96*ctuCount();}
-// NVENC profile: even asymmetric prediction units start and end on
-// the 8x8 grid. Keep four independent 4x4 deblock fields per motion cell.
+// Each 8x8 cell has four 2-bit strengths and a separate motion tag.
 uint edgeAt(uint x,uint y){return edgeBase()+(y/8)*(wide()/8)+x/8;}
-uint edgeShift(uint x,uint y){return ((x&4)+2*(y&4))*3/4;}
-uint edgeFlags(uint x,uint y){
-    uint v=uint(jobs[edgeAt(x,y)]);
-    return ((v>>edgeShift(x,y))&7)|((v>>12)<<3);
-}
-void markEdge(uint x,uint y,uint flag){
-    jobs[edgeAt(x,y)]|=int(flag<<edgeShift(x,y));
-}
 uint unpackQ(uint row){return uint(jobs[208+row]);}
 // Each CTU can describe 96 4x4 blocks.
 bool predictive(){return stream[2]!=0;}
@@ -34,12 +25,10 @@ static uint4 codedCount;
 RWBuffer<uint> workSize:register(u5);
 uint chunkBase(){return edgeBase()+32*ctuCount();}
 cbuffer WorkLimits:register(b0){uint4 limits[14];}
-// Index counters and edge tags are the only jobs read before assignment.
-// Descriptors, SAO parameters and vectors are overwritten by the producer.
-[numthreads(128,1,1)]
+// cpuRows overwrites all edge tags, including invalid rows.
+[numthreads(64,1,1)]
 void resetFrame(uint3 id:SV_DispatchThreadID){
 
-    if(id.x<16*ctuCount())jobs[edgeBase()+id.x]=0;
     if(id.x<60)workSize[id.x]=(id.x==56 || id.x==58)?1:0;
 }
 static const uint zig[85]={
@@ -63,66 +52,10 @@ uint sampleOffset(uint x,uint y,uint c){
 // 640/256). Residuals beyond this range saturate the final 8-bit sample.
 uint pendingValue(int v){return uint(clamp(v,-16384,16383)+32768);}
 int residualAt(uint index){int v=int(picture[index]);return v<256?0:v-32768;}
-void tagEdges(uint x,uint y,uint logN){
-    uint n=1u<<logN;
-    if(logN==2){
-        markEdge(x,y,3);
-        return;
-    }
-    [loop]for(uint i=0;i<n;i+=8){
-        jobs[edgeAt(x,y+i)]|=65;
-        jobs[edgeAt(x+i,y)]|=18;
-    }
-}
-// An independent slice spans one CTU row. A zero tag indicates an
-// unavailable neighbour (including intra). The cleared map also
-// excludes future partitions. Skip flags are separate from vectors.
 uint vectorAt(uint x,uint y){return edgeAt(x,y)+16*ctuCount();}
-// One independent 32-pixel slice, at most 1920/8 cells across.
-// Never resolve a candidate through a previous picture's device memory.
-groupshared uint rowVectors[4*240];
-groupshared uint rowTags[4*240];
-// Nonzero only for a single motion partition spanning a complete CTU.
-groupshared uint fullTags[60];
 groupshared uint fractionStart;
 groupshared uint rowValid;
-uint rowCell(uint x,uint y){return ((y>>3)&3)*(wide()>>3)+(x>>3);}
 int2 unpackVector(uint v){return int2(int(v<<16)>>16,int(v)>>16);}
-uint packVector(int2 mv){return (uint(mv.x)&65535u)|(uint(mv.y)<<16);}
-uint candidate(int x,int y){
-    if(x<0 || x>=int(wide()) || y<0 || (y>>5)!=int(rowId))return 0x80008000u;
-    return rowVectors[rowCell(uint(x),uint(y))];
-}
-uint spatialVector(int x,int y,int w,int h,uint idx,bool mergeMode,uint excluded){
-    const uint none=0x80008000u;
-    uint a1=candidate(x-1,y+h-1);
-    [branch]if(mergeMode && idx==0 && excluded!=2 && a1!=none)return a1;
-    uint a0=candidate(x-1,y+h);
-    [branch]if(!mergeMode && idx==0 && (a0!=none || a1!=none))return a0!=none?a0:a1;
-    uint b1=candidate(x+w-1,y-1),b0=candidate(x+w,y-1);
-    if(!mergeMode){
-        // Single L0 reference. Select A0/A1 then B0/B1/B2 for AMVP.
-        uint a=a0!=none?a0:a1;
-        uint b=b0!=none?b0:b1;
-        if(b==none)b=candidate(x-1,y-1);
-        if(a!=none){
-            if(idx==0)return a;
-            idx--;
-        }
-        if(b!=none && b!=a && idx==0)return b;
-        return 0;
-    }
-    uint count=0;
-    if(a1!=none && excluded!=2){if(count==idx)return a1;count++;}
-    if(b1!=none && excluded!=1 && (excluded==2 || b1!=a1)){if(count==idx)return b1;count++;}
-    if(b0!=none && (excluded==1 || b0!=b1)){if(count==idx)return b0;count++;}
-    if(a0!=none && (excluded==2 || a0!=a1)){if(count==idx)return a0;count++;}
-    if(count==idx && count<4){
-        uint corner=candidate(x-1,y-1);
-        if(corner!=none && (excluded==2 || corner!=a1) && (excluded==1 || corner!=b1))return corner;
-    }
-    return 0;
-}
 // Four disjoint indirect grids. One allocation per active row and size.
 // At most 5760 transforms per row, 34 rows. Pack start/end/row in 13/13/6 bits.
 uint chunkList(uint sizeId){return chunkBase()+sizeId*slices()*((maxBlocks()+63)/64);}
@@ -335,7 +268,7 @@ static const int inverseSlope[9]={0,4096,1638,910,630,482,390,315,256};
 int projection(int k,int axis,int inv){
     return k>=0?axis*k:-axis*((128-k*inv)>>8);
 }
-int predictSample(uint mode,int i,int j,int n,uint L,uint c,int dc,bool xe){
+int predictSample(uint mode,int i,int j,int n,uint L,uint c,int dc,bool xe,int3 planar){
     if(mode==1){
         if(c==0 && n<32){
             if(i==0 && j==0)return (neighbor(-1)+neighbor(1)+2*dc+2)>>2;
@@ -363,6 +296,10 @@ int predictSample(uint mode,int i,int j,int n,uint L,uint c,int dc,bool xe){
         return refValue(refIndex,n,filtered);
     }
     if(mode==0){
+        if(xe && n*n>(c==0?64:32)){
+            int left=refValue(-1-j,n,filtered);
+            return ((n-1-i)*left+planar.x+(n-1-j)*planar.y+(1+j)*planar.z+n)>>(L+1);
+        }
         int h=(n-1-i)*refValue(-1-j,n,filtered)+(1+i)*refValue(n+1,n,filtered);
         int v=(n-1-j)*refValue(1+i,n,filtered)+(1+j)*refValue(-n-1,n,filtered);
         return (h+v+n)>>(L+1);
@@ -417,36 +354,53 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
         uint shift=c==0?0u:1u;
         uint firstY=(row*32u)>>shift;
         bool shortEdge=mode==1 || mode==10 || mode==26;
-        uint availTop=n<<(d&1),availLeft=n<<((d>>1)&1);
+        // Each edge spans n or 2*n samples. Extend the low L bits
+        // with the availability flag to form the inclusive last index.
+        uint topLimit=(n-1u)|((d&1u)<<L);
+        uint leftLimit=(n-1u)|(((d>>1)&1u)<<L);
         // Split top and left edge loads across otherwise idle lanes for
         // small blocks. DC keeps its paired sum. The two chroma half-groups
         // still own disjoint banks and the same synchronization points.
         uint extent=shortEdge?n:2*n;
-        [branch]if(xe && mode!=1 && extent*2<=lanes && x>0 && y>firstY){
+        // Modes 2 and 34 only sample one side, from index 2 to 2*n.
+        // Even the smoothing tap nearest the corner stays on that side.
+        // Keep slice and image boundaries on the shared substitution path.
+        [branch]if(xe && (mode==2 || mode==34) && x>0 && y>firstY){
+            bool top=mode==34;
+            [loop]for(uint k=lane;k<extent;k+=lanes){
+                uint tx=top?x+min(k,topLimit):x-1;
+                uint ty=top?y-1:y+min(k,leftLimit);
+                edgeData[edgeOffset+(top?65+k:63-k)]=int(picture[sampleOffset(tx,ty,c)]);
+            }
+        }else if(xe && mode!=1 && extent*2<=lanes && x>0 && y>firstY){
             if(lane<extent*2){
                 bool top=lane<extent;
                 uint k=lane&(extent-1);
-                uint tx=top?x+min(k,availTop-1):x-1;
-                uint ty=top?y-1:y+min(k,availLeft-1);
+                uint tx=top?x+min(k,topLimit):x-1;
+                uint ty=top?y-1:y+min(k,leftLimit);
                 edgeData[edgeOffset+(top?65+k:63-k)]=int(picture[sampleOffset(tx,ty,c)]);
             }
             if(lane==0)edgeData[edgeOffset+64]=int(picture[sampleOffset(x-1,y-1,c)]);
-        }else if(lane<extent){
+        }else{
             uint lastX=x-uint(x>0u);
             uint lastY=y-uint(y>firstY);
-            uint topX=x+min(lane,availTop-1u);
-            uint leftY=y+min(lane,availLeft-1u);
-            // Edge substitution uses the nearest available sample.
-            uint a=sampleOffset(y>firstY?topX:lastX,lastY,c);
-            uint b=sampleOffset(lastX,x>0u?leftY:lastY,c);
             bool origin=x==0u && y==firstY;
-            int topValue=origin?128:int(picture[a]);
-            int leftValue=origin?128:int(picture[b]);
-            edgeData[edgeOffset+65+lane]=topValue;
-            edgeData[edgeOffset+63-lane]=leftValue;
-            // Each participating lane folds one independent DC term
-            // while loading its edges, before the existing barrier.
-            if(mode==1)dcPairs[dcOffset+lane]=topValue+leftValue;
+            // Planar consumes through n+1 and one smoothing tap.
+            // A full luma edge fits 64 lanes, chroma fits its 32-lane half.
+            uint needed=xe && mode==0?n+2:extent;
+            [loop]for(uint k=lane;k<needed;k+=lanes){
+                uint topX=x+min(k,topLimit);
+                uint leftY=y+min(k,leftLimit);
+                // Edge substitution uses the nearest available sample.
+                uint a=sampleOffset(y>firstY?topX:lastX,lastY,c);
+                uint b=sampleOffset(lastX,x>0u?leftY:lastY,c);
+                int topValue=origin?128:int(picture[a]);
+                int leftValue=origin?128:int(picture[b]);
+                edgeData[edgeOffset+65+k]=topValue;
+                edgeData[edgeOffset+63-k]=leftValue;
+                // DC only reads n samples per edge.
+                if(mode==1 && k<n)dcPairs[dcOffset+k]=topValue+leftValue;
+            }
             if(lane==0)edgeData[edgeOffset+64]=origin?128:int(picture[sampleOffset(lastX,lastY,c)]);
         }
         GroupMemoryBarrierWithGroupSync();
@@ -460,14 +414,28 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
             }
             dc=sum>>(L+1);
         }
+        // n divides the lane count. Each lane keeps its column and
+        // both planar endpoints across all rows assigned to it.
+        int3 planar=0;
+        if(xe && mode==0 && n*n>lanes){
+            int column=int(lane&(n-1));
+            bool smoothPlane=c==0 && n>4;
+            planar=int3((column+1)*refValue(int(n)+1,n,smoothPlane),
+                        refValue(column+1,n,smoothPlane),
+                        refValue(-int(n)-1,n,smoothPlane));
+        }
         [loop]for(uint t=lane;t<n*n;t+=lanes){
             uint dx=t&(n-1),dy=t>>L;
             uint loc=sampleOffset(x+dx,y+dy,c);
-            int sampleYuv=predictSample(mode,int(dx),int(dy),int(n),L,c,dc,xe);
+            int sampleYuv=predictSample(mode,int(dx),int(dy),int(n),L,c,dc,xe,planar);
             [branch]if(coded)sampleYuv+=residualAt(loc);
             picture[loc]=uint(clamp(sampleYuv,0,255));
         }
-        AllMemoryBarrierWithGroupSync();
+        // Each group owns an independent slice row and disjoint planes.
+        // firstY prevents reading a preceding slice. Both chroma halves
+        // share the same count from the uniform buffer. Only a successor
+        // in this group needs a barrier before the next dispatch.
+        if(!xe || block+1<count){AllMemoryBarrierWithGroupSync();}
     }
 }
 [numthreads(64,1,1)]
@@ -519,15 +487,10 @@ int weight(uint k,uint pos,uint L,bool sine){
     return a>32?-magnitude:magnitude;
 }
 // Each 4x4 workgroup handles four independent blocks. Larger kernels
-// reserve only their own transform size, with a separate 32x32 Xe variant.
+// reserve only their own transform size, with dedicated 8x8, 16x16 and 32x32 Xe variants.
 // A mirrored DCT output shares the even terms and negates the odd terms.
 // Keep the DST and 4x4 blocks scalar to preserve their lane utilization.
-#define INVERSE_KERNEL(NAME,L,lanes,SIZE,VSTAGE,DEQUANT) \
-groupshared int VSTAGE[SIZE]; \
-groupshared int DEQUANT[SIZE]; \
- \
-[numthreads(lanes,1,1)] \
-void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
+#define TRANSFORM_JOB(L,lanes) \
     uint chunk=uint(jobs[chunkList(L-2)+id.y]); \
     uint r=chunk>>26; \
     uint stepSize=L==2?16:lanes; \
@@ -542,8 +505,15 @@ void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
     uint end=coded?n*n:0; \
     uint freqLog=skip?uint(L):min(uint(L),(d>>24)&7u); \
     uint freq=1u<<freqLog; \
-    bool dcOnly=coded && freqLog==0 && !sine && !skip; \
+    bool dcOnly=coded && freqLog==0 && !sine && !skip;
+
+#define INVERSE_KERNEL(NAME,L,lanes,SIZE,VSTAGE,DEQUANT) \
+groupshared int VSTAGE[SIZE]; \
+groupshared int DEQUANT[SIZE]; \
  \
+[numthreads(lanes,1,1)] \
+void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
+    TRANSFORM_JOB(L,lanes) \
     [loop]for(uint j=lane;j<(coded?freq*freq:0);j+=stepSize){ \
         uint p=sampleOffset(x+(j&(freq-1)),y+(j>>freqLog),c); \
         int value=inverseQ(residualAt(p),gain,L); \
@@ -656,6 +626,108 @@ void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
         if(L>=3)picture[sampleOffset(x+n-1-u,y+v,c)]=pendingValue(dcOnly?evenSum:((evenSum-oddSum)>>12)); \
     } \
 }
+// On Xe each lane owns a mirrored pair. Keep the 8-point even
+// butterfly in registers, avoiding a shared-memory round trip per axis.
+// Rows are output positions 0..3, columns are odd frequencies 1,3,5,7.
+static const int4 odd8[4]={
+    int4(89,75,50,18),int4(75,-18,-89,-50),
+    int4(50,-89,18,75),int4(18,-50,75,-89)
+};
+int2 mirrored8(int4 e,int4 o,uint pos,int bias){
+    int a=64*(e.x+((pos==0 || pos==3)?e.z:-e.z))+bias;
+    int b=(pos==0 || pos==3)?83*e.y+36*e.w:36*e.y-83*e.w;
+    int evenPart=pos<2?a+b:a-b;
+    int4 terms=odd8[pos]*o;
+    int oddPart=terms.x+terms.y+terms.z+terms.w;
+    return int2(evenPart+oddPart,evenPart-oddPart);
+}
+groupshared int xeCoeff[64];
+groupshared int xeVertical[64];
+[numthreads(32,1,1)]
+void inverse8Xe(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){
+    TRANSFORM_JOB(3,32)
+    uint col=tid&7,pos=tid>>3;
+    // Each lane initializes both slots unconditionally. Skip forces
+    // freq=8 in TRANSFORM_JOB and uses the same inverseQ as inverse8.
+    // Only the full butterfly path consumes xeVertical after the barrier.
+    [unroll]for(uint halfIndex=0;halfIndex<2;halfIndex++){
+        uint j=tid+32*halfIndex;
+        uint v=j>>3;
+        int value=0;
+        [branch]if(coded && col<freq && v<freq){
+            value=inverseQ(residualAt(sampleOffset(x+col,y+v,c)),gain,3);
+            if(dcOnly)value=(2048+64*((64+64*value)>>7))>>12;
+        }
+        xeCoeff[j]=value;
+    }
+    AllMemoryBarrierWithGroupSync();
+    if(coded && !skip && !dcOnly){
+        int4 e=int4(xeCoeff[col],xeCoeff[col+16],xeCoeff[col+32],xeCoeff[col+48]);
+        int4 o=int4(xeCoeff[col+8],xeCoeff[col+24],xeCoeff[col+40],xeCoeff[col+56]);
+        int2 pair=clamp(mirrored8(e,o,pos,64)>>7,-32768,32767);
+        xeVertical[tid]=pair.x;
+        xeVertical[(7-pos)*8+col]=pair.y;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if(!coded)return;
+    uint row=col*8;
+    int2 result;
+    if(dcOnly)result=xeCoeff[0];
+    else if(skip)result=(int2(xeCoeff[row+pos],xeCoeff[row+7-pos])+16)>>5;
+    else{
+        int4 e=int4(xeVertical[row],xeVertical[row+2],xeVertical[row+4],xeVertical[row+6]);
+        int4 o=int4(xeVertical[row+1],xeVertical[row+3],xeVertical[row+5],xeVertical[row+7]);
+        result=mirrored8(e,o,pos,2048)>>12;
+    }
+    picture[sampleOffset(x+pos,y+col,c)]=pendingValue(result.x);
+    picture[sampleOffset(x+7-pos,y+col,c)]=pendingValue(result.y);
+}
+// Each Xe lane owns a 16-point mirrored pair. Fold the even
+// frequencies into the existing 8-point butterfly without rounding.
+groupshared int xe16[256];
+int2 mirrored16(uint base,uint stride,uint pos,int bias){
+    int4 e=int4(xe16[base],xe16[base+4*stride],xe16[base+8*stride],xe16[base+12*stride]);
+    int4 o=int4(xe16[base+2*stride],xe16[base+6*stride],xe16[base+10*stride],xe16[base+14*stride]);
+    int2 pair=mirrored8(e,o,min(pos,7u-pos),bias);
+    int evenPart=pos<4?pair.x:pair.y;
+    int oddPart=0;
+    [unroll]for(uint k=1;k<16;k+=2)
+        oddPart+=weight(k,pos,4,false)*xe16[base+k*stride];
+    return int2(evenPart+oddPart,evenPart-oddPart);
+}
+[numthreads(128,1,1)]
+void inverse16Xe(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){
+    TRANSFORM_JOB(4,128)
+    uint col=tid&15,pos=tid>>4;
+    [unroll]for(uint part=0;part<2;part++){
+        uint v=pos+8*part;
+        int value=0;
+        [branch]if(coded && col<freq && v<freq){
+            value=inverseQ(residualAt(sampleOffset(x+col,y+v,c)),gain,4);
+            if(dcOnly)value=(2048+64*((64+64*value)>>7))>>12;
+        }
+        xe16[16*v+col]=value;
+    }
+    AllMemoryBarrierWithGroupSync();
+    int2 vertical=0;
+    if(coded && !skip && !dcOnly && col<freq)
+        vertical=clamp(mirrored16(col,16,pos,64)>>7,-32768,32767);
+    // Reuse the same 1 KiB tile after all coefficient reads finish.
+    GroupMemoryBarrierWithGroupSync();
+    if(!skip && !dcOnly){
+        xe16[tid]=vertical.x;
+        xe16[(15-pos)*16+col]=vertical.y;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if(!coded)return;
+    uint row=col*16;
+    int2 result;
+    if(dcOnly)result=xe16[0];
+    else if(skip)result=(int2(xe16[row+pos],xe16[row+15-pos])+16)>>5;
+    else result=mirrored16(row,1,pos,2048)>>12;
+    picture[sampleOffset(x+pos,y+col,c)]=pendingValue(result.x);
+    picture[sampleOffset(x+15-pos,y+col,c)]=pendingValue(result.y);
+}
 INVERSE_KERNEL(inverse4,2,64,64,inverse4V,inverse4D)
 INVERSE_KERNEL(inverse8,3,64,64,inverse8V,inverse8D)
 INVERSE_KERNEL(inverse16,4,64,256,inverse16V,inverse16D)
@@ -706,25 +778,11 @@ void deblock(uint3 id,bool verticalEdge){
     uint w=wide()>>factor;
     if((verticalEdge?x:y)==0 || x>=w || y>=(highY()>>factor))return;
     uint lx=x<<factor,ly=y<<factor;
-    uint flags=edgeFlags(lx,ly);
-    bool edge=(flags&(verticalEdge?1:2))!=0;
-    bool weak=false;
-    if(predictive()){
-        uint px=lx-(verticalEdge?1:0),py=ly-(verticalEdge?0:1);
-        uint other=edgeFlags(px,py);
-        // H.265 8.7.2.4, one common reference. Inter/inter has bS=1
-        // only for a coded transform edge or >=1 luma sample of motion.
-        if(flags>=8 && other>=8){
-            if(c!=0)return;
-            weak=true;
-            if(!edge || ((flags|other)&4)==0){
-                int2 a=unpackVector(uint(jobs[vectorAt(lx,ly)]));
-                int2 b=unpackVector(uint(jobs[vectorAt(px,py)]));
-                if(all(abs(a-b)<4))return;
-            }
-        }else if(!edge && (flags>=8)==(other>=8))return;
-    }else
-    if(!edge)return;
+    // CPU has resolved both half-edges, including inter-slice seams.
+    uint shift=verticalEdge?((ly&4)>>1):4+((lx&4)>>1);
+    uint strength=(uint(jobs[edgeAt(lx,ly)])>>shift)&3;
+    if(strength==0 || (c!=0 && strength!=2))return;
+    bool weak=strength==1;
     uint row=ly>>5;
     int qv=int(unpackQ(row));
     if(!verticalEdge && ((y<<factor)&31)==0)qv=(qv+int(unpackQ(row-1))+1)>>1;
@@ -774,6 +832,28 @@ void movieHorizontal(uint3 id:SV_DispatchThreadID){deblock(id,false);}
 
 // Reuse the now-dead descriptor storage for signed 4-bit SAO corrections.
 // Separate classification from application so all neighbours are original.
+int saoEntry(uint params,uint which){
+    uint entry=(params>>(which*4))&15;
+    return (entry&8)!=0?-int(entry&7):int(entry);
+}
+// Horizontal EO. The right comparison becomes the negated left
+// comparison of the next pixel. Clamp both halo reads to this row.
+uint horizontalSao(uint loc,uint x,uint w,uint params){
+    int current=int(picture[loc]);
+    int left=sign(current-int(picture[loc-uint(x!=0)]));
+    uint packed=0;
+    [unroll]for(uint j=0;j<8;j++){
+        int next=int(picture[loc+min(j+1,w-x-1)]);
+        int right=sign(current-next);
+        int cls=left+right;
+        uint which=uint(cls<0?cls+2:cls+1);
+        int delta=(x+j==0 || x+j+1==w || cls==0)?0:saoEntry(params,which);
+        packed|=(uint(delta)&15)<<(4*j);
+        left=-right;
+        current=next;
+    }
+    return packed;
+}
 int correction(uint x,uint y,uint c,uint params,uint loc){
     uint kind=params>>16;
     if(kind==0)return 0;
@@ -792,8 +872,7 @@ int correction(uint x,uint y,uint c,uint params,uint loc){
         if(cls==0)return 0;
         which=uint(cls<0?cls+2:cls+1);
     }
-    uint entry=(params>>(which*4))&15;
-    return (entry&8)!=0?-int(entry&7):int(entry);
+    return saoEntry(params,which);
 }
 // Each entry owns a disjoint 16x16 area. Both passes consume the same
 // compact list, so no delta from an inactive area can survive into apply.
@@ -813,7 +892,11 @@ void movieClassify(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
     uint loc=saoLocation(gid.y,lane,x,y,c,ctu);
     uint params=uint(jobs[256+ctu*3+c]);
     uint packedDelta=0;
-    [unroll]for(uint j=0;j<8;j++)packedDelta|=(uint(correction(x+j,y,c,params,loc+j))&15)<<(4*j);
+    [branch]if((params>>16)==33){
+        packedDelta=horizontalSao(loc,x,wide()>>uint(c!=0),params);
+    }else{
+        [unroll]for(uint j=0;j<8;j++)packedDelta|=(uint(correction(x+j,y,c,params,loc+j))&15)<<(4*j);
+    }
     jobs[descBase()+loc/8]=int(packedDelta);
 }
 [numthreads(32,1,1)]
@@ -837,113 +920,58 @@ void movieApply(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
 // Prefix counts let separate CTUs populate the same ordered descriptor lists.
 Buffer<uint> syntaxWords:register(t1);
 uint slab(uint row){return row*columns()*2048;}
-uint motionInfo(){
+uint rowStatus(uint root){
     if(predictive()&&report[stream[1]]!=0x80000000u)return 100;
-    uint root=slab(rowId);
     blockCount=uint2(syntaxWords[root],syntaxWords[root+1]);
     codedCount=uint4(syntaxWords[root+3],syntaxWords[root+4],syntaxWords[root+5],syntaxWords[root+6]);
     if(blockCount.x>64*columns() || blockCount.y>16*columns() ||
        codedCount.x+codedCount.y+codedCount.z+codedCount.w>maxBlocks())return 93;
-    // Bound every list independently before allocating indirect records.
     if(any(codedCount>columns()*uint4(96,24,6,1)))return 93;
-    if(!predictive())return 0;
-    uint emitted=0;
-    uint p=root+7+columns()*8;
-    uint previousRight=0x80008000u;
-    [loop]for(uint col=0;col<columns();col++){
-        // Keep A1 in the producer lane, including the unavailable case
-        // when an intra block occupies the lower right of this CTU.
-        uint nextRight=0x80008000u;
-        [loop]for(uint j=0;j<=16;j++){
-            uint token=syntaxWords[p++];
-            if(token==65535)break;
-            if(j==16)return 102;
-            uint x=col*32+(token&3)*8,y=rowId*32+((token>>2)&3)*8;
-            uint w=8+((token>>4)&3)*8,h=8+((token>>6)&3)*8;
-            if(x+w>32*(col+1)||y+h>32*(rowId+1))return 102;
-            bool merge=(token&8192)!=0;
-            uint idx=(token>>8)&7,excluded=(token>>11)&3;
-            int2 diff=0;
-            if(!merge){
-                diff=unpackVector(syntaxWords[p]|(syntaxWords[p+1]<<16));p+=2;
-            }
-            // A full-height partition touches both slice boundaries. Its only possible
-            // spatial candidate is A1, the bottom-right cell on the left.
-            bool whole=j==0 && w==32 && h==32;
-            uint predictor;
-            [branch]if(h==32){
-                uint left=x==col*32?previousRight:candidate(int(x)-1,int(y)+31);
-                predictor=idx==0 && left!=0x80008000u && (!merge || excluded!=2)?left:0;
-            }else predictor=spatialVector(x,y,w,h,idx,merge,excluded);
-            uint mv=merge?predictor:packVector(unpackVector(predictor)+diff);
-            if(mv==0x80008000u)return 102;
-            bool filtered=all((uint2(unpackVector(mv))&7)!=0);
-            if(filtered && emitted+((w*h)>>6)>16*columns())return 102;
-            uint tag=(token&16384)!=0?8192:4096;
-            [branch]if(whole){
-                if(syntaxWords[p++]!=65535)return 102;
-                // Later CTUs can only query this CTU's rightmost column.
-                // Expand all 16 cells cooperatively after the row barrier.
-                uint right=col*4+3;
-                [unroll]for(uint k=0;k<4;k++)rowVectors[right+k*(wide()>>3)]=mv;
-                nextRight=mv;
-                fullTags[col]=tag|(filtered?emitted+1:0);
-                if(filtered)emitted+=16;
-                break;
-            }
-            if(x+w==32*(col+1) && y+h==32*(rowId+1))nextRight=mv;
-            [loop]for(uint py=y;py<y+h;py+=8){
-                [loop]for(uint px=x;px<x+w;px+=8){
-                    uint cell=rowCell(px,py);
-                    rowVectors[cell]=mv;
-                    rowTags[cell]=tag|(filtered?emitted+1:0);
-                    if(filtered)emitted++;
-                }
-            }
-        }
-        previousRight=nextRight;
-    }
-    // Reserve all two-axis interpolation records with one atomic per row.
+    uint count=syntaxWords[root+2]>>5;
+    if(count>16*columns())return 102;
     uint offset=0;
-    if(emitted!=0)InterlockedAdd(workSize[17],emitted,offset);
+    if(count!=0)InterlockedAdd(workSize[17],count,offset);
     fractionStart=offset;
     return 0;
 }
-// One ordered AMVP/merge walk per row. Only the producer accesses
-// rowTags for valid entries until the second group barrier.
+// CPU supplies 16 cell tags, a two-axis fraction mask and signed vector
+// pairs at partition origins. Parallel expansion needs no spatial walk.
 [numthreads(32,1,1)]
 void cpuRows(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){
     rowId=id.x;
-    uint cells=16*columns();
-    [loop]for(uint col=lane;col<columns();col+=32)fullTags[col]=0;
-    [loop]for(uint i=lane;i<cells;i+=32)rowVectors[i]=0x80008000u;
-    GroupMemoryBarrierWithGroupSync();
+    uint root=slab(rowId);
     if(lane==0){
-        blockCount=0;codedCount=0;
-        jobs[208+rowId]=int(syntaxWords[slab(rowId)+2]);
-        uint code=motionInfo();
+        jobs[208+rowId]=int(syntaxWords[root+2]&31);
+        uint code=rowStatus(root);
         rowValid=uint(code==0);
         scheduleRow(code);
     }
     GroupMemoryBarrierWithGroupSync();
-    if(!predictive() || rowValid==0)return;
-    // Iterate in scanlines: no per-cell division by the picture stride.
+    if(rowValid==0){
+        [loop]for(uint j=lane;j<16*columns();j+=32)
+            jobs[edgeBase()+rowId*16*columns()+j]=0;
+        return;
+    }
     uint stride=wide()>>3;
-    [loop]for(uint x=lane;x<stride;x+=32){
-        uint col=x>>2;
-        uint full=fullTags[col];
-        [unroll]for(uint y=0;y<4;y++){
-            uint i=y*stride+x;
-            uint mv=rowVectors[full!=0?4*col+3:i];
-            if(mv==0x80008000u)continue;
-            uint cell=rowId*cells+i;
-            uint tag=full!=0?full:rowTags[i];
-            jobs[edgeBase()+cell]=int(tag&0x3000u);
+    [loop]for(uint i=lane;i<16*columns();i+=32){
+        uint col=i>>4, localId=i&15;
+        uint base=root+7+8*columns()+49*col;
+        uint tag=syntaxWords[base+localId];
+        uint x=4*col+(localId&3),y=rowId*4+(localId>>2);
+        uint cell=y*stride+x;
+        jobs[edgeBase()+cell]=int(tag&0x30ffu);
+        [branch]if((tag&0x3000u)!=0){
+            uint mv=0;
+            [branch]if((tag&16384)==0){
+                uint p=base+17+2*((tag>>8)&15);
+                mv=syntaxWords[p]|(syntaxWords[p+1]<<16);
+            }
             jobs[edgeBase()+16*ctuCount()+cell]=int(mv);
-            if((tag&4095)!=0){
-                uint dst=fractionStart+(tag&4095)-1;
-                if(full!=0)dst+=4*y+(x&3);
-                jobs[fractionBase()+dst]=int(((tag>>13)&1)|(x<<3)|((rowId*32+8*y)<<16));
+            uint mask=syntaxWords[base+16],bit=1u<<localId;
+            if((mask&bit)!=0){
+                uint prefix=syntaxWords[root+8+8*col]>>1;
+                uint dst=fractionStart+prefix+countbits(mask&(bit-1));
+                jobs[fractionBase()+dst]=int(((tag>>13)&1)|(x<<3)|((y<<3)<<16));
             }
         }
     }
@@ -979,7 +1007,7 @@ void unpackBlocks(uint col,uint r,bool xe){
         return;
     }
     uint root=slab(r),entry=root+7+8*col;
-    uint p=root+syntaxWords[entry]+(syntaxWords[entry+1]<<16);
+    uint p=root+syntaxWords[entry]+((syntaxWords[entry+1]&1)<<16);
     uint yIndex=syntaxWords[entry+2],uvIndex=syntaxWords[entry+3];
     uint4 transformIndex;
     uint startIndex=0;
@@ -998,7 +1026,6 @@ void unpackBlocks(uint col,uint r,bool xe){
         uint loc=syntaxWords[p++];
         if(loc==65535)break;
         uint x=32*col+(loc&31),y=32*r+((loc>>5)&31);
-        if(loc>=32768){tagEdges(x,y,(loc>>10)&7);continue;}
         uint flags=syntaxWords[p++];
         uint c=flags&3,L=2+((flags>>2)&3),mode=(flags>>4)&63;
         bool coded=(flags&2048)!=0,inter=mode==35;
@@ -1010,14 +1037,6 @@ void unpackBlocks(uint col,uint r,bool xe){
             else{dest=(48+16*c)*columns()+uvIndex;if(c==2)uvIndex++;}
             uint edges=availableEdges(sx,sy,c,1u<<L,r,mode);
             jobs[blockIndex(r,dest)]=int(pos|(mode<<22)|edges|(flags&2048));
-        }
-        if(c==0){
-            tagEdges(sx,sy,L);
-            if(inter&&coded){
-                if(L==2)markEdge(sx,sy,4);
-                else [loop]for(uint dy=0;dy<(1u<<L);dy+=8)
-                    [loop]for(uint dx=0;dx<(1u<<L);dx+=8)jobs[edgeAt(sx+dx,sy+dy)]|=2340;
-            }
         }
         if(!coded)continue;
         // Track the occupied coefficient square during unpack. Descriptor
@@ -1204,5 +1223,22 @@ void liveDisplay(uint3 id:SV_DispatchThreadID,uint3 localId:SV_GroupThreadID,uin
         rgba=bt709(planeValue(pixel-0.5,0),chroma);
     }
     outputRgb[id.xy]=rgba;
+}
+"#;
+
+#[cfg(test)]
+pub(super) const SAO_TEST: &str = r#"
+// Synthetic row only. Write packed deltas outside the source row.
+[numthreads(4,1,1)]
+void scalarSaoTest(uint lane:SV_GroupIndex){
+    uint x=lane*8;
+    uint delta=0;
+    [unroll]for(uint j=0;j<8;j++)
+        delta|=(uint(correction(x+j,0,0,uint(jobs[0]),x+j))&15)<<(4*j);
+    picture[32+lane]=delta;
+}
+[numthreads(4,1,1)]
+void sharedSaoTest(uint lane:SV_GroupIndex){
+    picture[32+lane]=horizontalSao(lane*8,lane*8,32,uint(jobs[0]));
 }
 "#;
