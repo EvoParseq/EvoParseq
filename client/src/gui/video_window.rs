@@ -808,7 +808,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_MOUSEACTIVATE => {
                 let primary = lp as u32 & 0xffff == HTCLIENT && lp as u32 >> 16 == WM_LBUTTONDOWN;
-                window.activate_click.store(primary, Ordering::Release);
+                let mut point = POINT::default();
+                let video = primary
+                    && window.released_input.lock().unwrap().is_some()
+                    && GetCursorPos(&mut point) != 0
+                    && map_pointer_screen(window, hwnd, point).is_some();
+                window.activate_click.store(video, Ordering::Release);
                 if primary {
                     return MA_ACTIVATE as LRESULT;
                 }
@@ -902,6 +907,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 window.capture.lock().unwrap().capture_lost(window, lp != 0);
             }
             WM_KILLFOCUS | WM_CANCELMODE => {
+                window.activate_click.store(false, Ordering::Release);
                 window.resumed_mouse.store(false, Ordering::Release);
                 window.cursor_anchor.lock().unwrap().reset();
                 window.capture.lock().unwrap().release();
@@ -951,7 +957,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     window.select_cursor();
                 }
                 if msg == WM_LBUTTONDOWN {
-                    window.resume_click();
+                    window.activate_click.store(false, Ordering::Release);
+                    if map_pointer(window, hwnd, msg, lp, false).is_some() {
+                        window.resume_click();
+                    }
                 }
                 let state = window.panel.state();
                 let absolute = state.input == evoparseq_core::control::ABSOLUTE;
@@ -1516,6 +1525,17 @@ mod tests {
                 SendMessageW(hwnd, WM_KILLFOCUS, 0, 0);
                 SendMessageW(hwnd, WM_SETFOCUS, 0, 0);
                 assert_eq!(
+                    window.controls().capture,
+                    crate::session_controls::Capture::None
+                );
+                assert!(window.released_input.lock().unwrap().is_some());
+                let mut center = POINT {
+                    x: bounds.right / 2,
+                    y: bounds.bottom / 2,
+                };
+                ClientToScreen(hwnd, &mut center);
+                SetCursorPos(center.x, center.y);
+                assert_eq!(
                     SendMessageW(
                         hwnd,
                         WM_MOUSEACTIVATE,
@@ -1525,6 +1545,7 @@ mod tests {
                     MA_ACTIVATE as isize
                 );
                 SendMessageW(hwnd, WM_ACTIVATE, WA_CLICKACTIVE as usize, 0);
+                assert!(window.released_input.lock().unwrap().is_none());
                 assert_eq!(window.controls().capture, capture);
                 SendMessageW(hwnd, WM_LBUTTONDOWN, 1, (100 << 16) | 100);
                 assert_eq!(window.controls().capture, capture);
