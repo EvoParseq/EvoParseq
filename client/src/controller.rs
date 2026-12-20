@@ -78,30 +78,34 @@ impl Poll {
         self.updates.due(now, self.pads).then_some(self.pads)
     }
 }
+fn run(
+    devices: &impl Devices,
+    panel: &evoparseq_core::control::Panel,
+    focused: impl Fn() -> bool,
+    stop: mpsc::Receiver<()>,
+) {
+    let mut poll = Poll::default();
+    loop {
+        let now = Instant::now();
+        let status = *panel.pad_status.lock().unwrap();
+        let active = status.filter(|_| focused()).map(|s| s.feedback(now));
+        if let Some(pads) = poll.tick(devices, now, active) {
+            *panel.pads.lock().unwrap() = pads;
+            panel.pads_changed.notify_one();
+        }
+        let ms = if poll.pads == [None; 4] { 150 } else { 8 };
+        if stop.recv_timeout(Duration::from_millis(ms)) != Err(mpsc::RecvTimeoutError::Timeout) {
+            break;
+        }
+    }
+    poll.tick(devices, Instant::now(), None);
+}
 pub fn start(window: Arc<Window>) -> Option<mpsc::Sender<()>> {
     let (guard, stop) = mpsc::channel();
     std::thread::Builder::new()
         .name("xinput".into())
         .spawn(move || {
-            let mut poll = Poll::default();
-            loop {
-                let now = Instant::now();
-                let status = *window.panel.pad_status.lock().unwrap();
-                let active = status
-                    .filter(|_| window.controller_active())
-                    .map(|s| s.feedback(now));
-                if let Some(pads) = poll.tick(&Xbox, now, active) {
-                    *window.panel.pads.lock().unwrap() = pads;
-                    window.panel.pads_changed.notify_one();
-                }
-                let ms = if poll.pads == [None; 4] { 150 } else { 8 };
-                if stop.recv_timeout(Duration::from_millis(ms))
-                    != Err(mpsc::RecvTimeoutError::Timeout)
-                {
-                    break;
-                }
-            }
-            poll.tick(&Xbox, Instant::now(), None);
+            run(&Xbox, &window.panel, || window.controller_active(), stop);
         })
         .ok()?;
     Some(guard)
@@ -141,6 +145,26 @@ mod tests {
         assert_eq!(d.motor.get(), 0);
         assert!(p.tick(&d, now, motors).is_some());
         assert_eq!(d.reads.get(), 9);
+    }
+    #[test]
+    fn polling_worker_uses_negotiated_input_without_rumble() {
+        let panel = evoparseq_core::control::Panel::default();
+        let report = evoparseq_core::control::Stats {
+            pad_protocol: Some(true),
+            permissions: [true, false, false],
+            ..Default::default()
+        };
+        *panel.pad_status.lock().unwrap() =
+            evoparseq_core::gamepad::Status::from_report(&report, Instant::now());
+        let d = Fake::default();
+        for active in [false, true] {
+            let (tx, rx) = mpsc::channel();
+            drop(tx);
+            run(&d, &panel, || active, rx);
+            assert_eq!(panel.pads.lock().unwrap()[1].is_some(), active);
+        }
+        assert_eq!(d.reads.get(), 4);
+        assert_eq!(d.motor.get(), 0);
     }
     #[test]
     fn native_range_and_reserved_bits() {
