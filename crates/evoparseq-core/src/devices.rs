@@ -358,7 +358,7 @@ impl Drop for InputWorker {
 struct PhysicalGuard(Option<(String, crate::display_mode::Timing)>);
 impl PhysicalGuard {
     fn snapshot() -> Self {
-        let state = physical_output_inner(None, true)
+        let state = physical_output(None, OutputPolicy::Guard)
             .ok()
             .flatten()
             .and_then(|name| crate::display_mode::saved_physical(&name).map(|mode| (name, mode)));
@@ -370,10 +370,35 @@ impl Drop for PhysicalGuard {
         let Some((name, mode)) = &self.0 else {
             return;
         };
-        if physical_output_inner(None, true).ok().flatten().as_ref() == Some(name) {
+        if physical_output(None, OutputPolicy::Guard)
+            .ok()
+            .flatten()
+            .as_ref()
+            == Some(name)
+        {
             crate::display_mode::repair_physical(name, *mode);
         }
     }
+}
+fn render_index(
+    adapters: &[crate::connection_settings::GpuPreference],
+    preferred: Option<&crate::connection_settings::GpuPreference>,
+    evohevc: bool,
+) -> Result<usize> {
+    let index = match preferred {
+        Some(gpu) => gpu.match_index(adapters).ok_or_else(|| {
+            anyhow::anyhow!("selected VDD render GPU is unavailable or ambiguous")
+        })?,
+        None if evohevc => adapters.iter().position(|g| g.vendor_id == 0x10de).ok_or(
+            crate::config::EncoderIssue::Unsupported(crate::config::VideoCodec::Hevc),
+        )?,
+        None => 0,
+    };
+    ensure!(
+        !evohevc || adapters.get(index).is_some_and(|g| g.vendor_id == 0x10de),
+        crate::config::EncoderIssue::Unsupported(crate::config::VideoCodec::Hevc)
+    );
+    Ok(index)
 }
 struct Monitor {
     driver: Driver,
@@ -393,13 +418,7 @@ impl Monitor {
         let mut driver = Driver::open(video.hdr, Arc::clone(meters))?;
         let adapters = crate::gpu_windows::enumerate()?;
         let identities: Vec<_> = adapters.iter().map(|a| a.preference.clone()).collect();
-        let index = if let Some(preferred) = preferred {
-            preferred.match_index(&identities).ok_or_else(|| {
-                anyhow::anyhow!("selected VDD render GPU is unavailable or ambiguous")
-            })?
-        } else {
-            0
-        };
+        let index = render_index(&identities, preferred, video.evohevc)?;
         let gpu = identities
             .get(index)
             .ok_or_else(|| anyhow::anyhow!("no hardware render GPU"))?;
@@ -472,6 +491,7 @@ pub struct Desktop {
     epoch: u32,
     recoveries: u8,
     frame_reset_used: bool,
+    first_physical: Option<Instant>,
     // Last: retain display power through capture and owned-monitor cleanup.
     _power: crate::display_power::DisplayPower,
 }
@@ -490,6 +510,7 @@ impl Desktop {
             epoch: 0,
             recoveries: 0,
             frame_reset_used: false,
+            first_physical: None,
             _power: power,
         };
         desktop.switch(mode)?;
@@ -497,12 +518,16 @@ impl Desktop {
     }
     fn switch(&mut self, mode: u8) -> Result<()> {
         self.requested = mode;
+        self.first_physical = (mode == 0).then(Instant::now);
         self.meters.active.store(0, Ordering::Relaxed);
         *self.meters.output.lock().unwrap() = None;
         self.capture.take();
         self.monitor.take();
         let physical = if mode == 0 || mode == 3 {
-            physical_output(self.meters.encoder.as_ref())?
+            physical_output(
+                self.meters.encoder.as_ref(),
+                OutputPolicy::capture(self.requested, self.video.evohevc),
+            )?
         } else {
             None
         };
@@ -552,6 +577,13 @@ impl Desktop {
             self.reopen_with_attempts(30)?;
         }
         self.meters.active.store(effective, Ordering::Relaxed);
+        Ok(())
+    }
+    fn auto_virtual(&mut self, reason: &'static str) -> Result<()> {
+        self.first_physical = None;
+        log::warn!(target:crate::diagnostics::TARGET,"capture_auto action=virtual reason={reason}");
+        self.replace_virtual(2)?;
+        self.meters.active.store(2, Ordering::Relaxed);
         Ok(())
     }
     fn replace_virtual(&mut self, mode: u8) -> Result<()> {
@@ -642,7 +674,10 @@ impl Desktop {
                     }
                     Some(name)
                 } else {
-                    physical_output(self.meters.encoder.as_ref())?
+                    physical_output(
+                        self.meters.encoder.as_ref(),
+                        OutputPolicy::capture(self.requested, self.video.evohevc),
+                    )?
                 };
                 let Some(name) = name else {
                     return Ok(None);
@@ -692,6 +727,10 @@ impl Desktop {
                 log::info!(target:crate::diagnostics::TARGET,"vdd_mode_confirmed mode={actual:?} hdr={}",self.video.hdr);
             }
         }
+        // Reopening may have spent seconds waiting for Winlogon. Start the
+        // first desktop deadline only once this physical capture is ready.
+        self.first_physical =
+            renew_first_frame(self.first_physical, self.monitor.is_some(), Instant::now);
         self.capture = Some(capture);
         self.epoch = self.epoch.wrapping_add(1);
         Ok(())
@@ -766,18 +805,88 @@ fn physical_technology(
         _ => None,
     }
 }
-fn physical_output(
-    preferred: Option<&crate::connection_settings::GpuPreference>,
-) -> Result<Option<String>> {
-    physical_output_inner(preferred, false)
+fn fallback_due(
+    first: &mut Option<Instant>,
+    mode: u8,
+    result: &Result<Option<Vec<u8>>>,
+    capture: &crate::media::CaptureProgress,
+) -> bool {
+    let Some(start) = *first else { return false };
+    let progress = capture.snapshot();
+    if progress.stage == crate::control::CaptureStage::Captured
+        || result.as_ref().is_ok_and(Option::is_some)
+    {
+        *first = None;
+        return false;
+    }
+    mode == 0 && matches!(result, Ok(None)) && stalled_physical(progress, start.elapsed())
 }
-fn physical_output_inner(
+fn renew_first_frame(
+    waiting: Option<Instant>,
+    owned: bool,
+    now: impl FnOnce() -> Instant,
+) -> Option<Instant> {
+    (waiting.is_some() && !owned).then(now)
+}
+// Only before the first desktop sample. An idle desktop after capture is valid.
+fn stalled_physical(progress: crate::control::CaptureHealth, elapsed: Duration) -> bool {
+    progress.stage == crate::control::CaptureStage::WaitingDesktop
+        && progress.timeouts >= 3
+        && elapsed >= Duration::from_secs(2)
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputPolicy {
+    Guard,
+    Physical,
+    Auto { nvenc: bool },
+}
+impl OutputPolicy {
+    fn capture(requested: u8, evohevc: bool) -> Self {
+        if requested == 0 {
+            Self::Auto { nvenc: evohevc }
+        } else {
+            Self::Physical
+        }
+    }
+    fn eligible(self, available: bool, luid: u64, selected: Option<u64>, nvidia: &[u64]) -> bool {
+        available
+            && selected.is_none_or(|id| id == luid)
+            && (self != Self::Auto { nvenc: true } || nvidia.contains(&luid))
+    }
+    fn missing(self, other_physical: bool, unknown: bool) -> Result<Option<String>> {
+        ensure!(!unknown, "physical display availability is unknown");
+        ensure!(!other_physical || matches!(self,Self::Auto{..}), "physical displays belong to another GPU; select a virtual display to use this encoder without an application cross-adapter copy");
+        if other_physical {
+            log::info!(target:crate::diagnostics::TARGET,"capture_auto reason=no_compatible_physical action=virtual");
+        }
+        Ok(None)
+    }
+}
+fn adapter_filter(
     preferred: Option<&crate::connection_settings::GpuPreference>,
-    exclusive: bool,
-) -> Result<Option<String>> {
+    policy: OutputPolicy,
+    enumerate: impl FnOnce() -> Result<Vec<crate::connection_settings::GpuPreference>>,
+) -> Result<(Option<u64>, Vec<u64>)> {
+    let mut nvidia = Vec::new();
+    let identities: Vec<_> =
+        if preferred.is_some() || policy == (OutputPolicy::Auto { nvenc: true }) {
+            enumerate()?
+        } else {
+            Vec::new()
+        };
+    if policy == (OutputPolicy::Auto { nvenc: true }) {
+        nvidia.extend(
+            identities
+                .iter()
+                .filter(|g| g.vendor_id == 0x10de)
+                .map(|g| g.luid),
+        );
+        ensure!(
+            !nvidia.is_empty(),
+            crate::config::EncoderIssue::Unsupported(crate::config::VideoCodec::Hevc)
+        );
+    }
     let selected = if let Some(preferred) = preferred {
-        let adapters = crate::gpu_windows::enumerate()?;
-        let identities: Vec<_> = adapters.into_iter().map(|a| a.preference).collect();
         Some(
             identities[preferred.match_index(&identities).ok_or_else(|| {
                 anyhow::anyhow!("selected capture GPU is unavailable or ambiguous")
@@ -787,6 +896,55 @@ fn physical_output_inner(
     } else {
         None
     };
+    Ok((selected, nvidia))
+}
+fn choose_physical(
+    paths: &[windows::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO],
+    policy: OutputPolicy,
+    selected: Option<u64>,
+    nvidia: &[u64],
+    resolve: impl FnOnce(&windows::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO) -> Result<String>,
+) -> Result<Option<String>> {
+    let mut unknown = false;
+    let mut other_physical = false;
+    for path in paths {
+        let technology = path.targetInfo.outputTechnology;
+        match physical_technology(technology) {
+            Some(false) => continue,
+            None => {
+                unknown = true;
+                continue;
+            }
+            Some(true) => {}
+        }
+        let luid = (u64::from(path.sourceInfo.adapterId.HighPart as u32) << 32)
+            | u64::from(path.sourceInfo.adapterId.LowPart);
+        if !policy.eligible(
+            path.targetInfo.targetAvailable.as_bool(),
+            luid,
+            selected,
+            nvidia,
+        ) {
+            other_physical |= path.targetInfo.targetAvailable.as_bool();
+            continue;
+        }
+        if policy == OutputPolicy::Guard && !crate::vdd::exclusive_source(paths, path) {
+            continue;
+        }
+        return resolve(path).map(Some);
+    }
+    policy.missing(other_physical, unknown)
+}
+fn physical_output(
+    preferred: Option<&crate::connection_settings::GpuPreference>,
+    policy: OutputPolicy,
+) -> Result<Option<String>> {
+    let (selected, nvidia) = adapter_filter(preferred, policy, || {
+        Ok(crate::gpu_windows::enumerate()?
+            .into_iter()
+            .map(|a| a.preference)
+            .collect())
+    })?;
     use windows::Win32::{Devices::Display::*, Foundation::ERROR_INSUFFICIENT_BUFFER};
     unsafe {
         for _ in 0..3 {
@@ -814,47 +972,28 @@ fn physical_output_inner(
                 continue;
             }
             status.ok()?;
-            let mut unknown = false;
-            let mut other_physical = false;
-            for path in &paths[..path_count as usize] {
-                let technology = path.targetInfo.outputTechnology;
-                match physical_technology(technology) {
-                    Some(false) => continue,
-                    None => {
-                        unknown = true;
-                        continue;
-                    }
-                    Some(true) => {}
-                }
-                let luid = (u64::from(path.sourceInfo.adapterId.HighPart as u32) << 32)
-                    | u64::from(path.sourceInfo.adapterId.LowPart);
-                if selected.is_some_and(|wanted| wanted != luid) {
-                    other_physical = true;
-                    continue;
-                }
-                if exclusive && !crate::vdd::exclusive_source(&paths[..path_count as usize], path) {
-                    continue;
-                }
-                let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
-                name.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                    size: std::mem::size_of_val(&name) as u32,
-                    adapterId: path.sourceInfo.adapterId,
-                    id: path.sourceInfo.id,
-                };
-                ensure!(
-                    DisplayConfigGetDeviceInfo(&mut name.header) == 0,
-                    "cannot resolve physical display name"
-                );
-                return Ok(Some(
-                    String::from_utf16_lossy(&name.viewGdiDeviceName)
+            return choose_physical(
+                &paths[..path_count as usize],
+                policy,
+                selected,
+                &nvidia,
+                |path| {
+                    let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+                    name.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                        size: std::mem::size_of_val(&name) as u32,
+                        adapterId: path.sourceInfo.adapterId,
+                        id: path.sourceInfo.id,
+                    };
+                    ensure!(
+                        DisplayConfigGetDeviceInfo(&mut name.header) == 0,
+                        "cannot resolve physical display name"
+                    );
+                    Ok(String::from_utf16_lossy(&name.viewGdiDeviceName)
                         .trim_end_matches('\0')
-                        .into(),
-                ));
-            }
-            ensure!(!other_physical, "physical displays belong to another GPU; select a virtual display to use this encoder without an application cross-adapter copy");
-            ensure!(!unknown, "physical display availability is unknown");
-            return Ok(None);
+                        .into())
+                },
+            );
         }
     }
     anyhow::bail!("display topology changed repeatedly")
@@ -943,7 +1082,17 @@ impl Source for Desktop {
                 m.last_ping = Instant::now();
             }
         }
-        match self.capture.as_mut().unwrap().poll() {
+        let result = self.capture.as_mut().unwrap().poll();
+        if fallback_due(
+            &mut self.first_physical,
+            self.requested,
+            &result,
+            &self.meters.capture_progress,
+        ) {
+            self.auto_virtual("first_frame_timeout")?;
+            return Ok(None);
+        }
+        match result {
             Err(error) if take_frame_reset(&error, &mut self.frame_reset_used) => {
                 log::warn!(target:crate::diagnostics::TARGET,"capture_recovery=started reason=dxgi_frame_state");
                 self.reopen()?;
@@ -958,7 +1107,16 @@ impl Source for Desktop {
                 self.recoveries += 1;
                 log::info!(target:crate::diagnostics::TARGET,"capture_recovery=started reason=desktop_unavailable attempt={}",self.recoveries);
                 // Keep DTLS, input and the owned VDD through Winlogon handover.
-                self.reopen_with_attempts(50)?;
+                if let Err(e) = self.reopen_with_attempts(50) {
+                    if self.requested == 0
+                        && self.monitor.is_none()
+                        && e.is::<crate::windows::OutputUnavailable>()
+                    {
+                        self.auto_virtual("physical_lost")?;
+                    } else {
+                        return Err(e);
+                    }
+                }
                 log::info!(target:crate::diagnostics::TARGET,"capture_recovery=completed");
                 Ok(None)
             }
@@ -982,6 +1140,155 @@ impl Source for Desktop {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_display_requires_a_connected_compatible_target() {
+        let auto = OutputPolicy::capture(0, false);
+        let nv = OutputPolicy::capture(0, true);
+        let strict = OutputPolicy::capture(3, true);
+        assert!(auto.eligible(true, 1, None, &[]));
+        assert!(!auto.eligible(false, 1, None, &[]));
+        assert!(!auto.eligible(true, 1, Some(2), &[]));
+        assert!(!nv.eligible(true, 1, None, &[2]));
+        assert!(nv.eligible(true, 2, None, &[2]));
+        assert!(!nv.eligible(true, 2, Some(3), &[2, 3]));
+        assert!(auto.missing(true, false).unwrap().is_none());
+        assert!(strict.missing(true, false).is_err());
+        assert!(auto.missing(false, true).is_err());
+        assert!(nv.missing(true, true).is_err());
+        assert!(strict.missing(false, false).unwrap().is_none());
+    }
+    #[test]
+    fn evohevc_virtual_gpu_respects_explicit_adapter() {
+        let gpu = |vendor_id, luid| crate::connection_settings::GpuPreference {
+            name: "gpu".into(),
+            vendor_id,
+            luid,
+            revision: 0,
+            device_id: 1,
+            subsystem_id: 0,
+        };
+        let gpus = [gpu(0x1002, 1), gpu(0x10de, 2), gpu(0x10de, 3)];
+        let auto = OutputPolicy::capture(0, true);
+        assert_eq!(
+            adapter_filter(None, auto, || Ok(gpus.to_vec())).unwrap(),
+            (None, vec![2, 3])
+        );
+        assert_eq!(
+            adapter_filter(Some(&gpus[1]), auto, || Ok(gpus.to_vec())).unwrap(),
+            (Some(2), vec![2, 3])
+        );
+        assert!(adapter_filter(None, auto, || Ok(gpus[..1].to_vec())).is_err());
+        // A changed LUID still resolves to a unique matching adapter.
+        assert_eq!(
+            adapter_filter(Some(&gpus[2]), auto, || Ok(gpus[..2].to_vec())).unwrap(),
+            (Some(2), vec![2])
+        );
+        let absent = gpu(0x8086, 4);
+        assert!(adapter_filter(Some(&absent), auto, || Ok(gpus.to_vec())).is_err());
+        let ambiguous = gpu(0x10de, 4);
+        assert!(adapter_filter(Some(&ambiguous), auto, || Ok(gpus.to_vec())).is_err());
+        assert_eq!(
+            adapter_filter(None, OutputPolicy::Guard, || panic!()).unwrap(),
+            (None, vec![])
+        );
+        assert_eq!(render_index(&gpus, None, false).unwrap(), 0);
+        assert_eq!(render_index(&gpus, None, true).unwrap(), 1);
+        assert_eq!(render_index(&gpus, Some(&gpus[2]), true).unwrap(), 2);
+        assert!(render_index(&gpus[..1], None, true).is_err());
+        assert!(render_index(&gpus, Some(&gpus[0]), true).is_err());
+        assert!(render_index(&gpus[..1], Some(&gpus[2]), true).is_err());
+    }
+    #[test]
+    fn topology_selection_skips_disconnected_and_mirrored_paths() {
+        use windows::Win32::Devices::Display::*;
+        let path = |luid, available: bool| {
+            let mut p = DISPLAYCONFIG_PATH_INFO::default();
+            p.targetInfo.targetAvailable = available.into();
+            p.targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL;
+            p.sourceInfo.adapterId.LowPart = luid;
+            p
+        };
+        let dp = path(1, false);
+        let amd = path(1, true);
+        let nv = path(2, true);
+        let physical = OutputPolicy::Physical;
+        let auto = OutputPolicy::capture(0, true);
+        assert!(choose_physical(&[dp], physical, Some(1), &[], |_| panic!())
+            .unwrap()
+            .is_none());
+        assert!(choose_physical(&[dp, amd], physical, Some(2), &[], |_| panic!()).is_err());
+        assert!(choose_physical(&[dp, amd], auto, None, &[2], |_| panic!())
+            .unwrap()
+            .is_none());
+        let target = choose_physical(&[dp, amd, nv], auto, None, &[2], |p| {
+            Ok(p.sourceInfo.adapterId.LowPart.to_string())
+        })
+        .unwrap();
+        assert_eq!(target.as_deref(), Some("2"));
+        assert!(
+            choose_physical(&[amd, amd], OutputPolicy::Guard, None, &[], |_| panic!())
+                .unwrap()
+                .is_none()
+        );
+        assert!(choose_physical(&[nv], auto, None, &[2], |_| anyhow::bail!(
+            "resolution failed"
+        ))
+        .is_err());
+        let mut virtual_path = nv;
+        virtual_path.targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL;
+        assert!(
+            choose_physical(&[virtual_path], auto, None, &[2], |_| panic!())
+                .unwrap()
+                .is_none()
+        );
+        virtual_path.targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER;
+        assert!(choose_physical(&[virtual_path], auto, None, &[2], |_| panic!()).is_err());
+    }
+    #[test]
+    fn first_frame_fallback_is_disarmed_after_capture() {
+        let capture = crate::media::CaptureProgress::default();
+        capture.waiting();
+        let start = Instant::now() - Duration::from_secs(3);
+        let mut first = Some(start);
+        for _ in 0..3 {
+            capture.timeout();
+        }
+        assert!(!fallback_due(&mut first, 3, &Ok(None), &capture));
+        assert!(!fallback_due(
+            &mut first,
+            0,
+            &Err(anyhow::anyhow!("capture error")),
+            &capture
+        ));
+        assert!(fallback_due(&mut first, 0, &Ok(None), &capture));
+        assert!(!fallback_due(&mut first, 0, &Ok(Some(vec![1])), &capture));
+        assert!(first.is_none());
+        assert!(!fallback_due(&mut first, 0, &Ok(None), &capture));
+        capture.captured();
+        first = Some(start);
+        assert!(!fallback_due(&mut first, 0, &Ok(None), &capture));
+        assert!(first.is_none());
+    }
+    #[test]
+    fn startup_timeout_needs_repeated_desktop_waits() {
+        use crate::control::{CaptureHealth, CaptureStage::*};
+        let check = |stage, timeouts, ms| {
+            stalled_physical(CaptureHealth { stage, timeouts }, Duration::from_millis(ms))
+        };
+        let before = Instant::now();
+        let ready = before + Duration::from_secs(5);
+        assert_eq!(
+            renew_first_frame(Some(before), false, || ready),
+            Some(ready)
+        );
+        assert_eq!(renew_first_frame(Some(before), true, || panic!()), None);
+        assert_eq!(renew_first_frame(None, false, || panic!()), None);
+        assert!(!check(Preparing, 5, 3000));
+        assert!(!check(WaitingDesktop, 2, 3000));
+        assert!(!check(WaitingDesktop, 5, 1999));
+        assert!(check(WaitingDesktop, 3, 2000));
+        assert!(!check(Captured, 400, 30000));
+    }
     #[test]
     fn capture_arrival_wakes_once_without_waiting_for_client_video_coordinates() {
         let mut guard = PointerGuard::default();

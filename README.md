@@ -33,7 +33,8 @@ unaffected. Use matching client and host builds from this branch.
 - **AAC-LC or PCM stereo audio**, WASAPI loopback capture, bounded audio queues
   and application A/V scheduling using common capture timestamps.
 - **Virtual HID keyboard and mouse** with absolute desktop and relative camera modes.
-  Rubylight virtual displays are scoped to a session. Automatic display selection prefers a physical display.
+  Rubylight virtual displays are scoped to a session. Automatic prefers an available physical display on a compatible encoder GPU.
+  If none is available or desktop capture repeatedly times out for two seconds before the first frame, Automatic tries a session-owned virtual display. EvoHEVC requires NVIDIA on the host. Explicit Physical mode never creates a virtual display.
 - **Private host presence**: authenticated Online/Busy/Offline states with a
   bounded lease and Unknown when liveness cannot be established. See
   [presence and lifecycle](docs/HOST_PRESENCE_AND_SERVICE.md).
