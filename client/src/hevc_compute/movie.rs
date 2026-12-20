@@ -446,6 +446,19 @@ mod tests {
                 _ => assert!(corner > 0),
             }
         }
+        // Interior 16x16 block with distinct top and left edges, exercising
+        // the one-sided Xe loads and endpoint replication under smoothing.
+        let mut interior = [0u32; 1024];
+        for i in 0..16 {
+            interior[15 * 32 + 16 + i] = 101 + i as u32;
+            interior[(16 + i) * 32 + 15] = 11 + i as u32;
+        }
+        for mode in [2, 34] {
+            jobs[256 + 3] = 16 | (16 << 11) | (mode << 22) | (2 << 28);
+            let outputs = compare_kernels(&gpu, &kernels, &jobs, &interior, 1)?;
+            assert_eq!(outputs[0], outputs[1], "interior {mode}");
+            assert_eq!(outputs[1][1023], if mode == 2 { 26 } else { 116 });
+        }
         Ok(())
     }
 

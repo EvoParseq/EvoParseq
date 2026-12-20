@@ -502,10 +502,10 @@ impl Queue {
         // EvoHEVC submits asynchronously, so decoder_residence does not
         // include reconstruction. Use the existing 10 ms maximum lead
         // for its CABAC, GPU work and conversion without waiting on the GPU.
-        let lead = if self.compute_playout {
-            10.
-        } else if measured.count > 0 {
+        let lead = if measured.count > 0 {
             measured.average_ms.clamp(0., 9.) + 1.
+        } else if self.compute_playout {
+            10.
         } else {
             2.
         };
@@ -909,8 +909,14 @@ mod tests {
         assert_eq!(q.decode_wait(start), Some(Duration::from_millis(15)));
         q.compute_playout = false;
         assert_eq!(q.decode_wait(start), Some(Duration::from_millis(23)));
-        q.schedule_last(None);
         q.compute_playout = true;
+        q.report
+            .local_timing
+            .decoder_residence
+            .record(Duration::from_millis(5));
+        assert_eq!(q.decode_wait(start), Some(Duration::from_millis(19)));
+        assert!(q.decode_wait(now + Duration::from_millis(44)).is_none());
+        q.schedule_last(None);
         assert!(q.decode_wait(start).is_none());
         assert_eq!(q.pop().unwrap().timestamp_100ns, 1);
         assert!(q.encoder_rebuilt(now));

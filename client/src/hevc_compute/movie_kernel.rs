@@ -360,13 +360,13 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
         uint extent=shortEdge?n:2*n;
         // Modes 2 and 34 only sample one side, from index 2 to 2*n.
         // Even the smoothing tap nearest the corner stays on that side.
-        [branch]if(xe && (mode==2 || mode==34)){
-            if(lane<extent){
-                bool top=mode==34;
-                uint tx=top && y>firstY?x+min(lane,topLimit):x-uint(x>0u);
-                uint ty=!top && x>0?y+min(lane,leftLimit):y-uint(y>firstY);
-                int value=(x==0 && y==firstY)?128:int(picture[sampleOffset(tx,ty,c)]);
-                edgeData[edgeOffset+(top?65+lane:63-lane)]=value;
+        // Keep slice and image boundaries on the shared substitution path.
+        [branch]if(xe && (mode==2 || mode==34) && x>0 && y>firstY){
+            bool top=mode==34;
+            [loop]for(uint k=lane;k<extent;k+=lanes){
+                uint tx=top?x+min(k,topLimit):x-1;
+                uint ty=top?y-1:y+min(k,leftLimit);
+                edgeData[edgeOffset+(top?65+k:63-k)]=int(picture[sampleOffset(tx,ty,c)]);
             }
         }else if(xe && mode!=1 && extent*2<=lanes && x>0 && y>firstY){
             if(lane<extent*2){
@@ -384,8 +384,7 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
             // Planar consumes through n+1 and one smoothing tap.
             // A full luma edge fits 64 lanes, chroma fits its 32-lane half.
             uint needed=xe && mode==0?n+2:extent;
-            if(lane<needed){
-                uint k=lane;
+            [loop]for(uint k=lane;k<needed;k+=lanes){
                 uint topX=x+min(k,topLimit);
                 uint leftY=y+min(k,leftLimit);
                 // Edge substitution uses the nearest available sample.
@@ -418,8 +417,10 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
             [branch]if(coded)sampleYuv+=residualAt(loc);
             picture[loc]=uint(clamp(sampleYuv,0,255));
         }
-        // The following dispatch is already ordered on this context.
-        // Keep the cross-block barrier only for a dependent successor.
+        // Each group owns an independent slice row and disjoint planes.
+        // firstY prevents reading a preceding slice. Both chroma halves
+        // share the same count from the uniform buffer. Only a successor
+        // in this group needs a barrier before the next dispatch.
         if(!xe || block+1<count){AllMemoryBarrierWithGroupSync();}
     }
 }
