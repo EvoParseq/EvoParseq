@@ -32,7 +32,7 @@ pub async fn send_status(conn: &DTLSConn, sequence: u32, report: &Stats) -> Resu
         Channel::Control,
         sequence,
         status_tag(report.host_probe),
-        &serde_json::to_vec(report)?,
+        &crate::control::status_bytes(report)?,
     )
     .await
 }
@@ -232,6 +232,7 @@ pub async fn send_audio(
 #[derive(Default)]
 #[cfg(any(feature = "host-capture", test))]
 pub struct Host {
+    pub(crate) load: crate::load::Latest,
     last: Option<u32>,
     cursor_feedback: crate::cursor::Feedback,
     cursor: crate::cursor::Poll,
@@ -405,6 +406,7 @@ impl Host {
             seq,
             Stats {
                 host_probe: worker.host_probe,
+                load: self.load.take(),
                 capture_health: Some(worker.meters.capture_progress.snapshot()),
                 audio_codec: self
                     .audio
@@ -481,6 +483,13 @@ impl Receiver {
                 if self.last.is_none_or(|seq| newer(h.sequence, seq)) {
                     let mut report: Stats = serde_json::from_slice(payload)?;
                     report.host_probe = status_probe(h.frame);
+                    if let Some(load) = report.load {
+                        panel.host_load.publish(crate::load::Sample {
+                            at: std::time::Instant::now(),
+                            interval: Duration::ZERO,
+                            load,
+                        });
+                    }
                     if self.last.is_none() {
                         if let Some(path) = *panel.ice.lock().unwrap() {
                             log::info!(target:crate::diagnostics::TARGET,"ice_confirmed_method={} client_predicted={} host_predicted={:?}",path.method(report.host_probe),path.predicted,report.host_probe);
@@ -689,7 +698,18 @@ mod tests {
         host.apply(&worker, 11, &[], &tx).unwrap();
         worker.meters.capture_progress.waiting();
         worker.meters.capture_progress.timeout();
+        let load = crate::load::Load {
+            cpu: Some(23),
+            engines: [Some(320); 7],
+        };
+        host.load.publish(crate::load::Sample {
+            at: std::time::Instant::now(),
+            interval: Duration::from_secs(1),
+            load,
+        });
         let (seq, report) = host.report(0, &worker, &c, &r).unwrap();
+        assert_eq!(report.load, Some(load));
+        assert!(host.load.take().is_none());
         assert_eq!(
             report.capture_health,
             Some(crate::control::CaptureHealth {
@@ -720,9 +740,13 @@ mod tests {
             generation: 0,
             budget_10ms: 0,
         };
-        let payload = serde_json::to_vec(&report).unwrap();
+        let payload = crate::control::status_bytes(&report).unwrap();
         assert!(payload.len() <= 544);
         receiver.receive(h, &payload).unwrap();
+        assert_eq!(
+            panel.host_load.get(std::time::Instant::now()).unwrap().load,
+            load
+        );
         assert_eq!(
             panel.stats.lock().unwrap().as_ref().unwrap().capture_health,
             report.capture_health

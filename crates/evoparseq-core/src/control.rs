@@ -418,6 +418,8 @@ pub struct CaptureHealth {
 }
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct Stats {
+    #[serde(default, rename = "l", skip_serializing_if = "Option::is_none")]
+    pub load: Option<crate::load::Load>,
     /// Transport metadata carried in the host status header only.
     #[serde(skip)]
     pub host_probe: Option<bool>,
@@ -469,6 +471,16 @@ pub struct Stats {
     #[serde(rename = "q")]
     pub permissions: [bool; 3],
 }
+#[cfg(any(all(windows, feature = "host-capture"), test))]
+pub(crate) fn status_bytes(report: &Stats) -> Result<Vec<u8>> {
+    let bytes = serde_json::to_vec(report)?;
+    if bytes.len() > 544 && report.load.is_some() {
+        let mut essential = report.clone();
+        essential.load = None;
+        return Ok(serde_json::to_vec(&essential)?);
+    }
+    Ok(bytes)
+}
 /// Metadata on the existing bounded queue, not another event queue.
 #[derive(Clone, Copy)]
 pub(crate) struct QueuedState {
@@ -512,6 +524,8 @@ impl IcePath {
 }
 #[derive(Default)]
 pub struct Panel {
+    pub client_load: crate::load::Latest,
+    pub host_load: crate::load::Latest,
     pub av1_resync: tokio::sync::Notify,
     pub av1_damage: tokio::sync::Notify,
     pub av1_major_damage: std::sync::atomic::AtomicBool,
@@ -793,6 +807,7 @@ mod tests {
         };
         let report = Stats {
             host_probe: Some(false),
+            load: None,
             capture_health: Some(CaptureHealth {
                 stage: CaptureStage::Captured,
                 timeouts: u32::MAX,
@@ -832,6 +847,17 @@ mod tests {
             .host_probe
             .is_none());
         assert!(bytes.len() <= 544, "{} telemetry bytes", bytes.len());
+        let mut worst = report.clone();
+        worst.load = Some(crate::load::Load {
+            cpu: Some(1000),
+            engines: [Some(1000); 7],
+        });
+        let wire = status_bytes(&worst).unwrap();
+        assert!(wire.len() <= 544);
+        assert_eq!(
+            serde_json::from_slice::<Stats>(&wire).unwrap().video,
+            report.video
+        );
         let mut future = serde_json::to_value(&report).unwrap();
         future["optional_future_counter"] = serde_json::json!(42);
         let parsed: Stats = serde_json::from_value(future).unwrap();

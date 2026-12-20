@@ -1033,6 +1033,24 @@ fn overlay(app: &App, mut p: Palette) -> Element<'_, Message> {
     .height(Length::Fill)
     .into()
 }
+fn metric_row(
+    metric: crate::presentation::Metric,
+    p: Palette,
+) -> iced::widget::Row<'static, Message> {
+    let unit = if metric.value == "N/A" {
+        ""
+    } else {
+        metric.unit
+    };
+    row![
+        text(metric.label).size(13).color(p.muted),
+        Space::new().width(Length::Fill),
+        title(metric.value, 15),
+        text(unit).size(11).color(p.muted)
+    ]
+    .spacing(7)
+    .align_y(Alignment::Center)
+}
 fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
     let mut body = column![];
     if app.expanded {
@@ -1159,22 +1177,40 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
             let mut cards = column![title("Connection stats", 18)].spacing(14);
             for group in groups {
                 let mut values = column![subtitle(group.title, p)].spacing(10);
-                for metric in group.values {
-                    let unit = if metric.value == "N/A" {
-                        ""
-                    } else {
-                        metric.unit
-                    };
-                    values = values.push(
-                        row![
-                            text(metric.label).size(13).color(p.muted),
-                            Space::new().width(Length::Fill),
-                            title(metric.value, 15),
-                            text(unit).size(11).color(p.muted),
-                        ]
-                        .spacing(7)
-                        .align_y(Alignment::Center),
+                if let Some(process) = group.process {
+                    let open = app.engines[process.side.index()];
+                    let [cpu, gpu] = process.summary();
+                    values = values.push(metric_row(cpu, p)).push(
+                        button(
+                            row![
+                                text(if open { "▾" } else { "▸" }).size(14).color(p.accent),
+                                metric_row(gpu, p)
+                            ]
+                            .spacing(5)
+                            .align_y(Alignment::Center),
+                        )
+                        .width(Length::Fill)
+                        .padding([3, 0])
+                        .style(p.button(false, false))
+                        .on_press(Message::Engines(process.side)),
                     );
+                    if open {
+                        let mut detail =
+                            column![subtitle("Busiest engine per type · all GPUs", p)].spacing(7);
+                        for engine in process.engines() {
+                            detail = detail.push(metric_row(engine, p));
+                        }
+                        values = values.push(
+                            container(detail)
+                                .width(Length::Fill)
+                                .padding(10)
+                                .style(move |_| p.well()),
+                        );
+                    }
+                    values = values.push(rule::horizontal(1));
+                }
+                for metric in group.values {
+                    values = values.push(metric_row(metric, p));
                 }
                 cards = cards.push(
                     container(values)

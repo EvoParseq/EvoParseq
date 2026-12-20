@@ -128,7 +128,7 @@ pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Re
     if matches!(target, "amd-60" | "intel-60") {
         return paced(&gpu, input, log);
     }
-    let mut usage = crate::logging::load::Sampler::new();
+    let mut usage = evoparseq_core::load_windows::Sampler::new();
     replay_output(
         &gpu,
         input,
@@ -186,7 +186,7 @@ fn paced(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
     decoder.measure_probe()?;
     let mut buf = vec![0u32; 5 + crate::video_output::MAX_BYTES / 4];
     let mut frames = 0usize;
-    let mut load = crate::logging::load::Sampler::new();
+    let mut load = evoparseq_core::load_windows::Sampler::new();
     let start = Instant::now();
     while packet(input, &mut buf, frames)? {
         // SAFETY: the initialized payload length is checked by packet.

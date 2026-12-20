@@ -102,12 +102,87 @@ pub fn host_metrics(stats: &evoparseq_core::control::Stats) -> String {
     );
     format!("Capture {} | Encode {}\r\nRTT {} | Jitter {}\r\n{:.1} Mbps | Retries {} | Parity {}\r\nInput {} | Audio {} | Display {}\r\nInput device: {health}",ms(stats.capture_us),ms(stats.encode_us),ms(stats.rtt_us),ms(stats.jitter_us),stats.bitrate as f64/1e6,stats.retries,stats.parity,["off","N/A","N/A","absolute","relative"].get(stats.input as usize).unwrap_or(&"N/A"),if stats.audio{"on"}else{"off"},if stats.display==0{"physical"}else{"virtual"})
 }
+#[test]
+fn process_percentages_keep_missing_and_idle_distinct() {
+    let mut m = ProcessMetrics {
+        side: Side::Client,
+        load: Default::default(),
+    };
+    assert_eq!(m.side.index(), 1);
+    assert_eq!(Side::Host.index(), 0);
+    assert!(m.summary().iter().all(|v| v.value == "N/A"));
+    m.load.cpu = Some(27);
+    m.load.engines[0] = Some(0);
+    m.load.engines[3] = Some(352);
+    m.load.engines[4] = Some(1001);
+    assert_eq!(m.summary()[0].value, "2.7");
+    assert_eq!(m.summary()[1].value, "35.2");
+    let rows = m.engines().collect::<Vec<_>>();
+    assert_eq!(rows[0].value, "0.0");
+    assert_eq!(rows[3].label, "Video decode");
+    assert_eq!(rows[4].value, "N/A");
+}
 pub struct Metric {
     pub label: &'static str,
     pub value: String,
     pub unit: &'static str,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Host,
+    Client,
+}
+impl Side {
+    pub fn index(self) -> usize {
+        match self {
+            Self::Host => 0,
+            Self::Client => 1,
+        }
+    }
+}
+pub struct ProcessMetrics {
+    pub side: Side,
+    pub load: evoparseq_core::load::Load,
+}
+impl ProcessMetrics {
+    fn new(side: Side, slot: &evoparseq_core::load::Latest, now: std::time::Instant) -> Self {
+        Self {
+            side,
+            load: slot.get(now).map(|v| v.load).unwrap_or_default(),
+        }
+    }
+    pub fn summary(&self) -> [Metric; 2] {
+        [
+            percent("Process CPU", self.load.cpu),
+            percent("Process GPU", self.load.gpu()),
+        ]
+    }
+    pub fn engines(&self) -> impl Iterator<Item = Metric> + '_ {
+        [
+            "3D",
+            "Compute",
+            "Copy",
+            "Video decode",
+            "Video encode",
+            "Video processing",
+            "Other",
+        ]
+        .into_iter()
+        .zip(self.load.engines)
+        .map(|(label, v)| percent(label, v))
+    }
+}
+fn percent(label: &'static str, value: Option<u16>) -> Metric {
+    Metric {
+        label,
+        value: value
+            .filter(|v| *v <= 1000)
+            .map_or_else(|| "N/A".into(), |v| format!("{:.1}", f64::from(v) / 10.)),
+        unit: "%",
+    }
+}
 pub struct MetricGroup {
+    pub process: Option<ProcessMetrics>,
     pub title: &'static str,
     pub values: Vec<Metric>,
 }
@@ -186,6 +261,7 @@ fn stats_groups_at(
     vec![
         MetricGroup {
             title: "Connection",
+            process: None,
             values: vec![
                 metric("Route", (!route.is_empty()).then_some(route), ""),
                 metric(
@@ -220,6 +296,7 @@ fn stats_groups_at(
         },
         MetricGroup {
             title: "Host video",
+            process: Some(ProcessMetrics::new(Side::Host, &panel.host_load, now)),
             values: vec![
                 metric("Encoder GPU", gpu, ""),
                 metric(
@@ -323,6 +400,7 @@ fn stats_groups_at(
         },
         MetricGroup {
             title: "Client video",
+            process: Some(ProcessMetrics::new(Side::Client, &panel.client_load, now)),
             values: vec![
                 metric(
                     "Decode subframe",
@@ -407,6 +485,7 @@ fn stats_groups_at(
         },
         MetricGroup {
             title: "Audio",
+            process: None,
             values: vec![
                 metric(
                     "A/V alignment (queue)",
@@ -460,6 +539,7 @@ fn stats_groups_at(
         },
         MetricGroup {
             title: "Input and display",
+            process: None,
             values: vec![
                 metric("Requested input", Some(input(panel.state().input)), ""),
                 metric("Active input", host.map(|h| input(h.input)), ""),

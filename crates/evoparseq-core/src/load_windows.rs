@@ -1,5 +1,28 @@
-//! Windows process counters. Called on the bounded log writer, never by the decoder.
-use serde_json::{json, Value};
+//! Live PDH queries stay on their owning sampler thread.
+use crate::load::{Latest, Load, Sample};
+use std::sync::mpsc::{self, RecvTimeoutError};
+/// Dropping the sender stops the sampler without waiting in the media loop.
+pub fn start(slot: &Latest) -> Option<mpsc::Sender<()>> {
+    let (guard, stop) = mpsc::channel();
+    let slot = slot.clone();
+    std::thread::Builder::new()
+        .name("stream-load".into())
+        .spawn(move || {
+            let mut sampler = Sampler::new();
+            while stop.recv_timeout(Duration::from_secs(1)) == Err(RecvTimeoutError::Timeout) {
+                slot.publish(sampler.read());
+            }
+        })
+        .ok()?;
+    Some(guard)
+}
+fn engine_kind(name: &[u16]) -> String {
+    let mut name = String::from_utf16_lossy(name);
+    name.make_ascii_lowercase();
+    name.rsplit_once("_engtype_")
+        .map_or("", |(_, kind)| kind.split('#').next().unwrap_or_default())
+        .to_owned()
+}
 use std::{
     ptr,
     time::{Duration, Instant},
@@ -74,7 +97,7 @@ impl Engines {
         }
         Some(s)
     }
-    fn sample(&mut self) -> Option<f64> {
+    fn sample(&mut self, load: &mut Load) -> Option<()> {
         // SAFETY: both handles belong to this logger thread. Size and count are
         // validated before reading the aligned item and string storage.
         unsafe {
@@ -111,7 +134,7 @@ impl Engines {
                 return None;
             }
             let base = self.storage.as_ptr() as usize;
-            let mut peak = None::<f64>;
+
             for item in &self.storage[..count as usize] {
                 let name = item.szName;
                 if allocated < self.prefix.len() * 2
@@ -130,21 +153,31 @@ impl Engines {
                 if let Some(value) =
                     valid_engine(short, &self.prefix, v.CStatus, v.Anonymous.doubleValue)
                 {
-                    peak = Some(peak.unwrap_or(0.0).max(value));
+                    // PDH stores the nul-terminated name in the same allocation.
+                    let limit = (base + allocated - name as usize) / 2;
+                    let len = (self.prefix.len()..limit.min(512)).find(|&n| *name.add(n) == 0);
+                    if let Some(len) = len {
+                        load.record(&engine_kind(std::slice::from_raw_parts(name, len)), value);
+                    }
                 }
             }
-            peak
+            Some(())
         }
     }
 }
-pub(crate) struct Sampler {
+pub struct Sampler {
     previous: Option<u64>,
     start: Instant,
     cpus: u32,
     gpu: Option<Engines>,
 }
+impl Default for Sampler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 impl Sampler {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         // SAFETY: documented query for all active logical CPUs across groups.
         let cpus = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
         let gpu = Engines::open();
@@ -155,7 +188,10 @@ impl Sampler {
             gpu,
         }
     }
-    pub(crate) fn sample(&mut self) -> Value {
+    pub fn sample(&mut self) -> serde_json::Value {
+        self.read().diagnostics()
+    }
+    fn read(&mut self) -> Sample {
         let now = Instant::now();
         let elapsed = now.duration_since(self.start);
         let current = ticks();
@@ -165,30 +201,19 @@ impl Sampler {
             .and_then(|(a, b)| cpu_percent(a, b, elapsed, self.cpus));
         self.previous = current;
         self.start = now;
-        let gpu = self.gpu.as_mut().and_then(Engines::sample);
-        json!({"interval_ms":elapsed.as_millis(),"cpu_process_pct":cpu,"gpu_process_busiest_engine_pct":gpu})
-    }
-}
-pub(super) fn enrich(entry: &mut Value) {
-    thread_local! {static STATE:std::cell::RefCell<Option<Sampler>>=const{std::cell::RefCell::new(None)};}
-    let event = entry["event"].as_str().unwrap_or_default();
-    if event == "logging_disabled" {
-        STATE.with_borrow_mut(|s| *s = None);
-        return;
-    }
-    if event != "decoder_sample" {
-        return;
-    }
-    let usage = STATE.with_borrow_mut(|slot| {
-        if let Some(s) = slot {
-            if s.start.elapsed() <= Duration::from_secs(3) {
-                return s.sample();
-            }
+        let mut load = Load {
+            cpu: cpu.map(|n| (n * 10.).round() as u16),
+            ..Default::default()
+        };
+        if let Some(gpu) = &mut self.gpu {
+            gpu.sample(&mut load);
         }
-        *slot = Some(Sampler::new());
-        Value::Null
-    });
-    entry["details"]["process_load"] = usage;
+        Sample {
+            load,
+            at: now,
+            interval: elapsed,
+        }
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -217,16 +242,25 @@ mod tests {
         }
     }
     #[test]
-    fn logger_resets_between_runs() {
-        let mut entry = json!({"event":"decoder_sample","details":{}});
-        enrich(&mut entry);
-        assert!(entry["details"]["process_load"].is_null());
-        enrich(&mut entry);
-        let v = &entry["details"]["process_load"];
-        assert_eq!(v.as_object().unwrap().len(), 3);
-        assert!(v["interval_ms"].is_number());
-        enrich(&mut json!({"event":"logging_disabled"}));
-        enrich(&mut entry);
-        assert!(entry["details"]["process_load"].is_null());
+    fn counter_names_and_sampler_lifecycle() {
+        for (name, kind) in [
+            ("pid_42_luid_0_eng_0_engtype_VideoDecode#1", "videodecode"),
+            ("x_engtype_3D", "3d"),
+            ("unknown", ""),
+        ] {
+            assert_eq!(engine_kind(&name.encode_utf16().collect::<Vec<_>>()), kind);
+        }
+        let mut sampler = Sampler::default();
+        assert!(sampler.sample()["interval_ms"].is_number());
+        let slot = Latest::default();
+        let guard = start(&slot).unwrap();
+        for _ in 0..60 {
+            if slot.get(Instant::now()).is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        drop(guard);
+        assert!(slot.get(Instant::now()).is_some());
     }
 }

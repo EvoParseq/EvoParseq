@@ -16,6 +16,9 @@ pub mod congestion;
 #[path = "../../../shared/src/connection_settings.rs"]
 pub mod connection_settings;
 pub mod control;
+pub mod load;
+#[cfg(windows)]
+pub mod load_windows;
 pub mod cursor;
 #[cfg(all(windows, feature = "host-capture"))]
 mod cursorless_capture;
