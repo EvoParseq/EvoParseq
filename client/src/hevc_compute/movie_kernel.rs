@@ -366,22 +366,25 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
                 edgeData[edgeOffset+(top?65+k:63-k)]=int(picture[sampleOffset(tx,ty,c)]);
             }
             if(lane==0)edgeData[edgeOffset+64]=int(picture[sampleOffset(x-1,y-1,c)]);
-        }else if(lane<extent){
+        }else{
             uint lastX=x-uint(x>0u);
             uint lastY=y-uint(y>firstY);
-            uint topX=x+min(lane,availTop-1u);
-            uint leftY=y+min(lane,availLeft-1u);
-            // Edge substitution uses the nearest available sample.
-            uint a=sampleOffset(y>firstY?topX:lastX,lastY,c);
-            uint b=sampleOffset(lastX,x>0u?leftY:lastY,c);
             bool origin=x==0u && y==firstY;
-            int topValue=origin?128:int(picture[a]);
-            int leftValue=origin?128:int(picture[b]);
-            edgeData[edgeOffset+65+lane]=topValue;
-            edgeData[edgeOffset+63-lane]=leftValue;
-            // Each participating lane folds one independent DC term
-            // while loading its edges, before the existing barrier.
-            if(mode==1)dcPairs[dcOffset+lane]=topValue+leftValue;
+            // A 32x32 planar or angular prediction can consume both
+            // 64-sample edges, even when the group has only 32 lanes.
+            [loop]for(uint k=lane;k<extent;k+=lanes){
+                uint topX=x+min(k,availTop-1u);
+                uint leftY=y+min(k,availLeft-1u);
+                // Edge substitution uses the nearest available sample.
+                uint a=sampleOffset(y>firstY?topX:lastX,lastY,c);
+                uint b=sampleOffset(lastX,x>0u?leftY:lastY,c);
+                int topValue=origin?128:int(picture[a]);
+                int leftValue=origin?128:int(picture[b]);
+                edgeData[edgeOffset+65+k]=topValue;
+                edgeData[edgeOffset+63-k]=leftValue;
+                // DC only reads n samples per edge.
+                if(mode==1)dcPairs[dcOffset+k]=topValue+leftValue;
+            }
             if(lane==0)edgeData[edgeOffset+64]=origin?128:int(picture[sampleOffset(lastX,lastY,c)]);
         }
         GroupMemoryBarrierWithGroupSync();

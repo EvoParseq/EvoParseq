@@ -378,13 +378,11 @@ mod tests {
     // Synthetic WARP buffers only. No stream or live decoder participates.
     #[test]
     fn inverse8_xe_matches_generic_for_sparse_skip_dc_and_tail() -> Result<()> {
-        use super::super::live::picture_view;
-        use windows::Win32::Graphics::{
-            Direct3D::D3D_DRIVER_TYPE_WARP, Dxgi::Common::DXGI_FORMAT_R32_UINT,
-        };
-        let gpu = Gpu::new(None, D3D_DRIVER_TYPE_WARP)?;
-        let ctx = &gpu.ctx;
-        let header = gpu.buffer(5, Some(&[0, 0, 0, 32, 32]))?;
+        let gpu = Gpu::new(
+            None,
+            windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
+        )?;
+        let kernels = [gpu.compile(s!("inverse8"))?, gpu.compile(s!("inverse8Xe"))?];
         // One CTU. One chunk contains 15 coded TUs and an inactive lane group.
         let meta = 256 + 3 + 96;
         let chunk = meta + 96 + 32 + 2;
@@ -405,13 +403,72 @@ mod tests {
                 }
             }
         }
+
+        for qp in [0, 19, 29] {
+            jobs[208] = qp;
+            let outputs = compare_kernels(&gpu, &kernels, &jobs, &input, 16)?;
+            assert_eq!(outputs[0], outputs[1], "QP {qp}");
+            assert_ne!(outputs[0][0], input[0]);
+            for y in 24..32 {
+                let tail = y * 32 + 24..y * 32 + 32;
+                assert_eq!(outputs[1][tail.clone()], input[tail]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn xe_full_32x32_planar_and_angular_edges() -> Result<()> {
+        let gpu = Gpu::new(
+            None,
+            windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
+        )?;
+        let kernels = [
+            gpu.compile(s!("moviePredict"))?,
+            gpu.compile(s!("moviePredictXe"))?,
+        ];
+        let mut jobs = [0u32; 512];
+        // Two CTUs in a slice. Predict the right luma block from a ramp
+        // on its left. Both extended edges must replicate their endpoints.
+        let mut input = [0u32; 2048];
+        for y in 0..32 {
+            input[y * 64 + 31] = 32 + 6 * y as u32;
+        }
+        for mode in [0, 2, 34, 3, 33, 1, 10, 26] {
+            jobs[256 + 6] = 32 | (mode << 22) | (3 << 28);
+            let outputs = compare_kernels(&gpu, &kernels, &jobs, &input, 1)?;
+            assert_eq!(outputs[0], outputs[1], "mode {mode}");
+            let corner = outputs[1][2047];
+            match mode {
+                0 => assert_eq!(corner, 125),
+                2 => assert_eq!(corner, 218),
+                34 => assert_eq!(corner, 32),
+                _ => assert!(corner > 0),
+            }
+        }
+        Ok(())
+    }
+
+    fn compare_kernels<const N: usize>(
+        gpu: &Gpu,
+        kernels: &[ID3D11ComputeShader; 2],
+        jobs: &[u32; 512],
+        input: &[u32; N],
+        groups: u32,
+    ) -> Result<[[u32; N]; 2]> {
+        use super::super::live::picture_view;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+        let ctx = &gpu.ctx;
+        let header = gpu.buffer(5, Some(&[0, 0, 0, N as u32 / 32, 32]))?;
         let table = gpu.buffer(jobs.len() as u32, None)?;
-        let picture = picture_view(&gpu.device, 1024, DXGI_FORMAT_R32_UINT)?;
+        let picture = picture_view(&gpu.device, N as u32, DXGI_FORMAT_R32_UINT)?;
         let views = [Some(gpu.view(&table)?), Some(picture.clone())];
         let mut srv = None;
         let mut staging = None;
-        let kernels = [gpu.compile(s!("inverse8"))?, gpu.compile(s!("inverse8Xe"))?];
-        // SAFETY: one 32x32 R32 fixture and an equally sized staging buffer.
+        let mut limits = None;
+        let mut counts = [0u32; 60];
+        counts[20] = 1;
+        // SAFETY: one fixed-size R32 fixture and an equally sized staging buffer.
         // Upload slices exactly span their resources. Unmap before assertions.
         unsafe {
             let surface = picture.GetResource()?;
@@ -419,7 +476,7 @@ mod tests {
                 .CreateShaderResourceView(&header, None, Some(&mut srv))?;
             gpu.device.CreateBuffer(
                 &D3D11_BUFFER_DESC {
-                    ByteWidth: 4096,
+                    ByteWidth: (N * 4) as u32,
                     Usage: D3D11_USAGE_STAGING,
                     CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
                     ..Default::default()
@@ -427,36 +484,38 @@ mod tests {
                 None,
                 Some(&mut staging),
             )?;
-            let staging = staging.context("inverse fixture")?;
-            for qp in [0, 19, 29] {
-                jobs[208] = qp;
-                ctx.UpdateSubresource(&table, 0, None, jobs.as_ptr().cast(), 0, 0);
-                let mut outputs = [[0u32; 1024]; 2];
-                for (kernel, out) in kernels.iter().zip(&mut outputs) {
-                    ctx.UpdateSubresource(&surface, 0, None, input.as_ptr().cast(), 0, 0);
-                    ctx.CSSetShaderResources(0, Some(std::slice::from_ref(&srv)));
-                    ctx.CSSetUnorderedAccessViews(0, 2, Some(views.as_ptr()), None);
-                    ctx.CSSetShader(kernel, None);
-                    ctx.Dispatch(16, 1, 1);
-                    ctx.ClearState();
-                    ctx.CopyResource(&staging, &surface);
-                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                    ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-                    out.copy_from_slice(std::slice::from_raw_parts(
-                        mapped.pData.cast::<u32>(),
-                        1024,
-                    ));
-                    ctx.Unmap(&staging, 0);
-                }
-                assert_eq!(outputs[0], outputs[1], "QP {qp}");
-                assert_ne!(outputs[0][0], input[0]);
-                for y in 24..32 {
-                    let tail = y * 32 + 24..y * 32 + 32;
-                    assert_eq!(outputs[1][tail.clone()], input[tail]);
-                }
+            let staging = staging.context("shader fixture")?;
+            gpu.device.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: 240,
+                    BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut limits),
+            )?;
+            let limit_buffer = limits.context("prediction limits")?;
+            ctx.UpdateSubresource(&limit_buffer, 0, None, counts.as_ptr().cast(), 0, 0);
+            let bindings = [Some(limit_buffer)];
+
+            ctx.UpdateSubresource(&table, 0, None, jobs.as_ptr().cast(), 0, 0);
+            let mut outputs = [[0u32; N]; 2];
+            for (kernel, out) in kernels.iter().zip(&mut outputs) {
+                ctx.UpdateSubresource(&surface, 0, None, input.as_ptr().cast(), 0, 0);
+                ctx.CSSetShaderResources(0, Some(std::slice::from_ref(&srv)));
+                ctx.CSSetUnorderedAccessViews(0, 2, Some(views.as_ptr()), None);
+                ctx.CSSetShader(kernel, None);
+                ctx.CSSetConstantBuffers(0, Some(&bindings));
+                ctx.Dispatch(groups, 1, 1);
+                ctx.ClearState();
+                ctx.CopyResource(&staging, &surface);
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                out.copy_from_slice(std::slice::from_raw_parts(mapped.pData.cast::<u32>(), N));
+                ctx.Unmap(&staging, 0);
             }
+            Ok(outputs)
         }
-        Ok(())
     }
 
     #[test]
