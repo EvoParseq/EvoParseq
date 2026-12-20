@@ -418,6 +418,65 @@ mod tests {
     }
 
     #[test]
+    fn inverse16_xe_matches_sparse_dense_skip_and_tail() -> Result<()> {
+        let gpu = Gpu::new(
+            None,
+            windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
+        )?;
+        let kernels = [
+            gpu.compile(s!("inverse16"))?,
+            gpu.compile(s!("inverse16Xe"))?,
+        ];
+        let meta = 256 + 3 + 96;
+        let mut jobs = [0u32; 512];
+        jobs[meta + 96 + 32 + 4] = 3 << 13;
+        let mut input = [0u32; 1024];
+        for (i, pixel) in input.iter_mut().enumerate() {
+            *pixel = 32768 + ((i * 431 + i / 32 * 71) % 32767) as u32 - 16383;
+        }
+        for qp in [0, 19, 29] {
+            jobs[208] = qp;
+            for log in 0..=4 {
+                jobs[meta] = log << 24;
+                jobs[meta + 1] = 16 | (1 << 22);
+                jobs[meta + 2] = (16 << 11) | (4 << 24);
+                let out = compare_kernels(&gpu, &kernels, &jobs, &input, 4)?;
+                assert_eq!(out[0], out[1], "QP {qp}, frequency log {log}");
+                assert_ne!(out[1][0], input[0]);
+                for y in 16..32 {
+                    let tail = y * 32 + 16..y * 32 + 32;
+                    assert_eq!(out[1][tail.clone()], input[tail]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn horizontal_sao_reuses_sign_across_peaks_flats_and_row_edges() -> Result<()> {
+        let gpu = Gpu::new(
+            None,
+            windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
+        )?;
+        let kernels = [
+            gpu.compile(s!("scalarSaoTest"))?,
+            gpu.compile(s!("sharedSaoTest"))?,
+        ];
+        let mut jobs = [0u32; 512];
+        jobs[0] = (33 << 16) | 0xfa31;
+        let mut input = [0u32; 1024];
+        for i in 0..4 {
+            input[i * 8..i * 8 + 8].copy_from_slice(&[0, 255, 255, 32, 1, 4, 0, 200]);
+        }
+        let out = compare_kernels(&gpu, &kernels, &jobs, &input, 1)?;
+        assert_eq!(out[0], out[1]);
+        assert_eq!(out[1][32] & 15, 0);
+        assert_eq!(out[1][35] >> 28, 0);
+        assert_ne!(out[1][33], 0);
+        Ok(())
+    }
+
+    #[test]
     fn xe_full_32x32_planar_and_angular_edges() -> Result<()> {
         let gpu = Gpu::new(
             None,
@@ -453,11 +512,13 @@ mod tests {
             interior[15 * 32 + 16 + i] = 101 + i as u32;
             interior[(16 + i) * 32 + 15] = 11 + i as u32;
         }
-        for mode in [2, 34] {
+        for mode in 0..=34 {
             jobs[256 + 3] = 16 | (16 << 11) | (mode << 22) | (2 << 28);
             let outputs = compare_kernels(&gpu, &kernels, &jobs, &interior, 1)?;
             assert_eq!(outputs[0], outputs[1], "interior {mode}");
-            assert_eq!(outputs[1][1023], if mode == 2 { 26 } else { 116 });
+            if matches!(mode, 2 | 34) {
+                assert_eq!(outputs[1][1023], if mode == 2 { 26 } else { 116 });
+            }
         }
         Ok(())
     }

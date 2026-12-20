@@ -934,7 +934,11 @@ impl Decoder {
             } else {
                 kernel!("inverse8")
             },
-            kernel!("inverse16"),
+            if vendor == super::INTEL {
+                kernel!("inverse16Xe")
+            } else {
+                kernel!("inverse16")
+            },
             if vendor == super::INTEL {
                 kernel!("inverse32Xe")
             } else {

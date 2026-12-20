@@ -495,7 +495,12 @@ impl Queue {
         }
     }
     pub fn decode_wait(&self, now: Instant) -> Option<Duration> {
-        let deadline = self.frames.front()?.present_at?;
+        self.decode_wait_for_display(now, false)
+    }
+
+    pub(crate) fn decode_wait_for_display(&self, now: Instant, pending: bool) -> Option<Duration> {
+        let front = self.frames.front()?;
+        let deadline = front.present_at?;
         // Start decoding shortly before the audio-queue target. This reuses the
         // existing compressed queue and wakeup, without holding decoded frames.
         let measured = &self.report.local_timing.decoder_residence;
@@ -505,7 +510,14 @@ impl Queue {
         let lead = if measured.count > 0 {
             measured.average_ms.clamp(0., 9.) + 1.
         } else if self.compute_playout {
-            10.
+            // Give DXGI up to 3 ms more to signal before rotating a pending
+            // reference. Keep 7 ms of reconstruction lead and never extend
+            // a late, unscheduled, random-access or catch-up decode.
+            if pending && front.picture && !front.idr && self.frames.len() == 1 {
+                7.
+            } else {
+                10.
+            }
         } else {
             2.
         };
@@ -655,7 +667,15 @@ impl Queue {
     }
 
     pub fn pop(&mut self) -> Option<Frame> {
-        if self.frames.is_empty() || self.decode_wait(Instant::now()).is_some() {
+        self.pop_for_display(false)
+    }
+
+    pub(crate) fn pop_for_display(&mut self, pending: bool) -> Option<Frame> {
+        if self.frames.is_empty()
+            || self
+                .decode_wait_for_display(Instant::now(), pending)
+                .is_some()
+        {
             return None;
         }
         self.pop_at(Instant::now())
@@ -900,6 +920,7 @@ mod tests {
         assert_eq!(q.decode_wait(now), Some(Duration::from_millis(30)));
         q.compute_playout = true;
         assert_eq!(q.decode_wait(now), Some(Duration::from_millis(22)));
+        assert_eq!(q.decode_wait_for_display(now, true), q.decode_wait(now));
         let start = now + Duration::from_millis(23);
         assert!(q.decode_wait(start).is_none());
         assert!(!q.compute_display_backlog(start));
@@ -907,6 +928,19 @@ mod tests {
         assert!(frame.idr);
         assert_eq!(frame.present_at, Some(now + Duration::from_millis(32)));
         assert_eq!(q.decode_wait(start), Some(Duration::from_millis(15)));
+        assert_eq!(
+            q.decode_wait_for_display(start, true),
+            Some(Duration::from_millis(18))
+        );
+        let early = now + Duration::from_millis(39);
+        assert!(q.decode_wait(early).is_none());
+        assert_eq!(
+            q.decode_wait_for_display(early, true),
+            Some(Duration::from_millis(2))
+        );
+        assert!(q
+            .decode_wait_for_display(now + Duration::from_millis(42), true)
+            .is_none());
         q.compute_playout = false;
         assert_eq!(q.decode_wait(start), Some(Duration::from_millis(23)));
         q.compute_playout = true;

@@ -859,7 +859,7 @@ fn run(
             {
                 // If audio delays the next decode, the last converted frame
                 // can still be displayed on the DXGI signal, without polling.
-                let audio_wait = q.decode_wait(Instant::now());
+                let audio_wait = q.decode_wait_for_display(Instant::now(), retry_display);
                 if q.report.queue_depth != 0 && audio_wait.is_none() {
                     break;
                 }
@@ -916,7 +916,15 @@ fn run(
             {
                 break;
             }
-            (q.reset_generation, q.stream_generation, q.pop())
+            (
+                q.reset_generation,
+                q.stream_generation,
+                if retry_display {
+                    q.pop_for_display(true)
+                } else {
+                    q.pop()
+                },
+            )
         };
         if next_stream != stream_generation {
             stream_generation = next_stream;

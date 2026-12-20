@@ -34,6 +34,7 @@ fn compile_evohevc() {
         "inverse8",
         "inverse8Xe",
         "inverse16",
+        "inverse16Xe",
         "inverse32",
         "inverse32Xe",
         "nativeDisplay",
