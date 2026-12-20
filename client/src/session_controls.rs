@@ -54,7 +54,23 @@ pub struct Controls {
     pub overlay_hidden: bool,
 }
 pub const OVERLAY_HINT: &str = "Hide overlay completely · Ctrl+Shift+H";
-pub const RELEASE_HINT: &str = "Release captured input · Ctrl+Shift+G";
+pub const RELEASE_HINT: &str =
+    "Release captured input · Ctrl+Shift+G\nSwitch mouse mode · Ctrl+Shift+M";
+pub fn switched(input: u8, allowed: bool) -> Option<u8> {
+    use evoparseq_core::control::{ABSOLUTE, RELATIVE};
+    match (allowed, input) {
+        (true, ABSOLUTE) => Some(RELATIVE),
+        (true, RELATIVE) => Some(ABSOLUTE),
+        _ => None,
+    }
+}
+#[test]
+fn switch_requires_active_permitted_input() {
+    assert_eq!(switched(3, true), Some(4));
+    assert_eq!(switched(4, true), Some(3));
+    assert_eq!(switched(0, true), None);
+    assert_eq!(switched(3, false), None);
+}
 pub fn relative(input: u8) -> bool {
     input == evoparseq_core::control::RELATIVE
 }

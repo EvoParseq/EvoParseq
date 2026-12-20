@@ -774,7 +774,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 super::platform::follow(window);
             }
             WM_KEYDOWN | WM_SYSKEYDOWN | super::input_capture::SHORTCUT
-                if matches!(wp, 0x47 | 0x48 | 0x4f)
+                if matches!(wp, 0x47 | 0x48 | 0x4d | 0x4f)
                     && (msg == super::input_capture::SHORTCUT
                         || super::input_capture::shortcut(wp, |key| {
                             windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
@@ -792,7 +792,32 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     if GetCapture() == hwnd {
                         ReleaseCapture();
                     }
-                    if wp == 0x4f {
+                    if wp == 0x4d {
+                        let allowed = window
+                            .panel
+                            .stats
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|s| s.permissions[0]);
+                        if let Some(mode) =
+                            crate::session_controls::switched(window.panel.state().input, allowed)
+                        {
+                            if window.released_input.lock().unwrap().is_none() {
+                                // A manual shortcut pins either direction until the user selects automatic follow again.
+                                window.automatic_input.store(false, Ordering::Release);
+                                window.cursor_anchor.lock().unwrap().reset();
+                                window.panel.change(|s| {
+                                    s.release();
+                                    s.input = mode;
+                                    s.x = 0;
+                                    s.y = 0;
+                                });
+                                window.refresh_capture();
+                                window.refresh_overlay();
+                            }
+                        }
+                    } else if wp == 0x4f {
                         window.toggle_overlay();
                     } else {
                         let mut controls = window.controls();
@@ -1466,6 +1491,13 @@ mod tests {
                 permissions: [true, false, false],
                 ..Default::default()
             });
+            window.panel.change(|s| s.input = 4);
+            for expected in [3, 4] {
+                SendMessageW(hwnd, super::super::input_capture::SHORTCUT, 0x4d, 0);
+                assert_eq!(window.panel.state().input, expected);
+                SendMessageW(hwnd, super::super::input_capture::SHORTCUT, 0x4d, 1 << 30);
+                assert_eq!(window.panel.state().input, expected);
+            }
             for preference in [3, 4] {
                 window.manual_input(preference);
                 window.panel.change(|s| s.input = 4);
