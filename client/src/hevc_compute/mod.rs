@@ -52,6 +52,8 @@ impl Gpu {
     }
     fn compile(&self, entry: PCSTR) -> Result<ID3D11ComputeShader> {
         let src = format!("{}\n{}", kernel::SOURCE, movie_kernel::SOURCE);
+        #[cfg(test)]
+        let src = format!("{src}\n{}", movie_kernel::SAO_TEST);
         let mut blob = None;
         let mut diagnostic = None;
         let mut shader = None;

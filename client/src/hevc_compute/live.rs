@@ -414,7 +414,7 @@ fn compact_supported(device: &ID3D11Device) -> bool {
             && support.OutFormatSupport2 & mask == mask
     }
 }
-fn picture_view(
+pub(super) fn picture_view(
     device: &ID3D11Device,
     samples: u32,
     format: DXGI_FORMAT,
@@ -508,6 +508,14 @@ fn prediction_edge_flags_leave_aligned_plane_origins_intact() {
             assert_eq!((descriptor >> 11) & 1, flags >> 2);
             assert_eq!((descriptor >> 22) & 63, 26);
             assert_eq!(descriptor & 3, flags & 3);
+            for log in 2..=5 {
+                let n = 1u32 << log;
+                for axis in 0..=1 {
+                    let extra = (descriptor >> axis) & 1;
+                    let limit = (n - 1) | (extra << log);
+                    assert_eq!(limit + 1, if flags & (1 << axis) == 0 { n } else { 2 * n });
+                }
+            }
         }
     }
 }
@@ -921,8 +929,16 @@ impl Decoder {
             } else {
                 kernel!("cpuBlocks")
             },
-            kernel!("inverse8"),
-            kernel!("inverse16"),
+            if vendor == super::INTEL {
+                kernel!("inverse8Xe")
+            } else {
+                kernel!("inverse8")
+            },
+            if vendor == super::INTEL {
+                kernel!("inverse16Xe")
+            } else {
+                kernel!("inverse16")
+            },
             if vendor == super::INTEL {
                 kernel!("inverse32Xe")
             } else {

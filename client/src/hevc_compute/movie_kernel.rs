@@ -268,7 +268,7 @@ static const int inverseSlope[9]={0,4096,1638,910,630,482,390,315,256};
 int projection(int k,int axis,int inv){
     return k>=0?axis*k:-axis*((128-k*inv)>>8);
 }
-int predictSample(uint mode,int i,int j,int n,uint L,uint c,int dc,bool xe){
+int predictSample(uint mode,int i,int j,int n,uint L,uint c,int dc,bool xe,int3 planar){
     if(mode==1){
         if(c==0 && n<32){
             if(i==0 && j==0)return (neighbor(-1)+neighbor(1)+2*dc+2)>>2;
@@ -296,6 +296,10 @@ int predictSample(uint mode,int i,int j,int n,uint L,uint c,int dc,bool xe){
         return refValue(refIndex,n,filtered);
     }
     if(mode==0){
+        if(xe && n*n>(c==0?64:32)){
+            int left=refValue(-1-j,n,filtered);
+            return ((n-1-i)*left+planar.x+(n-1-j)*planar.y+(1+j)*planar.z+n)>>(L+1);
+        }
         int h=(n-1-i)*refValue(-1-j,n,filtered)+(1+i)*refValue(n+1,n,filtered);
         int v=(n-1-j)*refValue(1+i,n,filtered)+(1+j)*refValue(-n-1,n,filtered);
         return (h+v+n)>>(L+1);
@@ -350,36 +354,53 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
         uint shift=c==0?0u:1u;
         uint firstY=(row*32u)>>shift;
         bool shortEdge=mode==1 || mode==10 || mode==26;
-        uint availTop=n<<(d&1),availLeft=n<<((d>>1)&1);
+        // Each edge spans n or 2*n samples. Extend the low L bits
+        // with the availability flag to form the inclusive last index.
+        uint topLimit=(n-1u)|((d&1u)<<L);
+        uint leftLimit=(n-1u)|(((d>>1)&1u)<<L);
         // Split top and left edge loads across otherwise idle lanes for
         // small blocks. DC keeps its paired sum. The two chroma half-groups
         // still own disjoint banks and the same synchronization points.
         uint extent=shortEdge?n:2*n;
-        [branch]if(xe && mode!=1 && extent*2<=lanes && x>0 && y>firstY){
+        // Modes 2 and 34 only sample one side, from index 2 to 2*n.
+        // Even the smoothing tap nearest the corner stays on that side.
+        // Keep slice and image boundaries on the shared substitution path.
+        [branch]if(xe && (mode==2 || mode==34) && x>0 && y>firstY){
+            bool top=mode==34;
+            [loop]for(uint k=lane;k<extent;k+=lanes){
+                uint tx=top?x+min(k,topLimit):x-1;
+                uint ty=top?y-1:y+min(k,leftLimit);
+                edgeData[edgeOffset+(top?65+k:63-k)]=int(picture[sampleOffset(tx,ty,c)]);
+            }
+        }else if(xe && mode!=1 && extent*2<=lanes && x>0 && y>firstY){
             if(lane<extent*2){
                 bool top=lane<extent;
                 uint k=lane&(extent-1);
-                uint tx=top?x+min(k,availTop-1):x-1;
-                uint ty=top?y-1:y+min(k,availLeft-1);
+                uint tx=top?x+min(k,topLimit):x-1;
+                uint ty=top?y-1:y+min(k,leftLimit);
                 edgeData[edgeOffset+(top?65+k:63-k)]=int(picture[sampleOffset(tx,ty,c)]);
             }
             if(lane==0)edgeData[edgeOffset+64]=int(picture[sampleOffset(x-1,y-1,c)]);
-        }else if(lane<extent){
+        }else{
             uint lastX=x-uint(x>0u);
             uint lastY=y-uint(y>firstY);
-            uint topX=x+min(lane,availTop-1u);
-            uint leftY=y+min(lane,availLeft-1u);
-            // Edge substitution uses the nearest available sample.
-            uint a=sampleOffset(y>firstY?topX:lastX,lastY,c);
-            uint b=sampleOffset(lastX,x>0u?leftY:lastY,c);
             bool origin=x==0u && y==firstY;
-            int topValue=origin?128:int(picture[a]);
-            int leftValue=origin?128:int(picture[b]);
-            edgeData[edgeOffset+65+lane]=topValue;
-            edgeData[edgeOffset+63-lane]=leftValue;
-            // Each participating lane folds one independent DC term
-            // while loading its edges, before the existing barrier.
-            if(mode==1)dcPairs[dcOffset+lane]=topValue+leftValue;
+            // Planar consumes through n+1 and one smoothing tap.
+            // A full luma edge fits 64 lanes, chroma fits its 32-lane half.
+            uint needed=xe && mode==0?n+2:extent;
+            [loop]for(uint k=lane;k<needed;k+=lanes){
+                uint topX=x+min(k,topLimit);
+                uint leftY=y+min(k,leftLimit);
+                // Edge substitution uses the nearest available sample.
+                uint a=sampleOffset(y>firstY?topX:lastX,lastY,c);
+                uint b=sampleOffset(lastX,x>0u?leftY:lastY,c);
+                int topValue=origin?128:int(picture[a]);
+                int leftValue=origin?128:int(picture[b]);
+                edgeData[edgeOffset+65+k]=topValue;
+                edgeData[edgeOffset+63-k]=leftValue;
+                // DC only reads n samples per edge.
+                if(mode==1 && k<n)dcPairs[dcOffset+k]=topValue+leftValue;
+            }
             if(lane==0)edgeData[edgeOffset+64]=origin?128:int(picture[sampleOffset(lastX,lastY,c)]);
         }
         GroupMemoryBarrierWithGroupSync();
@@ -393,14 +414,28 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
             }
             dc=sum>>(L+1);
         }
+        // n divides the lane count. Each lane keeps its column and
+        // both planar endpoints across all rows assigned to it.
+        int3 planar=0;
+        if(xe && mode==0 && n*n>lanes){
+            int column=int(lane&(n-1));
+            bool smoothPlane=c==0 && n>4;
+            planar=int3((column+1)*refValue(int(n)+1,n,smoothPlane),
+                        refValue(column+1,n,smoothPlane),
+                        refValue(-int(n)-1,n,smoothPlane));
+        }
         [loop]for(uint t=lane;t<n*n;t+=lanes){
             uint dx=t&(n-1),dy=t>>L;
             uint loc=sampleOffset(x+dx,y+dy,c);
-            int sampleYuv=predictSample(mode,int(dx),int(dy),int(n),L,c,dc,xe);
+            int sampleYuv=predictSample(mode,int(dx),int(dy),int(n),L,c,dc,xe,planar);
             [branch]if(coded)sampleYuv+=residualAt(loc);
             picture[loc]=uint(clamp(sampleYuv,0,255));
         }
-        AllMemoryBarrierWithGroupSync();
+        // Each group owns an independent slice row and disjoint planes.
+        // firstY prevents reading a preceding slice. Both chroma halves
+        // share the same count from the uniform buffer. Only a successor
+        // in this group needs a barrier before the next dispatch.
+        if(!xe || block+1<count){AllMemoryBarrierWithGroupSync();}
     }
 }
 [numthreads(64,1,1)]
@@ -452,15 +487,10 @@ int weight(uint k,uint pos,uint L,bool sine){
     return a>32?-magnitude:magnitude;
 }
 // Each 4x4 workgroup handles four independent blocks. Larger kernels
-// reserve only their own transform size, with a separate 32x32 Xe variant.
+// reserve only their own transform size, with dedicated 8x8, 16x16 and 32x32 Xe variants.
 // A mirrored DCT output shares the even terms and negates the odd terms.
 // Keep the DST and 4x4 blocks scalar to preserve their lane utilization.
-#define INVERSE_KERNEL(NAME,L,lanes,SIZE,VSTAGE,DEQUANT) \
-groupshared int VSTAGE[SIZE]; \
-groupshared int DEQUANT[SIZE]; \
- \
-[numthreads(lanes,1,1)] \
-void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
+#define TRANSFORM_JOB(L,lanes) \
     uint chunk=uint(jobs[chunkList(L-2)+id.y]); \
     uint r=chunk>>26; \
     uint stepSize=L==2?16:lanes; \
@@ -475,8 +505,15 @@ void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
     uint end=coded?n*n:0; \
     uint freqLog=skip?uint(L):min(uint(L),(d>>24)&7u); \
     uint freq=1u<<freqLog; \
-    bool dcOnly=coded && freqLog==0 && !sine && !skip; \
+    bool dcOnly=coded && freqLog==0 && !sine && !skip;
+
+#define INVERSE_KERNEL(NAME,L,lanes,SIZE,VSTAGE,DEQUANT) \
+groupshared int VSTAGE[SIZE]; \
+groupshared int DEQUANT[SIZE]; \
  \
+[numthreads(lanes,1,1)] \
+void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
+    TRANSFORM_JOB(L,lanes) \
     [loop]for(uint j=lane;j<(coded?freq*freq:0);j+=stepSize){ \
         uint p=sampleOffset(x+(j&(freq-1)),y+(j>>freqLog),c); \
         int value=inverseQ(residualAt(p),gain,L); \
@@ -589,6 +626,108 @@ void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
         if(L>=3)picture[sampleOffset(x+n-1-u,y+v,c)]=pendingValue(dcOnly?evenSum:((evenSum-oddSum)>>12)); \
     } \
 }
+// On Xe each lane owns a mirrored pair. Keep the 8-point even
+// butterfly in registers, avoiding a shared-memory round trip per axis.
+// Rows are output positions 0..3, columns are odd frequencies 1,3,5,7.
+static const int4 odd8[4]={
+    int4(89,75,50,18),int4(75,-18,-89,-50),
+    int4(50,-89,18,75),int4(18,-50,75,-89)
+};
+int2 mirrored8(int4 e,int4 o,uint pos,int bias){
+    int a=64*(e.x+((pos==0 || pos==3)?e.z:-e.z))+bias;
+    int b=(pos==0 || pos==3)?83*e.y+36*e.w:36*e.y-83*e.w;
+    int evenPart=pos<2?a+b:a-b;
+    int4 terms=odd8[pos]*o;
+    int oddPart=terms.x+terms.y+terms.z+terms.w;
+    return int2(evenPart+oddPart,evenPart-oddPart);
+}
+groupshared int xeCoeff[64];
+groupshared int xeVertical[64];
+[numthreads(32,1,1)]
+void inverse8Xe(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){
+    TRANSFORM_JOB(3,32)
+    uint col=tid&7,pos=tid>>3;
+    // Each lane initializes both slots unconditionally. Skip forces
+    // freq=8 in TRANSFORM_JOB and uses the same inverseQ as inverse8.
+    // Only the full butterfly path consumes xeVertical after the barrier.
+    [unroll]for(uint halfIndex=0;halfIndex<2;halfIndex++){
+        uint j=tid+32*halfIndex;
+        uint v=j>>3;
+        int value=0;
+        [branch]if(coded && col<freq && v<freq){
+            value=inverseQ(residualAt(sampleOffset(x+col,y+v,c)),gain,3);
+            if(dcOnly)value=(2048+64*((64+64*value)>>7))>>12;
+        }
+        xeCoeff[j]=value;
+    }
+    AllMemoryBarrierWithGroupSync();
+    if(coded && !skip && !dcOnly){
+        int4 e=int4(xeCoeff[col],xeCoeff[col+16],xeCoeff[col+32],xeCoeff[col+48]);
+        int4 o=int4(xeCoeff[col+8],xeCoeff[col+24],xeCoeff[col+40],xeCoeff[col+56]);
+        int2 pair=clamp(mirrored8(e,o,pos,64)>>7,-32768,32767);
+        xeVertical[tid]=pair.x;
+        xeVertical[(7-pos)*8+col]=pair.y;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if(!coded)return;
+    uint row=col*8;
+    int2 result;
+    if(dcOnly)result=xeCoeff[0];
+    else if(skip)result=(int2(xeCoeff[row+pos],xeCoeff[row+7-pos])+16)>>5;
+    else{
+        int4 e=int4(xeVertical[row],xeVertical[row+2],xeVertical[row+4],xeVertical[row+6]);
+        int4 o=int4(xeVertical[row+1],xeVertical[row+3],xeVertical[row+5],xeVertical[row+7]);
+        result=mirrored8(e,o,pos,2048)>>12;
+    }
+    picture[sampleOffset(x+pos,y+col,c)]=pendingValue(result.x);
+    picture[sampleOffset(x+7-pos,y+col,c)]=pendingValue(result.y);
+}
+// Each Xe lane owns a 16-point mirrored pair. Fold the even
+// frequencies into the existing 8-point butterfly without rounding.
+groupshared int xe16[256];
+int2 mirrored16(uint base,uint stride,uint pos,int bias){
+    int4 e=int4(xe16[base],xe16[base+4*stride],xe16[base+8*stride],xe16[base+12*stride]);
+    int4 o=int4(xe16[base+2*stride],xe16[base+6*stride],xe16[base+10*stride],xe16[base+14*stride]);
+    int2 pair=mirrored8(e,o,min(pos,7u-pos),bias);
+    int evenPart=pos<4?pair.x:pair.y;
+    int oddPart=0;
+    [unroll]for(uint k=1;k<16;k+=2)
+        oddPart+=weight(k,pos,4,false)*xe16[base+k*stride];
+    return int2(evenPart+oddPart,evenPart-oddPart);
+}
+[numthreads(128,1,1)]
+void inverse16Xe(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){
+    TRANSFORM_JOB(4,128)
+    uint col=tid&15,pos=tid>>4;
+    [unroll]for(uint part=0;part<2;part++){
+        uint v=pos+8*part;
+        int value=0;
+        [branch]if(coded && col<freq && v<freq){
+            value=inverseQ(residualAt(sampleOffset(x+col,y+v,c)),gain,4);
+            if(dcOnly)value=(2048+64*((64+64*value)>>7))>>12;
+        }
+        xe16[16*v+col]=value;
+    }
+    AllMemoryBarrierWithGroupSync();
+    int2 vertical=0;
+    if(coded && !skip && !dcOnly && col<freq)
+        vertical=clamp(mirrored16(col,16,pos,64)>>7,-32768,32767);
+    // Reuse the same 1 KiB tile after all coefficient reads finish.
+    GroupMemoryBarrierWithGroupSync();
+    if(!skip && !dcOnly){
+        xe16[tid]=vertical.x;
+        xe16[(15-pos)*16+col]=vertical.y;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if(!coded)return;
+    uint row=col*16;
+    int2 result;
+    if(dcOnly)result=xe16[0];
+    else if(skip)result=(int2(xe16[row+pos],xe16[row+15-pos])+16)>>5;
+    else result=mirrored16(row,1,pos,2048)>>12;
+    picture[sampleOffset(x+pos,y+col,c)]=pendingValue(result.x);
+    picture[sampleOffset(x+15-pos,y+col,c)]=pendingValue(result.y);
+}
 INVERSE_KERNEL(inverse4,2,64,64,inverse4V,inverse4D)
 INVERSE_KERNEL(inverse8,3,64,64,inverse8V,inverse8D)
 INVERSE_KERNEL(inverse16,4,64,256,inverse16V,inverse16D)
@@ -693,6 +832,28 @@ void movieHorizontal(uint3 id:SV_DispatchThreadID){deblock(id,false);}
 
 // Reuse the now-dead descriptor storage for signed 4-bit SAO corrections.
 // Separate classification from application so all neighbours are original.
+int saoEntry(uint params,uint which){
+    uint entry=(params>>(which*4))&15;
+    return (entry&8)!=0?-int(entry&7):int(entry);
+}
+// Horizontal EO. The right comparison becomes the negated left
+// comparison of the next pixel. Clamp both halo reads to this row.
+uint horizontalSao(uint loc,uint x,uint w,uint params){
+    int current=int(picture[loc]);
+    int left=sign(current-int(picture[loc-uint(x!=0)]));
+    uint packed=0;
+    [unroll]for(uint j=0;j<8;j++){
+        int next=int(picture[loc+min(j+1,w-x-1)]);
+        int right=sign(current-next);
+        int cls=left+right;
+        uint which=uint(cls<0?cls+2:cls+1);
+        int delta=(x+j==0 || x+j+1==w || cls==0)?0:saoEntry(params,which);
+        packed|=(uint(delta)&15)<<(4*j);
+        left=-right;
+        current=next;
+    }
+    return packed;
+}
 int correction(uint x,uint y,uint c,uint params,uint loc){
     uint kind=params>>16;
     if(kind==0)return 0;
@@ -711,8 +872,7 @@ int correction(uint x,uint y,uint c,uint params,uint loc){
         if(cls==0)return 0;
         which=uint(cls<0?cls+2:cls+1);
     }
-    uint entry=(params>>(which*4))&15;
-    return (entry&8)!=0?-int(entry&7):int(entry);
+    return saoEntry(params,which);
 }
 // Each entry owns a disjoint 16x16 area. Both passes consume the same
 // compact list, so no delta from an inactive area can survive into apply.
@@ -732,7 +892,11 @@ void movieClassify(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
     uint loc=saoLocation(gid.y,lane,x,y,c,ctu);
     uint params=uint(jobs[256+ctu*3+c]);
     uint packedDelta=0;
-    [unroll]for(uint j=0;j<8;j++)packedDelta|=(uint(correction(x+j,y,c,params,loc+j))&15)<<(4*j);
+    [branch]if((params>>16)==33){
+        packedDelta=horizontalSao(loc,x,wide()>>uint(c!=0),params);
+    }else{
+        [unroll]for(uint j=0;j<8;j++)packedDelta|=(uint(correction(x+j,y,c,params,loc+j))&15)<<(4*j);
+    }
     jobs[descBase()+loc/8]=int(packedDelta);
 }
 [numthreads(32,1,1)]
@@ -1059,5 +1223,22 @@ void liveDisplay(uint3 id:SV_DispatchThreadID,uint3 localId:SV_GroupThreadID,uin
         rgba=bt709(planeValue(pixel-0.5,0),chroma);
     }
     outputRgb[id.xy]=rgba;
+}
+"#;
+
+#[cfg(test)]
+pub(super) const SAO_TEST: &str = r#"
+// Synthetic row only. Write packed deltas outside the source row.
+[numthreads(4,1,1)]
+void scalarSaoTest(uint lane:SV_GroupIndex){
+    uint x=lane*8;
+    uint delta=0;
+    [unroll]for(uint j=0;j<8;j++)
+        delta|=(uint(correction(x+j,0,0,uint(jobs[0]),x+j))&15)<<(4*j);
+    picture[32+lane]=delta;
+}
+[numthreads(4,1,1)]
+void sharedSaoTest(uint lane:SV_GroupIndex){
+    picture[32+lane]=horizontalSao(lane*8,lane*8,32,uint(jobs[0]));
 }
 "#;
