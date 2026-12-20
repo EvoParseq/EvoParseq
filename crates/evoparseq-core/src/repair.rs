@@ -74,6 +74,14 @@ impl Repair {
     pub fn clear(&mut self) {
         self.history.clear();
     }
+    // Each slice has a distinct transport frame number, including at wrap.
+    // Keep repair history and parity for every slice of the completed IDR.
+    pub fn retain_picture(&mut self, outbox: &mut Outbox, last: u32, index: u8) {
+        let current = |frame| last.wrapping_sub(frame) <= u32::from(index);
+        self.history.retain(|p| current(p.header.frame));
+        outbox.queue.retain(|p| current(p.frame));
+    }
+
     pub fn finish(&mut self, frame: Sending) {
         let now = frame.queued_at_us;
         self.history.retain(|f| f.expires() > now);
@@ -328,11 +336,6 @@ impl Outbox {
         self.acknowledged += (before - self.queue.len()) as u64;
     }
 
-    // Only the just-completed IDR can still have useful queued protection.
-    pub fn retain_frame(&mut self, frame: u32) {
-        self.queue.retain(|p| p.frame == frame);
-    }
-
     pub fn ready(
         &mut self,
         now: u64,
@@ -527,6 +530,31 @@ mod tests {
         assert!(r.history.is_empty());
     }
     #[test]
+    fn completed_idr_keeps_earlier_slices_and_parity_across_wrap() {
+        let mut repair = Repair::default();
+        let mut q = Outbox::default();
+        for number in [u32::MAX - 1, u32::MAX, 0] {
+            let mut frame = sending(0, 2);
+            frame.header.frame = number;
+            let mut packet = Vec::new();
+            Header {
+                part: 0,
+                ..frame.header
+            }
+            .encode(b"fec", &mut packet)
+            .unwrap();
+            q.push(&packet, 100_000, Kind::Parity).unwrap();
+            repair.finish(frame);
+        }
+        repair.retain_picture(&mut q, 0, 1);
+        assert_eq!(repair.history.len(), 2);
+        assert_eq!(repair.history[0].header.frame, u32::MAX);
+        assert_eq!(q.queue.len(), 2);
+        assert_eq!(q.queue[0].frame, u32::MAX);
+        assert_eq!(q.queue[1].frame, 0);
+    }
+
+    #[test]
     fn recovery_shares_wire_credit_and_rechecks_delivery() {
         let mut q = Outbox::default();
         let mut frame = sending(0, 3);
@@ -566,7 +594,7 @@ mod tests {
         q.pop_at(index);
         assert!(q.ready(3, 5000, &pacer, Some(&frame)).is_none());
         q.push(&parity, 110_000, Kind::Parity).unwrap();
-        q.retain_frame(0);
+        Repair::default().retain_picture(&mut q, 0, 0);
         assert_eq!(q.queue.len(), 1);
         assert!(q.queue[0].kind == Kind::Retry);
         assert!(q.ready(3, 5000, &pacer, None).is_some());

@@ -606,7 +606,8 @@ fn feedback_during_recovery_does_not_consume_the_next_request() {
 #[derive(Default)]
 struct KeyRequests {
     last: Option<u64>,
-    next_tile: Option<u8>,
+    next_chunk: Option<u8>,
+    partial_at: u64,
     sent_key: Option<u32>,
     last_complete: Option<u64>,
     burst_guard: bool,
@@ -614,20 +615,48 @@ struct KeyRequests {
 }
 #[cfg(any(feature = "host-capture", test))]
 impl KeyRequests {
-    // Only the final datagram of the final unit completes a response.
-    // AV1 continuations do not carry the key flag.
-    fn sent_av1(&mut self, chunk: Option<(u8, bool, bool)>, key: bool, sequence: u32) {
-        let (index, last, _) = chunk.unwrap_or((0, true, key));
-        let follows = index != 0 && self.next_tile == Some(index);
-        self.next_tile = None;
-        if key || follows {
-            if last {
-                self.sent_key = Some(sequence);
-            } else {
-                self.next_tile = Some(index + 1);
-            }
+    // Only chunk zero carries KEY. Advance only after a successful final
+    // datagram and require every continuation in order before recording its ACK.
+    fn sent_unit(
+        &mut self,
+        chunk: Option<(u8, bool, bool)>,
+        key: bool,
+        sequence: u32,
+    ) -> Option<u8> {
+        let (index, last, key) = chunk.unwrap_or((0, true, key));
+        let follows = self.next_chunk.take() == Some(index);
+        if !(key || follows) {
+            return None;
         }
+        if !last {
+            self.next_chunk = Some(index + 1);
+            return None;
+        }
+        self.sent_key = Some(sequence);
+        Some(index)
     }
+
+    fn sent_video(
+        &mut self,
+        bytes: &[u8],
+        key: bool,
+        sequence: u32,
+        now: u64,
+        codec: crate::config::VideoCodec,
+    ) -> Result<Option<u8>> {
+        let last = self.sent_unit(crate::subframe::flags(bytes)?, key, sequence);
+        if codec == crate::config::VideoCodec::Av1 {
+            return Ok(None);
+        }
+        if self.next_chunk.is_some() {
+            self.partial_at = now;
+        }
+        if last.is_some() {
+            self.completed(now, sequence);
+        }
+        Ok(last)
+    }
+
     fn av1_request(
         &mut self,
         now: u64,
@@ -663,7 +692,10 @@ impl KeyRequests {
         recovering: bool,
         ack: crate::recovery::Ack,
     ) -> bool {
-        if recovering {
+        // Never block recovery indefinitely if the encoder loses a tail.
+        if recovering
+            || (self.next_chunk.is_some() && now.saturating_sub(self.partial_at) < 100_000)
+        {
             return false;
         }
         // Keep the first fresh rejection responsive. During a burst give
@@ -718,26 +750,72 @@ fn completed_idrs_coalesce_bursts_without_suppressing_later_recovery() {
 }
 
 #[test]
+fn hevc_subframe_idr_completes_only_after_the_final_slice() {
+    use crate::config::VideoCodec::Hevc;
+    let mut keys = KeyRequests::default();
+    let data = [0, 0, 1, 38, 1, 128, 0, 0, 1, 38, 1, 64];
+    let (first, last) = crate::subframe::split_completed(&data, 6, true).unwrap();
+    let last = last.unwrap();
+    let mut ack = crate::recovery::Ack::default();
+    ack.observe(u32::MAX);
+    assert_eq!(
+        keys.sent_video(&first, true, u32::MAX, 10, Hevc).unwrap(),
+        None
+    );
+    assert_eq!((keys.last_complete, keys.sent_key), (None, None));
+    assert!(!keys.fixed_feedback(11, Some(5000), false, ack));
+    assert_eq!(keys.sent_video(&last, false, 0, 20, Hevc).unwrap(), Some(1));
+    assert_eq!((keys.last_complete, keys.sent_key), (Some(20), Some(0)));
+    assert!(!keys.fixed_feedback(21, Some(5000), false, ack));
+    ack.observe(0);
+    assert!(keys.fixed_feedback(22, Some(5000), false, ack));
+    assert_eq!(keys.sent_video(&data, true, 1, 30, Hevc).unwrap(), Some(0));
+    assert_eq!(keys.sent_key, Some(1));
+    assert_eq!(keys.sent_video(&data, false, 2, 40, Hevc).unwrap(), None);
+    assert_eq!(keys.last_complete, Some(30));
+    let mut missing = KeyRequests::default();
+    assert_eq!(missing.sent_video(&first, true, 0, 40, Hevc).unwrap(), None);
+    assert!(!missing.admit_video(100_039, None, false));
+    assert!(missing.admit_video(100_040, None, false));
+    assert!(missing.last_complete.is_none());
+}
+
+#[test]
+fn missing_h264_chunk_never_retires_the_reference_chain() {
+    use crate::config::VideoCodec::H264;
+    let mut keys = KeyRequests::default();
+    for index in [0, 2, 1] {
+        let bytes = crate::subframe::pack(&[1], index, index != 0, index == 0).unwrap();
+        assert_eq!(
+            keys.sent_video(&bytes, index == 0, 1, 100, H264).unwrap(),
+            None
+        );
+    }
+    assert!(keys.sent_key.is_none());
+    assert!(keys.admit_video(101, None, false));
+}
+
+#[test]
 fn av1_request_tracks_complete_response_not_first_tile() {
     let mut requests = KeyRequests::default();
     let mut ack = crate::recovery::Ack::default();
     assert!(requests.av1_request(0, ack, Some(120_000), false));
-    requests.sent_av1(Some((0, false, true)), true, u32::MAX);
+    let _ = requests.sent_unit(Some((0, false, true)), true, u32::MAX);
     ack.observe(u32::MAX);
     assert!(!requests.av1_request(10, ack, Some(120_000), false));
-    requests.sent_av1(Some((1, true, false)), false, 0);
+    let _ = requests.sent_unit(Some((1, true, false)), false, 0);
     assert!(!requests.av1_request(11, ack, Some(120_000), false));
     ack.observe(0);
     assert!(requests.av1_request(12, ack, Some(120_000), false));
     assert!(!requests.av1_request(13, ack, Some(120_000), false));
-    requests.sent_av1(None, false, 1);
+    let _ = requests.sent_unit(None, false, 1);
     ack.observe(1);
     assert!(!requests.av1_request(14, ack, Some(120_000), false));
-    requests.sent_av1(None, true, 2);
+    let _ = requests.sent_unit(None, true, 2);
     ack.observe(2);
     assert!(requests.av1_request(15, ack, Some(120_000), false));
-    requests.sent_av1(Some((0, false, true)), true, 3);
-    requests.sent_av1(Some((2, true, false)), false, 4);
+    let _ = requests.sent_unit(Some((0, false, true)), true, 3);
+    let _ = requests.sent_unit(Some((2, true, false)), false, 4);
     ack.observe(4);
     assert!(!requests.av1_request(16, ack, Some(120_000), false));
     assert!(!requests.av1_request(100_015, ack, Some(120_000), false));
@@ -862,6 +940,7 @@ async fn send_worker(
                     worker.force.store(true,Ordering::Relaxed);
                     log::warn!(target:crate::diagnostics::TARGET,"av1_startup=awaiting_key");
                 }
+                if need_idr {key_requests.next_chunk=None;}
                 if need_idr&&!keyframe{continue;}else if keyframe{need_idr=false;}
                 let parts=if ends.is_empty(){bytes.len().div_ceil(payload_limit)}else{ends.len()};
                 ensure!(bytes.len()<=MAX_FRAME&&parts<=crate::protocol::MAX_PARTS,"encoded frame exceeds negotiated fragment budget");
@@ -971,12 +1050,8 @@ async fn send_worker(
                 }
                 if end==sending.bytes.len(){
                     if first_sent{log::info!(target:crate::diagnostics::TARGET,"first_frame_sent bytes={} keyframe={}",sending.bytes.len(),sending.header.keyframe);first_sent=false;}
-                    if video.codec==crate::config::VideoCodec::Av1 {key_requests.sent_av1(crate::subframe::flags(&sending.bytes)?,sending.header.keyframe,sending.header.sequence);}
-                    if video.codec!=crate::config::VideoCodec::Av1 && sending.header.keyframe {
-                        // The final send succeeded. Preserve this IDR's own queued repairs.
-                        repair.clear();
-                        outbox.retain_frame(sending.header.frame);
-                        key_requests.completed(now,sending.header.sequence);
+                    if let Some(last)=key_requests.sent_video(&sending.bytes,sending.header.keyframe,sending.header.sequence,now,video.codec)? {
+                        repair.retain_picture(&mut outbox,sending.header.frame,last);
                     }
                     repair.finish(pending.take().unwrap());
                 }
