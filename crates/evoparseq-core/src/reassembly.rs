@@ -355,6 +355,21 @@ impl Window {
             })
             .min()
     }
+    // A due repair wake must make progress even if expiry or recovery
+    // removed the last hole. An unrelated ACK must not defer a first NACK.
+    pub(crate) fn poll_repair(
+        &self,
+        now: u64,
+        due: Option<u64>,
+        last_check: &mut u64,
+    ) -> ([u32; 8], u8) {
+        let missing = self.missing(now);
+        if missing.1 > 0 || due.is_some_and(|at| at <= now) {
+            *last_check = now;
+        }
+        missing
+    }
+
     pub fn missing(&self, now: u64) -> ([u32; 8], u8) {
         let mut out = [0; 8];
         let mut len = 0;
@@ -553,6 +568,24 @@ mod tests {
         assert!(w.needs_keyframe());
         assert_eq!(w.storage(), 0);
     }
+    #[test]
+    fn empty_repair_wake_advances_timer_but_plain_ack_does_not() {
+        let mut w = Window::new(100_000).unwrap();
+        let mut last = 0;
+        w.push(h(1, 1, true), b"b", 100).unwrap();
+        let due = w.next_repair_us(last);
+        assert_eq!(due, Some(2100));
+        assert_eq!(w.poll_repair(1000, due, &mut last).1, 0);
+        assert_eq!(last, 0);
+        w.push(h(1, 0, true), b"a", 2000).unwrap();
+        assert_eq!(w.poll_repair(2100, due, &mut last).1, 0);
+        assert_eq!(last, 2100);
+        w.push(h(2, 0, false), b"d", 3000).unwrap();
+        assert_eq!(w.next_repair_us(last), Some(12_100));
+        assert_eq!(w.poll_repair(6000, None, &mut last).1, 1);
+        assert_eq!(w.next_repair_us(last), Some(16_000));
+    }
+
     #[test]
     fn wan_tail_requires_contiguous_successor_and_reorder_grace() {
         let mut w = Window::new(100_000).unwrap();

@@ -1311,17 +1311,18 @@ async fn receive_frames(
     let mut recovery = Av1Recovery::default();
     let mut want_idr = false;
     let mut last_request = 0u64;
-    let mut last_nack = 0u64;
+    let mut last_repair_check = 0u64;
     let mut first_packet = true;
     let mut first_frame = true;
     let mut generation = None;
     loop {
+        let repair_due = ack.newest.and(assembly.next_repair_us(last_repair_check));
         let next = cadence
             .due()
             .into_iter()
             .chain(assembly.next_deadline_us())
             .chain(picture.deadline())
-            .chain(ack.newest.and(assembly.next_repair_us(last_nack)))
+            .chain(repair_due)
             .chain(
                 (want_idr && assembly.needs_keyframe())
                     .then_some(last_request.saturating_add(100_000)),
@@ -1337,7 +1338,7 @@ async fn receive_frames(
                 picture=Default::default();assembly.require_keyframe();want_idr=true;
             }
             let request=want_idr && assembly.needs_keyframe() && (last_request==0 || now.saturating_sub(last_request)>=100_000);
-            let (missing,missing_count)=assembly.missing(now);
+            let (missing,missing_count)=assembly.poll_repair(now,repair_due,&mut last_repair_check);
             if cadence.due().is_none() && !request && missing_count==0 {continue;}
             let body=if request && recovery.request_full(){vec![AV1_FULL_IDR]}else if ack.newest.is_none(){vec![1]}else{Feedback{ack,delay_us:now.saturating_sub(newest_at).min(100_000) as u32,request_idr:request,missing,missing_count}.encode()?};
             Header {
@@ -1353,7 +1354,6 @@ async fn receive_frames(
             }
             .encode(&body, &mut feedback)?;
             crate::deadline::send(connection,&feedback,Instant::now()+Duration::from_millis(20)).await?;
-            if missing_count>0 {last_nack=now;}
             sequence = sequence.wrapping_add(1);
             cadence.sent();if request {last_request=now;}
         }
