@@ -136,6 +136,7 @@ pub struct Controller {
     recovery_ceiling: u32,
     repair_activity: bool,
     last_repair: Option<u64>,
+    last_cluster: Option<u64>,
     evidence: Evidence,
     pressure: bool,
     inflight: u64,
@@ -183,6 +184,7 @@ impl Controller {
             recovery_ceiling: 0,
             repair_activity: false,
             last_repair: None,
+            last_cluster: None,
             evidence: Evidence::default(),
             pressure: false,
             inflight: 0,
@@ -243,6 +245,13 @@ impl Controller {
             self.fec_repair = 0;
         }
     }
+    // Ease back from half an ACK bitmap to a full one over one second.
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub(crate) fn burst_threshold(&self, now: u64) -> Option<usize> {
+        let age = now.checked_sub(self.last_cluster?)?;
+        (age < 1_000_000).then(|| 32 + (age / 31_250) as usize)
+    }
+
     pub fn parity_rows(&self) -> u8 {
         self.parity_rows
     }
@@ -384,6 +393,7 @@ impl Controller {
         let horizon = self.rtt.saturating_mul(3).max(100_000);
         let mut sample = None;
         let mut delivered = false;
+        let previously_nacked = self.evidence.nacked;
         let mut pressure = false;
         self.pending.retain_mut(|packet| {
             let acknowledged = report.ack.contains(packet.sequence);
@@ -440,6 +450,11 @@ impl Controller {
             }
             true
         });
+        // Require distinct, outstanding packets. Repeated feedback for a
+        // single hole must not hold the burst limiter open.
+        if self.evidence.nacked - previously_nacked >= 2 {
+            self.last_cluster = Some(now);
+        }
         self.evidence.reports += u64::from(delivered);
         let saturated = flight.saturated(self.rate, self.rtt);
         let first_sent_at = flight.first.unwrap_or(now);
@@ -929,6 +944,26 @@ mod tests {
         assert_eq!(c.delivery_bps, None);
         assert_eq!(c.inflight, 0);
         assert!(!c.pressure);
+    }
+
+    #[test]
+    fn burst_threshold_uses_unique_outstanding_nacks_and_recovers() {
+        let mut c = Controller::new(100_000_000, 0).unwrap();
+        for seq in 1..=5 {
+            c.sent(seq, 1000, 0).unwrap();
+        }
+        let mut f = report(5);
+        f.ack.previous = 0;
+        f.missing = [1, 2, 3, 0, 0, 0, 0, 0];
+        f.missing_count = 1;
+        c.feedback(f, 5000).unwrap();
+        assert_eq!(c.burst_threshold(5000), None);
+        f.missing_count = 3;
+        c.feedback(f, 6000).unwrap();
+        assert_eq!(c.burst_threshold(6000), Some(32));
+        c.feedback(f, 7000).unwrap();
+        assert_eq!(c.burst_threshold(506_000), Some(48));
+        assert_eq!(c.burst_threshold(1_006_000), None);
     }
 
     #[test]

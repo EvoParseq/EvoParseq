@@ -845,6 +845,69 @@ fn repeated_key_requests_do_not_restart_recovery() {
     assert!(!requests.admit(116_001, None, false));
     assert!(requests.admit(366_000, Some(u64::MAX), false));
 }
+// A single release point for large, fully funded P pictures after a
+// cluster of holes. Never debit the shared audio/repair bucket in advance.
+#[cfg(any(feature = "host-capture", test))]
+#[derive(Default)]
+struct BurstGate {
+    waited: bool,
+    halfway: u16,
+    release: u64,
+}
+
+#[cfg(any(feature = "host-capture", test))]
+impl BurstGate {
+    fn plan(now: u64, parts: usize, threshold: Option<usize>, wire_us: u64, budget: u8) -> Self {
+        if budget < 2 || threshold.is_none_or(|limit| parts < limit) || wire_us < 2000 {
+            return Self::default();
+        }
+        Self {
+            waited: false,
+            halfway: parts.div_ceil(2) as u16,
+            release: now.saturating_add((wire_us / 2).min(2000)),
+        }
+    }
+
+    fn wait_until(&mut self, part: u16, now: u64) -> Option<u64> {
+        if self.release == 0 || part < self.halfway {
+            return None;
+        }
+        if now < self.release {
+            self.waited = true;
+            return Some(self.release);
+        }
+        self.release = 0;
+        None
+    }
+}
+
+#[test]
+fn burst_gate_respects_deadlines_and_time_already_spent_sending() {
+    for (parts, limit, cost, ttl) in [
+        (40, None, 3000, 3),
+        (31, Some(32), 3000, 3),
+        (40, Some(32), 1999, 3),
+        (40, Some(32), 3000, 1),
+    ] {
+        assert_eq!(
+            BurstGate::plan(10, parts, limit, cost, ttl).wait_until(30, 11),
+            None
+        );
+    }
+    let mut gate = BurstGate::plan(100, 41, Some(32), 3000, 2);
+    assert_eq!(gate.wait_until(20, 200), None);
+    assert!(!gate.waited);
+    assert_eq!(gate.wait_until(21, 500), Some(1600));
+    assert!(gate.waited);
+    // Feedback or a retry can wake the sender early.
+    assert_eq!(gate.wait_until(21, 900), Some(1600));
+    assert_eq!(gate.wait_until(21, 1600), None);
+    assert_eq!(gate.wait_until(22, 1601), None);
+    let mut large = BurstGate::plan(0, 120, Some(48), 11000, 4);
+    assert_eq!(large.wait_until(60, 10), Some(2000));
+    assert_eq!(large.wait_until(60, 2400), None);
+}
+
 #[cfg(any(feature = "host-capture", test))]
 async fn send_worker(
     connection: &DTLSConn,
@@ -896,6 +959,10 @@ async fn send_worker(
     let mut first_sent = true;
     let mut expiry_log_at = 0u64;
     let mut trimmed_bursts = 0u64;
+    let mut gate = BurstGate::default();
+    let mut gated_pictures = 0u64;
+    let mut peak_wire_us = 0u64;
+    let mut peak_send_us = 0u64;
     let mut handoff_peak_us = None;
     let mut source_peak_us = None;
     let mut feedback = [0u8; 1100];
@@ -973,8 +1040,8 @@ async fn send_worker(
                             handoff_peak_us=None;source_peak_us=None;
                         }
                         encoder_window=(queued_at_us,0,0,0);
-                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={} redundant_retries={} stale_repairs={} primary_priority={} retries_total={} retry_wire_bytes={} limited_plans={} retired_units={} idle_bursts_trimmed={trimmed_bursts}",key_requests.coalesced,outbox.acknowledged,outbox.stale,outbox.yielded,repair.retries,outbox.retry_wire,outbox.limited,repair.retired);
-                        trimmed_bursts=0;
+                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={} redundant_retries={} stale_repairs={} primary_priority={} retries_total={} retry_wire_bytes={} limited_plans={} retired_units={} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us}",key_requests.coalesced,outbox.acknowledged,outbox.stale,outbox.yielded,repair.retries,outbox.retry_wire,outbox.limited,repair.retired);
+                        trimmed_bursts=0;gated_pictures=0;peak_wire_us=0;peak_send_us=0;
                         outbox.retry_wire=0;
                         outbox.limited=0;
                         repair.retired=0;
@@ -996,8 +1063,9 @@ async fn send_worker(
                 let charged=base+repair_wire;
                 let transport_budget=adaptive_frame_budget(base,payload_limit,controller.wire_budget(),u64::from(video.bitrate)*12/10,controller.rtt_us().unwrap_or(50_000))?.and_then(|_|crate::congestion::frame_budget_10ms(charged,payload_limit,controller.wire_budget(),controller.rtt_us().unwrap_or(50_000)).ok());
                 let remaining=transport_budget.and_then(|ttl|crate::deadline::after_capture(ttl,encoded.timestamp_us,source_now));
+                let unit_wire=bytes.len()+parts*(crate::protocol::HEADER+64)+repair_wire;
                 let serialized=if video.evohevc {
-                    pacer.serialization_us(queued_at_us,bytes.len()+parts*(crate::protocol::HEADER+64)+repair_wire)
+                    pacer.serialization_us(queued_at_us,unit_wire)
                 }else{0};
                 let Some(budget_10ms)=remaining.filter(|ttl|serialized<u64::from(*ttl)*10_000) else{
                     if queued_at_us>=expiry_log_at{
@@ -1014,6 +1082,14 @@ async fn send_worker(
                 // socket write fails or the sender misses its pacing wake.
                 if keyframe{
                     controller.key_admitted();
+                }
+                let wire_us=(unit_wire as u64 * 8_000_000).div_ceil(controller.wire_budget());
+                peak_wire_us=peak_wire_us.max(wire_us);
+                gate=BurstGate::default();
+                let threshold=controller.burst_threshold(queued_at_us);
+                if !keyframe && chunk.is_none() && threshold.is_some()
+                    && pacer.serialization_us(queued_at_us,unit_wire)==0 {
+                    gate=BurstGate::plan(queued_at_us,parts,threshold,wire_us,budget_10ms);
                 }
                 repair.begin_picture(keyframe);
                 pending=Some(Sending{queued_at_us,bytes,ends,retry_bits:Vec::new(),parity_rows:controller.parity_rows(),header:Header{channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:encoded.generation,budget_10ms},offset:0});
@@ -1049,6 +1125,12 @@ async fn send_worker(
                     send_requests+=1;pending=None;key_requests.abandon(&mut repair,&mut outbox);
                     need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;
                 };
+                let waited=gate.waited;
+                if let Some(at)=gate.wait_until(sending.header.part,now) {
+                    gated_pictures+=u64::from(!waited);
+                    wake=start+Duration::from_micros(at.min(sending.expires()));
+                    continue;
+                }
                 let end=sending.ends.get(usize::from(sending.header.part)).copied().unwrap_or_else(||(sending.offset+payload_limit).min(sending.bytes.len()));
                 let at=pacer.schedule(now,crate::protocol::HEADER+(end-sending.offset)+64)?;
                 if at>now{wake=start+Duration::from_micros(at.min(sending.expires()));continue;}
@@ -1075,6 +1157,7 @@ async fn send_worker(
                     if !outbox.is_full() && repair.parity_row(sending,payload_limit,sent_done,row,&mut extra)?{outbox.push(&extra,sending.expires(),Kind::Parity)?;}
                 }
                 if end==sending.bytes.len(){
+                    peak_send_us=peak_send_us.max(sent_done.saturating_sub(sending.queued_at_us));
                     if first_sent{log::info!(target:crate::diagnostics::TARGET,"first_frame_sent bytes={} keyframe={}",sending.bytes.len(),sending.header.keyframe);first_sent=false;}
                     if let Some(last)=key_requests.sent_video(&sending.bytes,sending.header.keyframe,sending.header.sequence,sent_done,video.codec)? {
                         repair.retain_picture(&mut outbox,sending.header.frame,last);
