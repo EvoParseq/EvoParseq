@@ -115,7 +115,8 @@ impl Slots {
     }
 }
 pub(crate) struct Worker {
-    tx: mpsc::SyncSender<Pads>,
+    tx: mpsc::SyncSender<()>,
+    latest: Arc<Mutex<(Instant, Pads)>>,
     pub motors: Arc<Mutex<Motors>>,
 }
 impl Worker {
@@ -125,7 +126,9 @@ impl Worker {
     fn spawn<D: Driver + 'static>(
         connect: impl Fn() -> Result<D> + Send + 'static,
     ) -> Option<Self> {
-        let (tx, rx) = mpsc::sync_channel(4);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let latest = Arc::new(Mutex::new((Instant::now(), [None; 4])));
+        let pending = latest.clone();
         let motors = Arc::new(Mutex::new([0; 4]));
         let output = motors.clone();
         std::thread::Builder::new().name("gamepad".into()).spawn(move||{
@@ -137,7 +140,7 @@ impl Worker {
         loop{
             let timeout=if driver.is_some(){Duration::from_millis(8)}else{IDLE};
             match rx.recv_timeout(timeout){
-                Ok(next)=>{pads=next;last=Instant::now();}
+                Ok(())=>{(last,pads)=*pending.lock().unwrap();if last.elapsed()>=IDLE{pads=[None;4];}}
                 Err(mpsc::RecvTimeoutError::Disconnected)=>break,
                 Err(_) if last.elapsed()>=IDLE=>pads=[None;4],
                 Err(_)=>{}
@@ -158,10 +161,12 @@ impl Worker {
         }
         if let Some(dev)=driver{let _=slots.sync(&dev,[None;4]);}
     }).ok()?;
-        Some(Self { tx, motors })
+        Some(Self { tx, motors, latest })
     }
     pub fn send(&self, pads: Pads) {
-        let _ = self.tx.try_send(pads);
+        *self.latest.lock().unwrap() = (Instant::now(), pads);
+        // A full notification slot already guarantees a wake for the latest snapshot.
+        let _ = self.tx.try_send(());
     }
 }
 #[cfg(test)]
@@ -222,6 +227,22 @@ mod tests {
         wait(u16::from_le_bytes([12, 34]));
         worker.send([None; 4]);
         wait(0);
+    }
+    #[test]
+    fn stalled_driver_sees_latest_release() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let worker = Worker {
+            tx,
+            latest: Arc::new(Mutex::new((Instant::now(), [None; 4]))),
+            motors: Default::default(),
+        };
+        for _ in 0..50 {
+            worker.send([Some(Pad::default()); 4]);
+        }
+        worker.send([None; 4]);
+        rx.try_recv().unwrap();
+        assert_eq!(worker.latest.lock().unwrap().1, [None; 4]);
+        assert!(rx.try_recv().is_err());
     }
     #[test]
     fn input_lifecycle_and_feedback() {

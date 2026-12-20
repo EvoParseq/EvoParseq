@@ -418,7 +418,9 @@ pub struct CaptureHealth {
 }
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct Stats {
-    /// Presence advertises EGP1. Each u16 contains two 8-bit motor amplitudes.
+    #[serde(default, rename = "p1", skip_serializing_if = "Option::is_none")]
+    pub pad_protocol: Option<bool>,
+    /// Each u16 contains two 8-bit motor amplitudes.
     #[serde(default, rename = "gp", skip_serializing_if = "Option::is_none")]
     pub motors: Option<crate::gamepad::Motors>,
     #[serde(default, rename = "l", skip_serializing_if = "Option::is_none")]
@@ -477,10 +479,19 @@ pub struct Stats {
 #[cfg(any(all(windows, feature = "host-capture"), test))]
 pub(crate) fn status_bytes(report: &Stats) -> Result<Vec<u8>> {
     let bytes = serde_json::to_vec(report)?;
-    if bytes.len() > 544 && (report.load.is_some() || report.motors.is_some()) {
+    if bytes.len() > 544 {
         let mut essential = report.clone();
         essential.load = None;
+        let trimmed = serde_json::to_vec(&essential)?;
+        if trimmed.len() <= 544 {
+            return Ok(trimmed);
+        }
         essential.motors = None;
+        let compact = serde_json::to_vec(&essential)?;
+        if compact.len() <= 544 {
+            return Ok(compact);
+        }
+        essential.pad_protocol = None;
         return Ok(serde_json::to_vec(&essential)?);
     }
     Ok(bytes)
@@ -530,6 +541,7 @@ impl IcePath {
 pub struct Panel {
     pub pads: Mutex<crate::gamepad::Pads>,
     pub pads_changed: tokio::sync::Notify,
+    pub pad_enabled: std::sync::atomic::AtomicBool,
     pub rumble: Mutex<Option<(std::time::Instant, crate::gamepad::Motors)>>,
     pub client_load: crate::load::Latest,
     pub host_load: crate::load::Latest,
@@ -813,6 +825,7 @@ mod tests {
             slice_rows: 270,
         };
         let report = Stats {
+            pad_protocol: None,
             motors: None,
             host_probe: Some(false),
             load: None,
@@ -860,6 +873,7 @@ mod tests {
             cpu: Some(1000),
             engines: [Some(1000); 7],
         });
+        worst.pad_protocol = Some(true);
         worst.motors = Some([u16::MAX; 4]);
         let wire = status_bytes(&worst).unwrap();
         assert!(wire.len() <= 544);

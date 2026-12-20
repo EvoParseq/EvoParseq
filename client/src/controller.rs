@@ -93,9 +93,16 @@ pub fn start(window: Arc<Window>) -> Option<mpsc::Sender<()>> {
                     .unwrap()
                     .filter(|(at, _)| now.saturating_duration_since(*at) < IDLE)
                     .map(|(_, m)| m);
-                if let Some(pads) =
-                    poll.tick(&Xbox, now, feedback.filter(|_| window.controller_active()))
-                {
+                if let Some(pads) = poll.tick(
+                    &Xbox,
+                    now,
+                    (window
+                        .panel
+                        .pad_enabled
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        && window.controller_active())
+                    .then_some(feedback.unwrap_or_default()),
+                ) {
                     *window.panel.pads.lock().unwrap() = pads;
                     window.panel.pads_changed.notify_one();
                 }

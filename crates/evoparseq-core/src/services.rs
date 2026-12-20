@@ -442,7 +442,7 @@ impl Host {
                     self.cursor_feedback.invalidate();
                 }
             }
-            Some(self.motors)
+            self.pads.as_ref().map(|_| self.motors)
         } else {
             None
         };
@@ -469,6 +469,8 @@ impl Host {
         Some((
             seq,
             Stats {
+                pad_protocol: cfg!(feature = "devices")
+                    .then_some(worker.permissions.input && self.input_enabled),
                 motors,
                 host_probe: worker.host_probe,
                 load: self.load.take(),
@@ -548,9 +550,18 @@ impl Receiver {
                 if self.last.is_none_or(|seq| newer(h.sequence, seq)) {
                     let mut report: Stats = serde_json::from_slice(payload)?;
                     report.host_probe = status_probe(h.frame);
-                    if let Some(motors) = report.motors.filter(|_| report.permissions[0]) {
+                    if !report.permissions[0] || report.pad_protocol.is_some() {
+                        panel.pad_enabled.store(
+                            report.permissions[0] && report.pad_protocol == Some(true),
+                            Ordering::Release,
+                        );
+                    }
+                    if let Some(motors) = report
+                        .motors
+                        .filter(|_| panel.pad_enabled.load(Ordering::Acquire))
+                    {
                         *panel.rumble.lock().unwrap() = Some((std::time::Instant::now(), motors));
-                    } else if !report.permissions[0] {
+                    } else if !panel.pad_enabled.load(Ordering::Acquire) {
                         *panel.rumble.lock().unwrap() = None;
                     }
                     if let Some(load) = report.load {
@@ -650,6 +661,7 @@ mod tests {
         for (now, composition, embedded) in [(0, 1, true), (50_000, 2, false)] {
             let seq = feedback.report(now, cursor, composition).unwrap();
             let report = Stats {
+                pad_protocol: Some(true),
                 motors: Some([47; 4]),
                 permissions: [true, false, false],
                 cursor_embedded: Some(embedded),
