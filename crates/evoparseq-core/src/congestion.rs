@@ -80,9 +80,46 @@ struct Sent {
     sequence: u32,
     at: u64,
     missing: bool,
+    nacked: bool,
     bytes: u16,
     retried: bool,
 }
+// Count original traffic that could still exercise the path. Packets
+// already identified as holes must not stretch a burst across an RTT.
+#[derive(Default)]
+struct Flight {
+    first: Option<u64>,
+    last: u64,
+    bytes: u64,
+    delivered: u64,
+}
+
+impl Flight {
+    fn observe(&mut self, packet: &Sent, acknowledged: bool) {
+        self.first.get_or_insert(packet.at);
+        self.last = packet.at;
+        self.bytes += u64::from(packet.bytes);
+        if acknowledged {
+            self.delivered += u64::from(packet.bytes);
+        }
+    }
+
+    fn saturated(&self, rate: u32, rtt: u64) -> bool {
+        let span = self.last.saturating_sub(self.first.unwrap_or(self.last));
+        span >= rtt && self.bytes >= (u64::from(rate).saturating_mul(rtt) / 8_000_000).max(16_000)
+    }
+}
+
+#[derive(Default)]
+struct Evidence {
+    holes: u64,
+    nacked: u64,
+    expired_nacks: u64,
+    late: u64,
+    unseen: u64,
+    reports: u64,
+}
+
 pub struct Controller {
     cap: u32,
     rate: u32,
@@ -99,8 +136,7 @@ pub struct Controller {
     recovery_ceiling: u32,
     repair_activity: bool,
     last_repair: Option<u64>,
-    window_holes: u64,
-    window_acks: u64,
+    evidence: Evidence,
     pressure: bool,
     inflight: u64,
     delivered_bytes: u64,
@@ -147,8 +183,7 @@ impl Controller {
             recovery_ceiling: 0,
             repair_activity: false,
             last_repair: None,
-            window_holes: 0,
-            window_acks: 0,
+            evidence: Evidence::default(),
             pressure: false,
             inflight: 0,
             delivered_bytes: 0,
@@ -318,6 +353,7 @@ impl Controller {
             sequence,
             at: now,
             missing: false,
+            nacked: false,
             bytes: bytes as u16,
             retried: false,
         });
@@ -344,24 +380,30 @@ impl Controller {
                 .all(|seq| self.last_sent.is_some_and(|last| !newer(*seq, last))),
             "NACK refers to unsent packet"
         );
-        // Delivery volume establishes a capacity ceiling only when the sender
-        // had enough in flight to exercise the path before this ACK.
-        let saturated = self.inflight >= (u64::from(self.rate) * self.rtt / 8_000_000).max(16_000)
-            && self
-                .pending
-                .front()
-                .zip(self.pending.back())
-                .is_some_and(|(first, last)| last.at.saturating_sub(first.at) >= self.rtt);
-        let first_sent_at = self.pending.front().map_or(now, |packet| packet.at);
+        let mut flight = Flight::default();
+        let horizon = self.rtt.saturating_mul(3).max(100_000);
         let mut sample = None;
         let mut delivered = false;
         let mut pressure = false;
-        let mut holes = 0u64;
-        let mut delivered_bytes = 0u64;
         self.pending.retain_mut(|packet| {
-            if report.ack.contains(packet.sequence) {
+            let acknowledged = report.ack.contains(packet.sequence);
+            let behind = newer(sequence, packet.sequence);
+            let age = now.saturating_sub(packet.at);
+            if !acknowledged && !packet.nacked && report.nacks().contains(&packet.sequence) {
+                packet.nacked = true;
+                self.evidence.nacked += 1;
+            }
+            if (acknowledged || !behind)
+                && !packet.missing
+                && !packet.retried
+                && !packet.nacked
+                && age <= horizon
+            {
+                flight.observe(packet, acknowledged);
+            }
+            if acknowledged {
                 delivered = true;
-                delivered_bytes += u64::from(packet.bytes);
+                self.evidence.late += u64::from(packet.missing || packet.nacked);
                 self.inflight = self.inflight.saturating_sub(u64::from(packet.bytes));
                 if packet.sequence == sequence && !packet.retried && now >= packet.at {
                     let raw = now - packet.at;
@@ -378,22 +420,30 @@ impl Controller {
             }
             // This is unacknowledged pressure, not definitive packet-loss
             // telemetry: ACK reports themselves may be lost or reordered.
-            if newer(sequence, packet.sequence)
+            if behind
                 && sequence.wrapping_sub(packet.sequence) > 64
-                && now.saturating_sub(packet.at) > self.rtt.saturating_mul(3).max(50_000)
+                && age > self.rtt.saturating_mul(3).max(50_000)
             {
-                pressure |= packet.missing;
-                holes += u64::from(packet.missing);
+                pressure |= packet.missing || packet.nacked;
+                if packet.nacked {
+                    self.evidence.expired_nacks += 1;
+                } else if packet.missing {
+                    self.evidence.holes += 1;
+                } else {
+                    self.evidence.unseen += 1;
+                }
                 self.inflight = self.inflight.saturating_sub(u64::from(packet.bytes));
                 return false;
             }
-            if newer(sequence, packet.sequence) && sequence.wrapping_sub(packet.sequence) <= 64 {
+            if behind && sequence.wrapping_sub(packet.sequence) <= 64 {
                 packet.missing = true;
             }
             true
         });
-        self.window_holes += holes;
-        self.window_acks += u64::from(delivered);
+        self.evidence.reports += u64::from(delivered);
+        let saturated = flight.saturated(self.rate, self.rtt);
+        let first_sent_at = flight.first.unwrap_or(now);
+        let delivered_bytes = flight.delivered;
         if !report.nacks().is_empty() || report.request_idr || pressure {
             self.last_repair = Some(now);
             self.repair_activity = true;
@@ -416,6 +466,7 @@ impl Controller {
             self.fec_data = 0;
             self.fec_repair = 0;
         }
+        self.pressure |= pressure;
         if !delivered {
             return Ok(());
         }
@@ -452,7 +503,6 @@ impl Controller {
             .back()
             .filter(|packet| newer(packet.sequence, sequence))
             .map(|_| now.saturating_add(500_000));
-        self.pressure |= pressure;
         if now < self.ramp_until || self.recovery_ceiling > self.rate {
             self.ramp_bytes = self.ramp_bytes.saturating_add(delivered_bytes);
         }
@@ -532,10 +582,10 @@ impl Controller {
             self.rate = if repeat_loss {
                 self.rate
             } else if self.pressure {
-                // Old ACK holes can straddle consecutive cuts even when
-                // the application is well below its available wire rate.
+                // A full flight alone does not establish a standing queue.
+                // Keep reacting to sustained loss without compounding 30%
+                // cuts on every feedback burst at low delay.
                 let repeated = !constrained
-                    && !saturated
                     && self
                         .last_loss_cut
                         .is_some_and(|last| now.saturating_sub(last) <= 1_500_000);
@@ -543,7 +593,13 @@ impl Controller {
                     self.recovery_ceiling = self.rate;
                 }
                 self.last_loss_cut = Some(now);
-                let percent = if repeated { 85 } else { 70 };
+                let bitmap_only =
+                    !constrained && self.evidence.holes > 0 && self.evidence.expired_nacks == 0;
+                let percent = match (bitmap_only, repeated) {
+                    (true, true) => 90,
+                    (true, false) | (false, true) => 85,
+                    (false, false) => 70,
+                };
                 (u64::from(self.rate) * percent / 100) as u32
             } else if constrained {
                 (u64::from(self.rate) * 85 / 100) as u32
@@ -571,18 +627,26 @@ impl Controller {
             // Avoid blind additive growth when substantially more than two
             // measured RTTs of data is still outstanding.
             let bdp = u64::from(self.rate).saturating_mul(self.rtt) / 8_000_000;
-            if !self.pressure && !constrained && self.inflight > bdp.saturating_mul(2).max(16_000) {
+            if !self.pressure
+                && !constrained
+                && flight.bytes.saturating_sub(delivered_bytes) > bdp.saturating_mul(2).max(16_000)
+            {
                 self.rate = self.rate.min(previous_rate);
             }
             self.rate = self.rate.clamp(self.min, self.cap);
             if self.rate < previous_rate {
                 log::info!(target:crate::diagnostics::TARGET,"congestion_rate_reduced previous_bps={} target_bps={} loss_pressure={} standing_queue={} send_delay_us={} window_send_delay_us={} fresh_send_pressure={} baseline_rtt_us={:?} sample_rtt_us={:?} measured_capacity_used={}",previous_rate,self.rate,self.pressure,standing_queue,self.pacing_delay,send_mean,send_pressure,self.min_rtt,sample,constrained&&saturated&&self.delivery_bps.is_some());
             }
-            if self.window_holes > 0 || self.repair_activity || self.rate < previous_rate {
-                log::info!(target:crate::diagnostics::TARGET,"video_loss_window elapsed_us={} ack_reports={} aged_ack_holes={} inflight_bytes={} saturated={} loss_cut_held={} rate_bps={}",now.saturating_sub(self.last_update),self.window_acks,self.window_holes,self.inflight,saturated,repeat_loss,self.rate);
+            let ev = &self.evidence;
+            if ev.holes > 0
+                || ev.late > 0
+                || ev.unseen > 0
+                || self.repair_activity
+                || self.rate < previous_rate
+            {
+                log::info!(target:crate::diagnostics::TARGET,"video_loss_window elapsed_us={} ack_reports={} aged_ack_holes={} explicit_nacks={} aged_nacks={} late_acks={} outside_bitmap={} inflight_bytes={} fresh_flight_bytes={} saturated={} loss_cut_held={} rate_bps={}",now.saturating_sub(self.last_update),ev.reports,ev.holes,ev.nacked,ev.expired_nacks,ev.late,ev.unseen,self.inflight,flight.bytes,saturated,repeat_loss,self.rate);
             }
-            self.window_holes = 0;
-            self.window_acks = 0;
+            self.evidence = Evidence::default();
             self.repair_activity = false;
             self.last_update = now;
             self.ramp_bytes = 0;
@@ -631,6 +695,9 @@ impl Controller {
             // Only a new transmission can arm another timeout. Otherwise
             // an idle desktop would keep waking and halving the bitrate.
             self.feedback_deadline = None;
+            self.evidence = Evidence::default();
+            self.pressure = false;
+            self.repair_activity = false;
             self.recovery_ceiling = 0;
             self.ramp_bytes = 0;
             self.ramp_until = 0;
@@ -835,6 +902,91 @@ mod tests {
         c.tick(2_000_000);
         assert_eq!(c.bitrate(), 100_000); // no in-flight data, no idle backoff
     }
+    #[test]
+    fn old_holes_and_retried_packets_do_not_turn_a_short_burst_into_capacity() {
+        let mut c = Controller::new(40_000_000, 0).unwrap();
+        c.min_rtt = Some(5_000);
+        c.rtt = 5_000;
+        c.sent(0, 1000, 0).unwrap();
+        c.sent(1, 1000, 1000).unwrap();
+        c.sent(2, 1000, 2000).unwrap();
+        c.feedback(
+            Feedback {
+                ack: Ack {
+                    newest: Some(2),
+                    previous: 0,
+                },
+                ..report(2)
+            },
+            7000,
+        )
+        .unwrap();
+        c.sent(3, 1000, 8000).unwrap();
+        c.retransmitted(3);
+        for id in 4..36 {
+            c.sent(id, 1000, 30_000).unwrap();
+        }
+        c.feedback(report(35), 35_000).unwrap();
+        assert_eq!(c.evidence.late, 2);
+        assert_eq!(c.delivery_bps, None);
+        assert_eq!(c.inflight, 0);
+        assert!(!c.pressure);
+    }
+
+    #[test]
+    fn selective_loss_and_unseen_ack_ranges_are_separate_across_wrap() {
+        let mut c = Controller::new(40_000_000, 0).unwrap();
+        c.min_rtt = Some(5000);
+        c.rtt = 5000;
+        for seq in [u32::MAX - 1, u32::MAX, 0] {
+            c.sent(seq, 1000, 0).unwrap();
+        }
+        let mut first = report(0);
+        first.ack.previous = 0;
+        first.missing[0] = u32::MAX;
+        first.missing_count = 1;
+        c.feedback(first, 5000).unwrap();
+        c.feedback(first, 6000).unwrap();
+        assert_eq!(c.evidence.nacked, 1);
+        c.sent(1, 1000, 7000).unwrap();
+        c.sent(100, 1000, 80_000).unwrap();
+        c.feedback(report(100), 85_000).unwrap();
+        assert_eq!(c.evidence.expired_nacks, 1);
+        assert_eq!(c.evidence.holes, 1);
+        assert_eq!(c.evidence.unseen, 1);
+        assert!(c.pressure);
+        c.sent(101, 1000, 200_000).unwrap();
+        c.feedback(report(101), 205_000).unwrap();
+        assert_eq!(c.rate, 3_500_000);
+        assert_eq!(c.evidence.nacked, 0);
+    }
+
+    #[test]
+    fn consecutive_exercised_windows_do_not_compound_full_loss_cuts_without_queueing() {
+        let mut c = Controller::new(100_000_000, 0).unwrap();
+        c.rate = c.cap;
+        c.min_rtt = Some(2000);
+        c.rtt = 2000;
+        let mut expected = c.rate;
+        for i in 0..6u32 {
+            let at = 200_000 + u64::from(i) * 850_000;
+            for k in 0..64 {
+                c.sent(i * 64 + k, 1100, at + u64::from(k) * 50).unwrap();
+            }
+            c.pressure = true;
+            c.evidence.expired_nacks = 1;
+            c.feedback(report(i * 64 + 63), at + 5150).unwrap();
+            expected = (u64::from(expected) * if i == 0 { 70 } else { 85 } / 100) as u32;
+            assert_eq!(c.rate, expected);
+        }
+        assert!(c.rate > 30_000_000);
+        c.pressure = true;
+        c.evidence.holes = 1;
+        c.sent(384, 1000, 5_300_000).unwrap();
+        c.feedback(report(384), 5_302_000).unwrap();
+        assert_eq!(c.rate, (u64::from(expected) * 90 / 100) as u32);
+    }
+
     #[test]
     fn unsaturated_loss_eases_repeated_cuts_and_clean_delivery_recovers() {
         let mut c = Controller::new(40_000_000, 0).unwrap();

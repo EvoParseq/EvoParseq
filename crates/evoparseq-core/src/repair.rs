@@ -48,6 +48,8 @@ pub struct Repair {
     until: u64,
     rows: u8,
     planned_deadline: u64,
+    awaiting_key: bool,
+    pub retired: u64,
     pub parity: u64,
     pub retries: u64,
 }
@@ -73,6 +75,22 @@ impl Repair {
     }
     pub fn clear(&mut self) {
         self.history.clear();
+        self.awaiting_key = false;
+    }
+
+    // Only retire on an abandoned picture or an accepted receiver reset.
+    // Delta packets already in the worker pipeline cannot repair this chain.
+    pub fn retire(&mut self, outbox: &mut Outbox) {
+        self.retired += self.history.len() as u64;
+        self.history.clear();
+        outbox.clear();
+        self.awaiting_key = true;
+    }
+
+    pub fn begin_picture(&mut self, key: bool) {
+        if key {
+            self.awaiting_key = false;
+        }
     }
     // Each slice has a distinct transport frame number, including at wrap.
     // Keep repair history and parity for every slice of the completed IDR.
@@ -83,6 +101,9 @@ impl Repair {
     }
 
     pub fn finish(&mut self, frame: Sending) {
+        if self.awaiting_key {
+            return;
+        }
         let now = frame.queued_at_us;
         self.history.retain(|f| f.expires() > now);
         while self.history.len() >= crate::reassembly::FRAMES
@@ -118,7 +139,8 @@ impl Repair {
         out: &mut Vec<u8>,
     ) -> Result<bool> {
         let end = s.header.part;
-        if row >= self.rows(now).min(s.parity_rows)
+        if self.awaiting_key
+            || row >= self.rows(now).min(s.parity_rows)
             || now >= s.expires()
             || end == 0
             || (!end.is_multiple_of(GROUP) && end != s.header.parts)
@@ -189,6 +211,9 @@ impl Repair {
             missing.len() <= 8,
             "too many selective retransmission requests"
         );
+        if self.awaiting_key {
+            return Ok(false);
+        }
         self.history.retain(|s| s.expires() > now);
         let Some(latest) = ack.newest else {
             return Ok(false);
@@ -215,7 +240,9 @@ impl Repair {
                 let seq = base.wrapping_add(u32::from(*i));
                 (2..=64).contains(&latest.wrapping_sub(seq)) && !ack.contains(seq)
             });
-            for i in explicit.chain(bitmap) {
+            // Explicit assembly requests take precedence across all frames.
+            // Avoid spending their budget on inferred gaps of a newer frame.
+            for i in explicit.chain(bitmap.take(if missing.is_empty() { 65 } else { 0 })) {
                 let seq = s.sequence(i);
                 let index = usize::from(i) / 64;
                 let bit = 1u64 << (i % 64);
@@ -269,6 +296,9 @@ impl Queued {
 pub struct Outbox {
     queue: VecDeque<Queued>,
     retry_credit: usize,
+    allowance: usize,
+    pub limited: u64,
+    pub retry_wire: u64,
     pub acknowledged: u64,
     pub stale: u64,
     pub yielded: u64,
@@ -278,6 +308,9 @@ impl Default for Outbox {
         Self {
             queue: VecDeque::with_capacity(4),
             retry_credit: MAX_DATAGRAM + 64,
+            allowance: Self::BURST,
+            limited: 0,
+            retry_wire: 0,
             acknowledged: 0,
             stale: 0,
             yielded: 0,
@@ -285,6 +318,21 @@ impl Default for Outbox {
     }
 }
 impl Outbox {
+    const BURST: usize = 4 * (MAX_DATAGRAM + 64);
+
+    // Check before retry_requested marks a sequence as attempted. Reserve
+    // enough for a whole negotiated datagram, even between original frames.
+    pub fn can_plan(&mut self, datagram: u16) -> bool {
+        if self.is_full() {
+            return false;
+        }
+        if self.allowance < usize::from(datagram) + 64 {
+            self.limited += 1;
+            return false;
+        }
+        true
+    }
+
     pub fn is_full(&self) -> bool {
         self.queue.len() == 4
     }
@@ -298,6 +346,13 @@ impl Outbox {
         let (header, _) = Header::decode(bytes)?;
         if self.queue.len() == 4 {
             return Ok(false);
+        }
+        if kind == Kind::Retry {
+            let Some(left) = self.allowance.checked_sub(bytes.len() + 64) else {
+                self.limited += 1;
+                return Ok(false);
+            };
+            self.allowance = left;
         }
         let mut data = [0; MAX_DATAGRAM];
         data[..bytes.len()].copy_from_slice(bytes);
@@ -323,6 +378,10 @@ impl Outbox {
     // pending, allow one initial retry and earn one retry byte per four
     // original bytes. Don't delay the last repair of an idle desktop.
     pub fn original_sent(&mut self, wire: usize) {
+        // Across both busy and idle periods, at most one retry byte per
+        // eight original wire bytes plus the bounded initial burst. A stale
+        // reservation is not refunded, so churn cannot create new credit.
+        self.allowance = self.allowance.saturating_add(wire / 8).min(Self::BURST);
         self.retry_credit = self
             .retry_credit
             .saturating_add(wire / 4)
@@ -607,6 +666,105 @@ mod tests {
         assert!(q.ready(10_000, 5000, &pacer, Some(&frame)).is_none());
         q.pop();
         assert!(q.ready(10_000, 5000, &pacer, None).is_none());
+    }
+
+    #[test]
+    fn idle_feedback_cannot_bypass_the_wire_allowance() {
+        let mut q = Outbox::default();
+        let mut packet = Vec::new();
+        let h = sending(0, 3).header;
+        Header { part: 0, ..h }
+            .encode(&[7; 900], &mut packet)
+            .unwrap();
+        let cost = packet.len() + 64;
+        for _ in 0..4 {
+            assert!(q.can_plan(1100));
+            assert!(q.push(&packet, 200_000, Kind::Retry).unwrap());
+        }
+        assert!(!q.can_plan(1100));
+        q.clear();
+        assert_eq!(q.allowance, Outbox::BURST - 4 * cost);
+        assert!(!q.can_plan(1100));
+        assert!(!q.push(&packet, 200_000, Kind::Retry).unwrap());
+        assert_eq!(q.limited, 2);
+        assert!(q.push(&packet, 200_000, Kind::Parity).unwrap());
+        for _ in 0..8 {
+            q.original_sent(cost);
+        }
+        assert!(q.can_plan(1100));
+        assert!(q.push(&packet, 200_000, Kind::Retry).unwrap());
+        assert!(!q.can_plan(1100));
+    }
+
+    #[test]
+    fn receiver_reset_drops_dead_chain_but_keeps_new_key_repairable() {
+        let mut repair = Repair::default();
+        let mut q = Outbox::default();
+        let mut packet = Vec::new();
+        let mut delta = sending(1, 3);
+        delta.header.keyframe = false;
+        repair.protect(0);
+        assert!(repair.parity_packet(&delta, 3, 1, &mut packet).unwrap());
+        q.push(&packet, 200_000, Kind::Parity).unwrap();
+        repair.finish(sending(0, 3));
+        repair.retire(&mut q);
+        assert!(q.is_empty());
+        assert_eq!(repair.retired, 1);
+        repair.begin_picture(false);
+        assert!(!repair.parity_packet(&delta, 3, 2, &mut packet).unwrap());
+        let ack = Ack {
+            newest: Some(102),
+            previous: 0,
+        };
+        assert!(!repair
+            .retry(Some(&mut delta), ack, 3, 3, 5000, &mut packet)
+            .unwrap());
+        repair.finish(delta);
+        assert!(repair.history.is_empty());
+        repair.begin_picture(true);
+        repair.finish(sending(2, 3));
+        assert!(repair
+            .retry(
+                None,
+                Ack {
+                    newest: Some(202),
+                    previous: 0
+                },
+                3,
+                4,
+                5000,
+                &mut packet
+            )
+            .unwrap());
+        repair.retire(&mut q);
+        repair.clear();
+        assert!(!repair.awaiting_key);
+    }
+
+    #[test]
+    fn explicit_requests_precede_inferred_gaps_in_newer_frames() {
+        let mut repair = Repair::default();
+        repair.finish(sending(0, 3));
+        let mut latest = sending(1, 3);
+        let mut packet = Vec::new();
+        assert!(repair
+            .retry_requested(
+                Some(&mut latest),
+                Request {
+                    ack: Ack {
+                        newest: Some(102),
+                        previous: 0
+                    },
+                    missing: &[0],
+                    now: 1000,
+                    rtt: 1000,
+                },
+                3,
+                &mut packet
+            )
+            .unwrap());
+        assert_eq!(Header::decode(&packet).unwrap().0.sequence, 0);
+        assert!(latest.retry_bits.is_empty());
     }
 
     #[test]
