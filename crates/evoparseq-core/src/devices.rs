@@ -805,6 +805,22 @@ fn physical_technology(
         _ => None,
     }
 }
+fn fallback_due(
+    first: &mut Option<Instant>,
+    mode: u8,
+    result: &Result<Option<Vec<u8>>>,
+    capture: &crate::media::CaptureProgress,
+) -> bool {
+    let Some(start) = *first else { return false };
+    let progress = capture.snapshot();
+    if progress.stage == crate::control::CaptureStage::Captured
+        || result.as_ref().is_ok_and(Option::is_some)
+    {
+        *first = None;
+        return false;
+    }
+    mode == 0 && matches!(result, Ok(None)) && stalled_physical(progress, start.elapsed())
+}
 fn renew_first_frame(
     waiting: Option<Instant>,
     owned: bool,
@@ -882,6 +898,43 @@ fn adapter_filter(
     };
     Ok((selected, nvidia))
 }
+fn choose_physical(
+    paths: &[windows::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO],
+    policy: OutputPolicy,
+    selected: Option<u64>,
+    nvidia: &[u64],
+    resolve: impl FnOnce(&windows::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO) -> Result<String>,
+) -> Result<Option<String>> {
+    let mut unknown = false;
+    let mut other_physical = false;
+    for path in paths {
+        let technology = path.targetInfo.outputTechnology;
+        match physical_technology(technology) {
+            Some(false) => continue,
+            None => {
+                unknown = true;
+                continue;
+            }
+            Some(true) => {}
+        }
+        let luid = (u64::from(path.sourceInfo.adapterId.HighPart as u32) << 32)
+            | u64::from(path.sourceInfo.adapterId.LowPart);
+        if !policy.eligible(
+            path.targetInfo.targetAvailable.as_bool(),
+            luid,
+            selected,
+            nvidia,
+        ) {
+            other_physical |= path.targetInfo.targetAvailable.as_bool();
+            continue;
+        }
+        if policy == OutputPolicy::Guard && !crate::vdd::exclusive_source(paths, path) {
+            continue;
+        }
+        return resolve(path).map(Some);
+    }
+    policy.missing(other_physical, unknown)
+}
 fn physical_output(
     preferred: Option<&crate::connection_settings::GpuPreference>,
     policy: OutputPolicy,
@@ -919,52 +972,28 @@ fn physical_output(
                 continue;
             }
             status.ok()?;
-            let mut unknown = false;
-            let mut other_physical = false;
-            for path in &paths[..path_count as usize] {
-                let technology = path.targetInfo.outputTechnology;
-                match physical_technology(technology) {
-                    Some(false) => continue,
-                    None => {
-                        unknown = true;
-                        continue;
-                    }
-                    Some(true) => {}
-                }
-                let luid = (u64::from(path.sourceInfo.adapterId.HighPart as u32) << 32)
-                    | u64::from(path.sourceInfo.adapterId.LowPart);
-                if !policy.eligible(
-                    path.targetInfo.targetAvailable.as_bool(),
-                    luid,
-                    selected,
-                    &nvidia,
-                ) {
-                    other_physical |= path.targetInfo.targetAvailable.as_bool();
-                    continue;
-                }
-                if policy == OutputPolicy::Guard
-                    && !crate::vdd::exclusive_source(&paths[..path_count as usize], path)
-                {
-                    continue;
-                }
-                let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
-                name.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                    size: std::mem::size_of_val(&name) as u32,
-                    adapterId: path.sourceInfo.adapterId,
-                    id: path.sourceInfo.id,
-                };
-                ensure!(
-                    DisplayConfigGetDeviceInfo(&mut name.header) == 0,
-                    "cannot resolve physical display name"
-                );
-                return Ok(Some(
-                    String::from_utf16_lossy(&name.viewGdiDeviceName)
+            return choose_physical(
+                &paths[..path_count as usize],
+                policy,
+                selected,
+                &nvidia,
+                |path| {
+                    let mut name = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+                    name.header = DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                        r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                        size: std::mem::size_of_val(&name) as u32,
+                        adapterId: path.sourceInfo.adapterId,
+                        id: path.sourceInfo.id,
+                    };
+                    ensure!(
+                        DisplayConfigGetDeviceInfo(&mut name.header) == 0,
+                        "cannot resolve physical display name"
+                    );
+                    Ok(String::from_utf16_lossy(&name.viewGdiDeviceName)
                         .trim_end_matches('\0')
-                        .into(),
-                ));
-            }
-            return policy.missing(other_physical, unknown);
+                        .into())
+                },
+            );
         }
     }
     anyhow::bail!("display topology changed repeatedly")
@@ -1054,19 +1083,14 @@ impl Source for Desktop {
             }
         }
         let result = self.capture.as_mut().unwrap().poll();
-        if let Some(start) = self.first_physical {
-            let progress = self.meters.capture_progress.snapshot();
-            if progress.stage == crate::control::CaptureStage::Captured
-                || result.as_ref().is_ok_and(Option::is_some)
-            {
-                self.first_physical = None;
-            } else if matches!(&result, Ok(None))
-                && self.requested == 0
-                && stalled_physical(progress, start.elapsed())
-            {
-                self.auto_virtual("first_frame_timeout")?;
-                return Ok(None);
-            }
+        if fallback_due(
+            &mut self.first_physical,
+            self.requested,
+            &result,
+            &self.meters.capture_progress,
+        ) {
+            self.auto_virtual("first_frame_timeout")?;
+            return Ok(None);
         }
         match result {
             Err(error) if take_frame_reset(&error, &mut self.frame_reset_used) => {
@@ -1173,6 +1197,77 @@ mod tests {
         assert!(render_index(&gpus[..1], None, true).is_err());
         assert!(render_index(&gpus, Some(&gpus[0]), true).is_err());
         assert!(render_index(&gpus[..1], Some(&gpus[2]), true).is_err());
+    }
+    #[test]
+    fn topology_selection_skips_disconnected_and_mirrored_paths() {
+        use windows::Win32::Devices::Display::*;
+        let path = |luid, available: bool| {
+            let mut p = DISPLAYCONFIG_PATH_INFO::default();
+            p.targetInfo.targetAvailable = available.into();
+            p.targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL;
+            p.sourceInfo.adapterId.LowPart = luid;
+            p
+        };
+        let dp = path(1, false);
+        let amd = path(1, true);
+        let nv = path(2, true);
+        let physical = OutputPolicy::Physical;
+        let auto = OutputPolicy::capture(0, true);
+        assert!(choose_physical(&[dp], physical, Some(1), &[], |_| panic!())
+            .unwrap()
+            .is_none());
+        assert!(choose_physical(&[dp, amd], physical, Some(2), &[], |_| panic!()).is_err());
+        assert!(choose_physical(&[dp, amd], auto, None, &[2], |_| panic!())
+            .unwrap()
+            .is_none());
+        let target = choose_physical(&[dp, amd, nv], auto, None, &[2], |p| {
+            Ok(p.sourceInfo.adapterId.LowPart.to_string())
+        })
+        .unwrap();
+        assert_eq!(target.as_deref(), Some("2"));
+        assert!(
+            choose_physical(&[amd, amd], OutputPolicy::Guard, None, &[], |_| panic!())
+                .unwrap()
+                .is_none()
+        );
+        assert!(choose_physical(&[nv], auto, None, &[2], |_| anyhow::bail!(
+            "resolution failed"
+        ))
+        .is_err());
+        let mut virtual_path = nv;
+        virtual_path.targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL;
+        assert!(
+            choose_physical(&[virtual_path], auto, None, &[2], |_| panic!())
+                .unwrap()
+                .is_none()
+        );
+        virtual_path.targetInfo.outputTechnology = DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER;
+        assert!(choose_physical(&[virtual_path], auto, None, &[2], |_| panic!()).is_err());
+    }
+    #[test]
+    fn first_frame_fallback_is_disarmed_after_capture() {
+        let capture = crate::media::CaptureProgress::default();
+        capture.waiting();
+        let start = Instant::now() - Duration::from_secs(3);
+        let mut first = Some(start);
+        for _ in 0..3 {
+            capture.timeout();
+        }
+        assert!(!fallback_due(&mut first, 3, &Ok(None), &capture));
+        assert!(!fallback_due(
+            &mut first,
+            0,
+            &Err(anyhow::anyhow!("capture error")),
+            &capture
+        ));
+        assert!(fallback_due(&mut first, 0, &Ok(None), &capture));
+        assert!(!fallback_due(&mut first, 0, &Ok(Some(vec![1])), &capture));
+        assert!(first.is_none());
+        assert!(!fallback_due(&mut first, 0, &Ok(None), &capture));
+        capture.captured();
+        first = Some(start);
+        assert!(!fallback_due(&mut first, 0, &Ok(None), &capture));
+        assert!(first.is_none());
     }
     #[test]
     fn startup_timeout_needs_repeated_desktop_waits() {
