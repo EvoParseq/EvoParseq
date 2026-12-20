@@ -895,6 +895,7 @@ async fn send_worker(
     log::info!(target:crate::diagnostics::TARGET,"encoder_start codec={:?} hdr={} ten_bit={} full_chroma={} width={} height={} fps={} cap_bps={} datagram={datagram}",video.codec,video.hdr,video.is_10bit(),video.full_chroma,video.width,video.height,video.fps,video.bitrate);
     let mut first_sent = true;
     let mut expiry_log_at = 0u64;
+    let mut trimmed_bursts = 0u64;
     let mut handoff_peak_us = None;
     let mut source_peak_us = None;
     let mut feedback = [0u8; 1100];
@@ -972,7 +973,8 @@ async fn send_worker(
                             handoff_peak_us=None;source_peak_us=None;
                         }
                         encoder_window=(queued_at_us,0,0,0);
-                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={} redundant_retries={} stale_repairs={} primary_priority={} retries_total={} retry_wire_bytes={} limited_plans={} retired_units={}",key_requests.coalesced,outbox.acknowledged,outbox.stale,outbox.yielded,repair.retries,outbox.retry_wire,outbox.limited,repair.retired);
+                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={} redundant_retries={} stale_repairs={} primary_priority={} retries_total={} retry_wire_bytes={} limited_plans={} retired_units={} idle_bursts_trimmed={trimmed_bursts}",key_requests.coalesced,outbox.acknowledged,outbox.stale,outbox.yielded,repair.retries,outbox.retry_wire,outbox.limited,repair.retired);
+                        trimmed_bursts=0;
                         outbox.retry_wire=0;
                         outbox.limited=0;
                         repair.retired=0;
@@ -988,6 +990,9 @@ async fn send_worker(
                 let repair_wire=crate::fec::wire_cost(parts as u16,controller.parity_rows(),|part|{let i=usize::from(part);if ends.is_empty(){(bytes.len()-i*payload_limit).min(payload_limit)}else{ends[i]-if i==0{0}else{ends[i-1]}}});
                 let old=controller.bitrate();controller.protection_cost(bytes.len()+parts*(crate::protocol::HEADER+64),repair_wire,queued_at_us);
                 if old!=controller.bitrate(){worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);}
+                if chunk.is_none_or(|(index,_,_)|index==0) && pacer.shape_idle(queued_at_us,controller.rtt_us(),controller.parity_rows()) {
+                    trimmed_bursts+=1;
+                }
                 let charged=base+repair_wire;
                 let transport_budget=adaptive_frame_budget(base,payload_limit,controller.wire_budget(),u64::from(video.bitrate)*12/10,controller.rtt_us().unwrap_or(50_000))?.and_then(|_|crate::congestion::frame_budget_10ms(charged,payload_limit,controller.wire_budget(),controller.rtt_us().unwrap_or(50_000)).ok());
                 let remaining=transport_budget.and_then(|ttl|crate::deadline::after_capture(ttl,encoded.timestamp_us,source_now));
@@ -1306,7 +1311,7 @@ async fn receive_frames(
     let mut recovery = Av1Recovery::default();
     let mut want_idr = false;
     let mut last_request = 0u64;
-    let mut last_feedback = 0u64;
+    let mut last_nack = 0u64;
     let mut first_packet = true;
     let mut first_frame = true;
     let mut generation = None;
@@ -1316,7 +1321,7 @@ async fn receive_frames(
             .into_iter()
             .chain(assembly.next_deadline_us())
             .chain(picture.deadline())
-            .chain(ack.newest.and(assembly.next_repair_us(last_feedback)))
+            .chain(ack.newest.and(assembly.next_repair_us(last_nack)))
             .chain(
                 (want_idr && assembly.needs_keyframe())
                     .then_some(last_request.saturating_add(100_000)),
@@ -1326,7 +1331,11 @@ async fn receive_frames(
         biased;
         _=async {let deadline=start+Duration::from_micros(next.unwrap_or(0));if deadline>Instant::now(){tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;}},if next.is_some()=>{
             let now=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
-            if assembly.expire(now)||picture.expire(now){picture=Default::default();assembly.require_keyframe();want_idr=true;}
+            let expired=assembly.expire(now);
+            if expired || picture.expire(now){
+                log::info!(target:crate::diagnostics::TARGET,"video_recovery cause={}",if expired{"reassembly_deadline"}else{"subframe_deadline"});
+                picture=Default::default();assembly.require_keyframe();want_idr=true;
+            }
             let request=want_idr && assembly.needs_keyframe() && (last_request==0 || now.saturating_sub(last_request)>=100_000);
             let (missing,missing_count)=assembly.missing(now);
             if cadence.due().is_none() && !request && missing_count==0 {continue;}
@@ -1344,7 +1353,7 @@ async fn receive_frames(
             }
             .encode(&body, &mut feedback)?;
             crate::deadline::send(connection,&feedback,Instant::now()+Duration::from_millis(20)).await?;
-            last_feedback=now;
+            if missing_count>0 {last_nack=now;}
             sequence = sequence.wrapping_add(1);
             cadence.sent();if request {last_request=now;}
         }
@@ -1403,9 +1412,12 @@ async fn receive_frames(
             };
             if first_frame{log::info!(target:crate::diagnostics::TARGET,"first_assembled_frame bytes={} keyframe={} sink_accepted={accepted}",complete.bytes.len(),header.keyframe);first_frame=false;}
             if accepted && header.keyframe{want_idr=false;}
-            if !accepted || sink.request_idr(){assembly.require_keyframe();want_idr=true;cadence.force(now);break;}
+            if !accepted || sink.request_idr(){
+                log::info!(target:crate::diagnostics::TARGET,"video_recovery cause={}",if accepted{"decoder_request"}else{"sink_rejected"});
+                assembly.require_keyframe();want_idr=true;cadence.force(now);break;
+            }
         }
-        if assembly.needs_keyframe(){want_idr=true;cadence.force(now);}
+        if assembly.needs_keyframe() && !want_idr {want_idr=true;cadence.force(now);}
 
         }
         }

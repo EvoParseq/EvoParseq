@@ -218,7 +218,9 @@ impl Repair {
         let Some(latest) = ack.newest else {
             return Ok(false);
         };
-        for s in current.into_iter().chain(self.history.iter_mut().rev()) {
+        // Repair the earliest missing dependency before spending the bounded
+        // burst on newer pictures which cannot yet be decoded.
+        for s in self.history.iter_mut().chain(current) {
             if s.header.part == 0
                 || now.saturating_add(rtt.div_ceil(2)).saturating_add(3_000) >= s.expires()
             {
@@ -770,6 +772,90 @@ mod tests {
             .unwrap());
         assert_eq!(Header::decode(&packet).unwrap().0.sequence, 0);
         assert!(latest.retry_bits.is_empty());
+    }
+
+    #[test]
+    fn wan_lost_tail_outside_ack_bitmap_drains_without_idr() {
+        let mut rx = crate::reassembly::Window::new(100_000).unwrap();
+        let mut tx = Repair::default();
+        let mut ack = Ack::default();
+        let first = sending(0, 100);
+        let mut next = sending(1, 80);
+        next.header.keyframe = false;
+        for frame in [&first, &next] {
+            for part in 0..frame.header.parts {
+                let seq = frame.sequence(part);
+                if seq == 99 {
+                    continue;
+                }
+                let h = Header {
+                    sequence: seq,
+                    part,
+                    ..frame.header
+                };
+                ack.observe(seq);
+                rx.push(
+                    h,
+                    frame.part(part, 3),
+                    if seq < 100 { 30_000 } else { 47_000 },
+                )
+                .unwrap();
+            }
+        }
+        tx.finish(first);
+        tx.finish(next);
+        assert!(rx.ready().is_none());
+        assert_eq!(ack.previous, u64::MAX);
+        let (missing, count) = rx.missing(49_000);
+        assert_eq!((missing[0], count), (99, 1));
+        let mut packet = Vec::new();
+        assert!(tx
+            .retry_requested(
+                None,
+                Request {
+                    ack,
+                    missing: &missing[..1],
+                    now: 79_000,
+                    rtt: 60_000
+                },
+                3,
+                &mut packet
+            )
+            .unwrap());
+        let (header, payload) = Header::decode(&packet).unwrap();
+        rx.push(header, payload, 109_000).unwrap();
+        assert_eq!(rx.ready().unwrap().bytes, vec![7; 300]);
+        assert_eq!(rx.ready().unwrap().bytes, vec![7; 240]);
+        assert!(!rx.needs_keyframe());
+        assert_eq!(rx.storage(), 0);
+    }
+
+    #[test]
+    fn wan_repair_prioritizes_dependency_then_skips_expired_work() {
+        let mut repair = Repair::default();
+        repair.finish(sending(0, 3));
+        let mut latest = sending(1, 3);
+        latest.queued_at_us = 50_000;
+        let mut packet = Vec::new();
+        for (now, expected) in [(90_000, 0), (170_000, 100)] {
+            assert!(repair
+                .retry_requested(
+                    Some(&mut latest),
+                    Request {
+                        ack: Ack {
+                            newest: Some(102),
+                            previous: 0
+                        },
+                        missing: &[100, 0, 1],
+                        now,
+                        rtt: 60_000
+                    },
+                    3,
+                    &mut packet
+                )
+                .unwrap());
+            assert_eq!(Header::decode(&packet).unwrap().0.sequence, expected);
+        }
     }
 
     #[test]

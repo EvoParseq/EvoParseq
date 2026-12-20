@@ -23,12 +23,38 @@ struct Slot {
     deadline: u64,
     started: u64,
     seen_end: u16,
+    tail_observed: Option<u64>,
     cursor: u16,
     assembly: Option<Assembly>,
     complete: Option<Vec<u8>>,
     parity: VecDeque<Parity>,
 }
 impl Slot {
+    // Video sequences are contiguous across transport units. A following
+    // unit proves the previous tail was sent only when both counters agree.
+    fn observe_successor(&mut self, next: Header, now: u64) {
+        let h = self.header;
+        if self.assembly.is_some()
+            && self.seen_end < h.parts
+            && next.generation == h.generation
+            && next.frame == h.frame.wrapping_add(1)
+            && next.sequence.wrapping_sub(u32::from(next.part))
+                == h.sequence
+                    .wrapping_sub(u32::from(h.part))
+                    .wrapping_add(u32::from(h.parts))
+        {
+            self.tail_observed = Some(now);
+        }
+    }
+
+    fn repair_at(&self) -> Option<u64> {
+        self.assembly.as_ref()?;
+        if self.cursor < self.seen_end {
+            Some(self.started.saturating_add(2_000))
+        } else {
+            self.tail_observed.map(|at| at.saturating_add(2_000))
+        }
+    }
     fn storage(&self) -> usize {
         self.complete.as_ref().map_or_else(
             || self.assembly.as_ref().map_or(0, Assembly::storage),
@@ -221,12 +247,19 @@ impl Window {
                     deadline: now.saturating_add(budget),
                     started: now,
                     seen_end: 0,
+                    tail_observed: None,
                     cursor: 0,
                     assembly: Some(Assembly::continuation(self.deadline)?),
                     complete: None,
                     parity: VecDeque::new(),
                 },
             );
+            if i > 0 {
+                self.slots[i - 1].observe_successor(h, now);
+            }
+            if let Some(next) = self.slots.get(i + 1).map(|s| s.header) {
+                self.slots[i].observe_successor(next, now);
+            }
             i
         };
         ensure!(
@@ -309,15 +342,15 @@ impl Window {
     }
     /// NACK only observed holes after a short reordering grace. No fabricated
     /// sequence numbers for an entirely unobserved frame or an unsent tail.
-    pub fn next_repair_us(&self, last_feedback: u64) -> Option<u64> {
+    pub fn next_repair_us(&self, last_nack: u64) -> Option<u64> {
         self.slots
             .iter()
-            .filter(|s| s.assembly.is_some() && s.cursor < s.seen_end)
-            .map(|s| {
-                s.started.saturating_add(2_000).max(if last_feedback == 0 {
+            .filter_map(Slot::repair_at)
+            .map(|due| {
+                due.max(if last_nack == 0 {
                     0
                 } else {
-                    last_feedback.saturating_add(10_000)
+                    last_nack.saturating_add(10_000)
                 })
             })
             .min()
@@ -336,7 +369,15 @@ impl Window {
                 .header
                 .sequence
                 .wrapping_sub(u32::from(slot.header.part));
-            for part in slot.cursor..slot.seen_end {
+            let end = if slot
+                .tail_observed
+                .is_some_and(|at| now.saturating_sub(at) >= 2_000)
+            {
+                slot.header.parts
+            } else {
+                slot.seen_end
+            };
+            for part in slot.cursor..end {
                 if a.fragment(part).is_none() {
                     out[len] = base.wrapping_add(u32::from(part));
                     len += 1;
@@ -512,6 +553,53 @@ mod tests {
         assert!(w.needs_keyframe());
         assert_eq!(w.storage(), 0);
     }
+    #[test]
+    fn wan_tail_requires_contiguous_successor_and_reorder_grace() {
+        let mut w = Window::new(100_000).unwrap();
+        let first = h(u32::MAX, 0, true);
+        w.push(first, b"a", 0).unwrap();
+        w.push(h(u32::MAX, 1, true), b"b", 500).unwrap();
+        assert_eq!(w.next_repair_us(0), None);
+        w.push(h(0, 0, false), b"d", 16_000).unwrap();
+        assert_eq!(w.next_repair_us(0), Some(18_000));
+        assert_eq!(w.missing(17_999).1, 0);
+        let (seq, len) = w.missing(18_000);
+        assert_eq!((seq[0], len), (u32::MAX, 1));
+        assert_eq!(w.next_repair_us(18_000), Some(28_000));
+        w.push(h(u32::MAX, 2, true), b"c", 62_000).unwrap();
+        assert_eq!(w.next_repair_us(18_000), None);
+        assert_eq!(w.ready().unwrap().bytes, b"abc");
+        assert!(!w.needs_keyframe());
+    }
+
+    #[test]
+    fn wan_tail_never_guesses_across_discontinuities() {
+        for next in [
+            h(3, 0, false),
+            Header {
+                sequence: 42,
+                ..h(2, 0, false)
+            },
+            Header {
+                generation: 2,
+                ..h(2, 0, false)
+            },
+        ] {
+            let mut w = Window::new(100_000).unwrap();
+            w.push(h(1, 0, true), b"a", 0).unwrap();
+            w.push(next, b"b", 10_000).unwrap();
+            assert_eq!(w.next_repair_us(0), None);
+            assert_eq!(w.missing(20_000).1, 0);
+        }
+        let mut w = Window::new(100_000).unwrap();
+        w.push(h(1, 0, true), b"a", 0).unwrap();
+        w.push(h(3, 0, false), b"g", 1_000).unwrap();
+        w.push(h(2, 0, false), b"d", 1_500).unwrap();
+        assert_eq!(&w.missing(3_500).0[..4], &[4, 5, 7, 8]);
+        w.require_keyframe();
+        assert_eq!(w.next_repair_us(0), None);
+    }
+
     #[test]
     fn aggregate_capacity_is_bounded_even_for_large_advertised_frames() {
         let mut w = Window::new(100_000).unwrap();
