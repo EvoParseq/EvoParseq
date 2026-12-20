@@ -105,10 +105,9 @@ pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Re
         );
     })?;
     let v = match target {
-        "intel-window" | "intel-60" | "intel" | "intel-live" | "intel-cpu" | "intel-hybrid" => {
-            INTEL
-        }
-        "amd-window" | "amd-60" | "amd" | "amd-live" | "amd-cpu" | "amd-hybrid" => AMD,
+        "intel-window" | "intel-max" | "intel-60" | "intel" | "intel-live" | "intel-cpu"
+        | "intel-hybrid" => INTEL,
+        "amd-window" | "amd-max" | "amd-60" | "amd" | "amd-live" | "amd-cpu" | "amd-hybrid" => AMD,
         _ => anyhow::bail!("choose intel or amd"),
     };
     let adapter = crate::gpu_windows::enumerate()?
@@ -125,8 +124,8 @@ pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Re
     if matches!(target, "amd-cpu" | "intel-cpu") {
         return super::cpu_probe::run(&gpu, input, log);
     }
-    if matches!(target, "amd-60" | "intel-60") {
-        return paced(&gpu, input, log);
+    if matches!(target, "amd-60" | "intel-60" | "amd-max" | "intel-max") {
+        return benchmark(&gpu, input, log, target.ends_with("-60"));
     }
     let mut usage = evoparseq_core::load_windows::Sampler::new();
     replay_output(
@@ -177,10 +176,10 @@ fn output_texture(gpu: &Gpu, w: u32, h: u32) -> Result<ID3D11Texture2D> {
 }
 // Diagnostic playback only. No verification pass, readback, network or Present.
 // Use absolute deadlines, keeping the live decoder's existing two-slot bound.
-fn paced(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
+fn benchmark(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write, paced: bool) -> Result<()> {
     use std::time::{Duration, Instant};
     let (w, h, profile) = size(input)?;
-    ensure!(profile == b'5', "paced replay needs EVH5");
+    ensure!(profile == b'5', "benchmark needs EVH5");
     let mut decoder = super::Decoder::create(&gpu.device, &gpu.ctx, w, h, None)?;
     let texture = output_texture(gpu, w, h)?;
     decoder.measure_probe()?;
@@ -193,9 +192,11 @@ fn paced(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
         let bytes =
             unsafe { std::slice::from_raw_parts(buf[5..].as_ptr().cast::<u8>(), buf[0] as usize) };
         let key = crate::video_stream::hevc_configuration(bytes).is_some();
-        let due = start + Duration::from_secs_f64(frames as f64 / 60.);
-        if let Some(wait) = due.checked_duration_since(Instant::now()) {
-            std::thread::sleep(wait)
+        if paced {
+            let due = start + Duration::from_secs_f64(frames as f64 / 60.);
+            if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait)
+            }
         }
         decoder.submit(bytes, key, Some((&texture, (w, h))), None)?;
         if let Some(window) = decoder.probe_window() {
@@ -210,7 +211,7 @@ fn paced(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
     writeln!(
         log,
         "{}",
-        json!({"offline_process_load":load.sample(),"frames":frames,"reference_bits":reference_bits,"target_fps":60,"elapsed_s":elapsed,"presented":false,"verified":false})
+        json!({"offline_process_load":load.sample(),"frames":frames,"reference_bits":reference_bits,"target_fps":paced.then_some(60),"completed_fps":frames as f64/elapsed,"elapsed_s":elapsed,"presented":false,"verified":false})
     )?;
     Ok(())
 }
@@ -690,15 +691,20 @@ mod tests {
         let wide: serde_json::Value = serde_json::from_slice(&wide_log)?;
         assert_eq!(wide["reference_bits"], 32);
         assert_eq!(wide["verified"], report["verified"]);
-        let mut paced_log = Vec::new();
-        paced(
-            &gpu,
-            &mut &include_bytes!("fixtures/motion_qp.evh")[..],
-            &mut paced_log,
-        )?;
-        let sample: serde_json::Value = serde_json::from_slice(&paced_log)?;
-        assert_eq!(sample["frames"], 6);
-        assert_eq!(sample["verified"], false);
+        for paced in [true, false] {
+            let mut paced_log = Vec::new();
+            benchmark(
+                &gpu,
+                &mut &include_bytes!("fixtures/motion_qp.evh")[..],
+                &mut paced_log,
+                paced,
+            )?;
+            let sample: serde_json::Value = serde_json::from_slice(&paced_log)?;
+            assert_eq!(sample["frames"], 6);
+            assert_eq!(sample["verified"], false);
+            assert_eq!(sample["target_fps"], json!(paced.then_some(60)));
+            assert!(sample["completed_fps"].as_f64().unwrap() > 0.0);
+        }
         let mut corrupt = include_bytes!("fixtures/motion_qp.evh").to_vec();
         // Alter only the expected checksum of the IDR. All references must
         // still decode correctly, independent of the diagnostic comparison.
