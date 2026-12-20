@@ -518,7 +518,7 @@ mod tests {
         assert!(tail.is_empty());
         // Exercise the same signed projections and paired unpack on the
         // Intel shader selection even when the CI adapter is WARP.
-        for (xe, bits) in [(true, 16), (false, 32)] {
+        for (xe, bits) in [(true, 16), (true, 32), (false, 32)] {
             log.clear();
             replay_output(
                 &gpu,

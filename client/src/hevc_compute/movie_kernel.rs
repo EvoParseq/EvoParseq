@@ -329,9 +329,11 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
     uint row=groupId.x;
     // Chroma descriptors are emitted in Cb/Cr pairs. Each half-group
     // owns one independent block and its own edges at the same Z index.
-    uint halfId=groupId.y==0?0:lane>>5;
+    // Xe schedules one group per plane. Keep the Z-order within a
+    // plane, but let Cb and Cr advance through their own barriers.
+    uint halfId=(xe || groupId.y==0)?0:lane>>5;
     uint plane=groupId.y+halfId;
-    uint lanes=groupId.y==0?64:32;
+    uint lanes=(!xe && groupId.y==0)?64:32;
     lane&=lanes-1;
     edgeOffset=halfId*129;
     uint dcOffset=halfId*32;
@@ -405,7 +407,7 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
 }
 [numthreads(64,1,1)]
 void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){moviePredictImpl(groupId,lane,false);}
-[numthreads(64,1,1)]
+[numthreads(32,1,1)]
 void moviePredictXe(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){moviePredictImpl(groupId,lane,true);}
 // Adler-32 with zero seed as used by framecrc. Reduce weighted
 // contributions on device. No frame or digest leaves the GPU.
@@ -452,15 +454,10 @@ int weight(uint k,uint pos,uint L,bool sine){
     return a>32?-magnitude:magnitude;
 }
 // Each 4x4 workgroup handles four independent blocks. Larger kernels
-// reserve only their own transform size, with a separate 32x32 Xe variant.
+// reserve only their own transform size, with dedicated 8x8 and 32x32 Xe variants.
 // A mirrored DCT output shares the even terms and negates the odd terms.
 // Keep the DST and 4x4 blocks scalar to preserve their lane utilization.
-#define INVERSE_KERNEL(NAME,L,lanes,SIZE,VSTAGE,DEQUANT) \
-groupshared int VSTAGE[SIZE]; \
-groupshared int DEQUANT[SIZE]; \
- \
-[numthreads(lanes,1,1)] \
-void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
+#define TRANSFORM_JOB(L,lanes) \
     uint chunk=uint(jobs[chunkList(L-2)+id.y]); \
     uint r=chunk>>26; \
     uint stepSize=L==2?16:lanes; \
@@ -475,8 +472,15 @@ void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
     uint end=coded?n*n:0; \
     uint freqLog=skip?uint(L):min(uint(L),(d>>24)&7u); \
     uint freq=1u<<freqLog; \
-    bool dcOnly=coded && freqLog==0 && !sine && !skip; \
+    bool dcOnly=coded && freqLog==0 && !sine && !skip;
+
+#define INVERSE_KERNEL(NAME,L,lanes,SIZE,VSTAGE,DEQUANT) \
+groupshared int VSTAGE[SIZE]; \
+groupshared int DEQUANT[SIZE]; \
  \
+[numthreads(lanes,1,1)] \
+void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
+    TRANSFORM_JOB(L,lanes) \
     [loop]for(uint j=lane;j<(coded?freq*freq:0);j+=stepSize){ \
         uint p=sampleOffset(x+(j&(freq-1)),y+(j>>freqLog),c); \
         int value=inverseQ(residualAt(p),gain,L); \
@@ -588,6 +592,59 @@ void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
         picture[sampleOffset(x+u,y+v,c)]=pendingValue(dcOnly?evenSum:((evenSum+oddSum)>>12)); \
         if(L>=3)picture[sampleOffset(x+n-1-u,y+v,c)]=pendingValue(dcOnly?evenSum:((evenSum-oddSum)>>12)); \
     } \
+}
+// On Xe each lane owns a mirrored pair. Keep the 8-point even
+// butterfly in registers, avoiding a shared-memory round trip per axis.
+// Rows are output positions 0..3, columns are odd frequencies 1,3,5,7.
+static const int4 odd8[4]={
+    int4(89,75,50,18),int4(75,-18,-89,-50),
+    int4(50,-89,18,75),int4(18,-50,75,-89)
+};
+int2 mirrored8(int4 e,int4 o,uint pos,int bias){
+    int a=64*(e.x+((pos==0 || pos==3)?e.z:-e.z))+bias;
+    int b=(pos==0 || pos==3)?83*e.y+36*e.w:36*e.y-83*e.w;
+    int evenPart=pos<2?a+b:a-b;
+    int4 terms=odd8[pos]*o;
+    int oddPart=terms.x+terms.y+terms.z+terms.w;
+    return int2(evenPart+oddPart,evenPart-oddPart);
+}
+groupshared int xeCoeff[64];
+groupshared int xeVertical[64];
+[numthreads(32,1,1)]
+void inverse8Xe(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){
+    TRANSFORM_JOB(3,32)
+    uint col=tid&7,pos=tid>>3;
+    [unroll]for(uint halfIndex=0;halfIndex<2;halfIndex++){
+        uint j=tid+32*halfIndex;
+        uint v=j>>3;
+        int value=0;
+        [branch]if(coded && col<freq && v<freq){
+            value=inverseQ(residualAt(sampleOffset(x+col,y+v,c)),gain,3);
+            if(dcOnly)value=(2048+64*((64+64*value)>>7))>>12;
+        }
+        xeCoeff[j]=value;
+    }
+    AllMemoryBarrierWithGroupSync();
+    if(coded && !skip && !dcOnly){
+        int4 e=int4(xeCoeff[col],xeCoeff[col+16],xeCoeff[col+32],xeCoeff[col+48]);
+        int4 o=int4(xeCoeff[col+8],xeCoeff[col+24],xeCoeff[col+40],xeCoeff[col+56]);
+        int2 pair=clamp(mirrored8(e,o,pos,64)>>7,-32768,32767);
+        xeVertical[tid]=pair.x;
+        xeVertical[(7-pos)*8+col]=pair.y;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if(!coded)return;
+    uint row=col*8;
+    int2 result;
+    if(dcOnly)result=xeCoeff[0];
+    else if(skip)result=(int2(xeCoeff[row+pos],xeCoeff[row+7-pos])+16)>>5;
+    else{
+        int4 e=int4(xeVertical[row],xeVertical[row+2],xeVertical[row+4],xeVertical[row+6]);
+        int4 o=int4(xeVertical[row+1],xeVertical[row+3],xeVertical[row+5],xeVertical[row+7]);
+        result=mirrored8(e,o,pos,2048)>>12;
+    }
+    picture[sampleOffset(x+pos,y+col,c)]=pendingValue(result.x);
+    picture[sampleOffset(x+7-pos,y+col,c)]=pendingValue(result.y);
 }
 INVERSE_KERNEL(inverse4,2,64,64,inverse4V,inverse4D)
 INVERSE_KERNEL(inverse8,3,64,64,inverse8V,inverse8D)

@@ -32,6 +32,7 @@ fn compile_evohevc() {
         "resetFrame",
         "inverse4",
         "inverse8",
+        "inverse8Xe",
         "inverse16",
         "inverse32",
         "inverse32Xe",
