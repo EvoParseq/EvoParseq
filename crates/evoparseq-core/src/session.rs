@@ -672,7 +672,8 @@ impl KeyRequests {
         if self.last_complete.is_some_and(|last| {
             let age = now.saturating_sub(last);
             age < guard
-                || (age < rtt.unwrap_or(0).min(100_000)
+                || (ack.newest.is_some()
+                    && age < rtt.unwrap_or(0).min(100_000)
                     && self.sent_key.is_some_and(|seq| !ack.contains(seq)))
         }) {
             return false;
@@ -698,7 +699,13 @@ fn completed_idrs_coalesce_bursts_without_suppressing_later_recovery() {
     let mut ack = crate::recovery::Ack::default();
     let rtt = Some(50_000);
     keys.completed(500_000, u32::MAX);
+    ack.observe(u32::MAX - 1);
     assert!(!keys.fixed_feedback(510_000, rtt, false, ack));
+    let mut untagged = KeyRequests::default();
+    untagged.completed(500_000, 30);
+    assert!(untagged.admit_video(510_000, rtt, false));
+    untagged.completed(520_000, 31);
+    assert!(!untagged.admit_video(680_000, rtt, false));
     ack.observe(u32::MAX);
     assert!(keys.fixed_feedback(515_000, rtt, false, ack));
     keys.completed(610_000, 0);
@@ -906,18 +913,13 @@ async fn send_worker(
                 // socket write fails or the sender misses its pacing wake.
                 if keyframe{
                     controller.key_admitted();
-                    if chunk.is_none() && video.codec!=crate::config::VideoCodec::Av1 {
-                        // A complete independent picture replaces the
-                        // old reference chain. Don't pace stale parity ahead of it.
-                        repair.clear();outbox.clear();
-                    }
                 }
                 pending=Some(Sending{queued_at_us,bytes,ends,retry_bits:Vec::new(),parity_rows:controller.parity_rows(),header:Header{channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:encoded.generation,budget_10ms},offset:0});
                 wake=Instant::now();frame=frame.wrapping_add(1);
             }
             _=async{if wake>Instant::now(){tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;}},if pending.is_some()||!outbox.is_empty()||services.cursor_pending()=>{
                 let now=start.elapsed().as_micros() as u64;
-                if let Some(queued)=outbox.ready(now,controller.rtt_us().unwrap_or(50_000),&pacer,pending.as_ref()){
+                if let Some((index,queued))=outbox.ready(now,controller.rtt_us().unwrap_or(50_000),&pacer,pending.as_ref()){
                     let at=pacer.schedule(now,queued.bytes().len()+64)?;
                     if at>now{wake=start+Duration::from_micros(at.min(queued.expires));continue;}
                     queued.update_budget(now);
@@ -926,7 +928,7 @@ async fn send_worker(
                     let sent=crate::deadline::host_send(connection,queued.bytes(),start+Duration::from_micros(queued.expires)).await?;
                     controller.queued(began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,start.elapsed().as_micros() as u64);
                     if sent{match queued.kind{Kind::Parity=>repair.parity+=1,Kind::Retry=>repair.retries+=1}}
-                    outbox.pop();wake=Instant::now();continue;
+                    outbox.pop_at(index);wake=Instant::now();continue;
                 }
                 if pending.is_none() && services.cursor_pending() {
                     let offset=services.cursor_packet(datagram,&mut packet)?;
@@ -971,6 +973,9 @@ async fn send_worker(
                     if first_sent{log::info!(target:crate::diagnostics::TARGET,"first_frame_sent bytes={} keyframe={}",sending.bytes.len(),sending.header.keyframe);first_sent=false;}
                     if video.codec==crate::config::VideoCodec::Av1 {key_requests.sent_av1(crate::subframe::flags(&sending.bytes)?,sending.header.keyframe,sending.header.sequence);}
                     if video.codec!=crate::config::VideoCodec::Av1 && sending.header.keyframe {
+                        // The final send succeeded. Preserve this IDR's own queued repairs.
+                        repair.clear();
+                        outbox.retain_frame(sending.header.frame);
                         key_requests.completed(now,sending.header.sequence);
                     }
                     repair.finish(pending.take().unwrap());

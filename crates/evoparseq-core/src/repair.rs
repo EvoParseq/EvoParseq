@@ -247,6 +247,7 @@ pub struct Queued {
     pub expires: u64,
     pub kind: Kind,
     pub sequence: u32,
+    frame: u32,
 }
 impl Queued {
     pub fn update_budget(&mut self, now: u64) {
@@ -305,6 +306,7 @@ impl Outbox {
                 expires,
                 kind,
                 sequence: header.sequence,
+                frame: header.frame,
             },
         );
         Ok(true)
@@ -326,14 +328,20 @@ impl Outbox {
         self.acknowledged += (before - self.queue.len()) as u64;
     }
 
+    // Only the just-completed IDR can still have useful queued protection.
+    pub fn retain_frame(&mut self, frame: u32) {
+        self.queue.retain(|p| p.frame == frame);
+    }
+
     pub fn ready(
         &mut self,
         now: u64,
         rtt: u64,
         pacer: &crate::recovery::Pacer,
         pending: Option<&Sending>,
-    ) -> Option<&mut Queued> {
-        while let Some(p) = self.queue.front() {
+    ) -> Option<(usize, &mut Queued)> {
+        let mut index = 0;
+        while let Some(p) = self.queue.get(index) {
             let wire = p.len + 64;
             let arrival = now
                 .saturating_add(pacer.serialization_us(now, wire))
@@ -341,7 +349,7 @@ impl Outbox {
                 .saturating_add(3_000);
             if now >= p.expires || (p.kind == Kind::Retry && arrival >= p.expires) {
                 self.stale += 1;
-                self.queue.pop_front();
+                self.queue.remove(index);
                 continue;
             }
             if let Some(frame) = pending {
@@ -353,10 +361,11 @@ impl Outbox {
                         >= frame.expires()
                 {
                     self.yielded += 1;
-                    return None;
+                    index += 1;
+                    continue;
                 }
             }
-            return self.queue.front_mut();
+            return self.queue.get_mut(index).map(|p| (index, p));
         }
         None
     }
@@ -366,7 +375,10 @@ impl Outbox {
         self.queue.front_mut()
     }
     pub fn pop(&mut self) {
-        if let Some(p) = self.queue.pop_front() {
+        self.pop_at(0);
+    }
+    pub fn pop_at(&mut self, index: usize) {
+        if let Some(p) = self.queue.remove(index) {
             if p.kind == Kind::Retry {
                 self.retry_credit = self.retry_credit.saturating_sub(p.len + 64);
             }
@@ -530,7 +542,7 @@ mod tests {
         }
         q.acknowledge(ack);
         assert_eq!(q.acknowledged, 1);
-        assert!(q.ready(0, 5000, &pacer, Some(&frame)).unwrap().kind == Kind::Parity);
+        assert!(q.ready(0, 5000, &pacer, Some(&frame)).unwrap().1.kind == Kind::Parity);
         q.pop();
         for expiry in [1, 5500, 100_000, 100_000] {
             q.push(&packet, expiry, Kind::Retry).unwrap();
@@ -540,6 +552,23 @@ mod tests {
         q.pop();
         assert!(q.ready(3, 5000, &pacer, Some(&frame)).is_none());
         assert_eq!(q.yielded, 1);
+        let mut parity = Vec::new();
+        Header {
+            frame: 1,
+            ..frame.header
+        }
+        .encode(b"fec", &mut parity)
+        .unwrap();
+        q.push(&parity, 110_000, Kind::Parity).unwrap();
+        let (index, packet) = q.ready(3, 5000, &pacer, Some(&frame)).unwrap();
+        assert_eq!(index, 1);
+        assert!(packet.kind == Kind::Parity);
+        q.pop_at(index);
+        assert!(q.ready(3, 5000, &pacer, Some(&frame)).is_none());
+        q.push(&parity, 110_000, Kind::Parity).unwrap();
+        q.retain_frame(0);
+        assert_eq!(q.queue.len(), 1);
+        assert!(q.queue[0].kind == Kind::Retry);
         assert!(q.ready(3, 5000, &pacer, None).is_some());
         for _ in 0..4 {
             q.original_sent(1164);
