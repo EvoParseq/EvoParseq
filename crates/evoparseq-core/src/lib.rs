@@ -16,9 +16,6 @@ pub mod congestion;
 #[path = "../../../shared/src/connection_settings.rs"]
 pub mod connection_settings;
 pub mod control;
-pub mod load;
-#[cfg(windows)]
-pub mod load_windows;
 pub mod cursor;
 #[cfg(all(windows, feature = "host-capture"))]
 mod cursorless_capture;
@@ -46,6 +43,9 @@ pub mod h264;
 pub mod host_status;
 #[cfg(windows)]
 pub mod identity;
+pub mod load;
+#[cfg(windows)]
+pub mod load_windows;
 pub mod media;
 pub mod negotiation;
 #[cfg(all(windows, feature = "nvenc"))]
