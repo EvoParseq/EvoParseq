@@ -614,6 +614,9 @@ groupshared int xeVertical[64];
 void inverse8Xe(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){
     TRANSFORM_JOB(3,32)
     uint col=tid&7,pos=tid>>3;
+    // Each lane initializes both slots unconditionally. Skip forces
+    // freq=8 in TRANSFORM_JOB and uses the same inverseQ as inverse8.
+    // Only the full butterfly path consumes xeVertical after the barrier.
     [unroll]for(uint halfIndex=0;halfIndex<2;halfIndex++){
         uint j=tid+32*halfIndex;
         uint v=j>>3;

@@ -375,6 +375,90 @@ fn replay_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Synthetic WARP buffers only. No stream or live decoder participates.
+    #[test]
+    fn inverse8_xe_matches_generic_for_sparse_skip_dc_and_tail() -> Result<()> {
+        use super::super::live::picture_view;
+        use windows::Win32::Graphics::{
+            Direct3D::D3D_DRIVER_TYPE_WARP, Dxgi::Common::DXGI_FORMAT_R32_UINT,
+        };
+        let gpu = Gpu::new(None, D3D_DRIVER_TYPE_WARP)?;
+        let ctx = &gpu.ctx;
+        let header = gpu.buffer(5, Some(&[0, 0, 0, 32, 32]))?;
+        // One CTU. One chunk contains 15 coded TUs and an inactive lane group.
+        let meta = 256 + 3 + 96;
+        let chunk = meta + 96 + 32 + 2;
+        let mut jobs = [0u32; 512];
+        jobs[chunk] = 15 << 13;
+        let mut input = [0u32; 1024];
+        for i in 0..16 {
+            let x = i % 4 * 8;
+            let y = i / 4 * 8;
+            let skip = i % 5 == 4;
+            let log = if skip { 0 } else { i % 5 };
+            jobs[meta + i] = (x | (y << 11) | ((skip as usize) << 22) | (log << 24)) as u32;
+            let side = if skip { 8 } else { 1 << log };
+            for dy in 0..side {
+                for dx in 0..side {
+                    input[(y + dy) * 32 + x + dx] =
+                        32768 + ((i * 431 + dx * 127 + dy * 71) % 4095) as u32 - 2047;
+                }
+            }
+        }
+        let table = gpu.buffer(jobs.len() as u32, None)?;
+        let picture = picture_view(&gpu.device, 1024, DXGI_FORMAT_R32_UINT)?;
+        let views = [Some(gpu.view(&table)?), Some(picture.clone())];
+        let mut srv = None;
+        let mut staging = None;
+        let kernels = [gpu.compile(s!("inverse8"))?, gpu.compile(s!("inverse8Xe"))?];
+        // SAFETY: one 32x32 R32 fixture and an equally sized staging buffer.
+        // Upload slices exactly span their resources. Unmap before assertions.
+        unsafe {
+            let surface = picture.GetResource()?;
+            gpu.device
+                .CreateShaderResourceView(&header, None, Some(&mut srv))?;
+            gpu.device.CreateBuffer(
+                &D3D11_BUFFER_DESC {
+                    ByteWidth: 4096,
+                    Usage: D3D11_USAGE_STAGING,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut staging),
+            )?;
+            let staging = staging.context("inverse fixture")?;
+            for qp in [0, 19, 29] {
+                jobs[208] = qp;
+                ctx.UpdateSubresource(&table, 0, None, jobs.as_ptr().cast(), 0, 0);
+                let mut outputs = [[0u32; 1024]; 2];
+                for (kernel, out) in kernels.iter().zip(&mut outputs) {
+                    ctx.UpdateSubresource(&surface, 0, None, input.as_ptr().cast(), 0, 0);
+                    ctx.CSSetShaderResources(0, Some(std::slice::from_ref(&srv)));
+                    ctx.CSSetUnorderedAccessViews(0, 2, Some(views.as_ptr()), None);
+                    ctx.CSSetShader(kernel, None);
+                    ctx.Dispatch(16, 1, 1);
+                    ctx.ClearState();
+                    ctx.CopyResource(&staging, &surface);
+                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                    ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+                    out.copy_from_slice(std::slice::from_raw_parts(
+                        mapped.pData.cast::<u32>(),
+                        1024,
+                    ));
+                    ctx.Unmap(&staging, 0);
+                }
+                assert_eq!(outputs[0], outputs[1], "QP {qp}");
+                assert_ne!(outputs[0][0], input[0]);
+                for y in 24..32 {
+                    let tail = y * 32 + 24..y * 32 + 32;
+                    assert_eq!(outputs[1][tail.clone()], input[tail]);
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn framing_and_statistics() -> Result<()> {
         assert!(size(&mut &[0; 12][..]).is_err());

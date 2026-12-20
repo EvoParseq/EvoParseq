@@ -414,7 +414,7 @@ fn compact_supported(device: &ID3D11Device) -> bool {
             && support.OutFormatSupport2 & mask == mask
     }
 }
-fn picture_view(
+pub(super) fn picture_view(
     device: &ID3D11Device,
     samples: u32,
     format: DXGI_FORMAT,
