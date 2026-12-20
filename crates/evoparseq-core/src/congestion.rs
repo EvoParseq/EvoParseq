@@ -625,12 +625,10 @@ impl Controller {
                 }
             }
             // Avoid blind additive growth when substantially more than two
-            // measured RTTs of data is still outstanding.
+            // measured RTTs of data is still outstanding. Even ambiguous ACK
+            // gaps can hold growth, but never establish a capacity ceiling.
             let bdp = u64::from(self.rate).saturating_mul(self.rtt) / 8_000_000;
-            if !self.pressure
-                && !constrained
-                && flight.bytes.saturating_sub(delivered_bytes) > bdp.saturating_mul(2).max(16_000)
-            {
+            if !self.pressure && !constrained && self.inflight > bdp.saturating_mul(2).max(16_000) {
                 self.rate = self.rate.min(previous_rate);
             }
             self.rate = self.rate.clamp(self.min, self.cap);

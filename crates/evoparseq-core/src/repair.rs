@@ -631,8 +631,13 @@ mod tests {
         assert_eq!(q.acknowledged, 1);
         assert!(q.ready(0, 5000, &pacer, Some(&frame)).unwrap().1.kind == Kind::Parity);
         q.pop();
+        // Fund a new burst after the acknowledged reservation. This test
+        // exercises the separate send-time pacing and deadline checks.
+        for _ in 0..8 {
+            q.original_sent(packet.len() + 64);
+        }
         for expiry in [1, 5500, 100_000, 100_000] {
-            q.push(&packet, expiry, Kind::Retry).unwrap();
+            assert!(q.push(&packet, expiry, Kind::Retry).unwrap());
         }
         assert!(q.ready(2, 5000, &pacer, Some(&frame)).is_some());
         assert_eq!(q.stale, 2);
