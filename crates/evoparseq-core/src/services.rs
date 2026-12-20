@@ -550,20 +550,8 @@ impl Receiver {
                 if self.last.is_none_or(|seq| newer(h.sequence, seq)) {
                     let mut report: Stats = serde_json::from_slice(payload)?;
                     report.host_probe = status_probe(h.frame);
-                    if !report.permissions[0] || report.pad_protocol.is_some() {
-                        panel.pad_enabled.store(
-                            report.permissions[0] && report.pad_protocol == Some(true),
-                            Ordering::Release,
-                        );
-                    }
-                    if let Some(motors) = report
-                        .motors
-                        .filter(|_| panel.pad_enabled.load(Ordering::Acquire))
-                    {
-                        *panel.rumble.lock().unwrap() = Some((std::time::Instant::now(), motors));
-                    } else if !panel.pad_enabled.load(Ordering::Acquire) {
-                        *panel.rumble.lock().unwrap() = None;
-                    }
+                    *panel.pad_status.lock().unwrap() =
+                        crate::gamepad::Status::from_report(&report, std::time::Instant::now());
                     if let Some(load) = report.load {
                         panel.host_load.publish(crate::load::Sample {
                             at: std::time::Instant::now(),
@@ -671,7 +659,15 @@ mod tests {
             receiver
                 .receive(header(seq), &serde_json::to_vec(&report).unwrap())
                 .unwrap();
-            assert_eq!(panel.rumble.lock().unwrap().unwrap().1, [47; 4]);
+            assert_eq!(
+                panel
+                    .pad_status
+                    .lock()
+                    .unwrap()
+                    .unwrap()
+                    .feedback(std::time::Instant::now()),
+                [47; 4]
+            );
             assert_eq!(
                 panel
                     .stats

@@ -147,6 +147,10 @@ impl Worker {
             }
             if driver.is_none() && pads!=[None;4] && Instant::now()>=retry{
                 driver=connect().ok();
+                // Opening a device can stall. Recheck the latest host arrival,
+                // including a release that superseded the triggering packet.
+                (last,pads)=*pending.lock().unwrap();
+                if last.elapsed()>=IDLE{pads=[None;4];}
                 if driver.is_none(){log::warn!(target:crate::diagnostics::TARGET,"gamepad_driver=unavailable");retry=Instant::now()+Duration::from_secs(3);}
             }
             if let Some(dev)=&driver{
@@ -164,6 +168,8 @@ impl Worker {
         Some(Self { tx, motors, latest })
     }
     pub fn send(&self, pads: Pads) {
+        // Local receive time. A held button legitimately refreshes its lease
+        // every 150 ms. Never replay a stale press after an IOCTL stall.
         *self.latest.lock().unwrap() = (Instant::now(), pads);
         // A full notification slot already guarantees a wake for the latest snapshot.
         let _ = self.tx.try_send(());

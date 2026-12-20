@@ -40,6 +40,48 @@ pub fn decode(bytes: &[u8]) -> Option<Pads> {
         })
     }))
 }
+/// One snapshot for permission, protocol negotiation and optional motor state.
+/// Missing capability fails closed. Missing or expired vibration never disables input.
+#[derive(Clone, Copy)]
+pub struct Status {
+    at: Instant,
+    motors: Motors,
+}
+impl Status {
+    pub fn from_report(report: &crate::control::Stats, at: Instant) -> Option<Self> {
+        (report.permissions[0] && report.pad_protocol == Some(true)).then_some(Self {
+            at,
+            motors: report.motors.unwrap_or_default(),
+        })
+    }
+    pub fn feedback(self, now: Instant) -> Motors {
+        if now.saturating_duration_since(self.at) < IDLE {
+            self.motors
+        } else {
+            [0; 4]
+        }
+    }
+}
+#[test]
+fn capability_is_independent_of_rumble() {
+    let now = Instant::now();
+    let mut report = crate::control::Stats {
+        permissions: [true, false, false],
+        ..Default::default()
+    };
+    assert!(Status::from_report(&report, now).is_none());
+    report.pad_protocol = Some(true);
+    assert_eq!(
+        Status::from_report(&report, now).unwrap().feedback(now),
+        [0; 4]
+    );
+    report.motors = Some([315; 4]);
+    let status = Status::from_report(&report, now).unwrap();
+    assert_eq!(status.feedback(now), [315; 4]);
+    assert_eq!(status.feedback(now + IDLE), [0; 4]);
+    report.permissions[0] = false;
+    assert!(Status::from_report(&report, now).is_none());
+}
 #[derive(Default)]
 pub struct Updates {
     last: Pads,

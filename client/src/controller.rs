@@ -1,6 +1,6 @@
 //! Poll only active XInput slots at game cadence. Discovery is once a second.
 use crate::window::Window;
-use evoparseq_core::gamepad::{Motors, Pad, Pads, Updates, IDLE};
+use evoparseq_core::gamepad::{Motors, Pad, Pads, Updates};
 use std::{
     sync::{mpsc, Arc},
     time::{Duration, Instant},
@@ -86,23 +86,11 @@ pub fn start(window: Arc<Window>) -> Option<mpsc::Sender<()>> {
             let mut poll = Poll::default();
             loop {
                 let now = Instant::now();
-                let feedback = window
-                    .panel
-                    .rumble
-                    .lock()
-                    .unwrap()
-                    .filter(|(at, _)| now.saturating_duration_since(*at) < IDLE)
-                    .map(|(_, m)| m);
-                if let Some(pads) = poll.tick(
-                    &Xbox,
-                    now,
-                    (window
-                        .panel
-                        .pad_enabled
-                        .load(std::sync::atomic::Ordering::Acquire)
-                        && window.controller_active())
-                    .then_some(feedback.unwrap_or_default()),
-                ) {
+                let status = *window.panel.pad_status.lock().unwrap();
+                let active = status
+                    .filter(|_| window.controller_active())
+                    .map(|s| s.feedback(now));
+                if let Some(pads) = poll.tick(&Xbox, now, active) {
                     *window.panel.pads.lock().unwrap() = pads;
                     window.panel.pads_changed.notify_one();
                 }

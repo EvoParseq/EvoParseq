@@ -541,8 +541,7 @@ impl IcePath {
 pub struct Panel {
     pub pads: Mutex<crate::gamepad::Pads>,
     pub pads_changed: tokio::sync::Notify,
-    pub pad_enabled: std::sync::atomic::AtomicBool,
-    pub rumble: Mutex<Option<(std::time::Instant, crate::gamepad::Motors)>>,
+    pub pad_status: Mutex<Option<crate::gamepad::Status>>,
     pub client_load: crate::load::Latest,
     pub host_load: crate::load::Latest,
     pub av1_resync: tokio::sync::Notify,
