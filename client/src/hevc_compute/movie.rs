@@ -505,19 +505,40 @@ mod tests {
         let matching: serde_json::Value = serde_json::from_slice(&log)?;
         assert_eq!(matching["exact_samples"], 49152);
         assert_eq!(matching["verified"], 1);
+        // FFmpeg yuv420p8 references for all five P pictures in motion_qp.evh.
+        // EVH6 compares every sample on the GPU, including cross-worker seams.
+        let mut sequence = exact.clone();
+        let mut tail = &include_bytes!("fixtures/motion_qp.evh")[20 + size..];
+        for plane_set in include_bytes!("fixtures/motion_qp_p.yuv").chunks_exact(49152) {
+            let end = 8 + u32::from_le_bytes(tail[..4].try_into()?) as usize;
+            sequence.extend_from_slice(&tail[..end]);
+            sequence.extend_from_slice(plane_set);
+            tail = &tail[end..];
+        }
+        assert!(tail.is_empty());
         // Exercise the same signed projections and paired unpack on the
         // Intel shader selection even when the CI adapter is WARP.
+        for (xe, bits) in [(true, 16), (false, 32)] {
+            log.clear();
+            replay_output(
+                &gpu,
+                &mut sequence.as_slice(),
+                &mut log,
+                Some(bits),
+                false,
+                xe,
+            )?;
+            let result: serde_json::Value = serde_json::from_slice(&log)?;
+            assert_eq!(result["exact_samples"], 6 * 49152);
+            assert_eq!(result["verified"], 6);
+            assert_eq!(result["reference_bits"], bits);
+        }
+        *sequence.last_mut().unwrap() ^= 1;
         log.clear();
-        replay_output(&gpu, &mut exact.as_slice(), &mut log, None, false, true)?;
-        log.clear();
-        replay_output(
-            &gpu,
-            &mut &include_bytes!("fixtures/motion_qp.evh")[..],
-            &mut log,
-            None,
-            false,
-            true,
-        )?;
+        assert!(replay(&gpu, &mut sequence.as_slice(), &mut log, None).is_err());
+        let mismatch: serde_json::Value = serde_json::from_slice(&log)?;
+        assert_eq!(mismatch["first_failed"], 5);
+        assert_eq!(mismatch["code"], 96);
         exact[20 + size..].fill(0);
         log.clear();
         assert!(replay(&gpu, &mut exact.as_slice(), &mut log, None).is_err());

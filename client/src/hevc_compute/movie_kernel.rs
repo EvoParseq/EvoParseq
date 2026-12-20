@@ -13,17 +13,8 @@ uint descBase(){return 256+3*ctuCount();}
 uint blockIndex(uint r,uint b){return descBase()+maxBlocks()*r+b;}
 uint metaBase(){return descBase()+96*ctuCount();}
 uint edgeBase(){return metaBase()+96*ctuCount();}
-// NVENC profile: even asymmetric prediction units start and end on
-// the 8x8 grid. Keep four independent 4x4 deblock fields per motion cell.
+// Each 8x8 cell has four 2-bit strengths and a separate motion tag.
 uint edgeAt(uint x,uint y){return edgeBase()+(y/8)*(wide()/8)+x/8;}
-uint edgeShift(uint x,uint y){return ((x&4)+2*(y&4))*3/4;}
-uint edgeFlags(uint x,uint y){
-    uint v=uint(jobs[edgeAt(x,y)]);
-    return ((v>>edgeShift(x,y))&7)|((v>>12)<<3);
-}
-void markEdge(uint x,uint y,uint flag){
-    jobs[edgeAt(x,y)]|=int(flag<<edgeShift(x,y));
-}
 uint unpackQ(uint row){return uint(jobs[208+row]);}
 // Each CTU can describe 96 4x4 blocks.
 bool predictive(){return stream[2]!=0;}
@@ -34,12 +25,10 @@ static uint4 codedCount;
 RWBuffer<uint> workSize:register(u5);
 uint chunkBase(){return edgeBase()+32*ctuCount();}
 cbuffer WorkLimits:register(b0){uint4 limits[14];}
-// Index counters and edge tags are the only jobs read before assignment.
-// Descriptors, SAO parameters and vectors are overwritten by the producer.
-[numthreads(128,1,1)]
+// cpuRows overwrites all edge tags, including invalid rows.
+[numthreads(64,1,1)]
 void resetFrame(uint3 id:SV_DispatchThreadID){
 
-    if(id.x<16*ctuCount())jobs[edgeBase()+id.x]=0;
     if(id.x<60)workSize[id.x]=(id.x==56 || id.x==58)?1:0;
 }
 static const uint zig[85]={
@@ -63,66 +52,10 @@ uint sampleOffset(uint x,uint y,uint c){
 // 640/256). Residuals beyond this range saturate the final 8-bit sample.
 uint pendingValue(int v){return uint(clamp(v,-16384,16383)+32768);}
 int residualAt(uint index){int v=int(picture[index]);return v<256?0:v-32768;}
-void tagEdges(uint x,uint y,uint logN){
-    uint n=1u<<logN;
-    if(logN==2){
-        markEdge(x,y,3);
-        return;
-    }
-    [loop]for(uint i=0;i<n;i+=8){
-        jobs[edgeAt(x,y+i)]|=65;
-        jobs[edgeAt(x+i,y)]|=18;
-    }
-}
-// An independent slice spans one CTU row. A zero tag indicates an
-// unavailable neighbour (including intra). The cleared map also
-// excludes future partitions. Skip flags are separate from vectors.
 uint vectorAt(uint x,uint y){return edgeAt(x,y)+16*ctuCount();}
-// One independent 32-pixel slice, at most 1920/8 cells across.
-// Never resolve a candidate through a previous picture's device memory.
-groupshared uint rowVectors[4*240];
-groupshared uint rowTags[4*240];
-// Nonzero only for a single motion partition spanning a complete CTU.
-groupshared uint fullTags[60];
 groupshared uint fractionStart;
 groupshared uint rowValid;
-uint rowCell(uint x,uint y){return ((y>>3)&3)*(wide()>>3)+(x>>3);}
 int2 unpackVector(uint v){return int2(int(v<<16)>>16,int(v)>>16);}
-uint packVector(int2 mv){return (uint(mv.x)&65535u)|(uint(mv.y)<<16);}
-uint candidate(int x,int y){
-    if(x<0 || x>=int(wide()) || y<0 || (y>>5)!=int(rowId))return 0x80008000u;
-    return rowVectors[rowCell(uint(x),uint(y))];
-}
-uint spatialVector(int x,int y,int w,int h,uint idx,bool mergeMode,uint excluded){
-    const uint none=0x80008000u;
-    uint a1=candidate(x-1,y+h-1);
-    [branch]if(mergeMode && idx==0 && excluded!=2 && a1!=none)return a1;
-    uint a0=candidate(x-1,y+h);
-    [branch]if(!mergeMode && idx==0 && (a0!=none || a1!=none))return a0!=none?a0:a1;
-    uint b1=candidate(x+w-1,y-1),b0=candidate(x+w,y-1);
-    if(!mergeMode){
-        // Single L0 reference. Select A0/A1 then B0/B1/B2 for AMVP.
-        uint a=a0!=none?a0:a1;
-        uint b=b0!=none?b0:b1;
-        if(b==none)b=candidate(x-1,y-1);
-        if(a!=none){
-            if(idx==0)return a;
-            idx--;
-        }
-        if(b!=none && b!=a && idx==0)return b;
-        return 0;
-    }
-    uint count=0;
-    if(a1!=none && excluded!=2){if(count==idx)return a1;count++;}
-    if(b1!=none && excluded!=1 && (excluded==2 || b1!=a1)){if(count==idx)return b1;count++;}
-    if(b0!=none && (excluded==1 || b0!=b1)){if(count==idx)return b0;count++;}
-    if(a0!=none && (excluded==2 || a0!=a1)){if(count==idx)return a0;count++;}
-    if(count==idx && count<4){
-        uint corner=candidate(x-1,y-1);
-        if(corner!=none && (excluded==2 || corner!=a1) && (excluded==1 || corner!=b1))return corner;
-    }
-    return 0;
-}
 // Four disjoint indirect grids. One allocation per active row and size.
 // At most 5760 transforms per row, 34 rows. Pack start/end/row in 13/13/6 bits.
 uint chunkList(uint sizeId){return chunkBase()+sizeId*slices()*((maxBlocks()+63)/64);}
@@ -706,25 +639,11 @@ void deblock(uint3 id,bool verticalEdge){
     uint w=wide()>>factor;
     if((verticalEdge?x:y)==0 || x>=w || y>=(highY()>>factor))return;
     uint lx=x<<factor,ly=y<<factor;
-    uint flags=edgeFlags(lx,ly);
-    bool edge=(flags&(verticalEdge?1:2))!=0;
-    bool weak=false;
-    if(predictive()){
-        uint px=lx-(verticalEdge?1:0),py=ly-(verticalEdge?0:1);
-        uint other=edgeFlags(px,py);
-        // H.265 8.7.2.4, one common reference. Inter/inter has bS=1
-        // only for a coded transform edge or >=1 luma sample of motion.
-        if(flags>=8 && other>=8){
-            if(c!=0)return;
-            weak=true;
-            if(!edge || ((flags|other)&4)==0){
-                int2 a=unpackVector(uint(jobs[vectorAt(lx,ly)]));
-                int2 b=unpackVector(uint(jobs[vectorAt(px,py)]));
-                if(all(abs(a-b)<4))return;
-            }
-        }else if(!edge && (flags>=8)==(other>=8))return;
-    }else
-    if(!edge)return;
+    // CPU has resolved both half-edges, including inter-slice seams.
+    uint shift=verticalEdge?((ly&4)>>1):4+((lx&4)>>1);
+    uint strength=(uint(jobs[edgeAt(lx,ly)])>>shift)&3;
+    if(strength==0 || (c!=0 && strength!=2))return;
+    bool weak=strength==1;
     uint row=ly>>5;
     int qv=int(unpackQ(row));
     if(!verticalEdge && ((y<<factor)&31)==0)qv=(qv+int(unpackQ(row-1))+1)>>1;
@@ -837,113 +756,58 @@ void movieApply(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
 // Prefix counts let separate CTUs populate the same ordered descriptor lists.
 Buffer<uint> syntaxWords:register(t1);
 uint slab(uint row){return row*columns()*2048;}
-uint motionInfo(){
+uint rowStatus(uint root){
     if(predictive()&&report[stream[1]]!=0x80000000u)return 100;
-    uint root=slab(rowId);
     blockCount=uint2(syntaxWords[root],syntaxWords[root+1]);
     codedCount=uint4(syntaxWords[root+3],syntaxWords[root+4],syntaxWords[root+5],syntaxWords[root+6]);
     if(blockCount.x>64*columns() || blockCount.y>16*columns() ||
        codedCount.x+codedCount.y+codedCount.z+codedCount.w>maxBlocks())return 93;
-    // Bound every list independently before allocating indirect records.
     if(any(codedCount>columns()*uint4(96,24,6,1)))return 93;
-    if(!predictive())return 0;
-    uint emitted=0;
-    uint p=root+7+columns()*8;
-    uint previousRight=0x80008000u;
-    [loop]for(uint col=0;col<columns();col++){
-        // Keep A1 in the producer lane, including the unavailable case
-        // when an intra block occupies the lower right of this CTU.
-        uint nextRight=0x80008000u;
-        [loop]for(uint j=0;j<=16;j++){
-            uint token=syntaxWords[p++];
-            if(token==65535)break;
-            if(j==16)return 102;
-            uint x=col*32+(token&3)*8,y=rowId*32+((token>>2)&3)*8;
-            uint w=8+((token>>4)&3)*8,h=8+((token>>6)&3)*8;
-            if(x+w>32*(col+1)||y+h>32*(rowId+1))return 102;
-            bool merge=(token&8192)!=0;
-            uint idx=(token>>8)&7,excluded=(token>>11)&3;
-            int2 diff=0;
-            if(!merge){
-                diff=unpackVector(syntaxWords[p]|(syntaxWords[p+1]<<16));p+=2;
-            }
-            // A full-height partition touches both slice boundaries. Its only possible
-            // spatial candidate is A1, the bottom-right cell on the left.
-            bool whole=j==0 && w==32 && h==32;
-            uint predictor;
-            [branch]if(h==32){
-                uint left=x==col*32?previousRight:candidate(int(x)-1,int(y)+31);
-                predictor=idx==0 && left!=0x80008000u && (!merge || excluded!=2)?left:0;
-            }else predictor=spatialVector(x,y,w,h,idx,merge,excluded);
-            uint mv=merge?predictor:packVector(unpackVector(predictor)+diff);
-            if(mv==0x80008000u)return 102;
-            bool filtered=all((uint2(unpackVector(mv))&7)!=0);
-            if(filtered && emitted+((w*h)>>6)>16*columns())return 102;
-            uint tag=(token&16384)!=0?8192:4096;
-            [branch]if(whole){
-                if(syntaxWords[p++]!=65535)return 102;
-                // Later CTUs can only query this CTU's rightmost column.
-                // Expand all 16 cells cooperatively after the row barrier.
-                uint right=col*4+3;
-                [unroll]for(uint k=0;k<4;k++)rowVectors[right+k*(wide()>>3)]=mv;
-                nextRight=mv;
-                fullTags[col]=tag|(filtered?emitted+1:0);
-                if(filtered)emitted+=16;
-                break;
-            }
-            if(x+w==32*(col+1) && y+h==32*(rowId+1))nextRight=mv;
-            [loop]for(uint py=y;py<y+h;py+=8){
-                [loop]for(uint px=x;px<x+w;px+=8){
-                    uint cell=rowCell(px,py);
-                    rowVectors[cell]=mv;
-                    rowTags[cell]=tag|(filtered?emitted+1:0);
-                    if(filtered)emitted++;
-                }
-            }
-        }
-        previousRight=nextRight;
-    }
-    // Reserve all two-axis interpolation records with one atomic per row.
+    uint count=syntaxWords[root+2]>>5;
+    if(count>16*columns())return 102;
     uint offset=0;
-    if(emitted!=0)InterlockedAdd(workSize[17],emitted,offset);
+    if(count!=0)InterlockedAdd(workSize[17],count,offset);
     fractionStart=offset;
     return 0;
 }
-// One ordered AMVP/merge walk per row. Only the producer accesses
-// rowTags for valid entries until the second group barrier.
+// CPU supplies 16 cell tags, a two-axis fraction mask and signed vector
+// pairs at partition origins. Parallel expansion needs no spatial walk.
 [numthreads(32,1,1)]
 void cpuRows(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){
     rowId=id.x;
-    uint cells=16*columns();
-    [loop]for(uint col=lane;col<columns();col+=32)fullTags[col]=0;
-    [loop]for(uint i=lane;i<cells;i+=32)rowVectors[i]=0x80008000u;
-    GroupMemoryBarrierWithGroupSync();
+    uint root=slab(rowId);
     if(lane==0){
-        blockCount=0;codedCount=0;
-        jobs[208+rowId]=int(syntaxWords[slab(rowId)+2]);
-        uint code=motionInfo();
+        jobs[208+rowId]=int(syntaxWords[root+2]&31);
+        uint code=rowStatus(root);
         rowValid=uint(code==0);
         scheduleRow(code);
     }
     GroupMemoryBarrierWithGroupSync();
-    if(!predictive() || rowValid==0)return;
-    // Iterate in scanlines: no per-cell division by the picture stride.
+    if(rowValid==0){
+        [loop]for(uint j=lane;j<16*columns();j+=32)
+            jobs[edgeBase()+rowId*16*columns()+j]=0;
+        return;
+    }
     uint stride=wide()>>3;
-    [loop]for(uint x=lane;x<stride;x+=32){
-        uint col=x>>2;
-        uint full=fullTags[col];
-        [unroll]for(uint y=0;y<4;y++){
-            uint i=y*stride+x;
-            uint mv=rowVectors[full!=0?4*col+3:i];
-            if(mv==0x80008000u)continue;
-            uint cell=rowId*cells+i;
-            uint tag=full!=0?full:rowTags[i];
-            jobs[edgeBase()+cell]=int(tag&0x3000u);
+    [loop]for(uint i=lane;i<16*columns();i+=32){
+        uint col=i>>4, localId=i&15;
+        uint base=root+7+8*columns()+49*col;
+        uint tag=syntaxWords[base+localId];
+        uint x=4*col+(localId&3),y=rowId*4+(localId>>2);
+        uint cell=y*stride+x;
+        jobs[edgeBase()+cell]=int(tag&0x30ffu);
+        [branch]if((tag&0x3000u)!=0){
+            uint mv=0;
+            [branch]if((tag&16384)==0){
+                uint p=base+17+2*((tag>>8)&15);
+                mv=syntaxWords[p]|(syntaxWords[p+1]<<16);
+            }
             jobs[edgeBase()+16*ctuCount()+cell]=int(mv);
-            if((tag&4095)!=0){
-                uint dst=fractionStart+(tag&4095)-1;
-                if(full!=0)dst+=4*y+(x&3);
-                jobs[fractionBase()+dst]=int(((tag>>13)&1)|(x<<3)|((rowId*32+8*y)<<16));
+            uint mask=syntaxWords[base+16],bit=1u<<localId;
+            if((mask&bit)!=0){
+                uint prefix=syntaxWords[root+8+8*col]>>1;
+                uint dst=fractionStart+prefix+countbits(mask&(bit-1));
+                jobs[fractionBase()+dst]=int(((tag>>13)&1)|(x<<3)|((y<<3)<<16));
             }
         }
     }
@@ -979,7 +843,7 @@ void unpackBlocks(uint col,uint r,bool xe){
         return;
     }
     uint root=slab(r),entry=root+7+8*col;
-    uint p=root+syntaxWords[entry]+(syntaxWords[entry+1]<<16);
+    uint p=root+syntaxWords[entry]+((syntaxWords[entry+1]&1)<<16);
     uint yIndex=syntaxWords[entry+2],uvIndex=syntaxWords[entry+3];
     uint4 transformIndex;
     uint startIndex=0;
@@ -998,7 +862,6 @@ void unpackBlocks(uint col,uint r,bool xe){
         uint loc=syntaxWords[p++];
         if(loc==65535)break;
         uint x=32*col+(loc&31),y=32*r+((loc>>5)&31);
-        if(loc>=32768){tagEdges(x,y,(loc>>10)&7);continue;}
         uint flags=syntaxWords[p++];
         uint c=flags&3,L=2+((flags>>2)&3),mode=(flags>>4)&63;
         bool coded=(flags&2048)!=0,inter=mode==35;
@@ -1010,14 +873,6 @@ void unpackBlocks(uint col,uint r,bool xe){
             else{dest=(48+16*c)*columns()+uvIndex;if(c==2)uvIndex++;}
             uint edges=availableEdges(sx,sy,c,1u<<L,r,mode);
             jobs[blockIndex(r,dest)]=int(pos|(mode<<22)|edges|(flags&2048));
-        }
-        if(c==0){
-            tagEdges(sx,sy,L);
-            if(inter&&coded){
-                if(L==2)markEdge(sx,sy,4);
-                else [loop]for(uint dy=0;dy<(1u<<L);dy+=8)
-                    [loop]for(uint dx=0;dx<(1u<<L);dx+=8)jobs[edgeAt(sx+dx,sy+dy)]|=2340;
-            }
         }
         if(!coded)continue;
         // Track the occupied coefficient square during unpack. Descriptor

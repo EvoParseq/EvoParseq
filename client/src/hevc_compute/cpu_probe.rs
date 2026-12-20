@@ -63,7 +63,7 @@ struct Reader<'a> {
     offset: usize,
     ctx: [u8; 147],
     bins: usize,
-    mv_pos: usize,
+    ctu: super::metadata::Ctu,
     intra: [usize; 2],
     coded: [usize; 4],
     delta_seen: bool,
@@ -83,7 +83,7 @@ impl<'a> Reader<'a> {
             offset: 0,
             ctx: [0; 147],
             bins: 0,
-            mv_pos: 0,
+            ctu: Default::default(),
             intra: [0; 2],
             coded: [0; 4],
             delta_seen: false,
@@ -419,6 +419,9 @@ impl<'a> Reader<'a> {
                 };
                 // Slice-local 32-bit TU descriptor: position, component, log size,
                 // intra mode (35 means inter), transform skip and coded flag.
+                if !chroma {
+                    self.ctu.transform(x, y, log, inter && coded);
+                }
                 self.emit(x + (y << 5))?;
                 // The two chroma planes have identical intra partitions.
                 if !inter && c < 2 {
@@ -438,11 +441,6 @@ impl<'a> Reader<'a> {
             z += 1usize << (2 * (l - 2));
             l = 2 + z.trailing_zeros() as usize / 2;
         }
-        Some(())
-    }
-    fn mv(&mut self, v: usize) -> Option<()> {
-        self.out.get_mut(self.mv_pos)?.write(v as u16);
-        self.mv_pos += 1;
         Some(())
     }
     fn motion(&mut self, skipped: bool, size: usize, x: usize, y: usize) -> Option<bool> {
@@ -517,18 +515,13 @@ impl<'a> Reader<'a> {
                 }
                 idx = self.bin(145)?;
             }
-            self.mv(a
-                | (b << 2)
-                | ((w - 1) << 4)
-                | ((h - 1) << 6)
-                | (idx << 8)
-                | (exclude << 11)
-                | (usize::from(merged) << 13)
-                | (usize::from(skipped) << 14))?;
-            if !merged {
-                self.mv(delta[0])?;
-                self.mv(delta[1])?;
-            }
+            self.ctu.motion(
+                [a, b, w, h],
+                idx,
+                exclude,
+                (!merged).then(|| delta.map(|v| v as i16)),
+                skipped,
+            )?;
         }
         Some(!skipped && ((parts == 1 && merged) || self.bin(146)? != 0))
     }
@@ -566,7 +559,15 @@ impl<'a> Reader<'a> {
         }
         Some(params)
     }
-    fn row(&mut self, cols: usize, rows: usize, row: usize, poc: Option<u8>) -> Option<usize> {
+    fn row(
+        &mut self,
+        cols: usize,
+        rows: usize,
+        row: usize,
+        poc: Option<u8>,
+        strip: &mut super::metadata::Strip,
+        defer_top: bool,
+    ) -> Option<usize> {
         let p = poc.is_some();
         if self.take(1)? != usize::from(row == 0) {
             return None;
@@ -612,15 +613,21 @@ impl<'a> Reader<'a> {
         }
         let mut split = 0;
         let mut sao = [0; 3];
-        self.out.get_mut(2)?.write(qp as u16);
+
         // Row header: Y/UV intra counts, QP, four transform counts.
-        self.mv_pos = 7 + cols * 8;
-        self.used = self.mv_pos + 49 * cols;
+        if cols == 0 || cols > super::metadata::MAX_COLS {
+            return None;
+        }
+        self.used = 7 + cols * (8 + super::metadata::WORDS);
+        let mut fractional = 0;
+        let mut metadata_words = 0;
         for col in 0..cols {
             let at = 7 + 8 * col;
             for (dst, value) in self.out.get_mut(at..at + 8)?.iter_mut().zip([
                 self.used,
-                self.used >> 16,
+                // The row slab fits 17 address bits. Pack the CTU's
+                // fractional motion prefix into the spare high bits.
+                (self.used >> 16) | (fractional << 1),
                 self.intra[0],
                 self.intra[1],
                 self.coded[0],
@@ -654,7 +661,7 @@ impl<'a> Reader<'a> {
                     }
                 }
                 if inter && !self.motion(skipped, size, x, y)? {
-                    self.emit(0x8000 | (x * 8) | ((y * 8) << 5) | ((5 - split) << 10))?;
+                    self.ctu.transform(x * 8, y * 8, 5 - split, false);
                     continue;
                 }
                 let nx = !inter && split != 0 && self.bin(6)? == 0;
@@ -666,7 +673,10 @@ impl<'a> Reader<'a> {
                 self.tree((x * 8, y * 8), 5 - split, nx, mc, inter)?;
             }
             self.emit(0xffff)?;
-            self.mv(0xffff)?;
+            let (count, words) = self.ctu.write(self.out, strip, cols, col, defer_top)?;
+            fractional += count;
+            metadata_words += words;
+            self.ctu.advance();
             self.span -= 2;
             if (self.offset >= self.span) != (col + 1 == cols) {
                 return None;
@@ -687,7 +697,8 @@ impl<'a> Reader<'a> {
         for (dst, n) in self.out[3..7].iter_mut().zip(self.coded) {
             dst.write(n as u16);
         }
-        self.used -= 7 + cols * 57 - self.mv_pos;
+        self.out[2].write(qp as u16 | ((fractional as u16) << 5));
+        self.used -= cols * super::metadata::WORDS - metadata_words;
         Some(self.bins)
     }
 }
@@ -988,6 +999,7 @@ struct Partition<'a> {
     stride: usize,
     poc: Option<u8>,
     result: Option<Counts>,
+    strip: super::metadata::Strip,
 }
 impl Partition<'_> {
     fn execute(&mut self) -> Counts {
@@ -1002,7 +1014,14 @@ impl Partition<'_> {
             let row = self.first + j;
             let mut r = Reader::new(slice, buf);
             bins += r
-                .row(self.cols, self.count, row, self.poc)
+                .row(
+                    self.cols,
+                    self.count,
+                    row,
+                    self.poc,
+                    &mut self.strip,
+                    j == 0 && row != 0,
+                )
                 .with_context(|| {
                     format!(
                         "invalid entropy row {row} bins={} bytes_left={} words={}",
@@ -1124,6 +1143,7 @@ fn decode(
             cols,
             stride,
             poc,
+            strip: Default::default(),
             result: None,
         }
         .execute();
@@ -1140,14 +1160,25 @@ fn decode(
             cols,
             stride,
             poc,
+            strip: Default::default(),
             result: None,
         })
         .collect();
     execute_batch(&mut parts, pool)?;
-    parts.into_iter().try_fold((0, 0), |(n, w), part| {
-        let (bins, words) = part.result.context("missing CABAC result")??;
-        Ok((n + bins, w + words))
-    })
+    let mut total = (0, 0);
+    for part in &mut parts {
+        let (bins, words) = part.result.take().context("missing CABAC result")??;
+        total.0 += bins;
+        total.1 += words;
+    }
+    // Complete only the seams spanning different workers after their
+    // existing join. Never read a mapped write-combined upload.
+    for i in 1..parts.len() {
+        let (done, rest) = parts.split_at_mut(i);
+        let part = &mut rest[0];
+        part.strip.join(&done[i - 1].strip, cols, part.dst);
+    }
+    Ok(total)
 }
 pub(super) fn run(gpu: &super::Gpu, input: &mut dyn Read, log: &mut dyn Write) -> Result<()> {
     use super::movie::{distribution, packet, size};
@@ -1231,8 +1262,11 @@ mod tests {
         assert_eq!((w, h, profile), (256, 128, b'5'));
         let mut payload = vec![0; 65536];
         let stride = 8 * 2048;
-        let mut out = vec![MaybeUninit::uninit(); 4 * stride];
+        let mut out = vec![MaybeUninit::new(0u16); 4 * stride];
+        let mut parallel = out.clone();
         for index in 0..6 {
+            out.fill(MaybeUninit::new(0));
+            parallel.fill(MaybeUninit::new(0));
             assert!(super::super::movie::packet(
                 &mut input,
                 &mut payload,
@@ -1275,12 +1309,25 @@ mod tests {
                     8,
                     &mut pool,
                     stride,
-                    &mut out
+                    &mut parallel
                 )?
             );
+            // SAFETY: both offline buffers were initialized before decode,
+            // including the unused entries in sparse motion tables.
+            assert!(out
+                .iter()
+                .zip(&parallel)
+                .all(|(a, b)| unsafe { a.assume_init() == b.assume_init() }));
             assert!(slices(&b[..8], 256, 128).is_err());
             assert!(Reader::new(&s[0][..2], &mut out)
-                .row(8, 4, 0, (!key).then_some(index as u8))
+                .row(
+                    8,
+                    4,
+                    0,
+                    (!key).then_some(index as u8),
+                    &mut Default::default(),
+                    false
+                )
                 .is_none());
         }
         Ok(())
@@ -1345,6 +1392,7 @@ mod tests {
             cols: 0,
             stride: 1,
             poc: None,
+            strip: Default::default(),
             result: None,
         });
         parts[0].stride = 0;
