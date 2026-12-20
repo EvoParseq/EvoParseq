@@ -97,6 +97,7 @@ impl Slots {
             if let Some(value) = pad {
                 if self.active[i].is_none() {
                     driver.create(id)?;
+                    log::info!(target:crate::diagnostics::TARGET,"gamepad_slot={id} state=connected");
                 }
                 if self.active[i] != pad {
                     driver.submit(id, value)?;
@@ -107,6 +108,7 @@ impl Slots {
                 }
             } else if self.active[i].is_some() {
                 driver.destroy(id)?;
+                log::info!(target:crate::diagnostics::TARGET,"gamepad_slot={id} state=disconnected");
                 self.active[i] = None;
                 self.motors[i] = 0;
             }
@@ -156,6 +158,9 @@ fn run<D: Driver>(
             }
         }
         if let Some(dev) = &driver {
+            if pads == [None; 4] {
+                log::info!(target:crate::diagnostics::TARGET,"gamepad_driver=closing expired={} age_us={}",last.elapsed() >= IDLE,last.elapsed().as_micros());
+            }
             let failed = slots.sync(dev, pads).is_err();
             if failed || pads == [None; 4] {
                 // Closing the owning handle also cleans up partially created devices.
@@ -170,6 +175,7 @@ fn run<D: Driver>(
         }
     }
     if let Some(dev) = driver {
+        log::info!(target:crate::diagnostics::TARGET,"gamepad_driver=closing reason=worker_end");
         let _ = slots.sync(&dev, [None; 4]);
     }
 }

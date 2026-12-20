@@ -109,23 +109,89 @@ async fn send_tagged(
         .inspect_err(|e| crate::diagnostics::transport_error("side_write", e))?;
     Ok(())
 }
+// Keep the same keyboard/mouse wait alive across pad changes. Alternate
+// priority on ties so neither source can starve the other's release.
+async fn next_input(
+    panel: &Panel,
+    state: std::pin::Pin<&mut impl std::future::Future<Output = crate::control::State>>,
+    pad_first: bool,
+) -> Option<crate::control::State> {
+    if pad_first {
+        tokio::select! {
+            biased;
+            _ = panel.pads_changed.notified() => None,
+            value = state => Some(value),
+        }
+    } else {
+        tokio::select! {
+            biased;
+            value = state => Some(value),
+            _ = panel.pads_changed.notified() => None,
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pad_activity_preserves_heartbeat_and_releases() {
+    let panel = Panel::default();
+    let mut state = std::pin::pin!(panel.next());
+    let mut last = tokio::time::Instant::now();
+    let mut pad_first = true;
+    let mut beats = 0;
+    for _ in 0..150 {
+        tokio::time::advance(Duration::from_millis(8)).await;
+        panel.pads_changed.notify_one();
+        if next_input(&panel, state.as_mut(), pad_first)
+            .await
+            .is_some()
+        {
+            assert!(last.elapsed() <= Duration::from_millis(168));
+            last = tokio::time::Instant::now();
+            beats += 1;
+            state.set(panel.next());
+            pad_first = true;
+        } else {
+            pad_first = false;
+        }
+    }
+    assert!(beats >= 7);
+    panel.change(|s| s.input = crate::control::ABSOLUTE);
+    panel.pads_changed.notify_one();
+    assert!(next_input(&panel, state.as_mut(), true).await.is_none());
+    panel.pads_changed.notify_one();
+    let active = next_input(&panel, state.as_mut(), false).await.unwrap();
+    assert_eq!(active.input, crate::control::ABSOLUTE);
+    state.set(panel.next());
+    panel.change(|s| s.input = 0);
+    assert!(next_input(&panel, state.as_mut(), true).await.is_none());
+    assert_eq!(
+        next_input(&panel, state.as_mut(), false)
+            .await
+            .unwrap()
+            .input,
+        0
+    );
+}
+
 pub async fn controls(conn: &DTLSConn, panel: Option<Arc<Panel>>) -> Result<()> {
     let Some(panel) = panel else {
         return std::future::pending().await;
     };
     let mut seq = 0u32;
     let mut last_configuration: Option<(crate::control::LiveVideo, std::time::Instant)> = None;
+    let mut pending = std::pin::pin!(panel.next());
+    let mut pad_first = false;
     loop {
-        let state = tokio::select! {
-            state=panel.next()=>state,
-            _=panel.pads_changed.notified()=>{
-                let pads=*panel.pads.lock().unwrap();
-                let bytes=crate::gamepad::encode(pads);
-                send(conn,Channel::Control,seq,&bytes).await?;
-                seq=seq.wrapping_add(1);
-                continue;
-            }
+        let Some(state) = next_input(&panel, pending.as_mut(), pad_first).await else {
+            pad_first = false;
+            let pads = *panel.pads.lock().unwrap();
+            let bytes = crate::gamepad::encode(pads);
+            send(conn, Channel::Control, seq, &bytes).await?;
+            seq = seq.wrapping_add(1);
+            continue;
         };
+        pending.set(panel.next());
+        pad_first = true;
         send(conn, Channel::Control, seq, &state.encode()).await?;
         seq = seq.wrapping_add(1);
         let revision = panel.cursor_ack.load(Ordering::Acquire);

@@ -87,6 +87,7 @@ impl Driver {
             .device
             .call::<{ AddReply::SIZE }>(IOCTL_ADD, &request.encode())?;
         self.session = Some(id);
+        log::info!(target:crate::diagnostics::TARGET,"vdd_state=added width={w} height={h} hz={hz}");
         let reply = AddReply::decode(&bytes)
             .map_err(|_| anyhow::anyhow!("malformed display creation reply"))?;
         if self.cursor {
@@ -115,7 +116,11 @@ impl Driver {
         }
     }
     pub fn ping(&self) -> Result<()> {
-        self.device.send(IOCTL_HEARTBEAT, &self.key().encode())
+        self.device
+            .send(IOCTL_HEARTBEAT, &self.key().encode())
+            .inspect_err(|_| {
+                log::warn!(target:crate::diagnostics::TARGET,"vdd_state=heartbeat_failed");
+            })
     }
     pub fn update(&self, w: u32, h: u32, hz: u32) -> Result<()> {
         self.device
@@ -147,6 +152,8 @@ impl Drop for Driver {
                 .is_err()
             {
                 log::warn!(target:crate::diagnostics::TARGET,"vdd_remove=failed");
+            } else {
+                log::info!(target:crate::diagnostics::TARGET,"vdd_state=removed");
             }
         }
     }

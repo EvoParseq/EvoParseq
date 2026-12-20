@@ -263,14 +263,15 @@ impl Pending {
             self.wake.notify_one();
         }
     }
-    fn next(&self, timeout: Duration) -> Option<State> {
+    fn next(&self, timeout: Duration) -> Option<(State, bool)> {
         let (mut guard, _) = self
             .wake
             .wait_timeout_while(self.queue.lock().unwrap(), timeout, |queue| {
                 queue.as_ref().is_some_and(|q| q.is_empty())
             })
             .unwrap();
-        Some(guard.as_mut()?.pop_front().unwrap_or_default())
+        let state = guard.as_mut()?.pop_front();
+        Some((state.unwrap_or_default(), state.is_none()))
     }
     fn close(&self) {
         *self.queue.lock().unwrap() = None;
@@ -284,6 +285,43 @@ struct InputStatus {
     failures: AtomicU64,
     recoveries: AtomicU64,
 }
+#[derive(Default)]
+struct WorkerTimings {
+    since: Duration,
+    peak_wait: Duration,
+    peak_apply: Duration,
+    samples: u64,
+}
+
+impl WorkerTimings {
+    fn record(&mut self, wait: Duration, apply: Duration, now: Duration) {
+        self.peak_wait = self.peak_wait.max(wait);
+        self.peak_apply = self.peak_apply.max(apply);
+        self.samples += 1;
+        if now.saturating_sub(self.since) >= Duration::from_secs(2) {
+            log::info!(target:crate::diagnostics::TARGET,"input_worker samples={} idle_wait_peak_us={} apply_peak_us={}",self.samples,self.peak_wait.as_micros(),self.peak_apply.as_micros());
+            *self = Self {
+                since: now,
+                ..Self::default()
+            };
+        }
+    }
+}
+
+#[test]
+fn input_worker_peaks_reset_between_windows() {
+    let mut stats = WorkerTimings::default();
+    let ms = Duration::from_millis;
+    stats.record(ms(150), ms(1), ms(150));
+    stats.record(ms(5), ms(20), ms(175));
+    assert_eq!((stats.peak_wait, stats.peak_apply), (ms(150), ms(20)));
+    assert_eq!(stats.samples, 2);
+    stats.record(ms(2), ms(1), ms(2000));
+    assert_eq!(stats.samples, 0);
+    stats.record(ms(3), ms(2), ms(2010));
+    assert_eq!((stats.peak_wait, stats.peak_apply), (ms(3), ms(2)));
+}
+
 pub struct InputWorker {
     sender: Arc<Pending>,
     thread: Option<thread::JoinHandle<()>>,
@@ -299,13 +337,31 @@ impl InputWorker {
             use crate::control::{InputEvent, InputSession};
             let mut session = InputSession::default();
             let start = Instant::now();
-            while let Some(state) = rx.next(Duration::from_millis(750)) {
+            let mut wait_start = start;
+            let mut timings = WorkerTimings::default();
+            while let Some((state, expired)) = rx.next(Duration::from_millis(750)) {
+                let ready = Instant::now();
+                let connected = session.device.is_some();
+                if expired && connected {
+                    log::warn!(target:crate::diagnostics::TARGET,"input_worker reason=heartbeat_timeout wait_us={}",ready.duration_since(wait_start).as_micros());
+                }
                 let event = session.apply(
                     state,
                     start.elapsed().as_micros().min(u64::MAX as u128) as u64,
                     Seat::open,
                     |device, s| device.sync(s, &meters),
                 );
+                let elapsed = ready.elapsed();
+                if connected || session.device.is_some() || !expired {
+                    timings.record(
+                        ready.duration_since(wait_start),
+                        elapsed,
+                        ready.duration_since(start),
+                    );
+                }
+                if connected != session.device.is_some() {
+                    log::info!(target:crate::diagnostics::TARGET,"hid_seat connected={} expired={} apply_us={}",session.device.is_some(),expired,elapsed.as_micros());
+                }
                 match event {
                     InputEvent::OpenFailed | InputEvent::SyncFailed => {
                         active.failures.fetch_add(1, Ordering::Relaxed);
@@ -325,6 +381,10 @@ impl InputWorker {
                     },
                     Ordering::Relaxed,
                 );
+                wait_start = Instant::now();
+            }
+            if session.device.is_some() {
+                log::info!(target:crate::diagnostics::TARGET,"hid_seat connected=false reason=session_end");
             }
         });
         Self {
@@ -1079,6 +1139,10 @@ impl Source for Desktop {
         }
         if let Some(m) = &mut self.monitor {
             if m.last_ping.elapsed() >= Duration::from_secs(1) {
+                let interval = m.last_ping.elapsed();
+                if interval >= Duration::from_millis(1500) {
+                    log::warn!(target:crate::diagnostics::TARGET,"vdd_state=heartbeat_late interval_us={}",interval.as_micros());
+                }
                 m.driver.ping()?;
                 m.last_ping = Instant::now();
             }
@@ -1692,15 +1756,15 @@ mod tests {
                 ..Default::default()
             });
         }
-        assert_eq!(queue.next(Duration::ZERO).unwrap().x, 64);
-        assert_eq!(queue.next(Duration::ZERO), Some(State::default()));
+        assert_eq!(queue.next(Duration::ZERO).unwrap().0.x, 64);
+        assert_eq!(queue.next(Duration::ZERO), Some((State::default(), true)));
         queue.send(State {
             input: crate::control::RELATIVE,
             buttons: 1,
             ..Default::default()
         });
         queue.send(State::default());
-        assert_eq!(queue.next(Duration::ZERO), Some(State::default()));
+        assert_eq!(queue.next(Duration::ZERO), Some((State::default(), false)));
         queue.send(State {
             input: 1,
             ..Default::default()
