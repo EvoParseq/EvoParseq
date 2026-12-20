@@ -37,6 +37,7 @@ pub struct Window {
     pub caption_dark: AtomicBool,
     pub overlay_tracking: Mutex<super::platform::Tracking>,
     automatic_input: AtomicBool,
+    activate_click: AtomicBool,
     resumed_mouse: AtomicBool,
     released_input: Mutex<Option<(crate::session_controls::Capture, bool, u8)>>,
     controls: Mutex<crate::session_controls::Controls>,
@@ -72,6 +73,7 @@ impl Window {
             caption_dark: AtomicBool::new(true),
             overlay_tracking: Default::default(),
             automatic_input: AtomicBool::new(true),
+            activate_click: AtomicBool::new(false),
             resumed_mouse: AtomicBool::new(false),
             released_input: Default::default(),
             controls: Default::default(),
@@ -804,20 +806,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 window.capture.lock().unwrap().update(window);
                 super::platform::follow(window);
             }
-            WM_MOUSEACTIVATE
-                if (lp as u32 & 0xffff) == HTCLIENT && (lp as u32 >> 16) == WM_LBUTTONDOWN =>
-            {
-                return MA_ACTIVATE as LRESULT
+            WM_MOUSEACTIVATE => {
+                let primary = lp as u32 & 0xffff == HTCLIENT && lp as u32 >> 16 == WM_LBUTTONDOWN;
+                window.activate_click.store(primary, Ordering::Release);
+                if primary {
+                    return MA_ACTIVATE as LRESULT;
+                }
             }
             WM_SHOWWINDOW | WM_ACTIVATE | OVERLAY_CHANGED => {
-                if msg == WM_ACTIVATE && wp as u32 & 0xffff == WA_CLICKACTIVE {
-                    let mut point = POINT::default();
-                    if GetCursorPos(&mut point) != 0
-                        && map_pointer_screen(window, hwnd, point).is_some()
-                        && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(1) < 0
-                    {
-                        window.resume_click();
-                    }
+                if msg == WM_ACTIVATE
+                    && window.activate_click.swap(false, Ordering::AcqRel)
+                    && wp as u32 & 0xffff == WA_CLICKACTIVE
+                {
+                    window.resume_click();
                 }
                 if msg == WM_ACTIVATE && wp as u32 & 0xffff != WA_INACTIVE {
                     window.refresh_cursor();
@@ -1523,6 +1524,8 @@ mod tests {
                     ),
                     MA_ACTIVATE as isize
                 );
+                SendMessageW(hwnd, WM_ACTIVATE, WA_CLICKACTIVE as usize, 0);
+                assert_eq!(window.controls().capture, capture);
                 SendMessageW(hwnd, WM_LBUTTONDOWN, 1, (100 << 16) | 100);
                 assert_eq!(window.controls().capture, capture);
                 SendMessageW(hwnd, WM_LBUTTONUP, 0, (100 << 16) | 100);
