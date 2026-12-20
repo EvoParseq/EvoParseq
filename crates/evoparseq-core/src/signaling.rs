@@ -635,6 +635,13 @@ impl Mailbox {
                 let now = unix_seconds()?;
                 let Ok(signal) = self.unseal_signal(&event, now) else {
                     log::warn!(target:crate::diagnostics::TARGET,"relay={} envelope_not_accepted reason_class=unclassified",self.relay_indices[index]);
+                    // A refresh can replay a whole inbox on each relay. The
+                    // active host shares a single-thread runtime with media.
+                    // Yield at the batch boundary after rejecting the event,
+                    // before consuming any part of the next message.
+                    if self.locked_peer.is_some() {
+                        break;
+                    }
                     continue;
                 };
                 if session.is_some_and(|s| s != signal.session)
@@ -773,6 +780,13 @@ mod tests {
             bm.receive(Some(&first.session)).await.unwrap().session,
             first.session
         );
+        // Replay a rejected batch during an active session. The paired
+        // reply following it must still arrive exactly once.
+        bm.locked_peer = Some(a.public_key());
+        for _ in 0..8 {
+            bus.send(serde_json::json!(["EVENT", "evoparseq", alien]).to_string())
+                .unwrap();
+        }
         // The same gift arrives via both relays and is sent again: only a new
         // inner session/type may be accepted, independent of the outer event ID.
         am.send(&first).await.unwrap();

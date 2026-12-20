@@ -1128,7 +1128,9 @@ async fn send_worker(
                 let waited=gate.waited;
                 if let Some(at)=gate.wait_until(sending.header.part,now) {
                     gated_pictures+=u64::from(!waited);
-                    wake=start+Duration::from_micros(at.min(sending.expires()));
+                    // The gate can only release within 2 ms of admission,
+                    // strictly before its minimum eligible 20 ms deadline.
+                    wake=start+Duration::from_micros(at);
                     continue;
                 }
                 let end=sending.ends.get(usize::from(sending.header.part)).copied().unwrap_or_else(||(sending.offset+payload_limit).min(sending.bytes.len()));
@@ -1146,7 +1148,7 @@ async fn send_worker(
                 sequence=sequence.wrapping_add(1);
                 if !sent{
                     if sent_at>=expiry_log_at{
-                        log::warn!(target:crate::diagnostics::TARGET,"video_deadline stage=socket key={} bytes={} sent_bytes={} wire_bps={}",sending.header.keyframe,sending.bytes.len(),sending.offset,controller.wire_budget());
+                        log::warn!(target:crate::diagnostics::TARGET,"video_deadline stage=socket key={} bytes={} sent_bytes={} wire_bps={} write_us={} before_write_us={}",sending.header.keyframe,sending.bytes.len(),sending.offset,controller.wire_budget(),began.elapsed().as_micros(),sent_at.saturating_sub(sending.queued_at_us));
                         expiry_log_at=sent_at+1_000_000;
                     }
                     send_requests+=1;pending=None;key_requests.abandon(&mut repair,&mut outbox);

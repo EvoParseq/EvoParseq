@@ -246,7 +246,7 @@ impl Controller {
         }
     }
     // Ease back from half an ACK bitmap to a full one over one second.
-    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    #[cfg(any(feature = "host-capture", test))]
     pub(crate) fn burst_threshold(&self, now: u64) -> Option<usize> {
         let age = now.checked_sub(self.last_cluster?)?;
         (age < 1_000_000).then(|| 32 + (age / 31_250) as usize)
