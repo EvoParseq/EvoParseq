@@ -1312,6 +1312,14 @@ mod tests {
         assert_eq!(check(ack), Some(retained));
         assert_eq!(app.live_video.video().unwrap(), saved.video);
         assert_eq!(app.live_slice_rows, 2);
+        app.live_video.select_codec(desktop::EVOHEVC);
+        let _ = app.update(Message::LiveBitrate("100".into()));
+        let selected = window.panel.video.lock().unwrap().unwrap();
+        assert!(selected.video.evohevc);
+        assert_eq!(selected.video.bitrate, 100_000_000);
+        assert_eq!(app.book.video, saved.video);
+        let _ = app.update(Message::LiveBitrate("201".into()));
+        assert_eq!(*window.panel.video.lock().unwrap(), Some(selected));
         window.close();
         drop(app);
         std::fs::remove_dir_all(dir).unwrap();
