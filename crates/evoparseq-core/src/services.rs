@@ -402,11 +402,15 @@ impl Host {
         let input_health = self.input.as_ref().map(|i| i.health());
         #[cfg(not(feature = "devices"))]
         let input_health = None;
+        let load = self.load.take();
+        if let Some(sample) = load {
+            log::info!(target:crate::diagnostics::TARGET,"host_process_load cpu_tenths_pct={:?} gpu_peak_tenths_pct={:?} engines_3d_compute_copy_decode_encode_processing_other_tenths_pct={:?}",sample.cpu,sample.gpu(),sample.engines);
+        }
         Some((
             seq,
             Stats {
                 host_probe: worker.host_probe,
-                load: self.load.take(),
+                load,
                 capture_health: Some(worker.meters.capture_progress.snapshot()),
                 audio_codec: self
                     .audio
