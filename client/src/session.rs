@@ -110,9 +110,13 @@ fn decoder_sample(s: &crate::video_output::Snapshot) -> serde_json::Value {
     "present_interval":timing(&t.present_interval),"present":timing(&t.present_call)}
     })
 }
-fn decoder_diagnostics(s: &crate::video_output::Snapshot) {
+fn decoder_diagnostics(s: &crate::video_output::Snapshot, load: &evoparseq_core::load::Latest) {
     if crate::event_log::enabled() {
-        crate::event_log::record("INFO", "decoder_sample", decoder_sample(s));
+        let mut sample = decoder_sample(s);
+        sample["process_load"] = load
+            .get(Instant::now())
+            .map_or(serde_json::Value::Null, |v| v.diagnostics());
+        crate::event_log::record("INFO", "decoder_sample", sample);
     }
 }
 pub fn run(
@@ -129,6 +133,7 @@ pub fn run(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let _load_guard = evoparseq_core::load_windows::start(&window.panel.client_load);
     let pipeline = Pipeline::start(
         window.clone(),
         crate::video_output::DisplayCatchUpPolicy::Fixed,
@@ -143,7 +148,7 @@ pub fn run(
                 if window.closing.load(Ordering::Acquire){return Ok(())}
                 let shape=window.panel.stats.lock().unwrap().as_ref().map(|s|crate::session_controls::cursor_signature(s,window.panel.cursor_ack.load(Ordering::Acquire)));
                 if shape!=cursor {cursor=shape;window.refresh_cursor();}
-                if let Some(stage)=pipeline.failure(){decoder_diagnostics(&pipeline.snapshot());anyhow::bail!("{}",crate::presentation::video_error(stage));}
+                if let Some(stage)=pipeline.failure(){decoder_diagnostics(&pipeline.snapshot(),&window.panel.client_load);anyhow::bail!("{}",crate::presentation::video_error(stage));}
                 if last.elapsed()>=Duration::from_secs(1){
                     let snapshot=pipeline.snapshot();
                     // A covered swapchain can report NotVisible instead of
@@ -154,7 +159,7 @@ pub fn run(
                     }
                     let size=snapshot.width.zip(snapshot.height);
                     if size!=dimensions {dimensions=size;window.refresh_capture();}
-                    decoder_diagnostics(&snapshot);
+                    decoder_diagnostics(&snapshot,&window.panel.client_load);
                     let text=crate::presentation::local_metrics(&snapshot);
                     log::info!(target:evoparseq_core::diagnostics::TARGET,"client_timing {text}");
                     *window.local.lock().unwrap()=text;

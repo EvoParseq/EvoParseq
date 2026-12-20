@@ -733,6 +733,8 @@ async fn send_worker(
     let mut repair = Repair::default();
     let mut outbox = Outbox::default();
     let mut services = crate::services::Host::default();
+    #[cfg(windows)]
+    let _load_guard = crate::load_windows::start(&services.load);
     let (clip_tx, clip_rx) = crate::clipboard::queue();
     let clipboard =
         crate::clipboard::run(connection, None, clip_rx, true, worker.permissions.input);

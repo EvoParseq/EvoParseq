@@ -24,6 +24,7 @@ pub struct App {
     pub flyout: Option<window::Id>,
     pub expanded: bool,
     pub stats: bool,
+    pub engines: [bool; 2],
     pub active: Option<platform::Session>,
     turn: network::Service,
     quitting: bool,
@@ -67,6 +68,7 @@ pub enum Message {
     Started(Arc<std::sync::Mutex<Option<Result<platform::Session, String>>>>),
     Expand,
     Stats,
+    Engines(crate::presentation::Side),
     Disconnect,
     Fullscreen,
     Input(String),
@@ -186,6 +188,7 @@ pub fn run() -> Result<()> {
             flyout: None,
             expanded: false,
             stats: false,
+            engines: [false; 2],
             active: None,
             turn: Default::default(),
             quitting: false,
@@ -268,6 +271,7 @@ impl App {
             flyout: None,
             expanded: false,
             stats: false,
+            engines: [false; 2],
             active: None,
             turn: Default::default(),
             quitting: false,
@@ -881,6 +885,7 @@ impl App {
                             }
                             session.window.set_controls(self.book.controls);
                             self.active = Some(session);
+                            self.engines = [false; 2];
                             self.expanded = false;
                             self.stats = false;
                             let (w, h) = desktop::overlay_size(false);
@@ -899,6 +904,10 @@ impl App {
                 self.expanded = !self.expanded;
                 self.stats = false;
                 return self.resize_overlay();
+            }
+            Message::Engines(side) => {
+                let expanded = &mut self.engines[side.index()];
+                *expanded = !*expanded;
             }
             Message::Stats => {
                 self.stats = !self.stats;
@@ -1432,6 +1441,16 @@ mod tests {
         let saved_route = app.edit.network.route;
         let _ = app.update(Message::Route(desktop::ROUTES[3].into()));
         assert_eq!(app.edit.network.route.index(), saved_route.index());
+        let _ = app.update(Message::Engines(crate::presentation::Side::Host));
+        assert_eq!(app.engines, [true, false]);
+        let _ = app.update(Message::Engines(crate::presentation::Side::Client));
+        assert_eq!(app.engines, [true, true]);
+        for theme in Appearance::ALL {
+            app.book.appearance = theme;
+            let _ = super::super::view::view(&app, flyout);
+        }
+        let _ = app.update(Message::Engines(crate::presentation::Side::Host));
+        assert_eq!(app.engines, [false, true]);
         let before = app.edit.video.fps.clone();
         let _ = app.update(Message::Fps("240".into()));
         assert_eq!(before, app.edit.video.fps);

@@ -43,6 +43,9 @@ pub mod h264;
 pub mod host_status;
 #[cfg(windows)]
 pub mod identity;
+pub mod load;
+#[cfg(windows)]
+pub mod load_windows;
 pub mod media;
 pub mod negotiation;
 #[cfg(all(windows, feature = "nvenc"))]
