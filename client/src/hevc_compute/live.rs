@@ -1189,7 +1189,7 @@ impl Decoder {
             ctx.CSSetUnorderedAccessViews(0, 4, Some(self.views.as_ptr()), None);
             ctx.CSSetUnorderedAccessViews(5, 1, Some(std::ptr::from_ref(&self.work)), None);
             stamp(1);
-            self.dispatch(0, (rows * (w / 32) * 16).div_ceil(128), 1, 1);
+            self.dispatch(0, 1, 1, 1);
             stamp(2);
             // The IDR and first P overwrite both destinations after any
             // malformed chain. Further valid pictures consume the tagged

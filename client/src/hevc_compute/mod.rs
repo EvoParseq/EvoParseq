@@ -1,6 +1,7 @@
 //! Hybrid HEVC decoder. Offline verification and staging are isolated from live sessions.
 mod cpu_probe;
 mod live;
+mod metadata;
 pub(crate) use live::Decoder;
 mod kernel;
 mod movie;
