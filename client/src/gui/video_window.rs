@@ -178,6 +178,12 @@ impl Window {
         self.overlay_collapsed.fetch_xor(true, Ordering::AcqRel);
         self.refresh_overlay();
     }
+    pub(crate) fn controller_active(&self) -> bool {
+        !self.closing.load(Ordering::Acquire) && self.panel.state().input!=0 &&
+        self.released_input.lock().unwrap().is_none() &&
+        // SAFETY: only compare the active top-level HWND, without dereferencing it.
+        unsafe{GetForegroundWindow()==self.handle() && !self.handle().is_null()}
+    }
     pub fn manual_input(&self, mode: u8) {
         self.resumed_mouse.store(false, Ordering::Release);
         self.released_input.lock().unwrap().take();

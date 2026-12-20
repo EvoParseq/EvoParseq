@@ -116,7 +116,16 @@ pub async fn controls(conn: &DTLSConn, panel: Option<Arc<Panel>>) -> Result<()> 
     let mut seq = 0u32;
     let mut last_configuration: Option<(crate::control::LiveVideo, std::time::Instant)> = None;
     loop {
-        let state = panel.next().await;
+        let state = tokio::select! {
+            state=panel.next()=>state,
+            _=panel.pads_changed.notified()=>{
+                let pads=*panel.pads.lock().unwrap();
+                let bytes=crate::gamepad::encode(pads);
+                send(conn,Channel::Control,seq,&bytes).await?;
+                seq=seq.wrapping_add(1);
+                continue;
+            }
+        };
         send(conn, Channel::Control, seq, &state.encode()).await?;
         seq = seq.wrapping_add(1);
         let revision = panel.cursor_ack.load(Ordering::Acquire);
@@ -232,6 +241,12 @@ pub async fn send_audio(
 #[derive(Default)]
 #[cfg(any(feature = "host-capture", test))]
 pub struct Host {
+    #[cfg(feature = "devices")]
+    pads: Option<crate::devices::pads::Worker>,
+    #[cfg(feature = "devices")]
+    motors: crate::gamepad::Motors,
+    last_pad: Option<u32>,
+    input_enabled: bool,
     pub(crate) load: crate::load::Latest,
     last: Option<u32>,
     cursor_feedback: crate::cursor::Feedback,
@@ -255,6 +270,31 @@ impl Host {
         bytes: &[u8],
         tx: &tokio::sync::mpsc::Sender<crate::audio::Packet>,
     ) -> Result<()> {
+        // Pad snapshots have independent freshness. Reordering cannot suppress
+        // a keyboard release or a configuration change on the same channel.
+        if bytes.starts_with(crate::gamepad::TAG) {
+            if self.last_pad.is_none_or(|last| newer(seq, last))
+                && self.input_enabled
+                && worker.permissions.input
+            {
+                let Some(pads) = crate::gamepad::decode(bytes) else {
+                    return Ok(());
+                };
+                self.last_pad = Some(seq);
+                #[cfg(feature = "devices")]
+                {
+                    if self.pads.is_none() && pads != [None; 4] {
+                        self.pads = crate::devices::pads::Worker::start();
+                    }
+                    if let Some(worker) = &self.pads {
+                        worker.send(pads);
+                    }
+                }
+                #[cfg(not(feature = "devices"))]
+                let _ = pads;
+            }
+            return Ok(());
+        }
         if self.last.is_some_and(|last| !newer(seq, last)) {
             return Ok(());
         }
@@ -271,6 +311,15 @@ impl Host {
             return Ok(());
         }
         let s = State::decode(bytes)?.allowed(worker.permissions);
+        if self.input_enabled != (s.input != 0) {
+            self.input_enabled = s.input != 0;
+            self.last_pad = Some(seq);
+            #[cfg(feature = "devices")]
+            if !self.input_enabled {
+                self.pads = None;
+                self.motors = [0; 4];
+            }
+        }
         self.last = Some(seq);
         #[cfg(feature = "devices")]
         if s.input != 0 || self.input.is_some() {
@@ -384,6 +433,21 @@ impl Host {
                 self.cursor_feedback.invalidate();
             }
         }
+        #[cfg(feature = "devices")]
+        let motors = if worker.permissions.input && self.input_enabled {
+            if let Some(pads) = &self.pads {
+                let current = *pads.motors.lock().unwrap();
+                if current != self.motors {
+                    self.motors = current;
+                    self.cursor_feedback.invalidate();
+                }
+            }
+            Some(self.motors)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "devices"))]
+        let motors = None;
         let seq = self.cursor_feedback.report(now, cursor, composition)?;
         if self
             .custom
@@ -405,6 +469,7 @@ impl Host {
         Some((
             seq,
             Stats {
+                motors,
                 host_probe: worker.host_probe,
                 load: self.load.take(),
                 capture_health: Some(worker.meters.capture_progress.snapshot()),
@@ -483,6 +548,11 @@ impl Receiver {
                 if self.last.is_none_or(|seq| newer(h.sequence, seq)) {
                     let mut report: Stats = serde_json::from_slice(payload)?;
                     report.host_probe = status_probe(h.frame);
+                    if let Some(motors) = report.motors.filter(|_| report.permissions[0]) {
+                        *panel.rumble.lock().unwrap() = Some((std::time::Instant::now(), motors));
+                    } else if !report.permissions[0] {
+                        *panel.rumble.lock().unwrap() = None;
+                    }
                     if let Some(load) = report.load {
                         panel.host_load.publish(crate::load::Sample {
                             at: std::time::Instant::now(),
@@ -580,6 +650,8 @@ mod tests {
         for (now, composition, embedded) in [(0, 1, true), (50_000, 2, false)] {
             let seq = feedback.report(now, cursor, composition).unwrap();
             let report = Stats {
+                motors: Some([47; 4]),
+                permissions: [true, false, false],
                 cursor_embedded: Some(embedded),
                 cursor: Some(1),
                 ..Default::default()
@@ -587,6 +659,7 @@ mod tests {
             receiver
                 .receive(header(seq), &serde_json::to_vec(&report).unwrap())
                 .unwrap();
+            assert_eq!(panel.rumble.lock().unwrap().unwrap().1, [47; 4]);
             assert_eq!(
                 panel
                     .stats
@@ -679,6 +752,30 @@ mod tests {
         fn set_bitrate(&mut self, _: u32) -> Result<()> {
             Ok(())
         }
+    }
+    #[test]
+    fn controller_reports_require_permission_and_track_independent_sequences() {
+        let mut host = Host {
+            last: Some(10),
+            ..Default::default()
+        };
+        let mut worker = Worker::spawn(|| -> Result<NoFrames> { anyhow::bail!("synthetic") });
+        let (tx, _) = tokio::sync::mpsc::channel(1);
+        let bytes = crate::gamepad::encode([None; 4]);
+        host.apply(&worker, 20, &bytes, &tx).unwrap();
+        assert_eq!(host.last_pad, None);
+        worker.permissions.input = true;
+        host.apply(&worker, 20, &bytes, &tx).unwrap();
+        assert_eq!(host.last_pad, None);
+        host.input_enabled = true;
+        host.apply(&worker, 20, &bytes, &tx).unwrap();
+        host.apply(&worker, 22, &bytes[..8], &tx).unwrap();
+        host.apply(&worker, 19, &bytes, &tx).unwrap();
+        assert_eq!(host.last_pad, Some(20));
+        assert_eq!(host.last, Some(10));
+        host.apply(&worker, 21, &State::default().encode(), &tx)
+            .unwrap();
+        assert!(!host.input_enabled);
     }
     #[test]
     fn denied_controls_do_not_open_devices_or_override_newer_state() {

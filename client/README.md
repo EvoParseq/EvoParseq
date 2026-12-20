@@ -3,6 +3,8 @@
 This is the next EvoParseq client on `evoparsec-next`. It
 connects only to the independent EvoParseq host. Pairing uses public keys only.
 
+With host input permission and the Rubylight virtual input driver installed on the host, up to four local XInput controllers are forwarded as Xbox One HID devices. The active stream sends buttons, sticks and triggers and receives dual-motor feedback over its encrypted control channel. Losing focus, releasing input or unplugging a pad stops forwarding. Lost input expires after 750 ms. Older hosts without the EGP1 capability receive no controller messages. Game support depends on recognition of the virtual HID profile.
+
 Run **EvoParseq.exe**, select **Add host**, and enter the host's public key
 (the complete `epq1:...` pairing bundle). The list is saved locally. **My client key** and
 **Copy client key** expose only this client's public key: put that key in the

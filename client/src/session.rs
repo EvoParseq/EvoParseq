@@ -133,6 +133,7 @@ pub fn run(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let _pad_guard = crate::controller::start(window.clone());
     let _load_guard = evoparseq_core::load_windows::start(&window.panel.client_load);
     let pipeline = Pipeline::start(
         window.clone(),

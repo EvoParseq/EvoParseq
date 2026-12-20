@@ -1,5 +1,6 @@
 //! Session-owned display and native Windows input adapters.
 mod input;
+pub(crate) mod pads;
 use crate::{
     config::Video,
     control::{State, ABSOLUTE},
