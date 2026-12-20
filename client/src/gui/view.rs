@@ -109,19 +109,11 @@ fn video_settings<'a>(
                 p
             ),
             choice(
-                if draft.evohevc {
-                    "Rate control"
-                } else {
-                    "Mbps"
-                },
+                draft.bitrate_label(),
                 desktop::choices(&desktop::BITRATES, &draft.bitrate),
-                if draft.evohevc {
-                    "Fixed QP 24".into()
-                } else {
-                    draft.bitrate.clone()
-                },
+                draft.bitrate.clone(),
                 events[2],
-                enabled && !draft.evohevc,
+                enabled,
                 p
             )
         ]
@@ -802,7 +794,7 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                 ),
                 choice(
                     if app.edit.video.evohevc {
-                        "Video codec · NVIDIA host → Intel or AMD client · 8-bit SDR · Variable bitrate"
+                        "Video codec · NVIDIA host → Intel or AMD client · 8-bit SDR · Fixed QP 19/24"
                     } else {
                         "Video codec"
                     },

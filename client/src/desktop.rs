@@ -124,7 +124,9 @@ pub const RESOLUTIONS: [&str; 5] = [
     "3840 × 2160",
 ];
 pub const FRAME_RATES: [&str; 8] = ["24", "30", "60", "90", "120", "144", "165", "240"];
-pub const BITRATES: [&str; 10] = ["5", "10", "15", "20", "30", "40", "50", "75", "100", "200"];
+pub const BITRATES: [&str; 14] = [
+    "5", "10", "15", "20", "30", "40", "50", "60", "75", "80", "100", "120", "150", "200",
+];
 /// Insets reserve the scrollbar lane outside all form controls.
 pub const SCROLL_GUTTER: f32 = 22.;
 /// Native border hit testing consumes logical desktop coordinates.
@@ -215,6 +217,13 @@ fn compute_adapter_labels_match_the_device() {
     assert_eq!(compute_adapter_index([(0x10de, true)]), None);
 }
 impl VideoDraft {
+    pub fn bitrate_label(&self) -> &'static str {
+        if self.evohevc {
+            "Budget (Mbps)"
+        } else {
+            "Mbps"
+        }
+    }
     pub fn codec_label(&self) -> &'static str {
         if self.evohevc {
             EVOHEVC
@@ -476,12 +485,22 @@ fn compute_is_an_explicit_profile_and_never_changes_regular_hevc() {
     draft.select_codec(EVOHEVC);
     assert_eq!(draft.codec_label(), EVOHEVC);
     assert!(draft.video().unwrap().evohevc);
+    assert_eq!(draft.bitrate_label(), "Budget (Mbps)");
+    for mbps in [60, 75, 80, 100, 120, 150, 200] {
+        draft.bitrate = mbps.to_string();
+        assert!(BITRATES.contains(&draft.bitrate.as_str()));
+        let video = draft.video().unwrap();
+        assert_eq!(video.bitrate, mbps * 1_000_000);
+        assert!(video.evohevc);
+        assert_eq!(VideoDraft::from_video(video).bitrate, draft.bitrate);
+    }
     assert!(draft.select_resolution(RESOLUTIONS[2]).is_err());
     draft.select_resolution(RESOLUTIONS[0]).unwrap();
     let mut draft = VideoDraft::from_video(draft.video().unwrap());
     assert_eq!(draft.codec_label(), EVOHEVC);
     draft.select_codec("HEVC");
     assert!(!draft.video().unwrap().evohevc);
+    assert_eq!(draft.bitrate_label(), "Mbps");
     assert_eq!(draft.codec_label(), "HEVC");
     draft.select_resolution(RESOLUTIONS[2]).unwrap();
     draft.select_codec("AV1");
