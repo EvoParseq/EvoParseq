@@ -13,6 +13,8 @@ pub mod hevc_compute;
 #[cfg(windows)]
 mod vpl_decode;
 pub use evoparseq_core::connection_settings;
+#[cfg(windows)]
+mod controller;
 pub mod desktop;
 #[path = "../../shared/src/event_log.rs"]
 pub mod event_log;

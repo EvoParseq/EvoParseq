@@ -162,6 +162,12 @@ impl Window {
         }
         Ok(window)
     }
+    pub(crate) fn controller_active(&self) -> bool {
+        !self.closing.load(Ordering::Acquire) && self.panel.state().input!=0 &&
+        self.released_input.lock().unwrap().is_none() &&
+        // SAFETY: only compare the active top-level HWND, without dereferencing it.
+        unsafe{GetForegroundWindow()==self.handle() && !self.handle().is_null()}
+    }
     pub fn is_fullscreen(&self) -> bool {
         self.fullscreen.load(Ordering::Acquire)
     }

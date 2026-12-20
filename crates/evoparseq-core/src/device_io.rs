@@ -63,6 +63,7 @@ impl Device {
     pub fn call<const N: usize>(&self, code: u32, input: &[u8]) -> Result<[u8; N]> {
         let mut reply = [0; N];
         let mut bytes = 0;
+        let start = std::time::Instant::now();
         // SAFETY: the handle is synchronous and both buffers stay live through the call.
         let ok = unsafe {
             DeviceIoControl(
@@ -84,8 +85,14 @@ impl Device {
                 null_mut(),
             )
         };
-        if ok == 0 {
-            return Err(io::Error::last_os_error().into());
+        // Preserve the OS error before timing or logging can change it.
+        let error = (ok == 0).then(io::Error::last_os_error);
+        let elapsed = start.elapsed();
+        if elapsed >= std::time::Duration::from_millis(8) {
+            log::warn!(target:crate::diagnostics::TARGET,"driver_call slow_ioctl={code} elapsed_us={} failed={}",elapsed.as_micros(),error.is_some());
+        }
+        if let Some(error) = error {
+            return Err(error.into());
         }
         ensure!(bytes as usize == N, "unexpected Rubylight reply size");
         Ok(reply)

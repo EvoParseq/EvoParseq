@@ -866,6 +866,7 @@ fn recovery_ready(retained: bool, pending: usize, requested: bool) -> bool {
 }
 /// All COM and GPU ownership stays on the creating thread; no unsafe Send impl.
 pub struct Capture {
+    gap: CaptureGap,
     cursorless: Option<crate::cursorless_capture::Capture>,
     cursorless_attempted: bool,
     cursor_composition: crate::cursor::Composition,
@@ -968,6 +969,78 @@ impl crate::media::Source for Capture {
         Ok(())
     }
 }
+// Wall time between desktop images, including scheduling gaps. A timeout
+// alone is normal on a static desktop and does not imply a driver failure.
+struct CaptureGap {
+    last: Instant,
+    timeouts: u64,
+    reported: bool,
+    seen: bool,
+}
+
+impl CaptureGap {
+    fn new() -> Self {
+        log::info!(target:crate::diagnostics::TARGET,"capture_state=waiting");
+        Self {
+            last: Instant::now(),
+            timeouts: 0,
+            reported: false,
+            seen: false,
+        }
+    }
+
+    fn observe(&mut self, now: Instant, backend: &str, image: bool) {
+        let elapsed = now.duration_since(self.last);
+        let long = elapsed >= Duration::from_millis(250);
+        if !image {
+            self.timeouts += 1;
+            if long && !self.reported {
+                self.reported = true;
+                log::info!(target:crate::diagnostics::TARGET,"capture_state=gap backend={backend} elapsed_us={} timeouts={} startup={}",elapsed.as_micros(),self.timeouts,!self.seen);
+            }
+            return;
+        }
+        if long || !self.seen {
+            log::info!(target:crate::diagnostics::TARGET,"capture_state=ready backend={backend} gap_us={} timeouts={} startup={}",elapsed.as_micros(),self.timeouts,!self.seen);
+        }
+        self.seen = true;
+        self.last = now;
+        self.reported = false;
+        self.timeouts = 0;
+    }
+}
+
+impl Drop for CaptureGap {
+    fn drop(&mut self) {
+        log::info!(target:crate::diagnostics::TARGET,"capture_state=closed since_image_or_open_us={} timeouts={} startup={}",self.last.elapsed().as_micros(),self.timeouts,!self.seen);
+    }
+}
+
+#[test]
+fn desktop_gap_tracks_acquisitions_not_timeout_count() {
+    let mut gap = CaptureGap::new();
+    let start = gap.last;
+    let ms = |n| start + Duration::from_millis(n);
+    gap.observe(ms(100), "dxgi", false);
+    assert!(!gap.reported);
+    gap.observe(ms(250), "dxgi", false);
+    gap.observe(ms(350), "dxgi", false);
+    assert!(gap.reported);
+    assert_eq!(gap.timeouts, 3);
+    assert_eq!(gap.last, start);
+    gap.observe(ms(400), "dxgi", true);
+    assert!(gap.seen && !gap.reported);
+    assert_eq!(gap.timeouts, 0);
+    gap.observe(ms(410), "dxgi", true);
+    gap.observe(ms(655), "wgc", false);
+    assert!(!gap.reported);
+    gap.observe(ms(660), "wgc", false);
+    assert!(gap.reported);
+    gap.observe(ms(670), "wgc", true);
+    assert_eq!(gap.last, ms(670));
+    assert_eq!(gap.timeouts, 0);
+}
+
 impl Capture {
     unsafe fn convert_frame(
         &mut self,
@@ -1426,6 +1499,7 @@ impl Capture {
                 frames: 0,
                 refresh: std::cell::Cell::new(true),
                 timestamp_us: None,
+                gap: CaptureGap::new(),
                 next_frame: Instant::now(),
                 input_ready: false,
                 bitrate_reported: false,
@@ -1551,6 +1625,7 @@ impl Capture {
                                 }
                                 Ok(None) => {
                                     self.meters.capture_progress.timeout();
+                                    self.gap.observe(Instant::now(), "wgc", false);
                                     return self.recover_idle();
                                 }
                                 Err(_) => {
@@ -1587,6 +1662,7 @@ impl Capture {
                             match duplication.AcquireNextFrame(timeout, &mut info, &mut resource) {
                                 Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
                                     self.meters.capture_progress.timeout();
+                                    self.gap.observe(Instant::now(), "dxgi", false);
                                     return self.recover_idle();
                                 }
                                 result => result.map_err(|error| {
@@ -1650,6 +1726,12 @@ impl Capture {
                                 .context("desktop texture missing")?
                                 .cast::<ID3D11Texture2D>()?
                         };
+                        let backend = if cursorless_frame.is_some() {
+                            "wgc"
+                        } else {
+                            "dxgi"
+                        };
+                        self.gap.observe(Instant::now(), backend, true);
                         if self.video.hdr {
                             let mut d = D3D11_TEXTURE2D_DESC::default();
                             desktop.GetDesc(&mut d);

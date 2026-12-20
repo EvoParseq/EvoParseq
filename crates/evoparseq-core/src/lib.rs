@@ -36,6 +36,7 @@ mod encoder_test;
 #[cfg(all(windows, feature = "nvenc"))]
 pub mod evohevc_sample;
 pub mod fec;
+pub mod gamepad;
 #[cfg(windows)]
 #[path = "../../../shared/src/gpu_windows.rs"]
 pub mod gpu_windows;
