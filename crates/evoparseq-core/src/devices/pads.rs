@@ -114,6 +114,65 @@ impl Slots {
         Ok(())
     }
 }
+fn run<D: Driver>(
+    rx: mpsc::Receiver<()>,
+    pending: Arc<Mutex<(Instant, Pads)>>,
+    output: Arc<Mutex<Motors>>,
+    connect: impl Fn() -> Result<D>,
+) {
+    let mut driver = None;
+    let mut slots = Slots::default();
+    let mut retry = Instant::now();
+    let mut last = Instant::now();
+    let mut pads = [None; 4];
+    loop {
+        let timeout = if driver.is_some() {
+            Duration::from_millis(8)
+        } else {
+            IDLE
+        };
+        match rx.recv_timeout(timeout) {
+            Ok(()) => {
+                (last, pads) = *pending.lock().unwrap();
+                if last.elapsed() >= IDLE {
+                    pads = [None; 4];
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(_) if last.elapsed() >= IDLE => pads = [None; 4],
+            Err(_) => {}
+        }
+        if driver.is_none() && pads != [None; 4] && Instant::now() >= retry {
+            driver = connect().ok();
+            // Opening a device can stall. Recheck the latest host arrival,
+            // including a release that superseded the triggering packet.
+            (last, pads) = *pending.lock().unwrap();
+            if last.elapsed() >= IDLE {
+                pads = [None; 4];
+            }
+            if driver.is_none() {
+                log::warn!(target:crate::diagnostics::TARGET,"gamepad_driver=unavailable");
+                retry = Instant::now() + Duration::from_secs(3);
+            }
+        }
+        if let Some(dev) = &driver {
+            let failed = slots.sync(dev, pads).is_err();
+            if failed || pads == [None; 4] {
+                // Closing the owning handle also cleans up partially created devices.
+                driver = None;
+                slots = Slots::default();
+                if failed {
+                    log::warn!(target:crate::diagnostics::TARGET,"gamepad_driver=failed");
+                    retry = Instant::now() + Duration::from_secs(3);
+                }
+            }
+            *output.lock().unwrap() = slots.motors;
+        }
+    }
+    if let Some(dev) = driver {
+        let _ = slots.sync(&dev, [None; 4]);
+    }
+}
 pub(crate) struct Worker {
     tx: mpsc::SyncSender<()>,
     latest: Arc<Mutex<(Instant, Pads)>>,
@@ -131,40 +190,12 @@ impl Worker {
         let pending = latest.clone();
         let motors = Arc::new(Mutex::new([0; 4]));
         let output = motors.clone();
-        std::thread::Builder::new().name("gamepad".into()).spawn(move||{
-        let mut driver=None;
-        let mut slots=Slots::default();
-        let mut retry=Instant::now();
-        let mut last=Instant::now();
-        let mut pads=[None;4];
-        loop{
-            let timeout=if driver.is_some(){Duration::from_millis(8)}else{IDLE};
-            match rx.recv_timeout(timeout){
-                Ok(())=>{(last,pads)=*pending.lock().unwrap();if last.elapsed()>=IDLE{pads=[None;4];}}
-                Err(mpsc::RecvTimeoutError::Disconnected)=>break,
-                Err(_) if last.elapsed()>=IDLE=>pads=[None;4],
-                Err(_)=>{}
-            }
-            if driver.is_none() && pads!=[None;4] && Instant::now()>=retry{
-                driver=connect().ok();
-                // Opening a device can stall. Recheck the latest host arrival,
-                // including a release that superseded the triggering packet.
-                (last,pads)=*pending.lock().unwrap();
-                if last.elapsed()>=IDLE{pads=[None;4];}
-                if driver.is_none(){log::warn!(target:crate::diagnostics::TARGET,"gamepad_driver=unavailable");retry=Instant::now()+Duration::from_secs(3);}
-            }
-            if let Some(dev)=&driver{
-                let failed=slots.sync(dev,pads).is_err();
-                if failed || pads==[None;4]{
-                    // Closing the owning handle also cleans up partially created devices.
-                    driver=None;slots=Slots::default();
-                    if failed{log::warn!(target:crate::diagnostics::TARGET,"gamepad_driver=failed");retry=Instant::now()+Duration::from_secs(3);}
-                }
-                *output.lock().unwrap()=slots.motors;
-            }
-        }
-        if let Some(dev)=driver{let _=slots.sync(&dev,[None;4]);}
-    }).ok()?;
+        std::thread::Builder::new()
+            .name("gamepad".into())
+            .spawn(move || {
+                run(rx, pending, output, connect);
+            })
+            .ok()?;
         Some(Self { tx, motors, latest })
     }
     pub fn send(&self, pads: Pads) {

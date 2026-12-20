@@ -20,7 +20,7 @@ pub fn encode(pads: Pads) -> [u8; 53] {
             let row = &mut out[5 + i * 12..][..12];
             row[..2].copy_from_slice(&(pad.buttons & 0xf3ff).to_le_bytes());
             row[2..4].copy_from_slice(&pad.triggers);
-            for (pair, v) in row[4..].chunks_exact_mut(2).zip(pad.axes) {
+            for (pair, v) in row[4..].as_chunks_mut::<2>().0.iter_mut().zip(pad.axes) {
                 pair.copy_from_slice(&v.to_le_bytes());
             }
         }
