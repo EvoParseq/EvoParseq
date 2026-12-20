@@ -352,7 +352,10 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
         uint shift=c==0?0u:1u;
         uint firstY=(row*32u)>>shift;
         bool shortEdge=mode==1 || mode==10 || mode==26;
-        uint availTop=n<<(d&1),availLeft=n<<((d>>1)&1);
+        // Each edge spans n or 2*n samples. Extend the low L bits
+        // with the availability flag to form the inclusive last index.
+        uint topLimit=(n-1u)|((d&1u)<<L);
+        uint leftLimit=(n-1u)|(((d>>1)&1u)<<L);
         // Split top and left edge loads across otherwise idle lanes for
         // small blocks. DC keeps its paired sum. The two chroma half-groups
         // still own disjoint banks and the same synchronization points.
@@ -361,8 +364,8 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
             if(lane<extent*2){
                 bool top=lane<extent;
                 uint k=lane&(extent-1);
-                uint tx=top?x+min(k,availTop-1):x-1;
-                uint ty=top?y-1:y+min(k,availLeft-1);
+                uint tx=top?x+min(k,topLimit):x-1;
+                uint ty=top?y-1:y+min(k,leftLimit);
                 edgeData[edgeOffset+(top?65+k:63-k)]=int(picture[sampleOffset(tx,ty,c)]);
             }
             if(lane==0)edgeData[edgeOffset+64]=int(picture[sampleOffset(x-1,y-1,c)]);
@@ -373,8 +376,8 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
             // A 32x32 planar or angular prediction can consume both
             // 64-sample edges, even when the group has only 32 lanes.
             [loop]for(uint k=lane;k<extent;k+=lanes){
-                uint topX=x+min(k,availTop-1u);
-                uint leftY=y+min(k,availLeft-1u);
+                uint topX=x+min(k,topLimit);
+                uint leftY=y+min(k,leftLimit);
                 // Edge substitution uses the nearest available sample.
                 uint a=sampleOffset(y>firstY?topX:lastX,lastY,c);
                 uint b=sampleOffset(lastX,x>0u?leftY:lastY,c);
@@ -383,7 +386,7 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
                 edgeData[edgeOffset+65+k]=topValue;
                 edgeData[edgeOffset+63-k]=leftValue;
                 // DC only reads n samples per edge.
-                if(mode==1)dcPairs[dcOffset+k]=topValue+leftValue;
+                if(mode==1 && k<n)dcPairs[dcOffset+k]=topValue+leftValue;
             }
             if(lane==0)edgeData[edgeOffset+64]=origin?128:int(picture[sampleOffset(lastX,lastY,c)]);
         }
