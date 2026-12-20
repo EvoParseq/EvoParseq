@@ -196,7 +196,7 @@ guaranteed delivery. HID relative uses foreground camera input. See [session con
 
 Select Rubylight HID for remote keyboard and mouse. Select Rubylight virtual display for headless use or a session monitor (Windows 11 23H2 or later). Both choices start unchecked on a new install. Windows may require administrator and publisher approval after host setup. Declining leaves the host installed. No publisher certificates are imported. Existing driver installations are preserved. Windows manages the shared driver store. Uninstall removes only the private device instances created for EvoParseq.
 
-A connected physical display wins in automatic mode. Each session virtual display receives the selected render adapter, resolution and refresh rate. Its owner sends a heartbeat and removes it on disconnect. See [capture trade-offs](../docs/EVOPARSEQ_MEDIA_VDD_AUDIT.md).
+Automatic mode prefers an available physical target compatible with the selected encoder. It tries a session virtual display if there is no such target or repeated capture timeouts prevent the first desktop frame for two seconds. EvoHEVC requires an NVIDIA adapter. Selecting Physical explicitly disables this fallback. Each session virtual display receives the selected render adapter, resolution and refresh rate. Its owner sends a heartbeat and removes it on disconnect. See [capture trade-offs](../docs/EVOPARSEQ_MEDIA_VDD_AUDIT.md).
 
 ## Security and protocol
 

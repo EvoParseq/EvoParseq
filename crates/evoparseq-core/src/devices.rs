@@ -518,7 +518,7 @@ impl Desktop {
     }
     fn switch(&mut self, mode: u8) -> Result<()> {
         self.requested = mode;
-        self.first_physical = None;
+        self.first_physical = (mode == 0).then(Instant::now);
         self.meters.active.store(0, Ordering::Relaxed);
         *self.meters.output.lock().unwrap() = None;
         self.capture.take();
@@ -575,9 +575,6 @@ impl Desktop {
                 false,
             )?);
             self.reopen_with_attempts(30)?;
-        }
-        if mode == 0 && effective == 0 {
-            self.first_physical = Some(Instant::now());
         }
         self.meters.active.store(effective, Ordering::Relaxed);
         Ok(())
@@ -730,6 +727,10 @@ impl Desktop {
                 log::info!(target:crate::diagnostics::TARGET,"vdd_mode_confirmed mode={actual:?} hdr={}",self.video.hdr);
             }
         }
+        // Reopening may have spent seconds waiting for Winlogon. Start the
+        // first desktop deadline only once this physical capture is ready.
+        self.first_physical =
+            renew_first_frame(self.first_physical, self.monitor.is_some(), Instant::now);
         self.capture = Some(capture);
         self.epoch = self.epoch.wrapping_add(1);
         Ok(())
@@ -804,6 +805,13 @@ fn physical_technology(
         _ => None,
     }
 }
+fn renew_first_frame(
+    waiting: Option<Instant>,
+    owned: bool,
+    now: impl FnOnce() -> Instant,
+) -> Option<Instant> {
+    (waiting.is_some() && !owned).then(now)
+}
 // Only before the first desktop sample. An idle desktop after capture is valid.
 fn stalled_physical(progress: crate::control::CaptureHealth, elapsed: Duration) -> bool {
     progress.stage == crate::control::CaptureStage::WaitingDesktop
@@ -838,17 +846,15 @@ impl OutputPolicy {
         Ok(None)
     }
 }
-fn physical_output(
+fn adapter_filter(
     preferred: Option<&crate::connection_settings::GpuPreference>,
     policy: OutputPolicy,
-) -> Result<Option<String>> {
+    enumerate: impl FnOnce() -> Result<Vec<crate::connection_settings::GpuPreference>>,
+) -> Result<(Option<u64>, Vec<u64>)> {
     let mut nvidia = Vec::new();
     let identities: Vec<_> =
         if preferred.is_some() || policy == (OutputPolicy::Auto { nvenc: true }) {
-            crate::gpu_windows::enumerate()?
-                .into_iter()
-                .map(|a| a.preference)
-                .collect()
+            enumerate()?
         } else {
             Vec::new()
         };
@@ -874,6 +880,18 @@ fn physical_output(
     } else {
         None
     };
+    Ok((selected, nvidia))
+}
+fn physical_output(
+    preferred: Option<&crate::connection_settings::GpuPreference>,
+    policy: OutputPolicy,
+) -> Result<Option<String>> {
+    let (selected, nvidia) = adapter_filter(preferred, policy, || {
+        Ok(crate::gpu_windows::enumerate()?
+            .into_iter()
+            .map(|a| a.preference)
+            .collect())
+    })?;
     use windows::Win32::{Devices::Display::*, Foundation::ERROR_INSUFFICIENT_BUFFER};
     unsafe {
         for _ in 0..3 {
@@ -921,7 +939,7 @@ fn physical_output(
                     selected,
                     &nvidia,
                 ) {
-                    other_physical = true;
+                    other_physical |= path.targetInfo.targetAvailable.as_bool();
                     continue;
                 }
                 if policy == OutputPolicy::Guard
@@ -1126,6 +1144,21 @@ mod tests {
             subsystem_id: 0,
         };
         let gpus = [gpu(0x1002, 1), gpu(0x10de, 2), gpu(0x10de, 3)];
+        let auto = OutputPolicy::capture(0, true);
+        assert_eq!(
+            adapter_filter(None, auto, || Ok(gpus.to_vec())).unwrap(),
+            (None, vec![2, 3])
+        );
+        assert_eq!(
+            adapter_filter(Some(&gpus[1]), auto, || Ok(gpus.to_vec())).unwrap(),
+            (Some(2), vec![2, 3])
+        );
+        assert!(adapter_filter(None, auto, || Ok(gpus[..1].to_vec())).is_err());
+        assert!(adapter_filter(Some(&gpus[2]), auto, || Ok(gpus[..2].to_vec())).is_err());
+        assert_eq!(
+            adapter_filter(None, OutputPolicy::Guard, || panic!()).unwrap(),
+            (None, vec![])
+        );
         assert_eq!(render_index(&gpus, None, false).unwrap(), 0);
         assert_eq!(render_index(&gpus, None, true).unwrap(), 1);
         assert_eq!(render_index(&gpus, Some(&gpus[2]), true).unwrap(), 2);
@@ -1139,6 +1172,14 @@ mod tests {
         let check = |stage, timeouts, ms| {
             stalled_physical(CaptureHealth { stage, timeouts }, Duration::from_millis(ms))
         };
+        let before = Instant::now();
+        let ready = before + Duration::from_secs(5);
+        assert_eq!(
+            renew_first_frame(Some(before), false, || ready),
+            Some(ready)
+        );
+        assert_eq!(renew_first_frame(Some(before), true, || panic!()), None);
+        assert_eq!(renew_first_frame(None, false, || panic!()), None);
         assert!(!check(Preparing, 5, 3000));
         assert!(!check(WaitingDesktop, 2, 3000));
         assert!(!check(WaitingDesktop, 5, 1999));
