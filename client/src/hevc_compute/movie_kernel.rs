@@ -329,11 +329,9 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
     uint row=groupId.x;
     // Chroma descriptors are emitted in Cb/Cr pairs. Each half-group
     // owns one independent block and its own edges at the same Z index.
-    // Xe schedules one group per plane. Keep the Z-order within a
-    // plane, but let Cb and Cr advance through their own barriers.
-    uint halfId=(xe || groupId.y==0)?0:lane>>5;
+    uint halfId=groupId.y==0?0:lane>>5;
     uint plane=groupId.y+halfId;
-    uint lanes=(!xe && groupId.y==0)?64:32;
+    uint lanes=groupId.y==0?64:32;
     lane&=lanes-1;
     edgeOffset=halfId*129;
     uint dcOffset=halfId*32;
@@ -360,7 +358,17 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
         // small blocks. DC keeps its paired sum. The two chroma half-groups
         // still own disjoint banks and the same synchronization points.
         uint extent=shortEdge?n:2*n;
-        [branch]if(xe && mode!=1 && extent*2<=lanes && x>0 && y>firstY){
+        // Modes 2 and 34 only sample one side, from index 2 to 2*n.
+        // Even the smoothing tap nearest the corner stays on that side.
+        [branch]if(xe && (mode==2 || mode==34)){
+            if(lane<extent){
+                bool top=mode==34;
+                uint tx=top && y>firstY?x+min(lane,topLimit):x-uint(x>0u);
+                uint ty=!top && x>0?y+min(lane,leftLimit):y-uint(y>firstY);
+                int value=(x==0 && y==firstY)?128:int(picture[sampleOffset(tx,ty,c)]);
+                edgeData[edgeOffset+(top?65+lane:63-lane)]=value;
+            }
+        }else if(xe && mode!=1 && extent*2<=lanes && x>0 && y>firstY){
             if(lane<extent*2){
                 bool top=lane<extent;
                 uint k=lane&(extent-1);
@@ -373,9 +381,11 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
             uint lastX=x-uint(x>0u);
             uint lastY=y-uint(y>firstY);
             bool origin=x==0u && y==firstY;
-            // A 32x32 planar or angular prediction can consume both
-            // 64-sample edges, even when the group has only 32 lanes.
-            [loop]for(uint k=lane;k<extent;k+=lanes){
+            // Planar consumes through n+1 and one smoothing tap.
+            // A full luma edge fits 64 lanes, chroma fits its 32-lane half.
+            uint needed=xe && mode==0?n+2:extent;
+            if(lane<needed){
+                uint k=lane;
                 uint topX=x+min(k,topLimit);
                 uint leftY=y+min(k,leftLimit);
                 // Edge substitution uses the nearest available sample.
@@ -408,12 +418,14 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
             [branch]if(coded)sampleYuv+=residualAt(loc);
             picture[loc]=uint(clamp(sampleYuv,0,255));
         }
-        AllMemoryBarrierWithGroupSync();
+        // The following dispatch is already ordered on this context.
+        // Keep the cross-block barrier only for a dependent successor.
+        if(!xe || block+1<count){AllMemoryBarrierWithGroupSync();}
     }
 }
 [numthreads(64,1,1)]
 void moviePredict(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){moviePredictImpl(groupId,lane,false);}
-[numthreads(32,1,1)]
+[numthreads(64,1,1)]
 void moviePredictXe(uint3 groupId:SV_GroupID,uint lane:SV_GroupIndex){moviePredictImpl(groupId,lane,true);}
 // Adler-32 with zero seed as used by framecrc. Reduce weighted
 // contributions on device. No frame or digest leaves the GPU.

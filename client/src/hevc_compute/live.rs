@@ -793,7 +793,6 @@ pub(crate) struct Decoder {
     timing: Option<Timing>,
     gpu: Gpu,
     block_lanes: u32,
-    prediction_groups: u32,
     shaders: [ID3D11ComputeShader; 18],
     cpu: super::cpu_probe::Upload,
     data: ID3D11Buffer,
@@ -1016,7 +1015,6 @@ impl Decoder {
             timing: None,
             gpu,
             shaders,
-            prediction_groups: if vendor == super::INTEL { 3 } else { 2 },
             block_lanes: if vendor == super::INTEL { 16 } else { 32 },
             cpu,
             args,
@@ -1242,7 +1240,7 @@ impl Decoder {
             }
         }
         stamp(7);
-        self.dispatch(4, rows, self.prediction_groups, 1);
+        self.dispatch(4, rows, 2, 1);
         stamp(8);
         // Every supported width aligns the stacked chroma column to whole groups.
         let filter_width = w + w / 2;

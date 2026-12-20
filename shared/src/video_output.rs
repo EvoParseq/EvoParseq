@@ -359,6 +359,7 @@ pub struct Frame {
 
 pub struct Queue {
     pub mf_420_fallback: bool,
+    pub(crate) compute_playout: bool,
     native_call: Option<(NativeOperation, Instant)>,
     pub native_stalled: bool,
     display_catch_up: DisplayCatchUp,
@@ -384,6 +385,7 @@ impl Default for Queue {
     fn default() -> Self {
         Self {
             mf_420_fallback: false,
+            compute_playout: false,
             native_call: None,
             native_stalled: false,
             display_catch_up: Default::default(),
@@ -497,7 +499,12 @@ impl Queue {
         // Start decoding shortly before the audio-queue target. This reuses the
         // existing compressed queue and wakeup, without holding decoded frames.
         let measured = &self.report.local_timing.decoder_residence;
-        let lead = if measured.count > 0 {
+        // EvoHEVC submits asynchronously, so decoder_residence does not
+        // include reconstruction. Use the existing 10 ms maximum lead
+        // for its CABAC, GPU work and conversion without waiting on the GPU.
+        let lead = if self.compute_playout {
+            10.
+        } else if measured.count > 0 {
             measured.average_ms.clamp(0., 9.) + 1.
         } else {
             2.
@@ -698,6 +705,7 @@ impl Queue {
             return false;
         }
         self.clear();
+        self.compute_playout = false;
         self.stream_generation = self.stream_generation.wrapping_add(1);
         self.reset_generation = self.reset_generation.wrapping_add(1);
         self.report.codec = None;
@@ -881,6 +889,33 @@ impl Queue {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compute_lead_keeps_the_target_and_decode_order() {
+        let now = Instant::now();
+        let mut q = Queue::default();
+        for i in 0..2 {
+            assert!(q.submit(&[1], i == 0, false, i));
+            q.schedule_last(Some(now + Duration::from_millis(32 + 16 * i as u64)));
+        }
+        assert_eq!(q.decode_wait(now), Some(Duration::from_millis(30)));
+        q.compute_playout = true;
+        assert_eq!(q.decode_wait(now), Some(Duration::from_millis(22)));
+        let start = now + Duration::from_millis(23);
+        assert!(q.decode_wait(start).is_none());
+        assert!(!q.compute_display_backlog(start));
+        let frame = q.pop_at(start).unwrap();
+        assert!(frame.idr);
+        assert_eq!(frame.present_at, Some(now + Duration::from_millis(32)));
+        assert_eq!(q.decode_wait(start), Some(Duration::from_millis(15)));
+        q.compute_playout = false;
+        assert_eq!(q.decode_wait(start), Some(Duration::from_millis(23)));
+        q.schedule_last(None);
+        q.compute_playout = true;
+        assert!(q.decode_wait(start).is_none());
+        assert_eq!(q.pop().unwrap().timestamp_100ns, 1);
+        assert!(q.encoder_rebuilt(now));
+        assert!(!q.compute_playout);
+    }
     #[test]
     fn audio_playout_wait_uses_the_existing_queue_and_future_frames_are_not_backlog() {
         use super::*;

@@ -1322,6 +1322,11 @@ fn run(
                 if q.stopped {
                     return Ok(());
                 }
+                #[cfg(evoparseq_product)]
+                {
+                    q.compute_playout = q.stream_generation == stream_generation
+                        && matches!(native.hardware, Some(Hardware::Evo(..)));
+                }
             }
             session = Some(native);
         }

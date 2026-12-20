@@ -434,7 +434,7 @@ mod tests {
         for y in 0..32 {
             input[y * 64 + 31] = 32 + 6 * y as u32;
         }
-        for mode in [0, 2, 34, 3, 33, 1, 10, 26] {
+        for mode in 0..=34 {
             jobs[256 + 6] = 32 | (mode << 22) | (3 << 28);
             let outputs = compare_kernels(&gpu, &kernels, &jobs, &input, 1)?;
             assert_eq!(outputs[0], outputs[1], "mode {mode}");
