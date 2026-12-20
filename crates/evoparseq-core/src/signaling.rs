@@ -688,6 +688,37 @@ impl Mailbox {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn active_host_yields_between_ready_rejected_envelopes() {
+        let host = Keys::generate();
+        let peer = Keys::generate();
+        let signal = Signal::new(session_id().unwrap(), Body::Reject).unwrap();
+        let message = |keys: &Keys| {
+            let event = seal(keys, host.public_key(), &signal).unwrap();
+            let text = serde_json::json!(["EVENT", "evoparseq", event]).to_string();
+            (0usize, Ok(Message::Text(text.into())))
+        };
+        let mut inbox = Mailbox::empty(host.clone(), peer.public_key(), false);
+        inbox.relay_indices.push(0);
+        inbox.locked_peer = Some(peer.public_key());
+        inbox.streams.push(
+            futures_util::stream::iter([
+                message(&Keys::generate()),
+                message(&Keys::generate()),
+                message(&peer),
+            ])
+            .boxed(),
+        );
+        // All three events are ready from the first poll. Each rejection
+        // must return control to the runtime before reading the next one.
+        let mut receive = std::pin::pin!(inbox.receive(None));
+        for _ in 0..2 {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(std::future::Future::poll(receive.as_mut(), &mut cx).is_pending());
+        }
+        assert_eq!(receive.await.unwrap().session, signal.session);
+    }
+
+    #[tokio::test]
     async fn tls_relays_deliver_only_paired_fresh_messages_and_suppress_duplicates() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
         use std::sync::Arc;
@@ -780,13 +811,6 @@ mod tests {
             bm.receive(Some(&first.session)).await.unwrap().session,
             first.session
         );
-        // Replay a rejected batch during an active session. The paired
-        // reply following it must still arrive exactly once.
-        bm.locked_peer = Some(a.public_key());
-        for _ in 0..8 {
-            bus.send(serde_json::json!(["EVENT", "evoparseq", alien]).to_string())
-                .unwrap();
-        }
         // The same gift arrives via both relays and is sent again: only a new
         // inner session/type may be accepted, independent of the outer event ID.
         am.send(&first).await.unwrap();

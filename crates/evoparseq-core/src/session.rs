@@ -847,7 +847,7 @@ fn repeated_key_requests_do_not_restart_recovery() {
 }
 // A single release point for large, fully funded P pictures after a
 // cluster of holes. Never debit the shared audio/repair bucket in advance.
-#[cfg(any(feature = "host-capture", test))]
+#[cfg(any(all(windows, feature = "host-capture"), test))]
 #[derive(Default)]
 struct BurstGate {
     waited: bool,
@@ -855,7 +855,7 @@ struct BurstGate {
     release: u64,
 }
 
-#[cfg(any(feature = "host-capture", test))]
+#[cfg(any(all(windows, feature = "host-capture"), test))]
 impl BurstGate {
     fn plan(now: u64, parts: usize, threshold: Option<usize>, wire_us: u64, budget: u8) -> Self {
         if budget < 2 || threshold.is_none_or(|limit| parts < limit) || wire_us < 2000 {
@@ -868,11 +868,11 @@ impl BurstGate {
         }
     }
 
-    fn wait_until(&mut self, part: u16, now: u64) -> Option<u64> {
+    fn wait_until(&mut self, part: u16, now: u64, expires: u64) -> Option<u64> {
         if self.release == 0 || part < self.halfway {
             return None;
         }
-        if now < self.release {
+        if now < self.release && self.release < expires {
             self.waited = true;
             return Some(self.release);
         }
@@ -890,25 +890,28 @@ fn burst_gate_respects_deadlines_and_time_already_spent_sending() {
         (40, Some(32), 3000, 1),
     ] {
         assert_eq!(
-            BurstGate::plan(10, parts, limit, cost, ttl).wait_until(30, 11),
+            BurstGate::plan(10, parts, limit, cost, ttl).wait_until(30, 11, 20_000),
             None
         );
     }
     let mut gate = BurstGate::plan(100, 41, Some(32), 3000, 2);
-    assert_eq!(gate.wait_until(20, 200), None);
+    assert_eq!(gate.wait_until(20, 200, 20_000), None);
     assert!(!gate.waited);
-    assert_eq!(gate.wait_until(21, 500), Some(1600));
+    assert_eq!(gate.wait_until(21, 500, 20_000), Some(1600));
     assert!(gate.waited);
     // Feedback or a retry can wake the sender early.
-    assert_eq!(gate.wait_until(21, 900), Some(1600));
-    assert_eq!(gate.wait_until(21, 1600), None);
-    assert_eq!(gate.wait_until(22, 1601), None);
+    assert_eq!(gate.wait_until(21, 900, 20_000), Some(1600));
+    assert_eq!(gate.wait_until(21, 1600, 20_000), None);
+    assert_eq!(gate.wait_until(22, 1601, 20_000), None);
+    let mut short = BurstGate::plan(0, 40, Some(32), 4000, 2);
+    assert_eq!(short.wait_until(20, 200, 1500), None);
+    assert!(!short.waited);
     let mut large = BurstGate::plan(0, 120, Some(48), 11000, 4);
-    assert_eq!(large.wait_until(60, 10), Some(2000));
-    assert_eq!(large.wait_until(60, 2400), None);
+    assert_eq!(large.wait_until(60, 10, 20_000), Some(2000));
+    assert_eq!(large.wait_until(60, 2400, 20_000), None);
 }
 
-#[cfg(any(feature = "host-capture", test))]
+#[cfg(any(all(windows, feature = "host-capture"), test))]
 async fn send_worker(
     connection: &DTLSConn,
     mut video: Video,
@@ -1126,10 +1129,8 @@ async fn send_worker(
                     need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;
                 };
                 let waited=gate.waited;
-                if let Some(at)=gate.wait_until(sending.header.part,now) {
+                if let Some(at)=gate.wait_until(sending.header.part,now,sending.expires()) {
                     gated_pictures+=u64::from(!waited);
-                    // The gate can only release within 2 ms of admission,
-                    // strictly before its minimum eligible 20 ms deadline.
                     wake=start+Duration::from_micros(at);
                     continue;
                 }
