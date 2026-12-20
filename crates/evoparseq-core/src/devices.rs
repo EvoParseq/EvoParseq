@@ -1154,7 +1154,15 @@ mod tests {
             (Some(2), vec![2, 3])
         );
         assert!(adapter_filter(None, auto, || Ok(gpus[..1].to_vec())).is_err());
-        assert!(adapter_filter(Some(&gpus[2]), auto, || Ok(gpus[..2].to_vec())).is_err());
+        // A changed LUID still resolves to a unique matching adapter.
+        assert_eq!(
+            adapter_filter(Some(&gpus[2]), auto, || Ok(gpus[..2].to_vec())).unwrap(),
+            (Some(2), vec![2])
+        );
+        let absent = gpu(0x8086, 4);
+        assert!(adapter_filter(Some(&absent), auto, || Ok(gpus.to_vec())).is_err());
+        let ambiguous = gpu(0x10de, 4);
+        assert!(adapter_filter(Some(&ambiguous), auto, || Ok(gpus.to_vec())).is_err());
         assert_eq!(
             adapter_filter(None, OutputPolicy::Guard, || panic!()).unwrap(),
             (None, vec![])
