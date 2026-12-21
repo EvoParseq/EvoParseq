@@ -778,7 +778,6 @@ impl Session {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                     || -> anyhow::Result<()> {
                         let window = Window::create_for_gpu(decoder)?;
-                        window.manual_input(settings.defaults.input);
                         window.panel.change(|s| *s = settings.defaults.state());
                         window.panel.configure(evoparseq_core::control::LiveVideo {
                             video: settings.video,

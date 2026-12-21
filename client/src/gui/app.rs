@@ -941,7 +941,7 @@ impl App {
                                 s.input = mode;
                             });
                             if let Some(active) = &self.active {
-                                active.window.manual_input(mode);
+                                active.window.clear_released_input();
                                 active.window.refresh_capture();
                             }
                         }

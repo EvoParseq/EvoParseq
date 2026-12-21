@@ -15,24 +15,6 @@ impl Capture {
     pub const fn mouse(self) -> bool {
         matches!(self, Self::Mouse | Self::Both)
     }
-    /// A deliberate click back into the stream resumes the mouse even if
-    /// automatic camera mode was the only source of confinement.
-    pub fn resumed(self, automatic: bool, input: u8) -> Self {
-        if automatic
-            && matches!(
-                input,
-                evoparseq_core::control::ABSOLUTE | evoparseq_core::control::RELATIVE
-            )
-        {
-            if self.keyboard() {
-                Self::Both
-            } else {
-                Self::Mouse
-            }
-        } else {
-            self
-        }
-    }
     pub const fn keyboard(self) -> bool {
         matches!(self, Self::Keyboard | Self::Both)
     }
@@ -74,8 +56,10 @@ fn switch_requires_active_permitted_input() {
 pub fn relative(input: u8) -> bool {
     input == evoparseq_core::control::RELATIVE
 }
-pub fn confine(controls: Controls, input: u8, focused: bool) -> bool {
-    focused && input != 0 && (controls.capture.mouse() || relative(input))
+/// Only explicit relative mode can continuously confine the cursor.
+/// Neither a saved capture preference nor a host cursor shape changes mode.
+pub fn confine(input: u8, focused: bool) -> bool {
+    focused && relative(input)
 }
 /// During an absolute drag the local hotspot must stop at exactly the
 /// same pixels as the remote pointer. Relative desktop pointing still
@@ -189,19 +173,16 @@ mod tests {
         assert_eq!(pointer_bounds(client, None, true), client);
     }
     #[test]
-    fn camera_capture_excludes_caption_and_resize_edges_for_both_preferences() {
-        let controls = Controls::default();
-        for input in [3, 4] {
-            let effective = host_input_mode(input, Some(0), true, true, 0).unwrap_or(input);
-            assert!(confine(controls, effective, true));
-            assert!(!confine(controls, effective, false));
+    fn only_explicit_relative_mode_confines_until_release() {
+        for input in [0, 3, 4] {
+            assert_eq!(confine(input, true), input == 4);
+            assert!(!confine(input, false));
             let mut released = evoparseq_core::control::State {
-                input: effective,
+                input,
                 ..Default::default()
             };
-            let mut prefs = controls;
-            release_capture(&mut prefs, &mut released);
-            assert!(!confine(prefs, released.input, true));
+            release_capture(&mut Controls::default(), &mut released);
+            assert!(!confine(released.input, true));
         }
         assert_eq!(capture_rect((1024, 768), 7), Some([7, 7, 1017, 761]));
         assert_eq!(capture_rect((1920, 1080), 14), Some([14, 14, 1906, 1066]));
@@ -209,18 +190,6 @@ mod tests {
         assert_eq!(capture_rect((640, 480), 0), Some([0, 0, 640, 480]));
         for (size, inset) in [((0, 10), 0), ((10, 0), 0), ((10, 10), -1), ((10, 10), 5)] {
             assert_eq!(capture_rect(size, inset), None);
-        }
-    }
-    #[test]
-    fn recapture_restores_mouse_even_before_a_fresh_camera_hint() {
-        for previous in Capture::ALL {
-            for input in [3, 4] {
-                let capture = previous.resumed(true, input);
-                assert!(capture.mouse());
-                assert_eq!(capture.keyboard(), previous.keyboard());
-                assert_eq!(previous.resumed(false, input), previous);
-            }
-            assert_eq!(previous.resumed(true, 0), previous);
         }
     }
     #[test]
@@ -277,15 +246,10 @@ mod tests {
                     .unwrap(),
                 controls
             );
-            assert_eq!(confine(controls, 3, true), capture.mouse());
-            assert!(!confine(controls, 3, false));
-            assert!(!confine(controls, 0, true));
             assert_eq!(forward_escape(controls, 3), capture.keyboard());
             assert!(!forward_escape(controls, 0));
             assert!(!capture.to_string().is_empty());
         }
-        assert!(confine(Controls::default(), 4, true));
-        assert!(!confine(Controls::default(), 4, false));
         assert!(!relative(3));
         assert_eq!(
             serde_json::from_str::<Controls>("{}").unwrap(),
@@ -300,24 +264,6 @@ mod tests {
 /// supplies an absolute desktop target alongside relative camera counters.
 pub fn relative_desktop_pointer(input: u8, cursor: Option<u8>) -> bool {
     input == evoparseq_core::control::RELATIVE && cursor.is_some_and(|cursor| cursor != 0)
-}
-/// Follow the same host-hidden cursor policy used by the dev desktop adapters.
-pub fn host_input_mode(
-    input: u8,
-    cursor: Option<u8>,
-    allowed: bool,
-    follow: bool,
-    buttons: u8,
-) -> Option<u8> {
-    use evoparseq_core::control::{ABSOLUTE, RELATIVE};
-    if !allowed || !follow || !matches!(input, ABSOLUTE | RELATIVE) {
-        return None;
-    }
-    let mode = if cursor? == 0 { RELATIVE } else { ABSOLUTE };
-    if input == RELATIVE && mode == ABSOLUTE && buttons != 0 {
-        return None;
-    }
-    (mode != input).then_some(mode)
 }
 #[cfg(test)]
 mod follow_tests {
@@ -369,21 +315,6 @@ mod follow_tests {
         assert!(!anchor.observe(0, Some(1), 0));
         assert!(!anchor.observe(2, Some(1), 0));
         assert!(!anchor.observe(3, Some(1), 0));
-    }
-    #[test]
-    fn hidden_host_cursor_drives_camera_without_enabling_off_or_overriding_manual() {
-        use super::host_input_mode as mode;
-        assert_eq!(mode(4, Some(1), true, true, 1), None);
-        assert_eq!(mode(4, Some(1), true, true, 0), Some(3));
-        assert_eq!(mode(3, Some(0), true, true, 1), Some(4));
-        assert_eq!(mode(3, Some(0), true, true, 0), Some(4));
-        assert_eq!(mode(4, Some(1), true, true, 0), Some(3));
-        assert_eq!(mode(4, Some(15), true, true, 0), Some(3));
-        assert_eq!(mode(3, Some(1), true, true, 0), None);
-        assert_eq!(mode(0, Some(0), true, true, 0), None);
-        assert_eq!(mode(3, None, true, true, 0), None);
-        assert_eq!(mode(3, Some(0), false, true, 0), None);
-        assert_eq!(mode(4, Some(1), true, false, 0), None);
     }
 }
 

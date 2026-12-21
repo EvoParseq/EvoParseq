@@ -27,6 +27,10 @@ pub struct Capture {
     hook: usize,
 }
 impl Capture {
+    #[cfg(test)]
+    pub(super) fn clip_inactive(&self) -> bool {
+        self.clipped.is_none() && !self.raw
+    }
     pub unsafe fn capture_lost(&mut self, window: &Window, transferred: bool) {
         if self.absolute_drag {
             if transferred || KeyboardAndMouse::GetFocus() != window.handle() {
@@ -142,7 +146,7 @@ impl Capture {
             self.release();
             return;
         }
-        let controls = window.effective_controls();
+        let controls = window.controls();
         let relative = crate::session_controls::relative(mode);
         if relative != self.raw {
             let device = RAWINPUTDEVICE {
@@ -160,7 +164,7 @@ impl Capture {
         self.absolute_drag = mode == evoparseq_core::control::ABSOLUTE
             && state.buttons != 0
             && KeyboardAndMouse::GetCapture() == hwnd;
-        if self.absolute_drag || crate::session_controls::confine(controls, mode, focused) {
+        if self.absolute_drag || crate::session_controls::confine(mode, focused) {
             let mut client = RECT::default();
             let mut origin = POINT::default();
             let target = if GetClientRect(hwnd, &mut client) != 0
