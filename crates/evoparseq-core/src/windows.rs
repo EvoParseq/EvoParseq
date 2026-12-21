@@ -1684,30 +1684,16 @@ impl Capture {
                                 .and_then(|pointer| pointer.as_ref()?.visibility());
                             #[cfg(not(feature = "devices"))]
                             let driver = None;
-                            let mut desktop = crate::cursor::Sample::default();
-                            let composition = self.cursor_composition.update_plane(
-                                info.LastMouseUpdateTime != 0,
-                                info.PointerPosition.Visible.as_bool(),
+                            let (composition, reason) = self.cursor_composition.capture_decision(
+                                (info.LastMouseUpdateTime != 0)
+                                    .then_some(info.PointerPosition.Visible.as_bool()),
                                 driver,
-                                || {
-                                    desktop = crate::cursor::windows_sample(false);
-                                    desktop
-                                },
+                                || crate::cursor::windows_sample(false),
                                 self.capture_bounds,
-                            );
-                            self.meters.set_cursor_composition(composition);
-                            let reason = crate::cursor::cursorless_reason(
-                                composition,
                                 self.video.hdr,
                                 self.cursorless_attempted,
-                                || {
-                                    driver == Some(false)
-                                        && crate::cursor::visible_on_output(
-                                            desktop,
-                                            Some(self.capture_bounds),
-                                        )
-                                },
                             );
+                            self.meters.set_cursor_composition(composition);
                             if let Some(reason) = reason {
                                 self.cursorless_attempted = true;
                                 let monitor = self.output.GetDesc()?.Monitor;

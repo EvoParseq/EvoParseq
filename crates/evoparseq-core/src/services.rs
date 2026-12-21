@@ -407,6 +407,15 @@ impl Host {
         }
         Ok(())
     }
+    fn update_cursor_source(&mut self, overridden: bool, now: u64, composition: u8) {
+        if self.cursor_override != overridden {
+            self.cursor_override = overridden;
+            self.next_image = now;
+            self.cursor_feedback.invalidate();
+            log::info!(target:crate::diagnostics::TARGET,"cursor_vdd_hidden_windows_visible={} composition={}",overridden,composition);
+        }
+    }
+
     pub fn cursor_pending(&self) -> bool {
         self.custom.as_ref().is_some_and(|(revision, _, bytes)| {
             *revision != self.cursor_ack && self.cursor_offset < bytes.len()
@@ -483,12 +492,7 @@ impl Host {
         } else {
             worker.meters.cursor_composition.load(Ordering::Acquire)
         };
-        if self.cursor_override != overridden {
-            self.cursor_override = overridden;
-            self.next_image = now;
-            self.cursor_feedback.invalidate();
-            log::info!(target:crate::diagnostics::TARGET,"cursor_vdd_hidden_windows_visible={} composition={}",overridden,composition);
-        }
+        self.update_cursor_source(overridden, now, composition);
         let cursor = native
             .as_ref()
             .map(|(s, _)| *s)
@@ -713,6 +717,22 @@ impl Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cursor_source_transitions_refresh_unchanged_shapes_once() {
+        let mut host = Host::default();
+        let shape = crate::cursor::Sample::new(true, Some(1));
+        assert_eq!(host.cursor_feedback.report(0, shape, 2), Some(0));
+        for (now, overridden, seq) in [(100, true, 1), (200, false, 2)] {
+            host.next_image = now + 50_000;
+            host.update_cursor_source(overridden, now, 2);
+            assert_eq!(host.next_image, now);
+            assert_eq!(host.cursor_feedback.report(now, shape, 2), Some(seq));
+            host.update_cursor_source(overridden, now + 1, 2);
+            assert_eq!(host.next_image, now);
+            assert_eq!(host.cursor_feedback.report(now + 1, shape, 2), None);
+        }
+    }
+
     #[test]
     fn asynchronous_cursor_reports_are_fresh_without_another_input_command() {
         let panel = Arc::new(Panel::default());

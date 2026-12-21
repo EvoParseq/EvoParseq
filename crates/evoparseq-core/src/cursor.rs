@@ -276,6 +276,34 @@ pub struct Composition {
     separate: Option<bool>,
 }
 impl Composition {
+    /// Resolve capture and cursor suppression from the same desktop snapshot.
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub(crate) fn capture_decision(
+        &mut self,
+        dxgi: Option<bool>,
+        driver: Option<bool>,
+        sample: impl FnOnce() -> Sample,
+        output: [i32; 4],
+        hdr: bool,
+        attempted: bool,
+    ) -> (u8, Option<&'static str>) {
+        let mut desktop = Sample::default();
+        let composition = self.update_plane(
+            dxgi.is_some(),
+            dxgi.unwrap_or_default(),
+            driver,
+            || {
+                desktop = sample();
+                desktop
+            },
+            output,
+        );
+        let reason = cursorless_reason(composition, hdr, attempted, || {
+            driver == Some(false) && visible_on_output(desktop, Some(output))
+        });
+        (composition, reason)
+    }
+
     pub fn update(
         &mut self,
         mouse_updated: bool,
@@ -325,6 +353,38 @@ mod composition_tests {
             ..Sample::new(true, Some(1))
         }
     }
+    #[test]
+    fn hidden_plane_on_desktop_then_camera_then_desktop() {
+        let mut plane = Composition::default();
+        let bounds = [0, 0, 1920, 1080];
+        let decision = |plane: &mut Composition, sample: Sample, attempted| {
+            plane.capture_decision(None, Some(false), || sample, bounds, false, attempted)
+        };
+        assert_eq!(
+            decision(&mut plane, visible(), false),
+            (0, Some("vdd_hidden_windows_visible"))
+        );
+        assert_eq!(
+            decision(&mut plane, Sample::new(false, None), false),
+            (2, None)
+        );
+        assert_eq!(decision(&mut plane, visible(), true), (0, None));
+        assert_eq!(decision(&mut plane, Sample::default(), false), (0, None));
+        assert_eq!(
+            plane.capture_decision(None, Some(false), visible, bounds, true, false),
+            (0, None)
+        );
+        assert_eq!(
+            plane.capture_decision(Some(false), Some(false), visible, bounds, false, false),
+            (1, Some("embedded_pointer"))
+        );
+        assert_eq!(
+            plane.capture_decision(Some(true), Some(false), || panic!(), bounds, false, false),
+            (2, None)
+        );
+        assert_eq!(decision(&mut plane, visible(), false), (2, None));
+    }
+
     #[test]
     fn vdd_visibility_and_capture_composition_are_independent() {
         let mut plane = Composition::default();
