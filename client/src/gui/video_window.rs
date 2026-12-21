@@ -214,6 +214,13 @@ impl Window {
         ) {
             self.resumed_mouse.store(false, Ordering::Release);
             self.panel.change(|s| {
+                if s.input != state.input
+                    || s.buttons != state.buttons
+                    || !self.automatic_input.load(Ordering::Acquire)
+                {
+                    return;
+                }
+                log::info!(target:evoparseq_core::diagnostics::TARGET,"input_toggle source=host_cursor mode={mode}");
                 s.x = 0;
                 s.y = 0;
                 s.input = mode;
@@ -783,9 +790,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if matches!(wp, 0x47 | 0x48 | 0x4f)
                     && (msg == super::input_capture::SHORTCUT
                         || super::input_capture::shortcut(wp, |key| {
-                            windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
-                                key as i32,
-                            ) < 0
+                            windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(key as i32)
+                                < 0
                         })) =>
             {
                 if lp as usize & (1 << 30) == 0 {
@@ -818,6 +824,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                                 }
                             });
                             if switched {
+                                log::info!(target:evoparseq_core::diagnostics::TARGET,"input_toggle source=shortcut mode=relative");
                                 let saved = window.released_input.lock().unwrap().take();
                                 if let Some((capture, ..)) = saved {
                                     window.controls.lock().unwrap().capture = capture;
@@ -852,6 +859,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             window.panel.change(|s| {
                                 crate::session_controls::release_capture(&mut controls, s)
                             });
+                            log::info!(target:evoparseq_core::diagnostics::TARGET,"input_toggle source=shortcut mode=absolute");
                         }
                         window.set_controls(controls);
                     }
@@ -1001,7 +1009,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 if down {
                     SetFocus(hwnd);
-                    SetCapture(hwnd);
+                    if GetCapture() != hwnd {
+                        SetCapture(hwnd);
+                    }
                 }
                 if msg == WM_MOUSEWHEEL {
                     window.panel.wheel((wp >> 16) as i16);
@@ -1396,6 +1406,23 @@ mod tests {
                     assert!(window.automatic_input.load(Ordering::Acquire));
                     continue;
                 }
+                // Exercise the uncaptured message path independently of physical keys.
+                use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                    GetKeyboardState, SetKeyboardState,
+                };
+                let mut original = [0u8; 256];
+                assert_ne!(GetKeyboardState(original.as_mut_ptr()), 0);
+                let mut chord = [0u8; 256];
+                chord[0x10] = 0x80;
+                chord[0x11] = 0x80;
+                assert_ne!(SetKeyboardState(chord.as_ptr()), 0);
+                for expected in [4, 3] {
+                    SendMessageW(hwnd, WM_KEYDOWN, 0x47, 0);
+                    SendMessageW(hwnd, WM_KEYDOWN, 0x47, 1 << 30);
+                    assert_eq!(window.panel.state().input, expected);
+                    SendMessageW(hwnd, WM_KEYUP, 0x47, 1 << 31);
+                }
+                assert_ne!(SetKeyboardState(original.as_ptr()), 0);
                 for expected in [4, 3, 4, 3, 4] {
                     window.panel.change(|s| {
                         s.x = 51;

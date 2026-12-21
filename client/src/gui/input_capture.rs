@@ -206,6 +206,14 @@ impl Capture {
             for key in &DOWN {
                 key.store(false, Ordering::Relaxed);
             }
+            // Capture can begin while the toggle chord is still held. Seed
+            // only its physical keys so a repeated G cannot toggle back.
+            for key in [0xa0, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0x47] {
+                DOWN[key].store(
+                    KeyboardAndMouse::GetAsyncKeyState(key as i32) < 0,
+                    Ordering::Relaxed,
+                );
+            }
             let hook =
                 SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), GetModuleHandleW(null()), 0);
             if !hook.is_null() {
@@ -223,16 +231,25 @@ impl Capture {
 }
 pub fn shortcut(key: usize, held: impl Fn(usize) -> bool) -> bool {
     matches!(key, 0x47 | 0x48 | 0x4f)
-        && !held(0xa5)
+        && ![0x12, 0xa4, 0xa5].into_iter().any(&held)
         && [0x11, 0xa2, 0xa3].into_iter().any(&held)
-        && ([0x10, 0xa0, 0xa1].into_iter().any(&held) || key == 0x47 && held(0xa4))
+        && [0x10, 0xa0, 0xa1].into_iter().any(held)
 }
 #[test]
-fn altgr_is_not_a_release_chord() {
-    assert!(!shortcut(0x47, |k| matches!(k, 0xa2 | 0xa5)));
-    assert!(shortcut(0x47, |k| matches!(k, 0xa2 | 0xa4)));
-    assert!(shortcut(0x47, |k| matches!(k, 0x11 | 0x10)));
-    assert!(!shortcut(0x48, |k| matches!(k, 0xa2 | 0xa4)));
+fn toggle_requires_control_shift_without_alt() {
+    for ctrl in [0x11, 0xa2, 0xa3] {
+        for shift in [0x10, 0xa0, 0xa1] {
+            assert!(shortcut(0x47, |k| k == ctrl || k == shift));
+            for alt in [0x12, 0xa4, 0xa5] {
+                assert!(!shortcut(0x47, |k| [ctrl, shift, alt].contains(&k)));
+                assert!(!shortcut(0x47, |k| k == alt || k == ctrl));
+                assert!(!shortcut(0x47, |k| k == alt || k == shift));
+            }
+        }
+    }
+    assert!(!shortcut(0x47, |k| k == 0x10));
+    assert!(!shortcut(0x47, |k| k == 0x11));
+    assert!(!shortcut(0x41, |_| true));
 }
 unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let hwnd = TARGET.load(Ordering::Acquire) as HWND;
