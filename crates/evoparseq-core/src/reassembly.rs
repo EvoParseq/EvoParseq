@@ -130,6 +130,8 @@ impl Slot {
                     sequence: h.sequence.wrapping_add(u32::from(i)),
                     ..h
                 };
+                // Use the ordinary insertion path so a parity repair inside
+                // the observed loss run also disarms early expiry.
                 self.append(header, &bytes, now)?;
                 if recovered.len() < 32 {
                     recovered.push(header.sequence);
@@ -564,6 +566,39 @@ mod tests {
         w.observe_burst(40000, path);
         assert!(w.expire(72000));
         assert!(w.needs_keyframe());
+    }
+    #[test]
+    fn parity_progress_inside_burst_restores_original_deadline() {
+        let mut w = Window::new(100_000).unwrap();
+        for p in 0..3 {
+            w.push(h(1, p, true), b"x", 0).unwrap();
+        }
+        w.ready().unwrap();
+        // Leave the last sixteen fragments before the final packet missing.
+        // Recover just the last hole, without advancing the head cursor.
+        let last_group = crate::fec::GROUP * 2;
+        let part = |p| Header {
+            parts: last_group + 2,
+            ..h(2, p, false)
+        };
+        for p in 0..=last_group - BURST_PARTS {
+            w.push(part(p), b"x", 1).unwrap();
+        }
+        w.push(part(last_group + 1), b"x", 100).unwrap();
+        let path = Some((5000, 1000));
+        w.observe_burst(3000, path);
+        assert_eq!(w.next_deadline_us(), Some(35000));
+        let parity = Header {
+            channel: Channel::Parity,
+            ..part(last_group)
+        };
+        let bytes = crate::fec::encode(2, 0, 1, |_| b"x").unwrap();
+        w.push(parity, &bytes, 4000).unwrap();
+        assert_eq!(w.take_recovered().next(), Some(parity.sequence));
+        w.observe_burst(14000, path);
+        assert_eq!(w.next_deadline_us(), Some(100001));
+        assert!(!w.expire(35000));
+        assert!(!w.needs_keyframe());
     }
     #[test]
     fn burst_requires_fresh_low_delay_and_preserves_keyframes() {
