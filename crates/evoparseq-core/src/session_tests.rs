@@ -8,6 +8,22 @@ use std::{
     },
 };
 #[tokio::test]
+async fn media_wakes_on_idle_timer_and_on_repoll_before_timer_driver_runs() {
+    let due = Instant::now() + Duration::from_millis(2);
+    assert!(media_wake(due).await >= due);
+    assert!(media_wake(due).await >= due);
+
+    // Advance only the media clock. The timer driver never gets a turn.
+    let now = std::cell::Cell::new(Instant::now());
+    let next = now.get() + Duration::from_secs(60);
+    let task = media_wake_with(next, || now.get());
+    tokio::pin!(task);
+    assert!(futures_util::poll!(&mut task).is_pending());
+    now.set(next);
+    assert_eq!(futures_util::poll!(&mut task), std::task::Poll::Ready(next));
+}
+
+#[tokio::test]
 async fn cancelled_receiver_never_opens_identity_or_network() {
     let settings = Settings {
         defaults: Default::default(),

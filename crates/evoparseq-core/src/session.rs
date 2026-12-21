@@ -985,6 +985,30 @@ fn burst_gate_respects_deadlines_and_time_already_spent_sending() {
     assert_eq!(large.wait_until(60, 2400, 20_000), None);
 }
 
+/// Recheck the monotonic deadline on every media wake, even when a busy
+/// socket wakes the task before the timer driver processes its expired slot.
+async fn media_wake(deadline: Instant) -> Instant {
+    media_wake_with(deadline, Instant::now).await
+}
+async fn media_wake_with(deadline: Instant, clock: impl Fn() -> Instant) -> Instant {
+    use std::future::{poll_fn, Future};
+    let now = clock();
+    if now >= deadline {
+        return now;
+    }
+    let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+    tokio::pin!(sleep);
+    poll_fn(|cx| {
+        let now = clock();
+        if now >= deadline {
+            std::task::Poll::Ready(now)
+        } else {
+            sleep.as_mut().poll(cx).map(|_| clock())
+        }
+    })
+    .await
+}
+
 #[cfg(any(all(windows, feature = "host-capture"), test))]
 async fn send_worker(
     connection: &DTLSConn,
@@ -1197,7 +1221,7 @@ async fn send_worker(
                 pending=Some(Sending{queued_at_us,bytes,ends,retry_bits:Vec::new(),parity_rows:rows,header:Header{channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:encoded.generation,budget_10ms},offset:0});
                 wake=Instant::now();frame=frame.wrapping_add(1);
             }
-            woke=crate::deadline::media_wake(wake),if pending.is_some()||!outbox.is_empty()||services.cursor_pending()=>{
+            woke=media_wake(wake),if pending.is_some()||!outbox.is_empty()||services.cursor_pending()=>{
                 let now=woke.saturating_duration_since(start).as_micros() as u64;
                 let wake_late_us=woke.saturating_duration_since(wake).as_micros() as u64;
                 if pending.is_some(){send_wake_peak_us=send_wake_peak_us.max(wake_late_us);}
@@ -1518,7 +1542,7 @@ async fn receive_frames(
             .min();
         tokio::select! {
         biased;
-        woke=crate::deadline::media_wake(start+Duration::from_micros(next.unwrap_or(0))),if next.is_some()=>{
+        woke=media_wake(start+Duration::from_micros(next.unwrap_or(0))),if next.is_some()=>{
             let now=woke.saturating_duration_since(start).as_micros() as u64;
             let picture_due=picture.deadline();
             let expired=assembly.expire(now);

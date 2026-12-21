@@ -848,6 +848,9 @@ pub(crate) struct AutoMailbox {
     outbound: Option<(String, Socket, Instant)>,
     pending: VecDeque<Box<Signal>>,
     refreshes: JoinSet<Result<Option<Box<AutoMailbox>>>>,
+    // Owned by the live inbox, never by its snapshots. Declared after both
+    // mailbox and refreshes so replacement sockets and the join set drop
+    // before shutdown is signalled. Never reset on handoff or peer changes.
     executor: Option<RefreshExecutor>,
     persist: bool,
     // Discovery policy only: sockets remain owned by the live receiver.

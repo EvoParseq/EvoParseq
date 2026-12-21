@@ -3,44 +3,6 @@ use anyhow::Result;
 use dtls::conn::DTLSConn;
 use std::time::{Duration, Instant};
 
-/// Recheck the monotonic deadline on every media wake, even when a busy
-/// socket wakes the task before the timer driver processes its expired slot.
-#[cfg(any(windows, test))]
-pub(crate) async fn media_wake(deadline: Instant) -> Instant {
-    use std::future::{poll_fn, Future};
-    let now = Instant::now();
-    if now >= deadline {
-        return now;
-    }
-    let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
-    tokio::pin!(sleep);
-    poll_fn(|cx| {
-        let now = Instant::now();
-        if now >= deadline {
-            std::task::Poll::Ready(now)
-        } else {
-            sleep.as_mut().poll(cx).map(|_| Instant::now())
-        }
-    })
-    .await
-}
-
-#[tokio::test]
-async fn media_wakes_on_idle_timer_and_on_repoll_before_timer_driver_runs() {
-    let due = Instant::now() + Duration::from_millis(2);
-    assert!(media_wake(due).await >= due);
-    assert!(media_wake(due).await >= due);
-    let next = Instant::now() + Duration::from_millis(5);
-    let task = media_wake(next);
-    tokio::pin!(task);
-    // Simulate a busy poll on the single-thread runtime. No timer tick
-    // occurs between polls, but the deadline must win over ready input.
-    if futures_util::poll!(&mut task).is_pending() {
-        std::thread::sleep(Duration::from_millis(8));
-        assert!(futures_util::poll!(&mut task).is_ready());
-    }
-}
-
 /// Anchor small wakeup errors to the scheduled capture, but never issue a
 /// catch-up burst after idle capture, reconfiguration or a slow encoder.
 #[cfg(any(all(windows, feature = "host-capture"), test))]
