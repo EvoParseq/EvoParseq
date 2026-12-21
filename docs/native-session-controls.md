@@ -10,7 +10,7 @@ key chords instead of applying the client's local Escape/F11 actions. Windows'
 secure attention sequence remains OS-owned. Focus loss, closing and disconnect
 release local capture and remote held keys/buttons.
 
-- Ctrl+Shift+G releases capture, preserves Off, and returns relative input to HID absolute with reset coordinates.
+- Ctrl+Shift+G toggles HID Absolute and Relative. It releases capture when leaving Relative and restores saved capture when returning. Off stays off.
 - Ctrl+Shift+H completely hides/restores both overlay windows.
 - Ctrl+Shift+O retains the existing compact/expanded overlay control.
 
@@ -62,7 +62,7 @@ These are platform APIs, not W3C/IETF protocols.
 
 ### Host-guided mouse transitions
 
-HID absolute follows authenticated host cursor visibility, matching the dev adapters' hidden-cursor policy. A hidden host cursor requests relative camera input. A visible cursor restores absolute desktop input with counters reset. Off and host input denial remain authoritative. Explicit HID relative selection remains manual. Ctrl+Shift+G suspends automatic reacquisition until an input mode is selected again. Cursor visibility is a policy hint rather than proof that an application is a game.
+HID absolute follows authenticated host cursor visibility, matching the dev adapters' hidden-cursor policy. A hidden host cursor requests relative camera input. A visible cursor restores absolute desktop input with counters reset. Off and host input denial remain authoritative. Explicit HID relative selection remains manual. After Ctrl+Shift+G releases the mouse, clicking the desktop or receiving a hidden cursor report keeps Absolute selected. Press Ctrl+Shift+G again to restore Relative and the saved capture preference. Selecting Absolute from the overlay enables automatic transitions again. Cursor visibility is a policy hint rather than proof that an application is a game.
 
 ### Cursor-free monitor frames
 
