@@ -610,7 +610,7 @@ struct KeyRequests {
     partial_at: u64,
     sent_key: Option<u32>,
     last_complete: Option<u64>,
-    burst_guard: bool,
+    burst_guard: u64,
     coalesced: u64,
 }
 #[cfg(any(feature = "host-capture", test))]
@@ -684,9 +684,18 @@ impl KeyRequests {
     // A transmitted HEVC/H.264 IDR supersedes the old reference chain.
     // Time the guard from the last successful send, never a partial frame.
     fn completed(&mut self, now: u64, sequence: u32) {
-        self.burst_guard = self
-            .last_complete
-            .is_some_and(|last| now.saturating_sub(last) < 500_000);
+        // Back off only across a run of completed responses. A quiet
+        // interval resets the guard and no suppressed request extends it.
+        self.burst_guard = match self.last_complete {
+            Some(last) if now.saturating_sub(last) < 750_000 => {
+                if self.burst_guard == 0 {
+                    200_000
+                } else {
+                    (self.burst_guard + 100_000).min(450_000)
+                }
+            }
+            _ => 0,
+        };
         self.last_complete = Some(now);
         self.sent_key = Some(sequence);
     }
@@ -706,7 +715,7 @@ impl KeyRequests {
         }
         // Keep the first fresh rejection responsive. During a burst give
         // the decoder time to consume a complete replacement before retrying.
-        let guard = if self.burst_guard { 200_000 } else { 0 };
+        let guard = self.burst_guard;
         if self.last_complete.is_some_and(|last| {
             let age = now.saturating_sub(last);
             age < guard
@@ -731,6 +740,25 @@ impl KeyRequests {
         true
     }
 }
+#[test]
+fn repeated_completed_responses_back_off_but_silence_resets_the_guard() {
+    let mut keys = KeyRequests::default();
+    let mut now = 1;
+    keys.completed(now, 0);
+    for (i, gap) in [200_000, 300_000, 400_000, 450_000, 450_000]
+        .into_iter()
+        .enumerate()
+    {
+        now += 10_000;
+        keys.completed(now, i as u32 + 1);
+        assert!(!keys.admit_video(now + gap - 1, None, false));
+        now += gap;
+        assert!(keys.admit_video(now, None, false));
+    }
+    keys.completed(now + 800_000, 99);
+    assert!(keys.admit_video(now + 800_001, None, false));
+}
+
 #[test]
 fn completed_idrs_coalesce_bursts_without_suppressing_later_recovery() {
     let mut keys = KeyRequests::default();
@@ -845,6 +873,51 @@ fn repeated_key_requests_do_not_restart_recovery() {
     assert!(!requests.admit(116_001, None, false));
     assert!(requests.admit(366_000, Some(u64::MAX), false));
 }
+// Full fixed-QP pictures have variable size even after a target change.
+// Use only compressed byte accounting and recent receiver feedback.
+#[cfg(any(all(windows, feature = "host-capture"), test))]
+#[derive(Default)]
+struct CapturePressure {
+    streak: u8,
+    peak: u32,
+    hints: u32,
+}
+#[cfg(any(all(windows, feature = "host-capture"), test))]
+impl CapturePressure {
+    fn spacing(&mut self, wire_us: u64, fps: u32, clustered: bool) -> u32 {
+        let period = 1_000_000 / u64::from(fps);
+        if !clustered || wire_us <= period {
+            self.streak = 0;
+            return 0;
+        }
+        self.streak = self.streak.saturating_add(1);
+        if self.streak < 3 {
+            return 0;
+        }
+        let extra = (wire_us - period).min(period / 2).min(8_000) as u32;
+        self.peak = self.peak.max(extra);
+        self.hints = self.hints.saturating_add(1);
+        extra
+    }
+}
+#[test]
+fn sender_pressure_ignores_isolated_spikes_and_clears_on_recovery() {
+    let mut p = CapturePressure::default();
+    for _ in 0..4 {
+        assert_eq!(p.spacing(50_000, 60, false), 0);
+    }
+    assert_eq!(p.spacing(60_000, 60, true), 0);
+    assert_eq!(p.spacing(12_000, 60, true), 0);
+    for _ in 0..2 {
+        assert_eq!(p.spacing(20_000, 60, true), 0);
+    }
+    assert_eq!(p.spacing(20_000, 60, true), 3334);
+    assert_eq!(p.spacing(60_000, 60, true), 8000);
+    assert_eq!(p.spacing(60_000, 120, true), 4166);
+    assert_eq!(p.spacing(60_000, 60, false), 0);
+    assert_eq!((p.streak, p.peak, p.hints), (0, 8000, 3));
+}
+
 // A single release point for large, fully funded P pictures after a
 // cluster of holes. Never debit the shared audio/repair bucket in advance.
 #[cfg(any(all(windows, feature = "host-capture"), test))]
@@ -966,6 +1039,8 @@ async fn send_worker(
     let mut gated_pictures = 0u64;
     let mut peak_wire_us = 0u64;
     let mut peak_send_us = 0u64;
+    let mut pressure = CapturePressure::default();
+    let mut fec_saved_rows = 0u64;
     let mut handoff_peak_us = None;
     let mut source_peak_us = None;
     let mut feedback = [0u8; 1100];
@@ -1009,7 +1084,7 @@ async fn send_worker(
                     video=configuration.video;
                 }
                 let changed=generation!=Some(encoded.generation);
-                if changed{repair.clear();outbox.clear();key_requests=KeyRequests::default();generation=Some(encoded.generation);}
+                if changed{pressure.streak=0;worker.meters.capture_spacing_us.store(0,Ordering::Relaxed);repair.clear();outbox.clear();key_requests=KeyRequests::default();generation=Some(encoded.generation);}
                 let source_now=if encoded.timestamp_us.is_some(){crate::clock::now_100ns().ok().map(|now|now/10)}else{None};
                 let age_us=source_now.zip(encoded.timestamp_us).and_then(|(now,ts)|now.checked_sub(ts));
                 source_peak_us=source_peak_us.max(age_us);
@@ -1043,8 +1118,8 @@ async fn send_worker(
                             handoff_peak_us=None;source_peak_us=None;
                         }
                         encoder_window=(queued_at_us,0,0,0);
-                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={} redundant_retries={} stale_repairs={} primary_priority={} retries_total={} retry_wire_bytes={} limited_plans={} retired_units={} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us}",key_requests.coalesced,outbox.acknowledged,outbox.stale,outbox.yielded,repair.retries,outbox.retry_wire,outbox.limited,repair.retired);
-                        trimmed_bursts=0;gated_pictures=0;peak_wire_us=0;peak_send_us=0;
+                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={} redundant_retries={} stale_repairs={} primary_priority={} retries_total={} retry_wire_bytes={} limited_plans={} retired_units={} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us} capture_hints={} spacing_peak_us={} fec_rows_saved={fec_saved_rows} late_parity={} idr_guard_us={}",pressure.hints,pressure.peak,outbox.late_parity,key_requests.burst_guard,key_requests.coalesced,outbox.acknowledged,outbox.stale,outbox.yielded,repair.retries,outbox.retry_wire,outbox.limited,repair.retired);
+                        pressure.peak=0;pressure.hints=0;fec_saved_rows=0;outbox.late_parity=0;trimmed_bursts=0;gated_pictures=0;peak_wire_us=0;peak_send_us=0;
                         outbox.retry_wire=0;
                         outbox.limited=0;
                         repair.retired=0;
@@ -1057,7 +1132,8 @@ async fn send_worker(
                 }else{encoder_window=(queued_at_us,0,0,0);(feedback_requests,budget_requests,capture_requests,send_requests)=(0,0,0,0);}
                 let timestamp_us=encoded.timestamp_us.unwrap_or(queued_at_us);
                 let base=bytes.len()+(parts-bytes.len().div_ceil(payload_limit))*96;
-                let repair_wire=crate::fec::wire_cost(parts as u16,controller.parity_rows(),|part|{let i=usize::from(part);if ends.is_empty(){(bytes.len()-i*payload_limit).min(payload_limit)}else{ends[i]-if i==0{0}else{ends[i-1]}}});
+                let rows=controller.unit_rows(queued_at_us,parts,keyframe || chunk.is_some());
+                let repair_wire=crate::fec::wire_cost(parts as u16,rows,|part|{let i=usize::from(part);if ends.is_empty(){(bytes.len()-i*payload_limit).min(payload_limit)}else{ends[i]-if i==0{0}else{ends[i-1]}}});
                 let old=controller.bitrate();controller.protection_cost(bytes.len()+parts*(crate::protocol::HEADER+64),repair_wire,queued_at_us);
                 if old!=controller.bitrate(){worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);}
                 if chunk.is_none_or(|(index,_,_)|index==0) && pacer.shape_idle(queued_at_us,controller.rtt_us(),controller.parity_rows()) {
@@ -1088,14 +1164,22 @@ async fn send_worker(
                 }
                 let wire_us=(unit_wire as u64 * 8_000_000).div_ceil(controller.wire_budget());
                 peak_wire_us=peak_wire_us.max(wire_us);
+                if rows<controller.parity_rows() && parts>1 {
+                    let group=usize::from(crate::fec::GROUP);let groups=parts/group+usize::from(parts%group>=2);
+                    fec_saved_rows+=groups as u64*u64::from(controller.parity_rows()-rows);
+                }
                 gate=BurstGate::default();
                 let threshold=controller.burst_threshold(queued_at_us);
+                if video.evohevc {
+                    let extra=pressure.spacing(wire_us,video.fps,!keyframe && chunk.is_none() && threshold.is_some());
+                    worker.meters.capture_spacing_us.store(extra, Ordering::Relaxed);
+                }
                 if !keyframe && chunk.is_none() && threshold.is_some()
                     && pacer.serialization_us(queued_at_us,unit_wire)==0 {
                     gate=BurstGate::plan(queued_at_us,parts,threshold,wire_us,budget_10ms);
                 }
                 repair.begin_picture(keyframe);
-                pending=Some(Sending{queued_at_us,bytes,ends,retry_bits:Vec::new(),parity_rows:controller.parity_rows(),header:Header{channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:encoded.generation,budget_10ms},offset:0});
+                pending=Some(Sending{queued_at_us,bytes,ends,retry_bits:Vec::new(),parity_rows:rows,header:Header{channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:encoded.generation,budget_10ms},offset:0});
                 wake=Instant::now();frame=frame.wrapping_add(1);
             }
             _=async{if wake>Instant::now(){tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;}},if pending.is_some()||!outbox.is_empty()||services.cursor_pending()=>{

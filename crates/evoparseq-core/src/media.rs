@@ -96,6 +96,8 @@ impl Configuration {
 pub struct Meters {
     #[cfg(all(windows, feature = "devices"))]
     pub(crate) driver_pointer: std::sync::Mutex<Option<crate::vdd::Pointer>>,
+    #[cfg(all(windows, any(feature = "host-capture", test)))]
+    pub(crate) capture_spacing_us: AtomicU32,
     pub av1_full: AtomicBool,
     pub cursor_composition: std::sync::atomic::AtomicU8,
     pub cursor_changed: tokio::sync::Notify,

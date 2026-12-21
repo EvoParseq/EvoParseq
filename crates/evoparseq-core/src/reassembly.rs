@@ -172,8 +172,34 @@ impl Window {
             });
         frame.into_iter().chain(gap).min()
     }
+    // Inspect only the blocked head on exceptional paths. If an entire
+    // dependency is absent, its packet count and key flag are unknown.
+    fn blocked_head(&self) -> Option<(bool, u16, usize)> {
+        let slot = self.slots.front()?;
+        if self.next != Some(slot.header.frame) {
+            return None;
+        }
+        let missing = slot.assembly.as_ref().map_or(0, |a| {
+            (slot.cursor..slot.header.parts)
+                .filter(|&i| a.fragment(i).is_none())
+                .count()
+        });
+        Some((slot.header.keyframe, slot.header.parts, missing))
+    }
+    fn trace_reset(&self, cause: &str, now: u64) {
+        if log::log_enabled!(target:crate::diagnostics::TARGET,log::Level::Info) {
+            let head = self.blocked_head();
+            let oldest = self
+                .slots
+                .iter()
+                .map(|s| now.saturating_sub(s.started))
+                .max();
+            log::info!(target:crate::diagnostics::TARGET,"video_window_reset cause={cause} units={} oldest_us={oldest:?} head_key={:?} head_parts={:?} absent_parts={:?}",self.slots.len(),head.map(|v|v.0),head.map(|v|v.1),head.map(|v|v.2));
+        }
+    }
     pub fn expire(&mut self, now: u64) -> bool {
         if self.next_deadline_us().is_some_and(|d| now >= d) {
+            self.trace_reset("deadline", now);
             self.floor = self.next.or(self.floor);
             self.require_keyframe();
             true
@@ -219,6 +245,14 @@ impl Window {
             return Ok(());
         }
         if h.frame.wrapping_sub(next) >= FRAMES as u32 || (h.keyframe && h.frame != next) {
+            self.trace_reset(
+                if h.keyframe {
+                    "replacement_key"
+                } else {
+                    "window_limit"
+                },
+                now,
+            );
             self.require_keyframe();
             if !h.keyframe {
                 return Ok(());
@@ -282,6 +316,7 @@ impl Window {
             .limit(ENCODED_BYTES.saturating_sub(other));
         let result = self.insert(index, h, payload, now);
         if result.as_ref().is_err_and(|e| e.is::<StorageFull>()) || self.storage() > ENCODED_BYTES {
+            self.trace_reset("storage_limit", now);
             self.require_keyframe();
             return Ok(());
         }
@@ -420,6 +455,19 @@ mod tests {
             generation: 1,
             budget_10ms: 0,
         }
+    }
+    #[test]
+    fn reset_diagnostics_distinguish_partial_and_unobserved_dependencies() {
+        let mut w = Window::new(10_000).unwrap();
+        assert_eq!(w.blocked_head(), None);
+        w.push(h(1, 0, true), b"a", 0).unwrap();
+        w.push(h(1, 2, true), b"c", 1).unwrap();
+        assert_eq!(w.blocked_head(), Some((true, 3, 1)));
+        w.push(h(1, 1, true), b"b", 2).unwrap();
+        assert_eq!(w.blocked_head(), Some((true, 3, 0)));
+        assert!(w.ready().is_some());
+        w.push(h(3, 0, false), b"d", 3).unwrap();
+        assert_eq!(w.blocked_head(), None);
     }
     #[test]
     fn reordered_next_frames_wait_only_for_their_reference_then_drain_immediately() {

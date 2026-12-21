@@ -1167,6 +1167,19 @@ impl AutoMailbox {
         self.save().await;
         Ok(())
     }
+    // Never rebuild the same set of healthy subscriptions during play
+    // just because two probe RTTs traded places. Actual membership changes
+    // and hourly signed announcements still use make-before-break.
+    fn keep_pool(&self, selected: &[String], now: u64) -> bool {
+        !self.persist
+            && self.mailbox.sinks.is_empty()
+            && now.saturating_sub(self.cache.published_at) < 3600
+            && self.retained_urls == self.advertised
+            && (selected == self.retained_urls
+                || (self.mailbox.locked_peer.is_some()
+                    && selected.len() == self.retained_urls.len()
+                    && selected.iter().all(|url| self.retained_urls.contains(url))))
+    }
     async fn replace(&mut self) -> Result<()> {
         self.replace_with(BTreeMap::new()).await
     }
@@ -1183,12 +1196,7 @@ impl AutoMailbox {
         );
         // A policy-only worker must not pretend to own the live sockets. Keep
         // those sockets when membership and the signed advertisement are current.
-        if !self.persist
-            && self.mailbox.sinks.is_empty()
-            && selected == self.retained_urls
-            && selected == self.advertised
-            && unix_seconds()?.saturating_sub(self.cache.published_at) < 3600
-        {
+        if self.keep_pool(&selected, unix_seconds()?) {
             return Ok(());
         }
         if selected == self.active_urls() {
@@ -1212,6 +1220,8 @@ impl AutoMailbox {
             .enumerate()
             .map(|(index, url)| (index, url.clone(), ready.remove(url)))
             .collect();
+        let active_refresh =
+            !self.persist && self.mailbox.locked_peer.is_some() && !self.retained_urls.is_empty();
         let sockets: Vec<_> =
             stream::iter(inputs.into_iter().map(|(index, url, socket)| async move {
                 (
@@ -1222,12 +1232,15 @@ impl AutoMailbox {
                     },
                 )
             }))
-            .buffer_unordered(4)
+            .buffer_unordered(if active_refresh { 2 } else { 4 })
             .collect()
             .await;
         let mut sockets = sockets;
         sockets.sort_by_key(|(index, _)| *index);
         for (index, result) in sockets {
+            if active_refresh {
+                tokio::task::yield_now().await;
+            }
             let attached = match result {
                 Ok(socket) => next.attach(index, socket).await,
                 Err(_) => false,
@@ -1804,7 +1817,10 @@ impl AutoMailbox {
             tokio::select! {
                 result=self.mailbox.receive_item(session,None,None),if has_streams=>match result {
                     Ok(Received::Signal(signal))=>return Ok(*signal),
-                    Ok(Received::RelayControl(_,parts))=>self.observe_control(&parts),
+                    Ok(Received::RelayControl(_,parts))=>{
+                        self.observe_control(&parts);
+                        if self.mailbox.locked_peer.is_some(){tokio::task::yield_now().await;}
+                    },
                     Ok(Received::Acknowledged(..))=>{},
                     Err(_)=>{self.mailbox.live.fill(false);self.next_tick=Instant::now();}
                 },

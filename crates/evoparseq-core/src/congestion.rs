@@ -252,6 +252,25 @@ impl Controller {
         (age < 1_000_000).then(|| 32 + (age / 31_250) as usize)
     }
 
+    // Use the same row count for admission, cost feedback and generation.
+    // Keep strong protection for reference pictures and clustered losses.
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub(crate) fn unit_rows(&self, now: u64, parts: usize, reference: bool) -> u8 {
+        if parts < 2 {
+            return 0;
+        }
+        if self.parity_rows < 2 || reference || self.burst_threshold(now).is_some() {
+            return self.parity_rows;
+        }
+        // Two rows on two to four packets cost at least half the data.
+        // On a short path, also shed the extra row when a full second
+        // has passed without a cluster and a retry can still fit.
+        if parts <= 4 || self.rtt_us().is_some_and(|rtt| rtt < 25_000) {
+            1
+        } else {
+            2
+        }
+    }
     pub fn parity_rows(&self) -> u8 {
         self.parity_rows
     }
@@ -946,6 +965,23 @@ mod tests {
         assert!(!c.pressure);
     }
 
+    #[test]
+    fn protection_tracks_unit_cost_clusters_and_retry_latency() {
+        let mut c = Controller::new(100_000_000, 0).unwrap();
+        assert_eq!(c.unit_rows(0, 40, false), 0);
+        c.parity_rows = 2;
+        assert_eq!(c.unit_rows(0, 1, true), 0);
+        assert_eq!(c.unit_rows(0, 40, false), 2);
+        assert_eq!(c.unit_rows(0, 4, false), 1);
+        assert_eq!(c.unit_rows(0, 4, true), 2);
+        c.min_rtt = Some(5000);
+        c.rtt = 5000;
+        c.last_cluster = Some(10);
+        assert_eq!(c.unit_rows(10, 4, false), 2);
+        assert_eq!(c.unit_rows(1_000_010, 40, false), 1);
+        c.rtt = 60000;
+        assert_eq!(c.unit_rows(1_000_010, 40, false), 2);
+    }
     #[test]
     fn burst_threshold_uses_unique_outstanding_nacks_and_recovers() {
         let mut c = Controller::new(100_000_000, 0).unwrap();

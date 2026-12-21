@@ -396,6 +396,32 @@ async fn queued_liveness_probe_does_not_delay_an_already_in_flight_offer() {
 }
 
 #[tokio::test]
+async fn active_refresh_ignores_rank_churn_but_not_membership_or_expiry() {
+    let f = Fixture::new(3).await;
+    let mut inbox = f
+        .inbox(
+            Keys::generate(),
+            Keys::generate().public_key(),
+            "rank-churn",
+        )
+        .await;
+    inbox.persist = false;
+    inbox.retained_urls = inbox.active_urls();
+    inbox.advertised = inbox.retained_urls.clone();
+    let mut ranked = inbox.retained_urls.clone();
+    assert!(ranked.len() > 1);
+    ranked.reverse();
+    let stamp = inbox.cache.published_at;
+    inbox.mailbox = Mailbox::empty(Keys::generate(), Keys::generate().public_key(), true);
+    assert!(!inbox.keep_pool(&ranked, stamp));
+    inbox.mailbox.locked_peer = Some(inbox.mailbox.peer);
+    assert!(inbox.keep_pool(&ranked, stamp));
+    assert!(!inbox.keep_pool(&ranked, stamp + 3600));
+    ranked[0] = "wss://changed.example/".into();
+    assert!(!inbox.keep_pool(&ranked, stamp));
+}
+
+#[tokio::test]
 async fn unchanged_background_pool_preserves_sockets_ping_and_announcement() {
     let f = Fixture::new(3).await;
     let mut inbox = f

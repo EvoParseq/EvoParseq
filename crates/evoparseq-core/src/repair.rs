@@ -304,6 +304,7 @@ pub struct Outbox {
     pub acknowledged: u64,
     pub stale: u64,
     pub yielded: u64,
+    pub late_parity: u64,
 }
 impl Default for Outbox {
     fn default() -> Self {
@@ -316,6 +317,7 @@ impl Default for Outbox {
             acknowledged: 0,
             stale: 0,
             yielded: 0,
+            late_parity: 0,
         }
     }
 }
@@ -361,7 +363,10 @@ impl Outbox {
         let at = self
             .queue
             .iter()
-            .position(|p| p.expires > expires)
+            .position(|p| {
+                p.expires > expires
+                    || (p.expires == expires && kind == Kind::Retry && p.kind == Kind::Parity)
+            })
             .unwrap_or(self.queue.len());
         self.queue.insert(
             at,
@@ -411,7 +416,10 @@ impl Outbox {
                 .saturating_add(pacer.serialization_us(now, wire))
                 .saturating_add(rtt.div_ceil(2))
                 .saturating_add(3_000);
-            if now >= p.expires || (p.kind == Kind::Retry && arrival >= p.expires) {
+            // A parity packet arriving after its dependency expires is
+            // just as unusable as a late retry. Leave its credit for video.
+            if arrival >= p.expires {
+                self.late_parity += u64::from(p.kind == Kind::Parity);
                 self.stale += 1;
                 self.queue.remove(index);
                 continue;
@@ -615,6 +623,22 @@ mod tests {
         assert_eq!(q.queue[1].frame, 0);
     }
 
+    #[test]
+    fn explicit_retry_wins_a_deadline_tie_and_late_parity_costs_no_credit() {
+        let mut q = Outbox::default();
+        let mut packet = Vec::new();
+        let mut header = sending(0, 3).header;
+        header.part = 0;
+        header.encode(b"fec", &mut packet).unwrap();
+        let pacer = crate::recovery::Pacer::new(8_000_000).unwrap();
+        q.push(&packet, 20_000, Kind::Parity).unwrap();
+        q.push(&packet, 20_000, Kind::Retry).unwrap();
+        assert!(q.ready(0, 10_000, &pacer, None).unwrap().1.kind == Kind::Retry);
+        q.pop();
+        assert!(q.ready(12_000, 10_000, &pacer, None).is_none());
+        assert_eq!((q.stale, q.late_parity), (1, 1));
+        assert!(q.is_empty());
+    }
     #[test]
     fn recovery_shares_wire_credit_and_rechecks_delivery() {
         let mut q = Outbox::default();
