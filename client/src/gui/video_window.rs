@@ -1649,7 +1649,6 @@ mod tests {
             }
             window.controls.lock().unwrap().capture = crate::session_controls::Capture::None;
             window.refresh_capture();
-            window.manual_input(3);
             // Both native preferences confine camera input to the client,
             // strictly inside the same resize zones used by native hit testing.
             let mut previous_clip = RECT::default();
@@ -1658,6 +1657,7 @@ mod tests {
                 evoparseq_core::control::ABSOLUTE,
                 evoparseq_core::control::RELATIVE,
             ] {
+                window.manual_input(input);
                 window.panel.change(|s| {
                     s.input = input;
                     s.buttons = 0;
@@ -1750,6 +1750,12 @@ mod tests {
             assert_eq!(window.panel.state().wire_state().x, dragged.x);
             SendMessageW(hwnd, WM_LBUTTONUP, 0, next as isize);
             assert_eq!(window.panel.state().buttons, 0);
+            // Explicit Relative keeps its client bounds even when the host
+            // shows a desktop cursor and the wire position is absolute.
+            assert_eq!(
+                window.panel.state().input,
+                evoparseq_core::control::RELATIVE
+            );
             // Visible desktop pointing retains access to the full video edge.
             *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
                 cursor: Some(1),
