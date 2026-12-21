@@ -4,13 +4,13 @@ Off, HID absolute and HID relative use authenticated control snapshots. Both act
 
 Settings saves a default capture choice (none, mouse, keyboard, both). Session
 controls can change it without changing the saved default. Mouse capture confines
-the hidden camera pointer to the stream client area. A visible Absolute pointer is free except during a drag. Relative mode also confines it so camera
+the pointer to the stream client area. Relative mode also confines it so camera
 motion does not stop at an edge. Keyboard capture forwards Escape, F11 and system
 key chords instead of applying the client's local Escape/F11 actions. Windows'
 secure attention sequence remains OS-owned. Focus loss, closing and disconnect
 release local capture and remote held keys/buttons.
 
-- Ctrl+Shift+G toggles HID absolute and HID relative. Leaving relative releases capture. Clicking the video resumes the keyboard and controller while keeping the pointer free in Absolute mode. Returning by shortcut restores saved capture. Off and host input denial remain authoritative.
+- Ctrl+Shift+G toggles HID Absolute and Relative. It releases capture when leaving Relative and restores saved capture when returning. Off stays off.
 - Ctrl+Shift+H completely hides/restores both overlay windows.
 - Ctrl+Shift+O retains the existing compact/expanded overlay control.
 
@@ -62,7 +62,7 @@ These are platform APIs, not W3C/IETF protocols.
 
 ### Host-guided mouse transitions
 
-Automatic camera input requires a hidden host pointer and two observations of confinement to a tiny rectangle or centering in the same foreground client, at least 50 ms apart. This is a hint, not proof of game input. Older hosts with no hint stay in Absolute. Ctrl+Shift+G can select Relative explicitly or pin Absolute until another manual selection. Desktop clicks resume keyboard and controller eligibility without changing the mode.
+HID absolute follows authenticated host cursor visibility, matching the dev adapters' hidden-cursor policy. A hidden host cursor requests relative camera input. A visible cursor restores absolute desktop input with counters reset. Off and host input denial remain authoritative. Explicit HID relative selection remains manual. Ctrl+Shift+G keeps the existing click-to-resume behavior after release. Cursor visibility is a policy hint rather than proof that an application is a game.
 
 ### Cursor-free monitor frames
 

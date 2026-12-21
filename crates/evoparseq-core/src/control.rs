@@ -450,8 +450,6 @@ pub struct Stats {
     pub cursor_position: Option<[u16; 2]>,
     #[serde(default, rename = "ce")]
     pub cursor_embedded: Option<bool>,
-    #[serde(default, rename = "cm", skip_serializing_if = "Option::is_none")]
-    pub camera_hint: Option<bool>,
     #[serde(default)]
     #[serde(rename = "h")]
     pub input_health: Option<InputHealth>,
@@ -494,9 +492,6 @@ pub(crate) fn status_bytes(report: &Stats) -> Result<Vec<u8>> {
             return Ok(compact);
         }
         essential.pad_protocol = None;
-        if essential.camera_hint.is_some() && serde_json::to_vec(&essential)?.len() > 544 {
-            essential.camera_hint = None;
-        }
         return Ok(serde_json::to_vec(&essential)?);
     }
     Ok(bytes)
@@ -850,7 +845,6 @@ mod tests {
             cursor_revision: Some(u32::MAX),
             cursor_position: Some([u16::MAX; 2]),
             cursor_embedded: Some(true),
-            camera_hint: None,
             input_health: Some(InputHealth {
                 failures: u64::MAX,
                 recoveries: u64::MAX,
@@ -879,7 +873,6 @@ mod tests {
             engines: [Some(1000); 7],
         });
         worst.pad_protocol = Some(true);
-        worst.camera_hint = Some(true);
         worst.motors = Some([u16::MAX; 4]);
         let wire = status_bytes(&worst).unwrap();
         assert!(wire.len() <= 544);

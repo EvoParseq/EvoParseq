@@ -15,6 +15,24 @@ impl Capture {
     pub const fn mouse(self) -> bool {
         matches!(self, Self::Mouse | Self::Both)
     }
+    /// A deliberate click back into the stream resumes the mouse even if
+    /// automatic camera mode was the only source of confinement.
+    pub fn resumed(self, automatic: bool, input: u8) -> Self {
+        if automatic
+            && matches!(
+                input,
+                evoparseq_core::control::ABSOLUTE | evoparseq_core::control::RELATIVE
+            )
+        {
+            if self.keyboard() {
+                Self::Both
+            } else {
+                Self::Mouse
+            }
+        } else {
+            self
+        }
+    }
     pub const fn keyboard(self) -> bool {
         matches!(self, Self::Keyboard | Self::Both)
     }
@@ -37,36 +55,11 @@ pub struct Controls {
 }
 pub const OVERLAY_HINT: &str = "Hide overlay completely · Ctrl+Shift+H";
 pub const RELEASE_HINT: &str = "Toggle Absolute / Relative · Ctrl+Shift+G";
-pub fn switched(input: u8, allowed: bool) -> Option<u8> {
-    use evoparseq_core::control::{ABSOLUTE, RELATIVE};
-    match (allowed, input) {
-        (true, ABSOLUTE) => Some(RELATIVE),
-        (true, RELATIVE) => Some(ABSOLUTE),
-        _ => None,
-    }
-}
-#[test]
-fn switch_requires_active_permitted_input() {
-    assert_eq!(switched(3, true), Some(4));
-    assert_eq!(switched(4, true), Some(3));
-    assert_eq!(switched(0, true), None);
-    assert_eq!(switched(3, false), None);
-}
 pub fn relative(input: u8) -> bool {
     input == evoparseq_core::control::RELATIVE
 }
-pub fn confine(controls: Controls, input: u8, focused: bool, camera: bool) -> bool {
-    focused && input != 0 && ((camera && controls.capture.mouse()) || relative(input))
-}
-/// During an absolute drag the local hotspot must stop at exactly the
-/// same pixels as the remote pointer. Relative desktop pointing still
-/// needs vertical access to the session controls outside the image.
-pub fn pointer_bounds(client: [i32; 4], video: Option<[i32; 4]>, absolute_drag: bool) -> [i32; 4] {
-    match video {
-        Some(rect) if absolute_drag => rect,
-        Some([l, _, r, _]) => [l, client[1], r, client[3]],
-        None => client,
-    }
+pub fn confine(controls: Controls, input: u8, focused: bool) -> bool {
+    focused && input != 0 && (controls.capture.mouse() || relative(input))
 }
 /// Keep capture inside the stream client area. The native caption is outside
 /// it; the inset excludes resize hit zones only while the camera cursor hides.
@@ -152,37 +145,19 @@ pub fn release_capture(controls: &mut Controls, state: &mut evoparseq_core::cont
 mod tests {
     use super::*;
     #[test]
-    fn drag_matches_video_on_both_axes_and_preserves_relative_overlay_access() {
-        let client = [0, 0, 800, 600];
-        for source in [(1920, 1080), (600, 900), (800, 600)] {
-            let rect = crate::viewport::Viewport {
-                source,
-                client: (800, 600),
-            }
-            .rect()
-            .unwrap();
-            assert_eq!(pointer_bounds(client, Some(rect), true), rect);
-            assert_eq!(
-                pointer_bounds(client, Some(rect), false),
-                [rect[0], 0, rect[2], 600]
-            );
-        }
-        assert_eq!(pointer_bounds(client, None, true), client);
-    }
-    #[test]
     fn camera_capture_excludes_caption_and_resize_edges_for_both_preferences() {
         let controls = Controls::default();
         for input in [3, 4] {
-            let effective = host_input_mode(input, Some(0), true, true, 0, true).unwrap_or(input);
-            assert!(confine(controls, effective, true, true));
-            assert!(!confine(controls, effective, false, true));
+            let effective = host_input_mode(input, Some(0), true, true, 0).unwrap_or(input);
+            assert!(confine(controls, effective, true));
+            assert!(!confine(controls, effective, false));
             let mut released = evoparseq_core::control::State {
                 input: effective,
                 ..Default::default()
             };
             let mut prefs = controls;
             release_capture(&mut prefs, &mut released);
-            assert!(!confine(prefs, released.input, true, true));
+            assert!(!confine(prefs, released.input, true));
         }
         assert_eq!(capture_rect((1024, 768), 7), Some([7, 7, 1017, 761]));
         assert_eq!(capture_rect((1920, 1080), 14), Some([14, 14, 1906, 1066]));
@@ -193,20 +168,15 @@ mod tests {
         }
     }
     #[test]
-    fn release_keeps_absolute_free_until_explicit_switch() {
-        for capture in Capture::ALL {
-            let mut prefs = Controls {
-                capture,
-                ..Default::default()
-            };
-            let mut state = evoparseq_core::control::State {
-                input: 4,
-                ..Default::default()
-            };
-            release_capture(&mut prefs, &mut state);
-            assert!(!confine(prefs, state.input, true, true));
-            assert_eq!(switched(state.input, true), Some(4));
-            assert_eq!(switched(state.input, false), None);
+    fn recapture_restores_mouse_even_before_a_fresh_camera_hint() {
+        for previous in Capture::ALL {
+            for input in [3, 4] {
+                let capture = previous.resumed(true, input);
+                assert!(capture.mouse());
+                assert_eq!(capture.keyboard(), previous.keyboard());
+                assert_eq!(previous.resumed(false, input), previous);
+            }
+            assert_eq!(previous.resumed(true, 0), previous);
         }
     }
     #[test]
@@ -263,17 +233,15 @@ mod tests {
                     .unwrap(),
                 controls
             );
-            assert_eq!(confine(controls, 3, true, true), capture.mouse());
-            assert!(!confine(controls, 3, true, false));
-            assert!(confine(controls, 4, true, false));
-            assert!(!confine(controls, 3, false, true));
-            assert!(!confine(controls, 0, true, true));
+            assert_eq!(confine(controls, 3, true), capture.mouse());
+            assert!(!confine(controls, 3, false));
+            assert!(!confine(controls, 0, true));
             assert_eq!(forward_escape(controls, 3), capture.keyboard());
             assert!(!forward_escape(controls, 0));
             assert!(!capture.to_string().is_empty());
         }
-        assert!(confine(Controls::default(), 4, true, true));
-        assert!(!confine(Controls::default(), 4, false, true));
+        assert!(confine(Controls::default(), 4, true));
+        assert!(!confine(Controls::default(), 4, false));
         assert!(!relative(3));
         assert_eq!(
             serde_json::from_str::<Controls>("{}").unwrap(),
@@ -289,24 +257,19 @@ mod tests {
 pub fn relative_desktop_pointer(input: u8, cursor: Option<u8>) -> bool {
     input == evoparseq_core::control::RELATIVE && cursor.is_some_and(|cursor| cursor != 0)
 }
-/// A hidden cursor alone is not evidence of camera input.
+/// Follow the same host-hidden cursor policy used by the dev desktop adapters.
 pub fn host_input_mode(
     input: u8,
     cursor: Option<u8>,
     allowed: bool,
     follow: bool,
     buttons: u8,
-    camera: bool,
 ) -> Option<u8> {
     use evoparseq_core::control::{ABSOLUTE, RELATIVE};
     if !allowed || !follow || !matches!(input, ABSOLUTE | RELATIVE) {
         return None;
     }
-    let mode = if cursor? == 0 && camera {
-        RELATIVE
-    } else {
-        ABSOLUTE
-    };
+    let mode = if cursor? == 0 { RELATIVE } else { ABSOLUTE };
     if input == RELATIVE && mode == ABSOLUTE && buttons != 0 {
         return None;
     }
@@ -364,28 +327,19 @@ mod follow_tests {
         assert!(!anchor.observe(3, Some(1), 0));
     }
     #[test]
-    fn only_a_confirmed_camera_can_override_desktop_input() {
-        for hidden in [None, Some(0), Some(1)] {
-            assert_eq!(
-                super::host_input_mode(3, hidden, true, true, 0, false),
-                None
-            );
-        }
-        let mode = |input, cursor, allowed, follow, buttons| {
-            super::host_input_mode(input, cursor, allowed, follow, buttons, true)
-        };
-        assert_eq!(mode(3, Some(0), true, true, 0), Some(4));
-        assert_eq!(mode(3, Some(0), true, false, 0), None);
+    fn hidden_host_cursor_drives_camera_without_enabling_off_or_overriding_manual() {
+        use super::host_input_mode as mode;
         assert_eq!(mode(4, Some(1), true, true, 1), None);
         assert_eq!(mode(4, Some(1), true, true, 0), Some(3));
-        assert_eq!(mode(4, Some(1), true, false, 0), None);
+        assert_eq!(mode(3, Some(0), true, true, 1), Some(4));
+        assert_eq!(mode(3, Some(0), true, true, 0), Some(4));
+        assert_eq!(mode(4, Some(1), true, true, 0), Some(3));
+        assert_eq!(mode(4, Some(15), true, true, 0), Some(3));
+        assert_eq!(mode(3, Some(1), true, true, 0), None);
         assert_eq!(mode(0, Some(0), true, true, 0), None);
         assert_eq!(mode(3, None, true, true, 0), None);
         assert_eq!(mode(3, Some(0), false, true, 0), None);
-        assert_eq!(
-            super::host_input_mode(4, Some(0), true, true, 0, false),
-            Some(3)
-        );
+        assert_eq!(mode(4, Some(1), true, false, 0), None);
     }
 }
 
@@ -436,7 +390,6 @@ pub type CursorSignature = (
     Option<u32>,
     Option<[u16; 2]>,
     Option<bool>,
-    bool,
     u32,
 );
 pub fn cursor_signature(stats: &evoparseq_core::control::Stats, ack: u32) -> CursorSignature {
@@ -446,7 +399,6 @@ pub fn cursor_signature(stats: &evoparseq_core::control::Stats, ack: u32) -> Cur
         stats.cursor_revision,
         stats.cursor_position,
         stats.cursor_embedded,
-        stats.camera_hint == Some(true),
         ack,
     )
 }
@@ -463,8 +415,6 @@ mod signature_tests {
         stats.cursor_embedded = Some(true);
         let baked = signature(&stats, 0);
         assert_ne!(moved, baked);
-        stats.camera_hint = Some(true);
-        assert_ne!(baked, signature(&stats, 0));
         assert_ne!(baked, signature(&stats, 1));
         assert_eq!(signature(&stats, 1), signature(&stats, 1));
     }

@@ -23,30 +23,14 @@ pub struct Capture {
     edge: Option<([i32; 4], evoparseq_core::cursor_image::platform::Cursor)>,
     last_cursor: usize,
     clipped: Option<[i32; 4]>,
-    absolute_drag: bool,
     hook: usize,
 }
 impl Capture {
-    pub unsafe fn capture_lost(&mut self, window: &Window, transferred: bool) {
-        if self.absolute_drag {
-            if transferred || KeyboardAndMouse::GetFocus() != window.handle() {
-                self.release_clip();
-            } else {
-                // WM_CAPTURECHANGED runs after the final button has been cleared.
-                // Restore the configured confinement without taking capture again.
-                self.update(window);
-            }
-        }
-    }
-    unsafe fn release_clip(&mut self) {
-        self.absolute_drag = false;
+    pub unsafe fn release(&mut self) {
         if self.clipped.is_some() {
             ClipCursor(null());
             self.clipped = None;
         }
-    }
-    pub unsafe fn release(&mut self) {
-        self.release_clip();
         if self.raw {
             let device = RAWINPUTDEVICE {
                 usUsagePage: 1,
@@ -136,13 +120,12 @@ impl Capture {
         let focused = GetForegroundWindow() == hwnd
             && !window.closing.load(Ordering::Acquire)
             && IsIconic(hwnd) == 0;
-        let state = window.panel.state();
-        let mode = state.input;
+        let mode = window.panel.state().input;
         if !focused || mode == 0 {
             self.release();
             return;
         }
-        let controls = window.controls();
+        let controls = window.effective_controls();
         let relative = crate::session_controls::relative(mode);
         if relative != self.raw {
             let device = RAWINPUTDEVICE {
@@ -157,17 +140,7 @@ impl Capture {
                 log::warn!("raw_mouse_registration_failed error={}", GetLastError());
             }
         }
-        self.absolute_drag = mode == evoparseq_core::control::ABSOLUTE
-            && state.buttons != 0
-            && KeyboardAndMouse::GetCapture() == hwnd;
-        if self.absolute_drag
-            || crate::session_controls::confine(
-                controls,
-                mode,
-                focused,
-                window.camera_capture(self.camera),
-            )
-        {
+        if crate::session_controls::confine(controls, mode, focused) {
             let mut client = RECT::default();
             let mut origin = POINT::default();
             let target = if GetClientRect(hwnd, &mut client) != 0
@@ -182,23 +155,22 @@ impl Capture {
                         .ceil() as i32
                 };
                 crate::session_controls::capture_rect((client.right, client.bottom), inset).map(
-                    |bounds| {
-                        let video = if self.absolute_drag || (relative && !self.camera) {
-                            window.video_report.lock().unwrap().as_ref().and_then(|s| {
-                                (crate::viewport::Viewport {
-                                    source: (s.width?, s.height?),
-                                    client: (client.right as u32, client.bottom as u32),
+                    |[mut l, t, mut r, b]| {
+                        // Side bars have no remote coordinates. Keep the top overlay reachable.
+                        if relative && !self.camera {
+                            if let Some([left, _, right, _]) =
+                                window.video_report.lock().unwrap().as_ref().and_then(|s| {
+                                    (crate::viewport::Viewport {
+                                        source: (s.width?, s.height?),
+                                        client: (client.right as u32, client.bottom as u32),
+                                    })
+                                    .rect()
                                 })
-                                .rect()
-                            })
-                        } else {
-                            None
-                        };
-                        let [l, t, r, b] = crate::session_controls::pointer_bounds(
-                            bounds,
-                            video,
-                            self.absolute_drag,
-                        );
+                            {
+                                l = left;
+                                r = right;
+                            }
+                        }
                         [l + origin.x, t + origin.y, r + origin.x, b + origin.y]
                     },
                 )
@@ -253,16 +225,12 @@ pub fn shortcut(key: usize, held: impl Fn(usize) -> bool) -> bool {
     matches!(key, 0x47 | 0x48 | 0x4f)
         && !held(0xa5)
         && [0x11, 0xa2, 0xa3].into_iter().any(&held)
-        && [0x10, 0xa0, 0xa1].into_iter().any(held)
+        && ([0x10, 0xa0, 0xa1].into_iter().any(&held) || key == 0x47 && held(0xa4))
 }
 #[test]
 fn altgr_is_not_a_release_chord() {
-    assert!(!shortcut(0x4d, |k| matches!(k, 0xa3 | 0xa1)));
-    assert!(!shortcut(0x4d, |k| matches!(k, 0xa3 | 0xa4)));
-    assert!(!shortcut(0x4d, |k| matches!(k, 0xa2 | 0xa5 | 0xa1)));
     assert!(!shortcut(0x47, |k| matches!(k, 0xa2 | 0xa5)));
-    assert!(!shortcut(0x47, |k| matches!(k, 0xa2 | 0xa4)));
-    assert!(shortcut(0x47, |k| matches!(k, 0xa3 | 0xa1)));
+    assert!(shortcut(0x47, |k| matches!(k, 0xa2 | 0xa4)));
     assert!(shortcut(0x47, |k| matches!(k, 0x11 | 0x10)));
     assert!(!shortcut(0x48, |k| matches!(k, 0xa2 | 0xa4)));
 }

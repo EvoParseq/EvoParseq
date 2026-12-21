@@ -316,7 +316,6 @@ pub struct Host {
     pub(crate) load: crate::load::Latest,
     last: Option<u32>,
     cursor_feedback: crate::cursor::Feedback,
-    camera: crate::cursor::CameraHint,
     cursor: crate::cursor::Poll,
     custom: Option<(u32, std::sync::Arc<crate::cursor_image::Image>, Vec<u8>)>,
     cursor_serial: u32,
@@ -469,25 +468,11 @@ impl Host {
             .as_ref()
             .map(|(s, _)| *s)
             .unwrap_or_else(|| self.cursor.read(now, crate::cursor::sample));
-        // Driver shape availability cannot establish DXGI pixel composition.
-        let composition = worker.meters.cursor_composition.load(Ordering::Acquire);
-        if self
-            .camera
-            .update(now, cursor.code == Some(0) && self.input_enabled, || {
-                #[cfg(all(feature = "host-capture", windows))]
-                {
-                    let output = *worker.meters.output.lock().unwrap();
-                    crate::cursor::camera_window(output)
-                }
-                #[cfg(not(all(feature = "host-capture", windows)))]
-                {
-                    None
-                }
-            })
-        {
-            self.cursor_feedback.invalidate();
-            log::info!(target:crate::diagnostics::TARGET,"camera_hint={} composition={}",self.camera.active,composition);
-        }
+        let composition = if native.is_some() {
+            2
+        } else {
+            worker.meters.cursor_composition.load(Ordering::Acquire)
+        };
         if now >= self.next_image {
             self.next_image = now.saturating_add(50_000);
             #[cfg(windows)]
@@ -568,7 +553,6 @@ impl Host {
                 video: Some(worker.configuration.status()),
                 encoder: *worker.meters.active_gpu.lock().unwrap(),
                 input_health,
-                camera_hint: self.camera.active.then_some(true),
                 cursor_embedded: match composition {
                     1 => Some(true),
                     2 => Some(false),
