@@ -62,7 +62,7 @@ These are platform APIs, not W3C/IETF protocols.
 
 ### Host-guided mouse transitions
 
-HID absolute follows authenticated host cursor visibility, matching the dev adapters' hidden-cursor policy. A hidden host cursor requests relative camera input. A visible cursor restores absolute desktop input with counters reset. Off and host input denial remain authoritative. Explicit HID relative selection remains manual. Ctrl+Shift+G selects relative explicitly when switching back by keyboard. Cursor visibility is a policy hint rather than proof that an application is a game.
+Automatic camera input requires a hidden host pointer and two observations of confinement to a tiny rectangle or centering in the same foreground client, at least 50 ms apart. This is a hint, not proof of game input. Older hosts with no hint stay in Absolute. Ctrl+Shift+G can select Relative explicitly or pin Absolute until another manual selection. Desktop clicks resume keyboard and controller eligibility without changing the mode.
 
 ### Cursor-free monitor frames
 

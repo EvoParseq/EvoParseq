@@ -1673,31 +1673,14 @@ impl Capture {
                             }
                             let owner = duplication.clone();
                             acquired.0 = Some(move || owner.ReleaseFrame());
-                            #[cfg(feature = "devices")]
-                            // Never block capture on the network worker reading a cursor bitmap.
-                            let separate = match self.meters.driver_pointer.try_lock() {
-                                Ok(pointer) => {
-                                    pointer.as_ref().is_some_and(crate::vdd::Pointer::active)
-                                }
-                                Err(_) => {
-                                    self.meters
-                                        .cursor_composition
-                                        .load(std::sync::atomic::Ordering::Acquire)
-                                        == 2
-                                }
-                            };
-                            #[cfg(not(feature = "devices"))]
-                            let separate = false;
-                            let composition = if separate {
-                                2
-                            } else {
-                                self.cursor_composition.update(
-                                    info.LastMouseUpdateTime != 0,
-                                    info.PointerPosition.Visible.as_bool(),
-                                    crate::cursor::sample,
-                                    self.capture_bounds,
-                                )
-                            };
+                            // A VDD can supply cursor metadata even when the capture
+                            // also contains pointer pixels. Trust the captured plane.
+                            let composition = self.cursor_composition.update(
+                                info.LastMouseUpdateTime != 0,
+                                info.PointerPosition.Visible.as_bool(),
+                                crate::cursor::sample,
+                                self.capture_bounds,
+                            );
                             self.meters.set_cursor_composition(composition);
                             if !self.video.hdr && composition == 1 && !self.cursorless_attempted {
                                 self.cursorless_attempted = true;

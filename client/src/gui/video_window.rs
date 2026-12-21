@@ -185,7 +185,11 @@ impl Window {
         self.refresh_overlay();
     }
     pub(super) fn camera_capture(&self, hidden: bool) -> bool {
-        hidden && self.automatic_input.load(Ordering::Acquire)
+        hidden
+            && self.automatic_input.load(Ordering::Acquire)
+            && self.panel.stats.lock().unwrap().as_ref().is_some_and(|s| {
+                s.cursor == Some(0) && s.camera_hint == Some(true) && s.permissions[0]
+            })
     }
     unsafe fn resume_non_pointer_input(&self) {
         let hwnd = self.handle();
@@ -220,8 +224,8 @@ impl Window {
             .lock()
             .unwrap()
             .as_ref()
-            .map(|s| (s.cursor, s.permissions[0]));
-        let Some((cursor, allowed)) = report else {
+            .map(|s| (s.cursor, s.permissions[0], s.camera_hint == Some(true)));
+        let Some((cursor, allowed, camera)) = report else {
             return;
         };
         let mut changed = false;
@@ -232,6 +236,7 @@ impl Window {
                 allowed,
                 self.automatic_input.load(Ordering::Acquire),
                 s.buttons,
+                camera,
             ) {
                 s.x = 0;
                 s.y = 0;
@@ -658,15 +663,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     window.controls(),
                     window.panel.state().input,
                     GetForegroundWindow() == hwnd,
-                    window.camera_capture(
-                        window
-                            .panel
-                            .stats
-                            .lock()
-                            .unwrap()
-                            .as_ref()
-                            .is_some_and(|s| s.cursor == Some(0)),
-                    ),
+                    window.camera_capture(true),
                 ) {
                     let mut pt = POINT {
                         x: i32::from(lp as i16),
@@ -817,7 +814,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 super::platform::follow(window);
             }
             WM_KEYDOWN | WM_SYSKEYDOWN | super::input_capture::SHORTCUT
-                if matches!(wp, 0x47 | 0x48 | 0x4d | 0x4f)
+                if matches!(wp, 0x47 | 0x48 | 0x4f)
                     && (msg == super::input_capture::SHORTCUT
                         || super::input_capture::shortcut(wp, |key| {
                             windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(
@@ -831,7 +828,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         return 0;
                     }
                     let resume = wp == 0x47 && input == evoparseq_core::control::ABSOLUTE;
-                    let switch = if wp == 0x4d || resume {
+                    let switch = if resume {
                         let allowed = window
                             .panel
                             .stats
@@ -842,9 +839,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         let Some(mode) = crate::session_controls::switched(input, allowed) else {
                             return 0;
                         };
-                        if !resume && window.released_input.lock().unwrap().is_some() {
-                            return 0;
-                        }
                         Some(mode)
                     } else {
                         None
@@ -873,11 +867,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         if !changed {
                             return 0;
                         }
-                        if resume {
-                            let saved = window.released_input.lock().unwrap().take();
-                            if let Some(capture) = saved {
-                                window.controls.lock().unwrap().capture = capture;
-                            }
+                        let saved = window.released_input.lock().unwrap().take();
+                        if let Some(capture) = saved {
+                            window.controls.lock().unwrap().capture = capture;
                         }
                         window.cursor_anchor.lock().unwrap().reset();
                         window.refresh_capture();
@@ -1046,6 +1038,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 if window.panel.state().buttons == 0 && GetCapture() == hwnd {
                     ReleaseCapture();
+                    if !absolute {
+                        window.follow_host_input();
+                    }
                 }
                 if matches!(msg, WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP) {
                     window.refresh_cursor();
@@ -1408,6 +1403,19 @@ mod tests {
             DispatchMessageW(&message);
             assert_eq!(
                 window.panel.state().input,
+                evoparseq_core::control::ABSOLUTE
+            );
+            window
+                .panel
+                .stats
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .camera_hint = Some(true);
+            SendMessageW(hwnd, CURSOR_CHANGED, 0, 0);
+            assert_eq!(
+                window.panel.state().input,
                 evoparseq_core::control::RELATIVE
             );
             window.panel.change(|s| s.buttons = 1);
@@ -1585,17 +1593,19 @@ mod tests {
                 permissions: [true, false, false],
                 ..Default::default()
             });
-            window.manual_input(4);
-            window.panel.change(|s| s.input = 4);
-            for expected in [3, 4] {
-                SendMessageW(hwnd, super::super::input_capture::SHORTCUT, 0x4d, 0);
-                assert_eq!(window.panel.state().input, expected);
-                SendMessageW(hwnd, super::super::input_capture::SHORTCUT, 0x4d, 1 << 30);
-                assert_eq!(window.panel.state().input, expected);
-            }
+            window
+                .panel
+                .stats
+                .lock()
+                .unwrap()
+                .as_mut()
+                .unwrap()
+                .camera_hint = Some(true);
             for preference in [3, 4] {
                 window.manual_input(preference);
-                window.panel.change(|s| s.input = 4);
+                window.panel.change(|s| s.input = preference);
+                SendMessageW(hwnd, CURSOR_CHANGED, 0, 0);
+                assert_eq!(window.panel.state().input, 4);
                 SendMessageW(hwnd, super::super::input_capture::SHORTCUT, 0x47, 0);
                 assert_eq!(window.panel.state().input, 3);
                 SetCursor(LoadCursorW(null_mut(), IDC_ARROW));

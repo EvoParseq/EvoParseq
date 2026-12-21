@@ -52,6 +52,112 @@ impl Poll {
         self.latest
     }
 }
+/// Cursor visibility alone also changes on the desktop (typing, touch,
+/// virtual display transitions). Require a sustained lock in the active app.
+#[cfg(any(all(windows, feature = "host-capture"), test))]
+#[derive(Default)]
+pub(crate) struct CameraHint {
+    next: u64,
+    previous: Option<usize>,
+    pub active: bool,
+}
+#[cfg(any(all(windows, feature = "host-capture"), test))]
+impl CameraHint {
+    pub fn update(
+        &mut self,
+        now: u64,
+        hidden: bool,
+        probe: impl FnOnce() -> Option<usize>,
+    ) -> bool {
+        let old = self.active;
+        if !hidden {
+            *self = Self::default();
+        } else if now >= self.next {
+            let current = probe();
+            self.active = current.is_some() && self.previous == current;
+            self.previous = current;
+            self.next = now.saturating_add(50_000);
+        }
+        old != self.active
+    }
+}
+#[cfg(any(all(windows, feature = "host-capture"), test))]
+fn locked((x, y): (i32, i32), [l, t, r, b]: [i32; 4], [cl, ct, cr, cb]: [i32; 4]) -> bool {
+    if x < l || x >= r || y < t || y >= b || r.saturating_sub(l) < 64 || b.saturating_sub(t) < 64 {
+        return false;
+    }
+    let pinned = cl <= x
+        && x < cr
+        && ct <= y
+        && y < cb
+        && cr.saturating_sub(cl) <= 4
+        && cb.saturating_sub(ct) <= 4;
+    pinned || (x.abs_diff(l.midpoint(r)) <= 2 && y.abs_diff(t.midpoint(b)) <= 2)
+}
+#[cfg(all(windows, feature = "host-capture"))]
+pub(crate) fn camera_window(output: Option<[i32; 4]>) -> Option<usize> {
+    use windows_sys::Win32::{
+        Foundation::{POINT, RECT},
+        Graphics::Gdi::ClientToScreen,
+        UI::WindowsAndMessaging::*,
+    };
+    let mut info = CURSORINFO {
+        cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    let mut rect = RECT::default();
+    let mut clip = RECT::default();
+    let mut origin = POINT::default();
+    // SAFETY: all output buffers are initialized stack values. The borrowed
+    // foreground HWND is only used for these queries, never dereferenced.
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_null()
+            || hwnd == GetShellWindow()
+            || GetCursorInfo(&mut info) == 0
+            || info.flags != 0
+            || GetClientRect(hwnd, &mut rect) == 0
+            || ClientToScreen(hwnd, &mut origin) == 0
+            || GetClipCursor(&mut clip) == 0
+        {
+            return None;
+        }
+        let pos = (info.ptScreenPos.x, info.ptScreenPos.y);
+        normalized(Some(pos), output)?;
+        locked(
+            pos,
+            [
+                origin.x,
+                origin.y,
+                origin.x.checked_add(rect.right)?,
+                origin.y.checked_add(rect.bottom)?,
+            ],
+            [clip.left, clip.top, clip.right, clip.bottom],
+        )
+        .then_some(hwnd as usize)
+    }
+}
+#[cfg(test)]
+#[test]
+fn camera_requires_stable_app_and_hidden_lock_inside_client() {
+    let area = [-1920, 0, 0, 1080];
+    assert!(locked((-960, 540), area, area));
+    assert!(locked((-500, 100), area, [-500, 100, -499, 101]));
+    assert!(!locked((-501, 100), area, [-500, 100, -499, 101]));
+    assert!(!locked((0, 540), area, area));
+    assert!(!locked((1, 1), [0, 0, 2, 2], area));
+    let mut hint = CameraHint::default();
+    assert!(!hint.update(0, true, || Some(1)));
+    assert!(!hint.update(49_999, true, || panic!()));
+    assert!(!hint.update(50_000, true, || Some(2)));
+    assert!(hint.update(100_000, true, || Some(2)));
+    assert!(hint.active);
+    assert!(hint.update(100_001, false, || panic!()));
+    assert!(!hint.active);
+    assert!(!hint.update(100_002, true, || None));
+    assert!(!hint.update(150_002, true, || None));
+}
+
 /// Cursor/composition transitions bypass only the generic telemetry throttle.
 /// A report has its own sequence even if no new input command arrived.
 #[derive(Default)]

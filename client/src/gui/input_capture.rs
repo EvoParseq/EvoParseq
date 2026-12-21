@@ -250,18 +250,19 @@ impl Capture {
     }
 }
 pub fn shortcut(key: usize, held: impl Fn(usize) -> bool) -> bool {
-    matches!(key, 0x47 | 0x48 | 0x4d | 0x4f)
+    matches!(key, 0x47 | 0x48 | 0x4f)
         && !held(0xa5)
         && [0x11, 0xa2, 0xa3].into_iter().any(&held)
-        && ([0x10, 0xa0, 0xa1].into_iter().any(&held) || key == 0x47 && held(0xa4))
+        && [0x10, 0xa0, 0xa1].into_iter().any(held)
 }
 #[test]
 fn altgr_is_not_a_release_chord() {
-    assert!(shortcut(0x4d, |k| matches!(k, 0xa3 | 0xa1)));
+    assert!(!shortcut(0x4d, |k| matches!(k, 0xa3 | 0xa1)));
     assert!(!shortcut(0x4d, |k| matches!(k, 0xa3 | 0xa4)));
     assert!(!shortcut(0x4d, |k| matches!(k, 0xa2 | 0xa5 | 0xa1)));
     assert!(!shortcut(0x47, |k| matches!(k, 0xa2 | 0xa5)));
-    assert!(shortcut(0x47, |k| matches!(k, 0xa2 | 0xa4)));
+    assert!(!shortcut(0x47, |k| matches!(k, 0xa2 | 0xa4)));
+    assert!(shortcut(0x47, |k| matches!(k, 0xa3 | 0xa1)));
     assert!(shortcut(0x47, |k| matches!(k, 0x11 | 0x10)));
     assert!(!shortcut(0x48, |k| matches!(k, 0xa2 | 0xa4)));
 }
