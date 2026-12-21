@@ -316,6 +316,7 @@ pub struct Host {
     pub(crate) load: crate::load::Latest,
     last: Option<u32>,
     cursor_feedback: crate::cursor::Feedback,
+    cursor_override: bool,
     cursor: crate::cursor::Poll,
     custom: Option<(u32, std::sync::Arc<crate::cursor_image::Image>, Vec<u8>)>,
     cursor_serial: u32,
@@ -447,7 +448,6 @@ impl Host {
         r: &Repair,
     ) -> Option<(u32, Stats)> {
         self.last?;
-        #[cfg(all(feature = "devices", windows))]
         let bounds = *worker.meters.output.lock().unwrap();
         #[cfg(all(feature = "devices", windows))]
         let native = bounds.and_then(|bounds| {
@@ -464,15 +464,27 @@ impl Host {
             crate::cursor::Sample,
             Option<std::sync::Arc<crate::cursor_image::Image>>,
         )> = None;
+        // Driver samples describe the hardware pointer plane, not necessarily
+        // the cursor Windows draws in the captured desktop.
+        let composition = worker.meters.cursor_composition.load(Ordering::Acquire);
+        let mut overridden = false;
+        let native = native.filter(|(driver, _)| {
+            if driver.code == Some(0) {
+                let desktop = self.cursor.read(now, crate::cursor::sample);
+                overridden = crate::cursor::desktop_override(*driver, desktop, bounds);
+            }
+            !overridden
+        });
+        if self.cursor_override != overridden {
+            self.cursor_override = overridden;
+            self.next_image = now;
+            self.cursor_feedback.invalidate();
+            log::info!(target:crate::diagnostics::TARGET,"cursor_vdd_hidden_windows_visible={} composition={}",overridden,composition);
+        }
         let cursor = native
             .as_ref()
             .map(|(s, _)| *s)
             .unwrap_or_else(|| self.cursor.read(now, crate::cursor::sample));
-        let composition = if native.is_some() {
-            2
-        } else {
-            worker.meters.cursor_composition.load(Ordering::Acquire)
-        };
         if now >= self.next_image {
             self.next_image = now.saturating_add(50_000);
             #[cfg(windows)]
@@ -558,10 +570,7 @@ impl Host {
                     2 => Some(false),
                     _ => None,
                 },
-                cursor_position: crate::cursor::normalized(
-                    cursor.position,
-                    *worker.meters.output.lock().unwrap(),
-                ),
+                cursor_position: crate::cursor::normalized(cursor.position, bounds),
                 cursor: cursor.code,
                 cursor_shape: cursor.shape,
                 cursor_revision: self.custom.as_ref().map(|(revision, _, _)| *revision),

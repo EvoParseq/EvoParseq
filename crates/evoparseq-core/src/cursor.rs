@@ -52,6 +52,34 @@ impl Poll {
         self.latest
     }
 }
+/// A VDD can hide its hardware plane while Windows still displays a
+/// pointer on the captured desktop. Never import another monitor's cursor.
+#[cfg(any(all(windows, feature = "host-capture"), test))]
+pub(crate) fn desktop_override(driver: Sample, desktop: Sample, output: Option<[i32; 4]>) -> bool {
+    driver.code == Some(0) && visible_on_output(desktop, output)
+}
+#[cfg(any(all(windows, feature = "host-capture"), test))]
+pub(crate) fn visible_on_output(desktop: Sample, output: Option<[i32; 4]>) -> bool {
+    desktop.code.is_some_and(|id| id != 0) && normalized(desktop.position, output).is_some()
+}
+
+#[cfg(any(all(windows, feature = "host-capture"), test))]
+pub(crate) fn cursorless_reason(
+    composition: u8,
+    hdr: bool,
+    attempted: bool,
+    conflict: impl FnOnce() -> bool,
+) -> Option<&'static str> {
+    if hdr || attempted {
+        return None;
+    }
+    match composition {
+        1 => Some("embedded_pointer"),
+        0 if conflict() => Some("vdd_hidden_windows_visible"),
+        _ => None,
+    }
+}
+
 /// Cursor/composition transitions bypass only the generic telemetry throttle.
 /// A report has its own sequence even if no new input command arrived.
 #[derive(Default)]
@@ -79,6 +107,10 @@ impl Feedback {
 }
 #[cfg(windows)]
 pub fn sample() -> Sample {
+    windows_sample(true)
+}
+#[cfg(windows)]
+pub(crate) fn windows_sample(with_shape: bool) -> Sample {
     use windows::Win32::UI::WindowsAndMessaging::*;
     unsafe {
         let mut info = CURSORINFO {
@@ -92,6 +124,14 @@ pub fn sample() -> Sample {
         let position = GetPhysicalCursorPos(&mut physical)
             .ok()
             .map(|()| (physical.x, physical.y));
+        // Composition only needs visibility and position. Avoid shape
+        // lookup on the capture thread, especially with no DXGI mouse events.
+        if !with_shape {
+            return Sample {
+                position,
+                ..Sample::new(info.flags == CURSOR_SHOWING, None)
+            };
+        }
         for (i, id) in RESOURCES.iter().enumerate() {
             if LoadCursorW(None, windows::core::PCWSTR(usize::from(*id) as *const u16)).ok()
                 == Some(info.hCursor)
@@ -269,6 +309,36 @@ mod composition_tests {
         Sample {
             position: Some((10, 20)),
             ..Sample::new(true, Some(1))
+        }
+    }
+    #[test]
+    fn vdd_visibility_and_capture_composition_are_independent() {
+        let hidden = Sample::new(false, None);
+        let output = Some([0, 0, 1920, 1080]);
+        assert!(desktop_override(hidden, visible(), output));
+        assert!(!desktop_override(hidden, hidden, output));
+        assert!(!desktop_override(visible(), visible(), output));
+        assert!(!desktop_override(hidden, Sample::default(), output));
+        assert!(!desktop_override(hidden, Sample::new(true, None), output));
+        assert!(!desktop_override(hidden, visible(), None));
+        assert!(!desktop_override(
+            hidden,
+            visible(),
+            Some([-1920, 0, 0, 1080])
+        ));
+        assert_eq!(
+            cursorless_reason(0, false, false, || true),
+            Some("vdd_hidden_windows_visible")
+        );
+        assert_eq!(cursorless_reason(0, false, false, || false), None);
+        assert_eq!(
+            cursorless_reason(1, false, false, || panic!()),
+            Some("embedded_pointer")
+        );
+        assert_eq!(cursorless_reason(2, false, false, || panic!()), None);
+        for state in [0, 1, 2] {
+            assert_eq!(cursorless_reason(state, true, false, || panic!()), None);
+            assert_eq!(cursorless_reason(state, false, true, || panic!()), None);
         }
     }
     #[test]

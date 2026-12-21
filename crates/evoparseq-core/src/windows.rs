@@ -1673,33 +1673,45 @@ impl Capture {
                             }
                             let owner = duplication.clone();
                             acquired.0 = Some(move || owner.ReleaseFrame());
-                            #[cfg(feature = "devices")]
-                            // Never block capture on the network worker reading a cursor bitmap.
-                            let separate = match self.meters.driver_pointer.try_lock() {
-                                Ok(pointer) => {
-                                    pointer.as_ref().is_some_and(crate::vdd::Pointer::active)
-                                }
-                                Err(_) => {
-                                    self.meters
-                                        .cursor_composition
-                                        .load(std::sync::atomic::Ordering::Acquire)
-                                        == 2
-                                }
-                            };
-                            #[cfg(not(feature = "devices"))]
-                            let separate = false;
-                            let composition = if separate {
-                                2
-                            } else {
-                                self.cursor_composition.update(
-                                    info.LastMouseUpdateTime != 0,
-                                    info.PointerPosition.Visible.as_bool(),
-                                    crate::cursor::sample,
-                                    self.capture_bounds,
-                                )
-                            };
+                            // VDD shape metadata cannot establish whether a
+                            // pointer is embedded in the DXGI surface.
+                            let mut desktop = crate::cursor::Sample::default();
+                            let composition = self.cursor_composition.update(
+                                info.LastMouseUpdateTime != 0,
+                                info.PointerPosition.Visible.as_bool(),
+                                || {
+                                    desktop = crate::cursor::windows_sample(false);
+                                    desktop
+                                },
+                                self.capture_bounds,
+                            );
                             self.meters.set_cursor_composition(composition);
-                            if !self.video.hdr && composition == 1 && !self.cursorless_attempted {
+                            let reason = crate::cursor::cursorless_reason(
+                                composition,
+                                self.video.hdr,
+                                self.cursorless_attempted,
+                                || {
+                                    if !crate::cursor::visible_on_output(
+                                        desktop,
+                                        Some(self.capture_bounds),
+                                    ) {
+                                        return false;
+                                    }
+                                    #[cfg(feature = "devices")]
+                                    {
+                                        self.meters.driver_pointer.try_lock().is_ok_and(|pointer| {
+                                            pointer
+                                                .as_ref()
+                                                .is_some_and(crate::vdd::Pointer::hidden)
+                                        })
+                                    }
+                                    #[cfg(not(feature = "devices"))]
+                                    {
+                                        false
+                                    }
+                                },
+                            );
+                            if let Some(reason) = reason {
                                 self.cursorless_attempted = true;
                                 let monitor = self.output.GetDesc()?.Monitor;
                                 if let Ok(source) =
@@ -1709,9 +1721,10 @@ impl Capture {
                                     self.duplication = None;
                                     self.cursorless = Some(source);
                                     self.meters.set_cursor_composition(2);
-                                    log::info!(target:crate::diagnostics::TARGET,"capture_backend=windows_graphics_capture cursor_capture=false reason=embedded_pointer");
+                                    log::info!(target:crate::diagnostics::TARGET,"capture_backend=windows_graphics_capture cursor_capture=false reason={reason}");
                                     return Ok(None);
                                 }
+                                log::warn!(target:crate::diagnostics::TARGET,"capture_backend=dxgi cursorless_unavailable=true reason={reason} composition={composition}");
                             }
                             if pointer_only(
                                 info.LastPresentTime,
