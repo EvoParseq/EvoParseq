@@ -829,6 +829,7 @@ impl RefreshExecutor {
 
 pub(crate) struct AutoMailbox {
     mailbox: Mailbox,
+    socket_owner: tokio::runtime::Handle,
     urls: Vec<String>,
     anchors: Vec<String>,
     feeds: Vec<String>,
@@ -906,6 +907,7 @@ impl AutoMailbox {
         let now = Instant::now();
         let mut this = Self {
             mailbox,
+            socket_owner: tokio::runtime::Handle::current(),
             urls: Vec::new(),
             anchors,
             feeds,
@@ -1905,8 +1907,10 @@ impl AutoMailbox {
         mailbox.presence = self.mailbox.presence.clone();
         mailbox.observer = self.mailbox.observer.clone();
         mailbox.instance = self.mailbox.instance.clone();
+        let handle = self.refresh_handle();
         let mut work = Box::new(Self {
             mailbox,
+            socket_owner: handle.clone(),
             urls: Vec::new(),
             anchors: self.anchors.clone(),
             feeds: self.feeds.clone(),
@@ -1931,7 +1935,6 @@ impl AutoMailbox {
         });
         // Owned work opens replacement subscriptions before advertising them.
         // It never owns/blocks the currently active receiver or writes its cache.
-        let handle = self.refresh_handle();
         self.refreshes.spawn_on(
             async move {
                 let span = crate::diagnostics::RelayRefresh::begin();
@@ -1976,7 +1979,10 @@ impl AutoMailbox {
             work.mailbox.protection = self.mailbox.protection.clone();
             work.mailbox.peer = self.mailbox.peer;
             work.mailbox.locked_peer = self.mailbox.locked_peer;
-            retired = Some(std::mem::replace(&mut self.mailbox, work.mailbox));
+            retired = Some((
+                std::mem::replace(&mut self.socket_owner, work.socket_owner),
+                std::mem::replace(&mut self.mailbox, work.mailbox),
+            ));
             self.urls = work.urls;
             self.advertised = work.advertised;
         } else {
@@ -1990,14 +1996,25 @@ impl AutoMailbox {
         self.next_catalogue = work.next_catalogue;
         // Commit replay state and the socket set atomically before yielding.
         let replaced = retired.is_some();
-        if replaced || !work.publications.is_empty() {
+        if let Some((owner, old)) = retired {
+            // The first set belongs to the startup reactor. Later sets can
+            // belong to the isolated worker. Retire on the registering runtime
+            // outside the commit, independently of slow advertisement ACKs.
+            self.refreshes.spawn_on(
+                async move {
+                    drop(old);
+                    Ok(None)
+                },
+                &owner,
+            );
+        }
+        if !work.publications.is_empty() {
             // Preserve owned fanout until it completes; no fabricated ACK/result
             // is injected into the live publication demultiplexer.
             let mut publications = work.publications;
             let handle = self.refresh_handle();
             self.refreshes.spawn_on(
                 async move {
-                    drop(retired);
                     while publications.join_next().await.is_some() {}
                     Ok(None)
                 },

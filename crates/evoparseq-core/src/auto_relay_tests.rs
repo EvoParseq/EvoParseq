@@ -554,6 +554,8 @@ async fn completed_refresh_preserves_replay_guard_revocation_and_reads_the_new_p
     f.stores[1].lock().unwrap().ack_delay = Duration::from_secs(3);
     f.monitor(2, &f.urls[3]);
     hm.executor = Some(RefreshExecutor::start().await.unwrap());
+    let worker = hm.executor.as_ref().unwrap().handle.clone();
+    assert_ne!(worker.id(), hm.socket_owner.id());
     hm.schedule_refresh();
     let mut work = hm
         .refreshes
@@ -605,6 +607,25 @@ async fn completed_refresh_preserves_replay_guard_revocation_and_reads_the_new_p
         !hm.refreshes.is_empty(),
         "remaining fanout must remain owned without blocking receive"
     );
+    assert_eq!(hm.socket_owner.id(), worker.id());
+    // The replacement remains live until inbox teardown. A runtime handle
+    // alone does not keep a Tokio reactor alive.
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let sentinel = worker.spawn(async move {
+        ready.send(()).unwrap();
+        std::future::pending::<()>().await;
+    });
+    tokio::time::timeout(Duration::from_secs(3), started)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!sentinel.is_finished());
+    drop(hm);
+    assert!(tokio::time::timeout(Duration::from_secs(3), sentinel)
+        .await
+        .unwrap()
+        .unwrap_err()
+        .is_cancelled());
 }
 #[tokio::test]
 async fn stalled_catalogue_on_isolated_worker_keeps_dtls_video_flowing() {
