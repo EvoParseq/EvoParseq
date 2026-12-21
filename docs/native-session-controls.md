@@ -60,7 +60,7 @@ These are platform APIs, not W3C/IETF protocols.
 
 ### Host-guided mouse transitions
 
-Choose HID relative for camera controls or press Ctrl+Shift+M to switch modes. Host cursor visibility affects the cursor presentation only. After Ctrl+Shift+G, clicking the stream restores the previously selected mode and keyboard capture.
+HID absolute follows authenticated host cursor visibility. A hidden cursor activates relative camera controls. A visible cursor restores free absolute pointing once held buttons are released. Explicit HID relative stays relative. Ctrl+Shift+M switches manually. After Ctrl+Shift+G, clicking the video restores the previous camera mode and keyboard capture. Overlay updates alone do not resume capture.
 
 ### Cursor-free monitor frames
 
