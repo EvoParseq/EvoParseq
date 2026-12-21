@@ -64,6 +64,41 @@ impl Drop for Remote<'_> {
         }
     }
 }
+/// Pin the UMDF process at monitor arrival. Do not look up a potentially
+/// recycled PID after Windows finishes applying the requested display mode.
+#[derive(Default)]
+pub(super) struct PendingCursor(Option<OwnedHandle>);
+impl PendingCursor {
+    pub(super) fn prepare(supported: bool, pid: u32) -> Self {
+        if !supported || pid == 0 {
+            return Self::default();
+        }
+        // SAFETY: request duplication rights only, without inheritance.
+        let process = own(unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, pid) }).ok();
+        if process.is_none() {
+            log::warn!(target:crate::diagnostics::TARGET,"vdd_cursor=unavailable stage=pin fallback=system");
+        }
+        Self(process)
+    }
+
+    pub(super) fn activate(
+        &mut self,
+        meters: &crate::media::Meters,
+        attach: impl FnOnce(OwnedHandle) -> Result<Pointer>,
+    ) {
+        let Some(process) = self.0.take() else { return };
+        match attach(process) {
+            Ok(pointer) => {
+                *meters.driver_pointer.lock().unwrap() = Some(pointer);
+                log::info!(target:crate::diagnostics::TARGET,"vdd_cursor=attached stage=mode_ready");
+            }
+            Err(_) => {
+                log::warn!(target:crate::diagnostics::TARGET,"vdd_cursor=unavailable stage=attach fallback=system")
+            }
+        }
+    }
+}
+
 pub(crate) struct Pointer {
     view: MEMORY_MAPPED_VIEW_ADDRESS,
     generation: u32,
@@ -120,13 +155,10 @@ impl Pointer {
         })
         .expect("fixed cursor header")
     }
-    pub(super) fn attach(device: &Device, session_id: u64, pid: u32) -> Result<Self> {
-        ensure!(pid != 0, "missing driver process");
+    pub(super) fn attach(device: &Device, session_id: u64, process: OwnedHandle) -> Result<Self> {
         let generation = getrandom::u32()
             .map_err(|_| anyhow::anyhow!("cursor generation"))?
             .max(1);
-        // SAFETY: unnamed, non-inheritable objects; no access to driver memory requested.
-        let process = own(unsafe { OpenProcess(PROCESS_DUP_HANDLE, 0, pid) })?;
         let (cursor, section) = Self::mapping(generation)?;
         let event = own(unsafe { CreateEventW(null(), 0, 0, null()) })?;
         let memory = Remote::copy(&process, &section)?;
@@ -260,6 +292,29 @@ fn decode_shape(meta: ShapeMeta, data: &[u8]) -> Option<Image> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cursor_activation_consumes_the_pinned_process_once_after_mode_setup() {
+        let meters = crate::media::Meters::default();
+        let pid = std::process::id();
+        for mut pending in [
+            PendingCursor::prepare(false, pid),
+            PendingCursor::prepare(true, 0),
+        ] {
+            pending.activate(&meters, |_| panic!());
+        }
+        let mut failed = PendingCursor::prepare(true, pid);
+        failed.activate(&meters, |_| anyhow::bail!("attach failed"));
+        failed.activate(&meters, |_| panic!());
+        assert!(meters.driver_pointer.lock().unwrap().is_none());
+
+        let mut pending = PendingCursor::prepare(true, pid);
+        assert!(meters.driver_pointer.lock().unwrap().is_none());
+        pending.activate(&meters, |_| Ok(Pointer::mapping(7)?.0));
+        pending.activate(&meters, |_| panic!());
+        let guard = meters.driver_pointer.lock().unwrap();
+        assert_eq!(guard.as_ref().unwrap().generation, 7);
+    }
+
     #[test]
     fn shared_cursor_follows_driver_visibility_shape_and_generation() {
         let (mut p, _section) = Pointer::mapping(5).unwrap();

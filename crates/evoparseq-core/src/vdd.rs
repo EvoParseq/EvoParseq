@@ -15,6 +15,7 @@ pub struct Driver {
     device: Device,
     session: Option<u64>,
     cursor: bool,
+    pending_cursor: pointer::PendingCursor,
     meters: Arc<Meters>,
 }
 fn check_caps(bytes: &[u8], hdr: bool) -> Result<bool> {
@@ -73,6 +74,7 @@ impl Driver {
             device,
             session: None,
             cursor,
+            pending_cursor: Default::default(),
             meters,
         })
     }
@@ -90,22 +92,18 @@ impl Driver {
         log::info!(target:crate::diagnostics::TARGET,"vdd_state=added width={w} height={h} hz={hz}");
         let reply = AddReply::decode(&bytes)
             .map_err(|_| anyhow::anyhow!("malformed display creation reply"))?;
-        if self.cursor {
-            match Pointer::attach(&self.device, id, reply.wudf_pid) {
-                Ok(pointer) => {
-                    *self.meters.driver_pointer.lock().unwrap() = Some(pointer);
-                    log::info!(target:crate::diagnostics::TARGET,"vdd_cursor=attached");
-                }
-                Err(_) => {
-                    log::warn!(target:crate::diagnostics::TARGET,"vdd_cursor=unavailable fallback=system")
-                }
-            }
-        }
+        self.pending_cursor = pointer::PendingCursor::prepare(self.cursor, reply.wudf_pid);
         Ok(Target {
             adapter_luid: (i64::from(reply.adapter_luid_high) << 32)
                 | i64::from(reply.adapter_luid_low),
             target_id: reply.target_id,
         })
+    }
+    pub fn activate_cursor(&mut self) {
+        let id = self.id();
+        self.pending_cursor.activate(&self.meters, |process| {
+            Pointer::attach(&self.device, id, process)
+        });
     }
     fn id(&self) -> u64 {
         self.session.expect("live virtual monitor")

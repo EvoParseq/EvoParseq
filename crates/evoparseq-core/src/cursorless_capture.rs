@@ -25,7 +25,7 @@ pub(crate) struct Apartment(std::marker::PhantomData<std::rc::Rc<()>>);
 impl Apartment {
     pub(crate) fn open() -> Result<Self> {
         unsafe {
-            RoInitialize(RO_INIT_MULTITHREADED)?;
+            capture_step("initialize", RoInitialize(RO_INIT_MULTITHREADED))?;
         }
         Ok(Self(Default::default()))
     }
@@ -53,6 +53,27 @@ impl Drop for Frame {
         let _ = self.0.Close();
     }
 }
+// Only static operation names and HRESULTs belong in connection logs.
+fn capture_step<T>(
+    stage: &'static str,
+    result: windows::core::Result<T>,
+) -> windows::core::Result<T> {
+    result.inspect_err(|error| {
+        log::warn!(target:crate::diagnostics::TARGET,"capture_api=graphics_capture stage={stage} hresult=0x{:08X}",error.code().0 as u32);
+    })
+}
+
+#[test]
+fn capture_diagnostics_preserve_windows_errors_and_successful_values() {
+    use windows::Win32::Foundation::E_ACCESSDENIED;
+    assert_eq!(capture_step("item", Ok(7)).unwrap(), 7);
+    let denied = windows::core::Error::from_hresult(E_ACCESSDENIED);
+    assert_eq!(
+        capture_step::<()>("item", Err(denied)).unwrap_err().code(),
+        E_ACCESSDENIED
+    );
+}
+
 impl Capture {
     pub fn open(device: &ID3D11Device, monitor: HMONITOR) -> Result<Self> {
         // Reject absent/stale handles before WinRT can select a default source.
@@ -65,10 +86,13 @@ impl Capture {
             "invalid monitor handle"
         );
         let apartment = Apartment::open()?;
-        let factory: IGraphicsCaptureItemInterop =
-            windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-        let item: GraphicsCaptureItem = unsafe { factory.CreateForMonitor(monitor)? };
-        let size = item.Size()?;
+        let factory: IGraphicsCaptureItemInterop = capture_step(
+            "factory",
+            windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>(),
+        )?;
+        let item: GraphicsCaptureItem =
+            capture_step("monitor", unsafe { factory.CreateForMonitor(monitor) })?;
+        let size = capture_step("size", item.Size())?;
         ensure!(size.Width > 0 && size.Height > 0, "empty monitor");
         let dxgi: IDXGIDevice = device.cast()?;
         let runtime: IDirect3DDevice =
@@ -79,7 +103,7 @@ impl Capture {
             2,
             size,
         )?;
-        let session = match pool.CreateCaptureSession(&item) {
+        let session = match capture_step("session", pool.CreateCaptureSession(&item)) {
             Ok(s) => s,
             Err(e) => {
                 let _ = pool.Close();
@@ -116,8 +140,11 @@ impl Capture {
                 Ok(())
             }),
         )?);
-        capture.session.SetIsCursorCaptureEnabled(false)?;
-        capture.session.StartCapture()?;
+        capture_step(
+            "disable_cursor",
+            capture.session.SetIsCursorCaptureEnabled(false),
+        )?;
+        capture_step("start", capture.session.StartCapture())?;
         Ok(capture)
     }
     pub fn next(&self) -> Result<Option<(Frame, ID3D11Texture2D)>> {

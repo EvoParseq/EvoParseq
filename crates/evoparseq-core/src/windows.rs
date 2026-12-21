@@ -1698,7 +1698,10 @@ impl Capture {
                                 self.cursorless_attempted = true;
                                 let monitor = self.output.GetDesc()?.Monitor;
                                 if let Ok(source) =
-                                    crate::cursorless_capture::Capture::open(&self._device, monitor)
+                                    crate::cursorless_capture::Capture::open(&self._device, monitor).inspect_err(|error| {
+                                        let code = error.downcast_ref::<windows::core::Error>().map(|e| e.code().0 as u32);
+                                        log::warn!(target:crate::diagnostics::TARGET,"capture_backend=dxgi cursorless_unavailable=true reason={reason} composition={composition} hresult={code:?}");
+                                    })
                                 {
                                     acquired.finish()?;
                                     self.duplication = None;
@@ -1707,7 +1710,6 @@ impl Capture {
                                     log::info!(target:crate::diagnostics::TARGET,"capture_backend=windows_graphics_capture cursor_capture=false reason={reason}");
                                     return Ok(None);
                                 }
-                                log::warn!(target:crate::diagnostics::TARGET,"capture_backend=dxgi cursorless_unavailable=true reason={reason} composition={composition}");
                             }
                             if pointer_only(
                                 info.LastPresentTime,

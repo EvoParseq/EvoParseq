@@ -787,6 +787,8 @@ impl Desktop {
             if let Some(actual) = monitor.pending_mode.take() {
                 log::info!(target:crate::diagnostics::TARGET,"vdd_mode_confirmed mode={actual:?} hdr={}",self.video.hdr);
             }
+            // Arm once on the final topology, after refresh rate and HDR settle.
+            monitor.driver.activate_cursor();
         }
         // Reopening may have spent seconds waiting for Winlogon. Start the
         // first desktop deadline only once this physical capture is ready.
