@@ -1084,7 +1084,7 @@ async fn send_worker(
                     video=configuration.video;
                 }
                 let changed=generation!=Some(encoded.generation);
-                if changed{pressure.streak=0;worker.meters.capture_spacing_us.store(0,Ordering::Relaxed);repair.clear();outbox.clear();key_requests=KeyRequests::default();generation=Some(encoded.generation);}
+                if changed{pressure.streak=0;worker.meters.take_spacing();repair.clear();outbox.clear();key_requests=KeyRequests::default();generation=Some(encoded.generation);}
                 let source_now=if encoded.timestamp_us.is_some(){crate::clock::now_100ns().ok().map(|now|now/10)}else{None};
                 let age_us=source_now.zip(encoded.timestamp_us).and_then(|(now,ts)|now.checked_sub(ts));
                 source_peak_us=source_peak_us.max(age_us);
@@ -1118,7 +1118,19 @@ async fn send_worker(
                             handoff_peak_us=None;source_peak_us=None;
                         }
                         encoder_window=(queued_at_us,0,0,0);
-                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={} redundant_retries={} stale_repairs={} primary_priority={} retries_total={} retry_wire_bytes={} limited_plans={} retired_units={} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us} capture_hints={} spacing_peak_us={} fec_rows_saved={fec_saved_rows} late_parity={} idr_guard_us={}",pressure.hints,pressure.peak,outbox.late_parity,key_requests.burst_guard,key_requests.coalesced,outbox.acknowledged,outbox.stale,outbox.yielded,repair.retries,outbox.retry_wire,outbox.limited,repair.retired);
+                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={idr_coalesced} redundant_retries={redundant_retries} stale_repairs={stale_repairs} primary_priority={primary_priority} retries_total={retries_total} retry_wire_bytes={retry_wire_bytes} limited_plans={limited_plans} retired_units={retired_units} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us} capture_hints={capture_hints} spacing_peak_us={spacing_peak_us} fec_rows_saved={fec_saved_rows} late_parity={late_parity} idr_guard_us={idr_guard_us}",
+                            idr_coalesced=key_requests.coalesced,
+                            redundant_retries=outbox.acknowledged,
+                            stale_repairs=outbox.stale,
+                            primary_priority=outbox.yielded,
+                            retries_total=repair.retries,
+                            retry_wire_bytes=outbox.retry_wire,
+                            limited_plans=outbox.limited,
+                            retired_units=repair.retired,
+                            capture_hints=pressure.hints,
+                            spacing_peak_us=pressure.peak,
+                            late_parity=outbox.late_parity,
+                            idr_guard_us=key_requests.burst_guard);
                         pressure.peak=0;pressure.hints=0;fec_saved_rows=0;outbox.late_parity=0;trimmed_bursts=0;gated_pictures=0;peak_wire_us=0;peak_send_us=0;
                         outbox.retry_wire=0;
                         outbox.limited=0;
@@ -1172,7 +1184,7 @@ async fn send_worker(
                 let threshold=controller.burst_threshold(queued_at_us);
                 if video.evohevc {
                     let extra=pressure.spacing(wire_us,video.fps,!keyframe && chunk.is_none() && threshold.is_some());
-                    worker.meters.capture_spacing_us.store(extra, Ordering::Relaxed);
+                    worker.meters.suggest_spacing(extra);
                 }
                 if !keyframe && chunk.is_none() && threshold.is_some()
                     && pacer.serialization_us(queued_at_us,unit_wire)==0 {

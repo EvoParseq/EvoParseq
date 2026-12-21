@@ -1607,10 +1607,7 @@ impl Capture {
                         // Apply a one-shot sender hint before acquiring the desktop.
                         // Never hold a texture or defer an explicit recovery for it.
                         if self.video.evohevc {
-                            let extra = self
-                                .meters
-                                .capture_spacing_us
-                                .swap(0, std::sync::atomic::Ordering::Relaxed);
+                            let extra = self.meters.take_spacing();
                             if !self.refresh.get() {
                                 self.next_frame += Duration::from_micros(u64::from(extra));
                             }

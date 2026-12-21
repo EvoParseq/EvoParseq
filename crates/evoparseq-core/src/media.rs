@@ -96,7 +96,7 @@ impl Configuration {
 pub struct Meters {
     #[cfg(all(windows, feature = "devices"))]
     pub(crate) driver_pointer: std::sync::Mutex<Option<crate::vdd::Pointer>>,
-    #[cfg(all(windows, any(feature = "host-capture", test)))]
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
     pub(crate) capture_spacing_us: AtomicU32,
     pub av1_full: AtomicBool,
     pub cursor_composition: std::sync::atomic::AtomicU8,
@@ -110,6 +110,28 @@ pub struct Meters {
     pub capture_progress: CaptureProgress,
     pub capture: AtomicU32,
     pub encode: AtomicU32,
+}
+#[cfg(any(all(windows, feature = "host-capture"), test))]
+impl Meters {
+    // At most one outstanding hint. It describes the next capture, not
+    // cumulative delay. A generation change cancels any old hint.
+    pub(crate) fn suggest_spacing(&self, extra: u32) {
+        if extra != 0 {
+            self.capture_spacing_us.fetch_max(extra, Ordering::Relaxed);
+        }
+    }
+    pub(crate) fn take_spacing(&self) -> u32 {
+        self.capture_spacing_us.swap(0, Ordering::Relaxed)
+    }
+}
+#[test]
+fn spacing_hints_coalesce_without_erasure_or_delay_accumulation() {
+    let meters = Meters::default();
+    for extra in [1000, 4000, 3000, 0] {
+        meters.suggest_spacing(extra);
+    }
+    assert_eq!(meters.take_spacing(), 4000);
+    assert_eq!(meters.take_spacing(), 0);
 }
 impl Meters {
     pub fn set_cursor_composition(&self, value: u8) {
