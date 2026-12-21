@@ -70,7 +70,7 @@ Both combinations still need validation on the actual host's installed drivers.
   origins determine coordinates; black-bar clicks are ignored and drags clamp
   to the video. Standard cursor identities include resize, text and hand.
 * **HID relative** uses foreground Raw Input and the host virtual mouse for camera movement. Both input modes require the signed Rubylight HID driver.
-* **Capture input** offers None, Mouse, Keyboard, or Mouse and keyboard in Settings (saved default) and the session overlay (current session). Ctrl+Shift+G releases capture; Ctrl+Shift+H completely hides/restores the overlay. Escape and F11 reach the host while keyboard capture is selected. See [session controls and limitations](../docs/native-session-controls.md).
+* **Capture input** offers None, Mouse, Keyboard, or Mouse and keyboard in Settings (saved default) and the session overlay (current session). Ctrl+Shift+G toggles Absolute and Relative. Clicking after release keeps the mouse free. Ctrl+Shift+H completely hides/restores the overlay. Escape and F11 reach the host while keyboard capture is selected. See [session controls and limitations](../docs/native-session-controls.md).
 * **Automatic** display prefers a connected physical display; confirmed
   headless startup may create one Rubylight VDD. Explicit physical/virtual choices
   are also available. Session-created displays are removed on disconnect/error.

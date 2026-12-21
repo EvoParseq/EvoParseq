@@ -15,24 +15,6 @@ impl Capture {
     pub const fn mouse(self) -> bool {
         matches!(self, Self::Mouse | Self::Both)
     }
-    /// A deliberate click back into the stream resumes the mouse even if
-    /// automatic camera mode was the only source of confinement.
-    pub fn resumed(self, automatic: bool, input: u8) -> Self {
-        if automatic
-            && matches!(
-                input,
-                evoparseq_core::control::ABSOLUTE | evoparseq_core::control::RELATIVE
-            )
-        {
-            if self.keyboard() {
-                Self::Both
-            } else {
-                Self::Mouse
-            }
-        } else {
-            self
-        }
-    }
     pub const fn keyboard(self) -> bool {
         matches!(self, Self::Keyboard | Self::Both)
     }
@@ -54,38 +36,12 @@ pub struct Controls {
     pub overlay_hidden: bool,
 }
 pub const OVERLAY_HINT: &str = "Hide overlay completely · Ctrl+Shift+H";
-pub const RELEASE_HINT: &str =
-    "Release captured input · Ctrl+Shift+G\nSwitch mouse mode · Ctrl+Shift+M";
-pub fn switched(input: u8, allowed: bool) -> Option<u8> {
-    use evoparseq_core::control::{ABSOLUTE, RELATIVE};
-    match (allowed, input) {
-        (true, ABSOLUTE) => Some(RELATIVE),
-        (true, RELATIVE) => Some(ABSOLUTE),
-        _ => None,
-    }
-}
-#[test]
-fn switch_requires_active_permitted_input() {
-    assert_eq!(switched(3, true), Some(4));
-    assert_eq!(switched(4, true), Some(3));
-    assert_eq!(switched(0, true), None);
-    assert_eq!(switched(3, false), None);
-}
+pub const RELEASE_HINT: &str = "Toggle Absolute / Relative · Ctrl+Shift+G";
 pub fn relative(input: u8) -> bool {
     input == evoparseq_core::control::RELATIVE
 }
 pub fn confine(controls: Controls, input: u8, focused: bool) -> bool {
     focused && input != 0 && (controls.capture.mouse() || relative(input))
-}
-/// During an absolute drag the local hotspot must stop at exactly the
-/// same pixels as the remote pointer. Relative desktop pointing still
-/// needs vertical access to the session controls outside the image.
-pub fn pointer_bounds(client: [i32; 4], video: Option<[i32; 4]>, absolute_drag: bool) -> [i32; 4] {
-    match video {
-        Some(rect) if absolute_drag => rect,
-        Some([l, _, r, _]) => [l, client[1], r, client[3]],
-        None => client,
-    }
 }
 /// Keep capture inside the stream client area. The native caption is outside
 /// it; the inset excludes resize hit zones only while the camera cursor hides.
@@ -171,24 +127,6 @@ pub fn release_capture(controls: &mut Controls, state: &mut evoparseq_core::cont
 mod tests {
     use super::*;
     #[test]
-    fn drag_matches_video_on_both_axes_and_preserves_relative_overlay_access() {
-        let client = [0, 0, 800, 600];
-        for source in [(1920, 1080), (600, 900), (800, 600)] {
-            let rect = crate::viewport::Viewport {
-                source,
-                client: (800, 600),
-            }
-            .rect()
-            .unwrap();
-            assert_eq!(pointer_bounds(client, Some(rect), true), rect);
-            assert_eq!(
-                pointer_bounds(client, Some(rect), false),
-                [rect[0], 0, rect[2], 600]
-            );
-        }
-        assert_eq!(pointer_bounds(client, None, true), client);
-    }
-    #[test]
     fn camera_capture_excludes_caption_and_resize_edges_for_both_preferences() {
         let controls = Controls::default();
         for input in [3, 4] {
@@ -209,18 +147,6 @@ mod tests {
         assert_eq!(capture_rect((640, 480), 0), Some([0, 0, 640, 480]));
         for (size, inset) in [((0, 10), 0), ((10, 0), 0), ((10, 10), -1), ((10, 10), 5)] {
             assert_eq!(capture_rect(size, inset), None);
-        }
-    }
-    #[test]
-    fn recapture_restores_mouse_even_before_a_fresh_camera_hint() {
-        for previous in Capture::ALL {
-            for input in [3, 4] {
-                let capture = previous.resumed(true, input);
-                assert!(capture.mouse());
-                assert_eq!(capture.keyboard(), previous.keyboard());
-                assert_eq!(previous.resumed(false, input), previous);
-            }
-            assert_eq!(previous.resumed(true, 0), previous);
         }
     }
     #[test]
