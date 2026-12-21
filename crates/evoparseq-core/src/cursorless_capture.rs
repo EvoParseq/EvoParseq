@@ -63,6 +63,22 @@ fn capture_step<T>(
     })
 }
 
+pub(super) fn failure_code(error: &anyhow::Error) -> String {
+    error
+        .downcast_ref::<windows::core::Error>()
+        .map_or_else(|| "none".into(), |e| format!("0x{:08X}", e.code().0 as u32))
+}
+
+#[test]
+fn failure_code_does_not_log_error_text() {
+    let error = anyhow::Error::from(windows::core::Error::from_hresult(
+        windows::Win32::Foundation::E_ACCESSDENIED,
+    ))
+    .context("monitor");
+    assert_eq!(failure_code(&error), "0x80070005");
+    assert_eq!(failure_code(&anyhow::anyhow!("empty monitor")), "none");
+}
+
 #[test]
 fn capture_diagnostics_preserve_windows_errors_and_successful_values() {
     use windows::Win32::Foundation::E_ACCESSDENIED;

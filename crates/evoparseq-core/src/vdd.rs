@@ -100,7 +100,7 @@ impl Driver {
         })
     }
     pub fn activate_cursor(&mut self) {
-        let id = self.id();
+        let Some(id) = self.session else { return };
         self.pending_cursor.activate(&self.meters, |process| {
             Pointer::attach(&self.device, id, process)
         });

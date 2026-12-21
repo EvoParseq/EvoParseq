@@ -1699,8 +1699,8 @@ impl Capture {
                                 let monitor = self.output.GetDesc()?.Monitor;
                                 if let Ok(source) =
                                     crate::cursorless_capture::Capture::open(&self._device, monitor).inspect_err(|error| {
-                                        let code = error.downcast_ref::<windows::core::Error>().map(|e| e.code().0 as u32);
-                                        log::warn!(target:crate::diagnostics::TARGET,"capture_backend=dxgi cursorless_unavailable=true reason={reason} composition={composition} hresult={code:?}");
+                                        let code = crate::cursorless_capture::failure_code(error);
+                                        log::warn!(target:crate::diagnostics::TARGET,"capture_backend=dxgi cursorless_unavailable=true reason={reason} composition={composition} hresult={code}");
                                     })
                                 {
                                     acquired.finish()?;
