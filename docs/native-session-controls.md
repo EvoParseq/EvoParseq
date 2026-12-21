@@ -4,13 +4,13 @@ Off, HID absolute and HID relative use authenticated control snapshots. Both act
 
 Settings saves a default capture choice (none, mouse, keyboard, both). Session
 controls can change it without changing the saved default. Mouse capture confines
-the pointer to the stream client area. Relative mode also confines it so camera
+the hidden camera pointer to the stream client area. A visible Absolute pointer is free except during a drag. Relative mode also confines it so camera
 motion does not stop at an edge. Keyboard capture forwards Escape, F11 and system
 key chords instead of applying the client's local Escape/F11 actions. Windows'
 secure attention sequence remains OS-owned. Focus loss, closing and disconnect
 release local capture and remote held keys/buttons.
 
-- Ctrl+Shift+G toggles HID absolute and HID relative. Leaving relative releases capture. Clicking sends pointer input without restoring capture or changing modes. Returning by shortcut restores saved capture. Off and host input denial remain authoritative.
+- Ctrl+Shift+G toggles HID absolute and HID relative. Leaving relative releases capture. Clicking the video resumes the keyboard and controller while keeping the pointer free in Absolute mode. Returning by shortcut restores saved capture. Off and host input denial remain authoritative.
 - Ctrl+Shift+H completely hides/restores both overlay windows.
 - Ctrl+Shift+O retains the existing compact/expanded overlay control.
 

@@ -56,8 +56,8 @@ fn switch_requires_active_permitted_input() {
 pub fn relative(input: u8) -> bool {
     input == evoparseq_core::control::RELATIVE
 }
-pub fn confine(controls: Controls, input: u8, focused: bool) -> bool {
-    focused && input != 0 && (controls.capture.mouse() || relative(input))
+pub fn confine(controls: Controls, input: u8, focused: bool, camera: bool) -> bool {
+    focused && input != 0 && ((camera && controls.capture.mouse()) || relative(input))
 }
 /// During an absolute drag the local hotspot must stop at exactly the
 /// same pixels as the remote pointer. Relative desktop pointing still
@@ -175,15 +175,15 @@ mod tests {
         let controls = Controls::default();
         for input in [3, 4] {
             let effective = host_input_mode(input, Some(0), true, true, 0).unwrap_or(input);
-            assert!(confine(controls, effective, true));
-            assert!(!confine(controls, effective, false));
+            assert!(confine(controls, effective, true, true));
+            assert!(!confine(controls, effective, false, true));
             let mut released = evoparseq_core::control::State {
                 input: effective,
                 ..Default::default()
             };
             let mut prefs = controls;
             release_capture(&mut prefs, &mut released);
-            assert!(!confine(prefs, released.input, true));
+            assert!(!confine(prefs, released.input, true, true));
         }
         assert_eq!(capture_rect((1024, 768), 7), Some([7, 7, 1017, 761]));
         assert_eq!(capture_rect((1920, 1080), 14), Some([14, 14, 1906, 1066]));
@@ -205,7 +205,7 @@ mod tests {
                 ..Default::default()
             };
             release_capture(&mut prefs, &mut state);
-            assert!(!confine(prefs, state.input, true));
+            assert!(!confine(prefs, state.input, true, true));
             assert_eq!(switched(state.input, true), Some(4));
             assert_eq!(switched(state.input, false), None);
         }
@@ -264,15 +264,17 @@ mod tests {
                     .unwrap(),
                 controls
             );
-            assert_eq!(confine(controls, 3, true), capture.mouse());
-            assert!(!confine(controls, 3, false));
-            assert!(!confine(controls, 0, true));
+            assert_eq!(confine(controls, 3, true, true), capture.mouse());
+            assert!(!confine(controls, 3, true, false));
+            assert!(confine(controls, 4, true, false));
+            assert!(!confine(controls, 3, false, true));
+            assert!(!confine(controls, 0, true, true));
             assert_eq!(forward_escape(controls, 3), capture.keyboard());
             assert!(!forward_escape(controls, 0));
             assert!(!capture.to_string().is_empty());
         }
-        assert!(confine(Controls::default(), 4, true));
-        assert!(!confine(Controls::default(), 4, false));
+        assert!(confine(Controls::default(), 4, true, true));
+        assert!(!confine(Controls::default(), 4, false, true));
         assert!(!relative(3));
         assert_eq!(
             serde_json::from_str::<Controls>("{}").unwrap(),
