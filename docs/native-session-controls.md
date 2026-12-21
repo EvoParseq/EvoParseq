@@ -60,7 +60,7 @@ These are platform APIs, not W3C/IETF protocols.
 
 ### Host-guided mouse transitions
 
-HID absolute follows authenticated host cursor visibility. A hidden cursor activates relative camera controls. A visible cursor restores free absolute pointing once held buttons are released. Explicit HID relative stays relative. Ctrl+Shift+M switches manually. After Ctrl+Shift+G, clicking the video restores the previous camera mode and keyboard capture. Overlay updates alone do not resume capture.
+The HID absolute startup profile follows authenticated host cursor visibility. A manual selection from the overlay or Ctrl+Shift+M pins the chosen mode for the session until changed again. During temporary release, the overlay shows the mode that a video click would restore. A hidden cursor activates relative camera controls. A visible cursor restores free absolute pointing once held buttons are released. Explicit HID relative stays relative. Ctrl+Shift+M switches manually. After Ctrl+Shift+G, clicking the video restores the previous camera mode and keyboard capture. Overlay updates alone do not resume capture.
 
 ### Cursor-free monitor frames
 

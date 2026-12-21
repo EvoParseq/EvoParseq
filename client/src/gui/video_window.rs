@@ -194,8 +194,8 @@ impl Window {
         // Restore keyboard focus before consuming the saved policy. SetFocus
         // may synchronously dispatch focus messages.
         windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.handle());
-        let resume = self.released_input.lock().unwrap().take();
-        if let Some((capture, automatic, mode)) = resume {
+        let mut resume = self.released_input.lock().unwrap();
+        if let Some((capture, automatic, mode)) = resume.take() {
             self.panel.release();
             self.cursor_anchor.lock().unwrap().reset();
             self.controls.lock().unwrap().capture = capture;
@@ -209,18 +209,46 @@ impl Window {
                 });
             }
             self.automatic_input.store(automatic, Ordering::Release);
+            drop(resume);
             // A game may have opened a menu while capture was suspended.
-            self.follow_host_input();
+            // A desktop click itself must never promote Absolute to Relative.
+            if automatic && mode == evoparseq_core::control::RELATIVE {
+                self.follow_host_input();
+            }
             self.capture.lock().unwrap().update(self);
             self.select_cursor();
             self.refresh_overlay();
         }
     }
-    // HID Absolute follows the game camera. Explicit Relative and Off do not.
-    pub fn input_preference(&self, mode: u8) {
-        self.released_input.lock().unwrap().take();
+    // The startup desktop profile can follow game visibility. A deliberate
+    // mode selection always overrides cached hints and suspended camera state.
+    pub fn initial_input(&self, mode: u8) {
         self.automatic_input
             .store(mode == evoparseq_core::control::ABSOLUTE, Ordering::Release);
+    }
+    pub fn select_input(&self, mode: u8) {
+        let mut suspended = self.released_input.lock().unwrap();
+        suspended.take();
+        self.automatic_input.store(false, Ordering::Release);
+        self.cursor_anchor.lock().unwrap().reset();
+        self.panel.change(|s| {
+            s.release();
+            s.x = 0;
+            s.y = 0;
+            s.input = mode;
+        });
+    }
+    pub fn overlay_input(&self) -> u8 {
+        // Ctrl+Shift+G temporarily uses absolute coordinates. Show the mode
+        // a click will restore so Absolute remains selectable while released.
+        let suspended = self.released_input.lock().unwrap();
+        let current = self.panel.state().input;
+        if current == evoparseq_core::control::ABSOLUTE {
+            if let Some((_, _, mode)) = *suspended {
+                return mode;
+            }
+        }
+        current
     }
     fn follow_host_input(&self) {
         if unsafe { GetForegroundWindow() } != self.handle() {
@@ -862,14 +890,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         ReleaseCapture();
                     }
                     if let Some(mode) = switch {
-                        window.input_preference(mode);
-                        window.cursor_anchor.lock().unwrap().reset();
-                        window.panel.change(|s| {
-                            s.release();
-                            s.input = mode;
-                            s.x = 0;
-                            s.y = 0;
-                        });
+                        window.select_input(mode);
                         window.refresh_capture();
                         window.refresh_overlay();
                     } else if wp == 0x4f {
@@ -1104,7 +1125,7 @@ mod tests {
             let hwnd = window.handle();
             SetWindowPos(hwnd, null_mut(), 0, 0, 640, 480, SWP_NOZORDER);
             SetForegroundWindow(hwnd);
-            window.input_preference(evoparseq_core::control::ABSOLUTE);
+            window.initial_input(evoparseq_core::control::ABSOLUTE);
             let mut origin = POINT::default();
             ClientToScreen(hwnd, &mut origin);
             let mut bounds = RECT::default();
@@ -1377,7 +1398,7 @@ mod tests {
             let mut original_position = POINT::default();
             GetCursorPos(&mut original_position);
             SetForegroundWindow(hwnd);
-            window.input_preference(evoparseq_core::control::ABSOLUTE);
+            window.initial_input(evoparseq_core::control::ABSOLUTE);
             window
                 .panel
                 .change(|s| s.input = evoparseq_core::control::ABSOLUTE);
@@ -1424,7 +1445,7 @@ mod tests {
                 evoparseq_core::control::ABSOLUTE
             );
             assert!(evoparseq_core::control::State::decode(&window.panel.state().encode()).is_ok());
-            window.input_preference(evoparseq_core::control::RELATIVE);
+            window.select_input(evoparseq_core::control::RELATIVE);
             window
                 .panel
                 .change(|s| s.input = evoparseq_core::control::RELATIVE);
@@ -1495,8 +1516,8 @@ mod tests {
             }
             // Clicking back into absolute mode restores no persistent clip,
             // even if the host still hides its cursor.
-            for hint in [Some(1), None, Some(15)] {
-                window.input_preference(3);
+            for hint in [Some(1), None, Some(15), Some(0)] {
+                window.select_input(3);
                 window.controls.lock().unwrap().capture = crate::session_controls::Capture::None;
                 window.panel.change(|s| s.input = 3);
                 *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
@@ -1522,8 +1543,19 @@ mod tests {
                 permissions: [true, false, false],
                 ..Default::default()
             });
-            window.input_preference(4);
-            window.panel.change(|s| s.input = 4);
+            window.select_input(4);
+            SendMessageW(hwnd, super::super::input_capture::SHORTCUT, 0x47, 0);
+            assert_eq!(window.panel.state().input, 3);
+            assert_eq!(window.overlay_input(), 4);
+            window.select_input(3);
+            SendMessageW(hwnd, CURSOR_CHANGED, 0, 0);
+            let centre = (((bounds.bottom / 2) as usize) << 16) | (bounds.right / 2) as usize;
+            SendMessageW(hwnd, WM_LBUTTONDOWN, 1, centre as isize);
+            SendMessageW(hwnd, WM_LBUTTONUP, 0, centre as isize);
+            assert_eq!(window.overlay_input(), 3);
+            assert_eq!(window.panel.state().input, 3);
+            assert!(window.capture.lock().unwrap().clip_inactive());
+            window.select_input(4);
             for expected in [3, 4] {
                 SendMessageW(hwnd, super::super::input_capture::SHORTCUT, 0x4d, 0);
                 assert_eq!(window.panel.state().input, expected);
@@ -1531,7 +1563,7 @@ mod tests {
                 assert_eq!(window.panel.state().input, expected);
             }
             for preference in [3, 4] {
-                window.input_preference(preference);
+                window.initial_input(preference);
                 window.panel.change(|s| s.input = preference);
                 SendMessageW(hwnd, CURSOR_CHANGED, 0, 0);
                 assert_eq!(window.panel.state().input, 4);
@@ -1551,7 +1583,7 @@ mod tests {
             // If a menu opened while released, automatic mode returns to
             // free desktop pointing. Explicit Relative stays captured.
             for preference in [3, 4] {
-                window.input_preference(preference);
+                window.initial_input(preference);
                 window.panel.change(|s| s.input = preference);
                 window.panel.stats.lock().unwrap().as_mut().unwrap().cursor = Some(0);
                 SendMessageW(hwnd, CURSOR_CHANGED, 0, 0);

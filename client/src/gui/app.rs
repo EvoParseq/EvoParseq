@@ -935,15 +935,7 @@ impl App {
                             .and_then(crate::presentation::input_mode)
                         {
                             if let Some(active) = &self.active {
-                                active.window.input_preference(mode);
-                            }
-                            p.change(|s| {
-                                s.release();
-                                s.x = 0;
-                                s.y = 0;
-                                s.input = mode;
-                            });
-                            if let Some(active) = &self.active {
+                                active.window.select_input(mode);
                                 active.window.refresh_capture();
                             }
                         }

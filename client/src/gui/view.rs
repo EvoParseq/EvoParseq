@@ -1056,6 +1056,10 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
                 status.is_some_and(|s| s.pending || s.requested != *panel.video.lock().unwrap());
             let mode_label = crate::presentation::mode_label(stats.as_ref(), waiting);
             let permissions = stats.as_ref().map_or([false; 3], |s| s.permissions);
+            let selected_input = app
+                .active
+                .as_ref()
+                .map_or(state.input, |active| active.window.overlay_input());
             let input = desktop::INPUTS
                 .iter()
                 .find(|label| {
@@ -1063,7 +1067,7 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
                         .iter()
                         .position(|v| v == *label)
                         .and_then(crate::presentation::input_mode)
-                        == Some(state.input)
+                        == Some(selected_input)
                 })
                 .copied()
                 .unwrap_or("Off");
