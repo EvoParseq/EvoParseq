@@ -240,7 +240,8 @@ pub fn host_input_mode(
         return None;
     }
     let mode = if cursor? == 0 { RELATIVE } else { ABSOLUTE };
-    if input == RELATIVE && mode == ABSOLUTE && buttons != 0 {
+    // A window drag owns the current mode until the final button-up.
+    if buttons != 0 {
         return None;
     }
     (mode != input).then_some(mode)
@@ -301,7 +302,10 @@ mod follow_tests {
         use super::host_input_mode as mode;
         assert_eq!(mode(4, Some(1), true, true, 1), None);
         assert_eq!(mode(4, Some(1), true, true, 0), Some(3));
-        assert_eq!(mode(3, Some(0), true, true, 1), Some(4));
+        for buttons in 1..=7 {
+            assert_eq!(mode(3, Some(0), true, true, buttons), None);
+            assert_eq!(mode(4, Some(1), true, true, buttons), None);
+        }
         assert_eq!(mode(3, Some(0), true, true, 0), Some(4));
         assert_eq!(mode(4, Some(1), true, true, 0), Some(3));
         assert_eq!(mode(4, Some(15), true, true, 0), Some(3));
