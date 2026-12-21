@@ -194,22 +194,28 @@ impl Window {
         // Restore keyboard focus before consuming the saved policy. SetFocus
         // may synchronously dispatch focus messages.
         windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.handle());
-        let mut resume = self.released_input.lock().unwrap();
-        if let Some((capture, automatic, mode)) = resume.take() {
-            self.panel.release();
+        self.panel.release();
+        // Mode changes, release and resume serialize on the panel state.
+        // Never hold the suspension lock while acquiring another lock or
+        // calling Win32 (focus changes can synchronously re-enter this proc).
+        let mut restored = None;
+        self.panel.change(|s| {
+            if s.input != evoparseq_core::control::ABSOLUTE {
+                return;
+            }
+            restored = self.released_input.lock().unwrap().take();
+            if let Some((_, automatic, mode)) = restored {
+                self.automatic_input.store(automatic, Ordering::Release);
+                if mode == evoparseq_core::control::RELATIVE {
+                    s.input = mode;
+                    s.x = 0;
+                    s.y = 0;
+                }
+            }
+        });
+        if let Some((capture, automatic, mode)) = restored {
             self.cursor_anchor.lock().unwrap().reset();
             self.controls.lock().unwrap().capture = capture;
-            if mode == evoparseq_core::control::RELATIVE {
-                self.panel.change(|s| {
-                    if s.input == evoparseq_core::control::ABSOLUTE {
-                        s.input = mode;
-                        s.x = 0;
-                        s.y = 0;
-                    }
-                });
-            }
-            self.automatic_input.store(automatic, Ordering::Release);
-            drop(resume);
             // A game may have opened a menu while capture was suspended.
             // A desktop click itself must never promote Absolute to Relative.
             if automatic && mode == evoparseq_core::control::RELATIVE {
@@ -223,15 +229,15 @@ impl Window {
     // The startup desktop profile can follow game visibility. A deliberate
     // mode selection always overrides cached hints and suspended camera state.
     pub fn initial_input(&self, mode: u8) {
+        self.released_input.lock().unwrap().take();
         self.automatic_input
             .store(mode == evoparseq_core::control::ABSOLUTE, Ordering::Release);
     }
     pub fn select_input(&self, mode: u8) {
-        let mut suspended = self.released_input.lock().unwrap();
-        suspended.take();
-        self.automatic_input.store(false, Ordering::Release);
         self.cursor_anchor.lock().unwrap().reset();
         self.panel.change(|s| {
+            self.released_input.lock().unwrap().take();
+            self.automatic_input.store(false, Ordering::Release);
             s.release();
             s.x = 0;
             s.y = 0;
@@ -241,10 +247,10 @@ impl Window {
     pub fn overlay_input(&self) -> u8 {
         // Ctrl+Shift+G temporarily uses absolute coordinates. Show the mode
         // a click will restore so Absolute remains selectable while released.
-        let suspended = self.released_input.lock().unwrap();
+        let suspended = *self.released_input.lock().unwrap();
         let current = self.panel.state().input;
         if current == evoparseq_core::control::ABSOLUTE {
-            if let Some((_, _, mode)) = *suspended {
+            if let Some((_, _, mode)) = suspended {
                 return mode;
             }
         }
@@ -900,18 +906,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         if wp == 0x48 {
                             controls.overlay_hidden = !controls.overlay_hidden;
                         } else {
-                            window
-                                .released_input
-                                .lock()
-                                .unwrap()
-                                .get_or_insert_with(|| {
-                                    (
-                                        controls.capture,
-                                        window.automatic_input.swap(false, Ordering::AcqRel),
-                                        window.panel.state().input,
-                                    )
-                                });
                             window.panel.change(|s| {
+                                window
+                                    .released_input
+                                    .lock()
+                                    .unwrap()
+                                    .get_or_insert_with(|| {
+                                        (
+                                            controls.capture,
+                                            window.automatic_input.swap(false, Ordering::AcqRel),
+                                            s.input,
+                                        )
+                                    });
                                 crate::session_controls::release_capture(&mut controls, s)
                             });
                         }
@@ -1546,6 +1552,12 @@ mod tests {
             window.select_input(4);
             SendMessageW(hwnd, super::super::input_capture::SHORTCUT, 0x47, 0);
             assert_eq!(window.panel.state().input, 3);
+            assert_eq!(window.overlay_input(), 4);
+            window.initial_input(3);
+            assert_eq!(window.overlay_input(), 3);
+            assert!(window.released_input.lock().unwrap().is_none());
+            window.select_input(4);
+            SendMessageW(hwnd, super::super::input_capture::SHORTCUT, 0x47, 0);
             assert_eq!(window.overlay_input(), 4);
             window.select_input(3);
             SendMessageW(hwnd, CURSOR_CHANGED, 0, 0);
