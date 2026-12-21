@@ -560,7 +560,13 @@ impl Mailbox {
         query: Option<&str>,
     ) -> Result<Received> {
         loop {
-            for _ in 0..128 {
+            // A newly attached public inbox may replay many valid duplicates.
+            // Bound synchronous parsing/decryption between media polls, including
+            // successful replays. Never yield in the middle of replay validation.
+            let maintenance =
+                self.public_only && session.is_none() && ack.is_none() && query.is_none();
+            let batch = if maintenance { 1 } else { 128 };
+            for _ in 0..batch {
                 self.report_health();
                 let Some((index, message)) = self.streams.next().await else {
                     bail!("all Nostr relays closed");

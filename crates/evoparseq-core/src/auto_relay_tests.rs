@@ -12,6 +12,7 @@ struct Store {
     closed: bool,
     offline: bool,
     stall_catalogue: bool,
+    catalogue_waiting: bool,
     ack_delay: Duration,
     early_replies: Vec<Event>,
     connections: usize,
@@ -552,6 +553,7 @@ async fn completed_refresh_preserves_replay_guard_revocation_and_reads_the_new_p
     }
     f.stores[1].lock().unwrap().ack_delay = Duration::from_secs(3);
     f.monitor(2, &f.urls[3]);
+    hm.executor = Some(RefreshExecutor::start().await.unwrap());
     hm.schedule_refresh();
     let mut work = hm
         .refreshes
@@ -603,6 +605,62 @@ async fn completed_refresh_preserves_replay_guard_revocation_and_reads_the_new_p
         !hm.refreshes.is_empty(),
         "remaining fanout must remain owned without blocking receive"
     );
+}
+#[tokio::test]
+async fn stalled_catalogue_on_isolated_worker_keeps_dtls_video_flowing() {
+    use crate::protocol::{Channel, Header};
+    let f = Fixture::new(3).await;
+    let mut inbox = f
+        .inbox(Keys::generate(), Keys::generate().public_key(), "stream")
+        .await;
+    let (a, b, tx, rx) = crate::session::tests::pair().await;
+    let worker = RefreshExecutor::start().await.unwrap();
+    let worker_id = worker
+        .handle
+        .spawn(async { std::thread::current().id() })
+        .await
+        .unwrap();
+    assert_ne!(worker_id, std::thread::current().id());
+    inbox.executor = Some(worker);
+    f.stores[2].lock().unwrap().stall_catalogue = true;
+    inbox.next_catalogue = Instant::now();
+    inbox.schedule_refresh();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !f.stores[2].lock().unwrap().catalogue_waiting {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("catalogue subscription never reached local relay");
+    let mut bytes = [0; 128];
+    let mut wire = Vec::new();
+    for frame in 0..6 {
+        Header {
+            channel: Channel::Video,
+            keyframe: frame == 0,
+            sequence: frame,
+            frame,
+            part: 0,
+            parts: 1,
+            timestamp_us: u64::from(frame) * 16667,
+            generation: 0,
+            budget_10ms: 6,
+        }
+        .encode(b"encoded-fixture", &mut wire)
+        .unwrap();
+        tx.write(&wire, Some(Duration::from_secs(1))).await.unwrap();
+        let n = rx
+            .read(&mut bytes, Some(Duration::from_secs(1)))
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..n], wire.as_slice());
+    }
+    assert!(futures_util::poll!(Box::pin(inbox.refreshes.join_next())).is_pending());
+    drop(inbox);
+    let _ = tx.close().await;
+    let _ = rx.close().await;
+    a.close().await;
+    b.close().await;
 }
 #[tokio::test]
 async fn idle_catalogue_refresh_cannot_block_a_new_authenticated_request() {
@@ -1216,7 +1274,7 @@ impl Fixture {
                                         let delay = {let mut state=store.lock().unwrap();state.list_queries+=1;state.list_delay};
                                         tokio::time::sleep(delay).await;
                                     }
-                                    if value[2]["kinds"][0]==30166 && store.lock().unwrap().stall_catalogue {std::future::pending::<()>().await;}
+                                    if value[2]["kinds"][0]==30166 && store.lock().unwrap().stall_catalogue {store.lock().unwrap().catalogue_waiting=true;std::future::pending::<()>().await;}
                                     let id=value[1].as_str().unwrap().to_string();let filter=value[2].clone();
                                     if store.lock().unwrap().closed {let _=socket.send(Message::Text(json!(["CLOSED",id,"auth-required: fixture"]).to_string().into())).await;continue}
                                     let events=store.lock().unwrap().events.clone();

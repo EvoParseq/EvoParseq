@@ -95,7 +95,7 @@ async fn decoder_backpressure_and_recovery_use_authenticated_feedback() {
     a.close().await;
     b.close().await;
 }
-async fn pair() -> (Endpoint, Endpoint, DTLSConn, DTLSConn) {
+pub(crate) async fn pair() -> (Endpoint, Endpoint, DTLSConn, DTLSConn) {
     let mut a = Endpoint::new(Attempt::Direct, None, true).await.unwrap();
     let mut b = Endpoint::new(Attempt::Direct, None, true).await.unwrap();
     let ai = crate::secure::Identity::generate();

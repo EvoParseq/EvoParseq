@@ -5,7 +5,7 @@ pub(crate) mod candidates;
 mod standby;
 #[cfg(test)]
 #[path = "session_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 use crate::protocol::Assembly;
 use crate::{
@@ -257,7 +257,7 @@ async fn receive_attempts(
             let path=endpoint.report_selection(attempt);
             if let Some(p)=sink.panel(){*p.ice.lock().unwrap()=path;*p.route.lock().unwrap()=format!("{} ({attempt:?})",endpoint.selected_route().unwrap_or("Unknown"));}
 
-            tokio::select! { result=step("video_receive",receive_frames(active.as_ref().unwrap(),sink,datagram,settings.video.codec))=>result,_=&mut control=>bail!("candidate driver stopped") }
+            tokio::select! { biased; result=step("video_receive",receive_frames(active.as_ref().unwrap(),sink,datagram,settings.video.codec))=>result,_=&mut control=>bail!("candidate driver stopped") }
         }=>result};
         if let Some(connection) = active {
             let _ = connection.close().await;
@@ -557,9 +557,10 @@ impl HostSession {
         let mut worker = start(stream);
         worker.host_probe = path.map(|p| p.predicted);
         tokio::select! {
+            biased;
+            _=failed.notified()=>bail!("ICE connection failed"),
             result=send_worker(connection,video,datagram,worker)=>result,
             _=&mut control=>bail!("candidate driver stopped"),
-            _=failed.notified()=>bail!("ICE connection failed"),
         }
     }
 }
@@ -1039,6 +1040,7 @@ async fn send_worker(
     let mut gated_pictures = 0u64;
     let mut peak_wire_us = 0u64;
     let mut peak_send_us = 0u64;
+    let mut send_wake_peak_us = 0u64;
     let mut pressure = CapturePressure::default();
     let mut fec_saved_rows = 0u64;
     let mut handoff_peak_us = None;
@@ -1118,7 +1120,7 @@ async fn send_worker(
                             handoff_peak_us=None;source_peak_us=None;
                         }
                         encoder_window=(queued_at_us,0,0,0);
-                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={idr_coalesced} redundant_retries={redundant_retries} stale_repairs={stale_repairs} primary_priority={primary_priority} retries_total={retries_total} retry_wire_bytes={retry_wire_bytes} limited_plans={limited_plans} retired_units={retired_units} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us} capture_hints={capture_hints} spacing_peak_us={spacing_peak_us} fec_rows_saved={fec_saved_rows} late_parity={late_parity} idr_guard_us={idr_guard_us} relay_refreshes={relay_refreshes}",
+                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={idr_coalesced} redundant_retries={redundant_retries} stale_repairs={stale_repairs} primary_priority={primary_priority} retries_total={retries_total} retry_wire_bytes={retry_wire_bytes} limited_plans={limited_plans} retired_units={retired_units} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us} send_wake_peak_us={send_wake_peak_us} capture_hints={capture_hints} spacing_peak_us={spacing_peak_us} fec_rows_saved={fec_saved_rows} late_parity={late_parity} idr_guard_us={idr_guard_us} relay_refreshes={relay_refreshes}",
                             relay_refreshes=crate::diagnostics::active_relay_refreshes(),
                             idr_coalesced=key_requests.coalesced,
                             redundant_retries=outbox.acknowledged,
@@ -1132,7 +1134,7 @@ async fn send_worker(
                             spacing_peak_us=pressure.peak,
                             late_parity=outbox.late_parity,
                             idr_guard_us=key_requests.burst_guard);
-                        pressure.peak=0;pressure.hints=0;fec_saved_rows=0;outbox.late_parity=0;trimmed_bursts=0;gated_pictures=0;peak_wire_us=0;peak_send_us=0;
+                        pressure.peak=0;pressure.hints=0;fec_saved_rows=0;outbox.late_parity=0;trimmed_bursts=0;gated_pictures=0;peak_wire_us=0;peak_send_us=0;send_wake_peak_us=0;
                         outbox.retry_wire=0;
                         outbox.limited=0;
                         repair.retired=0;
@@ -1195,8 +1197,10 @@ async fn send_worker(
                 pending=Some(Sending{queued_at_us,bytes,ends,retry_bits:Vec::new(),parity_rows:rows,header:Header{channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:encoded.generation,budget_10ms},offset:0});
                 wake=Instant::now();frame=frame.wrapping_add(1);
             }
-            _=async{if wake>Instant::now(){tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;}},if pending.is_some()||!outbox.is_empty()||services.cursor_pending()=>{
-                let now=start.elapsed().as_micros() as u64;
+            woke=crate::deadline::media_wake(wake),if pending.is_some()||!outbox.is_empty()||services.cursor_pending()=>{
+                let now=woke.saturating_duration_since(start).as_micros() as u64;
+                let wake_late_us=woke.saturating_duration_since(wake).as_micros() as u64;
+                if pending.is_some(){send_wake_peak_us=send_wake_peak_us.max(wake_late_us);}
                 if let Some((index,queued))=outbox.ready(now,controller.rtt_us().unwrap_or(50_000),&pacer,pending.as_ref()){
                     let queued_wire=queued.bytes().len()+64;
                     let at=pacer.schedule(now,queued_wire)?;
@@ -1246,7 +1250,7 @@ async fn send_worker(
                 sequence=sequence.wrapping_add(1);
                 if !sent{
                     if sent_at>=expiry_log_at{
-                        log::warn!(target:crate::diagnostics::TARGET,"video_deadline stage=socket key={} bytes={} sent_bytes={} wire_bps={} write_us={} before_write_us={}",sending.header.keyframe,sending.bytes.len(),sending.offset,controller.wire_budget(),began.elapsed().as_micros(),sent_at.saturating_sub(sending.queued_at_us));
+                        log::warn!(target:crate::diagnostics::TARGET,"video_deadline stage=socket key={} bytes={} sent_bytes={} wire_bps={} write_us={} before_write_us={} wake_late_us={wake_late_us}",sending.header.keyframe,sending.bytes.len(),sending.offset,controller.wire_budget(),began.elapsed().as_micros(),sent_at.saturating_sub(sending.queued_at_us));
                         expiry_log_at=sent_at+1_000_000;
                     }
                     send_requests+=1;pending=None;key_requests.abandon(&mut repair,&mut outbox);
@@ -1500,10 +1504,11 @@ async fn receive_frames(
     let mut generation = None;
     loop {
         let repair_due = ack.newest.and(assembly.next_repair_us(last_repair_check));
+        let assembly_due = assembly.next_deadline_us();
         let next = cadence
             .due()
             .into_iter()
-            .chain(assembly.next_deadline_us())
+            .chain(assembly_due)
             .chain(picture.deadline())
             .chain(repair_due)
             .chain(
@@ -1513,11 +1518,13 @@ async fn receive_frames(
             .min();
         tokio::select! {
         biased;
-        _=async {let deadline=start+Duration::from_micros(next.unwrap_or(0));if deadline>Instant::now(){tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;}},if next.is_some()=>{
-            let now=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        woke=crate::deadline::media_wake(start+Duration::from_micros(next.unwrap_or(0))),if next.is_some()=>{
+            let now=woke.saturating_duration_since(start).as_micros() as u64;
+            let picture_due=picture.deadline();
             let expired=assembly.expire(now);
             if expired || picture.expire(now){
-                log::info!(target:crate::diagnostics::TARGET,"video_recovery cause={}",if expired{"reassembly_deadline"}else{"subframe_deadline"});
+                let due=if expired{assembly_due}else{picture_due};
+                log::info!(target:crate::diagnostics::TARGET,"video_recovery cause={} deadline_late_us={}",if expired{"reassembly_deadline"}else{"subframe_deadline"},now.saturating_sub(due.unwrap_or(now)));
                 picture=Default::default();assembly.require_keyframe();want_idr=true;
             }
             let request=want_idr && assembly.needs_keyframe() && (last_request==0 || now.saturating_sub(last_request)>=100_000);
