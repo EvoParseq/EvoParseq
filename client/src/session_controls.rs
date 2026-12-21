@@ -15,6 +15,24 @@ impl Capture {
     pub const fn mouse(self) -> bool {
         matches!(self, Self::Mouse | Self::Both)
     }
+    /// A deliberate click back into the stream resumes the mouse even if
+    /// automatic camera mode was the only source of confinement.
+    pub fn resumed(self, automatic: bool, input: u8) -> Self {
+        if automatic
+            && matches!(
+                input,
+                evoparseq_core::control::ABSOLUTE | evoparseq_core::control::RELATIVE
+            )
+        {
+            if self.keyboard() {
+                Self::Both
+            } else {
+                Self::Mouse
+            }
+        } else {
+            self
+        }
+    }
     pub const fn keyboard(self) -> bool {
         matches!(self, Self::Keyboard | Self::Both)
     }
@@ -37,7 +55,7 @@ pub struct Controls {
 }
 pub const OVERLAY_HINT: &str = "Hide overlay completely · Ctrl+Shift+H";
 pub const RELEASE_HINT: &str =
-    "Release captured input · Ctrl+Shift+G\nSwitch mouse mode · Ctrl+Shift+M";
+    "Toggle Absolute / Relative · Ctrl+Shift+G\nSwitch mouse mode · Ctrl+Shift+M";
 pub fn switched(input: u8, allowed: bool) -> Option<u8> {
     use evoparseq_core::control::{ABSOLUTE, RELATIVE};
     match (allowed, input) {
@@ -56,9 +74,8 @@ fn switch_requires_active_permitted_input() {
 pub fn relative(input: u8) -> bool {
     input == evoparseq_core::control::RELATIVE
 }
-/// Confine only during relative input, including automatic game camera mode.
-pub fn confine(input: u8, focused: bool) -> bool {
-    focused && relative(input)
+pub fn confine(controls: Controls, input: u8, focused: bool) -> bool {
+    focused && input != 0 && (controls.capture.mouse() || relative(input))
 }
 /// During an absolute drag the local hotspot must stop at exactly the
 /// same pixels as the remote pointer. Relative desktop pointing still
@@ -172,23 +189,19 @@ mod tests {
         assert_eq!(pointer_bounds(client, None, true), client);
     }
     #[test]
-    fn only_relative_mode_confines_until_release() {
-        for input in [0, 3, 4] {
-            assert_eq!(confine(input, true), input == 4);
-            assert!(!confine(input, false));
+    fn camera_capture_excludes_caption_and_resize_edges_for_both_preferences() {
+        let controls = Controls::default();
+        for input in [3, 4] {
+            let effective = host_input_mode(input, Some(0), true, true, 0).unwrap_or(input);
+            assert!(confine(controls, effective, true));
+            assert!(!confine(controls, effective, false));
             let mut released = evoparseq_core::control::State {
-                input,
+                input: effective,
                 ..Default::default()
             };
-            release_capture(&mut Controls::default(), &mut released);
-            assert!(!confine(released.input, true));
-        }
-        for selected in [3, 4] {
-            let camera = host_input_mode(selected, Some(0), true, true, 0).unwrap_or(selected);
-            assert!(confine(camera, true));
-            assert!(!confine(camera, false));
-            let desktop = host_input_mode(camera, Some(1), true, true, 0).unwrap();
-            assert!(!confine(desktop, true));
+            let mut prefs = controls;
+            release_capture(&mut prefs, &mut released);
+            assert!(!confine(prefs, released.input, true));
         }
         assert_eq!(capture_rect((1024, 768), 7), Some([7, 7, 1017, 761]));
         assert_eq!(capture_rect((1920, 1080), 14), Some([14, 14, 1906, 1066]));
@@ -196,6 +209,18 @@ mod tests {
         assert_eq!(capture_rect((640, 480), 0), Some([0, 0, 640, 480]));
         for (size, inset) in [((0, 10), 0), ((10, 0), 0), ((10, 10), -1), ((10, 10), 5)] {
             assert_eq!(capture_rect(size, inset), None);
+        }
+    }
+    #[test]
+    fn recapture_restores_mouse_even_before_a_fresh_camera_hint() {
+        for previous in Capture::ALL {
+            for input in [3, 4] {
+                let capture = previous.resumed(true, input);
+                assert!(capture.mouse());
+                assert_eq!(capture.keyboard(), previous.keyboard());
+                assert_eq!(previous.resumed(false, input), previous);
+            }
+            assert_eq!(previous.resumed(true, 0), previous);
         }
     }
     #[test]
@@ -252,10 +277,15 @@ mod tests {
                     .unwrap(),
                 controls
             );
+            assert_eq!(confine(controls, 3, true), capture.mouse());
+            assert!(!confine(controls, 3, false));
+            assert!(!confine(controls, 0, true));
             assert_eq!(forward_escape(controls, 3), capture.keyboard());
             assert!(!forward_escape(controls, 0));
             assert!(!capture.to_string().is_empty());
         }
+        assert!(confine(Controls::default(), 4, true));
+        assert!(!confine(Controls::default(), 4, false));
         assert!(!relative(3));
         assert_eq!(
             serde_json::from_str::<Controls>("{}").unwrap(),

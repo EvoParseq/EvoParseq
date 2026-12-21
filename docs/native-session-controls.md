@@ -3,12 +3,14 @@
 Off, HID absolute and HID relative use authenticated control snapshots. Both active modes require the signed Rubylight HID driver. The host opens the keyboard and mouse only for an authorized input session. The client uses foreground Raw Input for camera movement. Relative movement and explicit button edges are separate HID reports. Driver absence is reported as an input failure.
 
 Settings saves a default capture choice (none, mouse, keyboard, both). Session
-controls can change it without changing the saved default. Only HID relative confines the pointer to the stream client area. HID absolute remains free with every capture preference, including Mouse and Both. While dragging a remote window, the pointer stays within the video until the last button is released. Keyboard capture forwards Escape, F11 and system
+controls can change it without changing the saved default. Mouse capture confines
+the pointer to the stream client area. Relative mode also confines it so camera
+motion does not stop at an edge. Keyboard capture forwards Escape, F11 and system
 key chords instead of applying the client's local Escape/F11 actions. Windows'
 secure attention sequence remains OS-owned. Focus loss, closing and disconnect
 release local capture and remote held keys/buttons.
 
-- Ctrl+Shift+G releases capture, preserves Off, and returns relative input to HID absolute with reset coordinates.
+- Ctrl+Shift+G toggles HID absolute and HID relative. Leaving relative releases capture. Returning by shortcut restores saved capture. Off and host input denial remain authoritative.
 - Ctrl+Shift+H completely hides/restores both overlay windows.
 - Ctrl+Shift+O retains the existing compact/expanded overlay control.
 
@@ -60,7 +62,7 @@ These are platform APIs, not W3C/IETF protocols.
 
 ### Host-guided mouse transitions
 
-The HID absolute startup profile follows authenticated host cursor visibility. A manual selection from the overlay or Ctrl+Shift+M pins the chosen mode for the session until changed again. During temporary release, the overlay shows the mode that a video click would restore. A hidden cursor activates relative camera controls. A visible cursor restores free absolute pointing once held buttons are released. Explicit HID relative stays relative. Ctrl+Shift+M switches manually. After Ctrl+Shift+G, clicking the video restores the previous camera mode and keyboard capture. Overlay updates alone do not resume capture.
+HID absolute follows authenticated host cursor visibility, matching the dev adapters' hidden-cursor policy. A hidden host cursor requests relative camera input. A visible cursor restores absolute desktop input with counters reset. Off and host input denial remain authoritative. Explicit HID relative selection remains manual. Ctrl+Shift+G selects relative explicitly when switching back by keyboard. Cursor visibility is a policy hint rather than proof that an application is a game.
 
 ### Cursor-free monitor frames
 
