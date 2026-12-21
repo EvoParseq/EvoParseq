@@ -1673,12 +1673,22 @@ impl Capture {
                             }
                             let owner = duplication.clone();
                             acquired.0 = Some(move || owner.ReleaseFrame());
-                            // VDD shape metadata cannot establish whether a
-                            // pointer is embedded in the DXGI surface.
+                            // An attached device alone does not establish a visible
+                            // hardware pointer. Sample only the shared position header.
+                            #[cfg(feature = "devices")]
+                            let driver = self
+                                .meters
+                                .driver_pointer
+                                .try_lock()
+                                .ok()
+                                .and_then(|pointer| pointer.as_ref()?.visibility());
+                            #[cfg(not(feature = "devices"))]
+                            let driver = None;
                             let mut desktop = crate::cursor::Sample::default();
-                            let composition = self.cursor_composition.update(
+                            let composition = self.cursor_composition.update_plane(
                                 info.LastMouseUpdateTime != 0,
                                 info.PointerPosition.Visible.as_bool(),
+                                driver,
                                 || {
                                     desktop = crate::cursor::windows_sample(false);
                                     desktop
@@ -1691,24 +1701,11 @@ impl Capture {
                                 self.video.hdr,
                                 self.cursorless_attempted,
                                 || {
-                                    if !crate::cursor::visible_on_output(
-                                        desktop,
-                                        Some(self.capture_bounds),
-                                    ) {
-                                        return false;
-                                    }
-                                    #[cfg(feature = "devices")]
-                                    {
-                                        self.meters.driver_pointer.try_lock().is_ok_and(|pointer| {
-                                            pointer
-                                                .as_ref()
-                                                .is_some_and(crate::vdd::Pointer::hidden)
-                                        })
-                                    }
-                                    #[cfg(not(feature = "devices"))]
-                                    {
-                                        false
-                                    }
+                                    driver == Some(false)
+                                        && crate::cursor::visible_on_output(
+                                            desktop,
+                                            Some(self.capture_bounds),
+                                        )
                                 },
                             );
                             if let Some(reason) = reason {

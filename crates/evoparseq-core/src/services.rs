@@ -464,17 +464,25 @@ impl Host {
             crate::cursor::Sample,
             Option<std::sync::Arc<crate::cursor_image::Image>>,
         )> = None;
-        // Driver samples describe the hardware pointer plane, not necessarily
-        // the cursor Windows draws in the captured desktop.
-        let composition = worker.meters.cursor_composition.load(Ordering::Acquire);
-        let mut overridden = false;
-        let native = native.filter(|(driver, _)| {
-            if driver.code == Some(0) {
-                let desktop = self.cursor.read(now, crate::cursor::sample);
-                overridden = crate::cursor::desktop_override(*driver, desktop, bounds);
-            }
-            !overridden
+        #[cfg(all(feature = "devices", windows))]
+        let overridden = native.as_ref().is_some_and(|(driver, _)| {
+            crate::cursor::desktop_override(
+                *driver,
+                || self.cursor.read(now, crate::cursor::sample),
+                bounds,
+            )
         });
+        #[cfg(not(all(feature = "devices", windows)))]
+        let overridden = false;
+        let native = native.filter(|_| !overridden);
+        let composition = if native
+            .as_ref()
+            .is_some_and(|(driver, _)| driver.code.is_some_and(|id| id != 0))
+        {
+            2
+        } else {
+            worker.meters.cursor_composition.load(Ordering::Acquire)
+        };
         if self.cursor_override != overridden {
             self.cursor_override = overridden;
             self.next_image = now;

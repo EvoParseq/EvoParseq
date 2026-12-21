@@ -157,12 +157,12 @@ impl Pointer {
         let h = self.header();
         h.valid(self.generation) && h.state() == State::Active
     }
-    pub(crate) fn hidden(&self) -> bool {
-        self.active()
-            && self
-                .header()
-                .read_position()
-                .is_some_and(|p| p.pos_seq != 0 && !p.visible)
+    pub(crate) fn visibility(&self) -> Option<bool> {
+        if !self.active() {
+            return None;
+        }
+        let position = self.header().read_position()?;
+        (position.pos_seq != 0).then_some(position.visible)
     }
     fn shape(&self, seq: u64) -> Option<Image> {
         let h = self.header();
@@ -267,7 +267,7 @@ mod tests {
         assert!(!p.active());
         p.header().set_state(State::Active);
         assert!(p.sample(bounds).is_none());
-        assert!(!p.hidden());
+        assert_eq!(p.visibility(), None);
         p.header().publish_position(true, true, 6, 9, 1, 3, 80);
         assert!(p.sample(bounds).is_none());
         let h = p.header();
@@ -285,7 +285,7 @@ mod tests {
             hotspot_y: 0,
         };
         h.commit_shape_write(slot, meta);
-        assert!(!p.hidden());
+        assert_eq!(p.visibility(), Some(true));
         let (sample, image) = p.sample(bounds).unwrap();
         assert_eq!(sample.position, Some((-1913, 89)));
         assert_eq!(sample.code, Some(15));
@@ -295,9 +295,9 @@ mod tests {
         assert!(Arc::ptr_eq(&image.unwrap(), &again.unwrap()));
         p.header().publish_position(false, false, 0, 0, 3, 3, 80);
         assert_eq!(p.sample(bounds), Some((Sample::new(false, None), None)));
-        assert!(p.hidden());
+        assert_eq!(p.visibility(), Some(false));
         p.header().set_state(State::Failed(1));
-        assert!(!p.hidden());
+        assert_eq!(p.visibility(), None);
         assert!(p.sample(bounds).is_none());
         p.header().init_host(6);
         p.header().set_state(State::Active);

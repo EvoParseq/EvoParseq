@@ -54,9 +54,13 @@ impl Poll {
 }
 /// A VDD can hide its hardware plane while Windows still displays a
 /// pointer on the captured desktop. Never import another monitor's cursor.
-#[cfg(any(all(windows, feature = "host-capture"), test))]
-pub(crate) fn desktop_override(driver: Sample, desktop: Sample, output: Option<[i32; 4]>) -> bool {
-    driver.code == Some(0) && visible_on_output(desktop, output)
+#[cfg(any(all(windows, feature = "devices"), test))]
+pub(crate) fn desktop_override(
+    driver: Sample,
+    desktop: impl FnOnce() -> Sample,
+    output: Option<[i32; 4]>,
+) -> bool {
+    driver.code == Some(0) && visible_on_output(desktop(), output)
 }
 #[cfg(any(all(windows, feature = "host-capture"), test))]
 pub(crate) fn visible_on_output(desktop: Sample, output: Option<[i32; 4]>) -> bool {
@@ -279,10 +283,20 @@ impl Composition {
         sample: impl FnOnce() -> Sample,
         output: [i32; 4],
     ) -> u8 {
+        self.update_plane(mouse_updated, separate, None, sample, output)
+    }
+    pub(crate) fn update_plane(
+        &mut self,
+        mouse_updated: bool,
+        separate: bool,
+        driver: Option<bool>,
+        sample: impl FnOnce() -> Sample,
+        output: [i32; 4],
+    ) -> u8 {
         if mouse_updated {
             self.separate = Some(separate);
         }
-        if self.separate == Some(true) {
+        if driver == Some(true) || self.separate == Some(true) {
             return 2;
         }
         let cursor = sample();
@@ -313,17 +327,35 @@ mod composition_tests {
     }
     #[test]
     fn vdd_visibility_and_capture_composition_are_independent() {
+        let mut plane = Composition::default();
+        let bounds = [0, 0, 1920, 1080];
+        assert_eq!(
+            plane.update_plane(true, false, Some(true), || panic!(), bounds),
+            2
+        );
+        assert_eq!(
+            plane.update_plane(false, false, Some(false), visible, bounds),
+            1
+        );
+        assert_eq!(
+            plane.update_plane(true, true, Some(false), || panic!(), bounds),
+            2
+        );
         let hidden = Sample::new(false, None);
         let output = Some([0, 0, 1920, 1080]);
-        assert!(desktop_override(hidden, visible(), output));
-        assert!(!desktop_override(hidden, hidden, output));
-        assert!(!desktop_override(visible(), visible(), output));
-        assert!(!desktop_override(hidden, Sample::default(), output));
-        assert!(!desktop_override(hidden, Sample::new(true, None), output));
-        assert!(!desktop_override(hidden, visible(), None));
+        assert!(desktop_override(hidden, visible, output));
+        assert!(!desktop_override(hidden, || hidden, output));
+        assert!(!desktop_override(visible(), || panic!(), output));
+        assert!(!desktop_override(hidden, Sample::default, output));
         assert!(!desktop_override(
             hidden,
-            visible(),
+            || Sample::new(true, None),
+            output
+        ));
+        assert!(!desktop_override(hidden, visible, None));
+        assert!(!desktop_override(
+            hidden,
+            visible,
             Some([-1920, 0, 0, 1080])
         ));
         assert_eq!(
