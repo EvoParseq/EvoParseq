@@ -1880,7 +1880,10 @@ impl AutoMailbox {
         // Owned work opens replacement subscriptions before advertising them.
         // It never owns/blocks the currently active receiver or writes its cache.
         self.refreshes.spawn(async move {
-            work.tick().await?;
+            let span = crate::diagnostics::RelayRefresh::begin();
+            let result = work.tick().await;
+            span.finish(result.is_ok());
+            result?;
             Ok(Some(work))
         });
     }

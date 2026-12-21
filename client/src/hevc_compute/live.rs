@@ -785,6 +785,16 @@ fn compact_coefficients_preserve_inverse_quantization() {
     }
 }
 
+// Scalar submission metadata only. CABAC has already unmapped the existing
+// upload resource. The previous GPU reference remains current until dispatch.
+pub(crate) struct Prepared {
+    header: [u32; 5],
+    idr: bool,
+    elapsed: Duration,
+    packed: usize,
+    workers: usize,
+}
+
 pub(crate) struct Decoder {
     pub(super) reference_bits: u32,
     dxgi: IDXGIDevice2,
@@ -1118,15 +1128,6 @@ impl Decoder {
         }
         Ok(())
     }
-    pub(crate) fn reconstruct(
-        &mut self,
-        bytes: &[u8],
-        idr: bool,
-        fullscreen: bool,
-        size: (u32, u32),
-    ) -> Result<()> {
-        self.submit(bytes, idr, None, Some((fullscreen, size)))
-    }
     pub(super) fn submit(
         &mut self,
         bytes: &[u8],
@@ -1134,11 +1135,13 @@ impl Decoder {
         output: Option<(&ID3D11Texture2D, (u32, u32))>,
         window: Option<(bool, (u32, u32))>,
     ) -> Result<()> {
+        let prepared = self.prepare_picture(bytes, idr)?;
+        self.submit_prepared(prepared, output, window)
+    }
+    pub(crate) fn prepare_picture(&mut self, bytes: &[u8], idr: bool) -> Result<Prepared> {
         ensure!((8..=MAX).contains(&bytes.len()), "invalid EvoHEVC packet");
         let seq = sequence_after(self.sequence, idr)?;
         let w = self.width;
-        let rows = self.height.div_ceil(32);
-        let ctx = &self.gpu.ctx;
         let header = [
             bytes.len() as u32,
             self.sequence.unwrap_or(0),
@@ -1150,7 +1153,31 @@ impl Decoder {
         let (packed, workers) =
             self.cpu
                 .prepare(&self.gpu, bytes, seq, w as usize, self.height as usize)?;
-        let elapsed = start.elapsed();
+        Ok(Prepared {
+            header,
+            idr,
+            elapsed: start.elapsed(),
+            packed,
+            workers,
+        })
+    }
+    pub(crate) fn submit_prepared(
+        &mut self,
+        prepared: Prepared,
+        output: Option<(&ID3D11Texture2D, (u32, u32))>,
+        window: Option<(bool, (u32, u32))>,
+    ) -> Result<()> {
+        let Prepared {
+            header,
+            idr,
+            elapsed,
+            packed,
+            workers,
+        } = prepared;
+        let seq = header[2];
+        let w = self.width;
+        let rows = self.height.div_ceil(32);
+        let ctx = &self.gpu.ctx;
         let slot = self.slot.context("EvoHEVC completion queue lost")?;
         let reset_picture = initialize_destination(self.sequence, idr);
         let mut target = None;

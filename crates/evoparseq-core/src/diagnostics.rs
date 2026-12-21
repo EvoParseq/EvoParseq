@@ -3,6 +3,52 @@ use anyhow::Result;
 use std::{future::Future, time::Instant};
 
 pub const TARGET: &str = "evoparseq.connection";
+use std::sync::atomic::{AtomicUsize, Ordering};
+static ACTIVE_REFRESHES: AtomicUsize = AtomicUsize::new(0);
+static REFRESH_ID: AtomicUsize = AtomicUsize::new(0);
+
+/// Process-wide background work, including presence. An overlap is not proof of causation.
+pub fn active_relay_refreshes() -> usize {
+    ACTIVE_REFRESHES.load(Ordering::Relaxed)
+}
+
+pub(crate) struct RelayRefresh {
+    id: usize,
+    start: Instant,
+    outcome: &'static str,
+}
+impl RelayRefresh {
+    pub(crate) fn begin() -> Self {
+        let id = REFRESH_ID.fetch_add(1, Ordering::Relaxed);
+        let active = ACTIVE_REFRESHES.fetch_add(1, Ordering::Relaxed) + 1;
+        log::info!(target:TARGET,"relay_refresh id={id} state=start active={active}");
+        Self {
+            id,
+            start: Instant::now(),
+            outcome: "cancelled",
+        }
+    }
+    pub(crate) fn finish(mut self, success: bool) {
+        self.outcome = if success { "success" } else { "failure" };
+    }
+}
+impl Drop for RelayRefresh {
+    fn drop(&mut self) {
+        let active = ACTIVE_REFRESHES.fetch_sub(1, Ordering::Relaxed) - 1;
+        log::info!(target:TARGET,"relay_refresh id={} state={} elapsed_us={} active={active}",self.id,self.outcome,self.start.elapsed().as_micros());
+    }
+}
+
+#[test]
+fn refresh_spans_cover_success_failure_and_cancellation() {
+    let outer = RelayRefresh::begin();
+    assert!(active_relay_refreshes() >= 1);
+    let nested = RelayRefresh::begin();
+    assert!(active_relay_refreshes() >= 2);
+    nested.finish(true);
+    RelayRefresh::begin().finish(false);
+    drop(outer);
+}
 pub async fn step<T>(name: &'static str, operation: impl Future<Output = Result<T>>) -> Result<T> {
     log::info!(target: TARGET, "stage={name} state=started");
     let start = Instant::now();

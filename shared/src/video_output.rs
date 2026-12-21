@@ -252,6 +252,9 @@ pub struct ComputeSkips {
 #[derive(Clone, Default, Serialize)]
 pub struct Snapshot {
     pub compute_skips: ComputeSkips,
+    pub post_cabac_presents: u64,
+    pub present_gaps_25ms: u64,
+    pub gaps_during_refresh: u64,
     pub local_timing: LocalTiming,
     pub presentation_mode: Option<&'static str>,
     pub display_updates_skipped: u64,
@@ -324,6 +327,13 @@ pub struct Throughput {
     pub decoder_input_mbps: Option<f64>,
 }
 impl Snapshot {
+    pub fn record_present_gap(&mut self, interval: Duration, refreshing: bool) {
+        self.local_timing.present_interval.record(interval);
+        if interval >= Duration::from_millis(25) {
+            self.present_gaps_25ms += 1;
+            self.gaps_during_refresh += u64::from(refreshing);
+        }
+    }
     #[cfg(any(windows, test))]
     pub fn record_decoder_input(&mut self, bytes: usize) {
         self.frames_submitted = self.frames_submitted.saturating_add(1);
@@ -513,7 +523,20 @@ impl Queue {
             // Give DXGI up to 3 ms more to signal before rotating a pending
             // reference. Keep 7 ms of reconstruction lead and never extend
             // a late, unscheduled, random-access or catch-up decode.
-            if pending && front.picture && !front.idr && self.frames.len() == 1 {
+            // Audio scheduling can leave two well-spaced future pictures
+            // queued. The second is not a backlog unless its own decode
+            // window overlaps this target.
+            if pending
+                && front.picture
+                && !front.idr
+                && (self.frames.len() == 1
+                    || (self.frames.len() == 2
+                        && self.frames[1].picture
+                        && !self.frames[1].idr
+                        && self.frames[1].present_at.is_some_and(|next| {
+                            next.saturating_duration_since(deadline) >= Duration::from_millis(12)
+                        })))
+            {
                 7.
             } else {
                 10.
@@ -909,6 +932,36 @@ impl Queue {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn presentation_gaps_sample_refresh_state_only_at_submission() {
+        let mut s = Snapshot::default();
+        for (ms, active) in [(16, true), (25, false), (31, true)] {
+            s.record_present_gap(Duration::from_millis(ms), active);
+        }
+        assert_eq!((s.present_gaps_25ms, s.gaps_during_refresh), (2, 1));
+        assert_eq!(s.local_timing.present_interval.count, 3);
+    }
+    #[test]
+    fn future_successor_preserves_a_display_slot_without_delaying_catch_up() {
+        let now = Instant::now();
+        let mut q = Queue::default();
+        assert!(q.submit(&[1], true, false, 0));
+        q.pop().unwrap();
+        q.compute_playout = true;
+        for i in 1..=2 {
+            assert!(q.submit(&[1], false, false, i));
+            q.schedule_last(Some(now + Duration::from_millis(16 * i as u64)));
+        }
+        let wait = |q: &Queue| q.decode_wait_for_display(now, true);
+        assert_eq!(wait(&q), Some(Duration::from_millis(9)));
+        q.schedule_last(Some(now + Duration::from_millis(22)));
+        assert_eq!(wait(&q), q.decode_wait(now));
+        q.schedule_last(None);
+        assert_eq!(wait(&q), q.decode_wait(now));
+        assert!(q
+            .decode_wait_for_display(now + Duration::from_millis(17), true)
+            .is_none());
+    }
     #[test]
     fn compute_lead_keeps_the_target_and_decode_order() {
         let now = Instant::now();

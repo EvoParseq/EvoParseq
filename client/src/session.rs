@@ -97,6 +97,7 @@ fn decoder_sample(s: &crate::video_output::Snapshot) -> serde_json::Value {
     "fallback":s.decoder_fallback.is_some(),"width":s.width,"height":s.height,
     "bit_depth":s.decoded_bit_depth,"matrix":s.color_matrix,"range":s.nominal_range,
     "throughput":s.throughput,"submitted":s.frames_submitted,"decoded":s.frames_decoded,
+    "post_cabac_presents":s.post_cabac_presents,"present_gaps_25ms":s.present_gaps_25ms,"refresh_active_at_gap_end":s.gaps_during_refresh,
     "presented":s.frames_presented,"display_updates_skipped":s.display_updates_skipped,"compute_skips":s.compute_skips,"dropped":s.frames_dropped,"queue_depth":s.queue_depth,
     "queue_peak":s.queue_peak_depth,"queue_bytes":s.queue_bytes,"waiting_for_idr":s.waiting_for_idr,
     "recovering":s.recovering,"busy":s.presentations_busy,"not_visible":s.presentations_not_visible,
@@ -199,6 +200,8 @@ mod tests {
             .record(Duration::from_millis(3));
         let sample = decoder_sample(&s);
         assert_eq!(sample["compute_skips"]["backlog"], 0);
+        assert_eq!(sample["post_cabac_presents"], 0);
+        assert_eq!(sample["refresh_active_at_gap_end"], 0);
         assert!(!sample.to_string().contains("PrivateUser"));
         assert_eq!(sample["fallback"], true);
         assert!(sample["hardware"].is_null());

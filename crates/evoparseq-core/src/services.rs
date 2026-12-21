@@ -589,12 +589,17 @@ pub struct Receiver {
     playback: Option<sound::Playback>,
     last: Option<u32>,
     last_sample: Option<std::time::Instant>,
+    repair_path: Option<(std::time::Instant, u64, u64)>,
     audio_seq: Option<u32>,
     audio_assembly: crate::audio::Assembly,
     cursor_assembly: crate::cursor_image::Receiver,
     started: Option<std::time::Instant>,
 }
 impl Receiver {
+    pub(crate) fn repair_path(&self) -> Option<(u64, u64)> {
+        let (at, rtt, jitter) = self.repair_path?;
+        (at.elapsed() < Duration::from_secs(2)).then_some((rtt, jitter))
+    }
     pub fn receive(&mut self, h: Header, payload: &[u8]) -> Result<()> {
         if h.channel == Channel::Control && h.frame == ENCODER_ISSUE {
             let issue = crate::config::EncoderIssue::parse(payload)?;
@@ -635,6 +640,10 @@ impl Receiver {
                         }
                     }
                     self.last = Some(h.sequence);
+                    self.repair_path = report
+                        .rtt_us
+                        .zip(report.jitter_us)
+                        .map(|(r, j)| (std::time::Instant::now(), r, j));
                     if !report.audio || !panel.state().audio {
                         self.playback = None;
                     }
@@ -697,6 +706,16 @@ impl Receiver {
 mod tests {
     use super::*;
     #[test]
+    fn stale_path_samples_do_not_shorten_video_recovery() {
+        let mut r = Receiver::default();
+        assert_eq!(r.repair_path(), None);
+        let now = std::time::Instant::now();
+        r.repair_path = Some((now, 5000, 1000));
+        assert_eq!(r.repair_path(), Some((5000, 1000)));
+        r.repair_path = Some((now - Duration::from_secs(3), 5000, 1000));
+        assert_eq!(r.repair_path(), None);
+    }
+    #[test]
     fn asynchronous_cursor_reports_are_fresh_without_another_input_command() {
         let panel = Arc::new(Panel::default());
         let mut receiver = Receiver {
@@ -721,6 +740,8 @@ mod tests {
             let report = Stats {
                 pad_protocol: Some(true),
                 motors: Some([47; 4]),
+                rtt_us: Some(5000),
+                jitter_us: Some(900),
                 permissions: [true, false, false],
                 cursor_embedded: Some(embedded),
                 cursor: Some(1),
@@ -756,6 +777,7 @@ mod tests {
         receiver
             .receive(header(0), &serde_json::to_vec(&stale).unwrap())
             .unwrap();
+        assert_eq!(receiver.repair_path(), Some((5000, 900)));
         assert_eq!(
             panel
                 .stats

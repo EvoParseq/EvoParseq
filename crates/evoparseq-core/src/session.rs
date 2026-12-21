@@ -1118,7 +1118,8 @@ async fn send_worker(
                             handoff_peak_us=None;source_peak_us=None;
                         }
                         encoder_window=(queued_at_us,0,0,0);
-                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={idr_coalesced} redundant_retries={redundant_retries} stale_repairs={stale_repairs} primary_priority={primary_priority} retries_total={retries_total} retry_wire_bytes={retry_wire_bytes} limited_plans={limited_plans} retired_units={retired_units} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us} capture_hints={capture_hints} spacing_peak_us={spacing_peak_us} fec_rows_saved={fec_saved_rows} late_parity={late_parity} idr_guard_us={idr_guard_us}",
+                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={idr_coalesced} redundant_retries={redundant_retries} stale_repairs={stale_repairs} primary_priority={primary_priority} retries_total={retries_total} retry_wire_bytes={retry_wire_bytes} limited_plans={limited_plans} retired_units={retired_units} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us} capture_hints={capture_hints} spacing_peak_us={spacing_peak_us} fec_rows_saved={fec_saved_rows} late_parity={late_parity} idr_guard_us={idr_guard_us} relay_refreshes={relay_refreshes}",
+                            relay_refreshes=crate::diagnostics::active_relay_refreshes(),
                             idr_coalesced=key_requests.coalesced,
                             redundant_retries=outbox.acknowledged,
                             stale_repairs=outbox.stale,
@@ -1521,6 +1522,11 @@ async fn receive_frames(
             }
             let request=want_idr && assembly.needs_keyframe() && (last_request==0 || now.saturating_sub(last_request)>=100_000);
             let (missing,missing_count)=assembly.poll_repair(now,repair_due,&mut last_repair_check);
+            // Later chunks of an IDR do not carry the key flag. Preserve the
+            // original budget throughout a pending subframe picture.
+            if !request && missing_count==8 && picture.deadline().is_none(){
+                assembly.observe_burst(now,services.repair_path());
+            }
             if cadence.due().is_none() && !request && missing_count==0 {continue;}
             let body=if request && recovery.request_full(){vec![AV1_FULL_IDR]}else if ack.newest.is_none(){vec![1]}else{Feedback{ack,delay_us:now.saturating_sub(newest_at).min(100_000) as u32,request_idr:request,missing,missing_count}.encode()?};
             Header {
