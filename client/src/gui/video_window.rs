@@ -204,20 +204,23 @@ impl Window {
         let Some((cursor, allowed)) = report else {
             return;
         };
-        let state = self.panel.state();
-        if let Some(mode) = crate::session_controls::host_input_mode(
-            state.input,
-            cursor,
-            allowed,
-            self.automatic_input.load(Ordering::Acquire),
-            state.buttons,
-        ) {
-            self.resumed_mouse.store(false, Ordering::Release);
-            self.panel.change(|s| {
+        let mut changed = false;
+        self.panel.change(|s| {
+            if let Some(mode) = crate::session_controls::host_input_mode(
+                s.input,
+                cursor,
+                allowed,
+                self.automatic_input.load(Ordering::Acquire),
+                s.buttons,
+            ) {
+                self.resumed_mouse.store(false, Ordering::Release);
                 s.x = 0;
                 s.y = 0;
                 s.input = mode;
-            });
+                changed = true;
+            }
+        });
+        if changed {
             self.refresh_capture();
         }
     }
@@ -790,6 +793,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             {
                 if lp as usize & (1 << 30) == 0 {
                     let input = window.panel.state().input;
+                    if wp == 0x47 && input == 0 {
+                        return 0;
+                    }
                     let resume = wp == 0x47 && input == evoparseq_core::control::ABSOLUTE;
                     let switch = if wp == 0x4d || resume {
                         let allowed = window
@@ -819,6 +825,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         ReleaseCapture();
                     }
                     if let Some(mode) = switch {
+                        let mut changed = false;
+                        window.panel.change(|s| {
+                            if s.input == input {
+                                window.automatic_input.store(false, Ordering::Release);
+                                s.release();
+                                s.input = mode;
+                                s.x = 0;
+                                s.y = 0;
+                                changed = true;
+                            }
+                        });
+                        if !changed {
+                            return 0;
+                        }
                         if resume {
                             let saved = window.released_input.lock().unwrap().take();
                             if let Some((capture, ..)) = saved {
@@ -826,14 +846,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             }
                             window.resumed_mouse.store(false, Ordering::Release);
                         }
-                        window.automatic_input.store(false, Ordering::Release);
                         window.cursor_anchor.lock().unwrap().reset();
-                        window.panel.change(|s| {
-                            s.release();
-                            s.input = mode;
-                            s.x = 0;
-                            s.y = 0;
-                        });
                         window.refresh_capture();
                         window.refresh_overlay();
                     } else if wp == 0x4f {
@@ -1491,6 +1504,9 @@ mod tests {
                 if input == 0 || !allowed {
                     SendMessageW(hwnd, SHORTCUT, 0x47, 0);
                     assert_eq!(window.panel.state().input, input);
+                    assert_eq!(window.controls().capture, Capture::Both);
+                    assert!(window.released_input.lock().unwrap().is_none());
+                    assert!(window.automatic_input.load(Ordering::Acquire));
                     continue;
                 }
                 for expected in [4, 3, 4, 3, 4] {
