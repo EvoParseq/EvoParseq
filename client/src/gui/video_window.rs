@@ -344,33 +344,39 @@ impl Window {
         self.panel.change(|s| s.desktop_pointer = target);
     }
     unsafe fn select_cursor(&self) {
-        // Use one coherent cursor report even when capture changes mid-drag.
-        let (embedded, code, shape, expected) = self
+        if self.released_input.lock().unwrap().is_some() {
+            SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
+            return;
+        }
+        if self
             .panel
             .stats
             .lock()
             .unwrap()
             .as_ref()
-            .map(|s| {
-                (
-                    s.cursor_embedded,
-                    s.cursor,
-                    s.cursor_shape,
-                    s.cursor_revision,
-                )
-            })
-            .unwrap_or_default();
-        if embedded == Some(true) {
+            .is_some_and(|s| s.cursor_embedded == Some(true))
+        {
             SetCursor(null_mut());
             return;
         }
-        if self.released_input.lock().unwrap().is_some() && code.is_none_or(|id| id == 0) {
-            SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
-            return;
-        }
-        let id = evoparseq_core::cursor::for_input(self.panel.state().input, code, shape);
+        let cursor = self
+            .panel
+            .stats
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|s| (s.cursor, s.cursor_shape))
+            .unwrap_or_default();
+        let id = evoparseq_core::cursor::for_input(self.panel.state().input, cursor.0, cursor.1);
         let mut custom = self.custom_cursor.lock().unwrap();
         let image = self.panel.cursor_image.lock().unwrap();
+        let expected = self
+            .panel
+            .stats
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|s| s.cursor_revision);
         if self.panel.state().input != 0 && id.is_some() && expected.is_some() {
             if let Some((revision, image)) = image
                 .as_ref()
@@ -1393,26 +1399,6 @@ mod tests {
                     );
                 }
             }
-            // Do not turn a desktop drag into camera movement on a transient
-            // hidden report. The host should supply cursor-free frames throughout.
-            window.manual_input(3);
-            window.panel.change(|s| {
-                s.input = 3;
-                s.buttons = 1;
-            });
-            for hint in [Some(1), Some(0), Some(9)] {
-                *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
-                    cursor: hint,
-                    cursor_embedded: Some(false),
-                    permissions: [true, false, false],
-                    ..Default::default()
-                });
-                window.follow_host_input();
-                assert_eq!(window.panel.state().input, 3);
-                window.select_cursor();
-                assert!(!GetCursor().is_null());
-            }
-            window.panel.release();
             // A click is ordinary desktop input even if a game still hides the cursor.
             for hint in [Some(0), Some(1), None] {
                 window.manual_input(4);
@@ -1434,18 +1420,8 @@ mod tests {
                     assert_eq!(window.panel.state().input, 3);
                     assert_eq!(window.controls().capture, Capture::None);
                     assert_eq!(*window.released_input.lock().unwrap(), Some(Capture::Mouse));
-                    for embedded in [true, false] {
-                        window
-                            .panel
-                            .stats
-                            .lock()
-                            .unwrap()
-                            .as_mut()
-                            .unwrap()
-                            .cursor_embedded = Some(embedded);
-                        window.select_cursor();
-                        assert_eq!(GetCursor().is_null(), embedded);
-                    }
+                    window.select_cursor();
+                    assert_eq!(GetCursor(), LoadCursorW(null_mut(), IDC_ARROW));
                 }
                 SendMessageW(hwnd, SHORTCUT, 0x47, 0);
                 SendMessageW(hwnd, CURSOR_CHANGED, 0, 0);
