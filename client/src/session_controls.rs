@@ -15,24 +15,6 @@ impl Capture {
     pub const fn mouse(self) -> bool {
         matches!(self, Self::Mouse | Self::Both)
     }
-    /// A deliberate click back into the stream resumes the mouse even if
-    /// automatic camera mode was the only source of confinement.
-    pub fn resumed(self, automatic: bool, input: u8) -> Self {
-        if automatic
-            && matches!(
-                input,
-                evoparseq_core::control::ABSOLUTE | evoparseq_core::control::RELATIVE
-            )
-        {
-            if self.keyboard() {
-                Self::Both
-            } else {
-                Self::Mouse
-            }
-        } else {
-            self
-        }
-    }
     pub const fn keyboard(self) -> bool {
         matches!(self, Self::Keyboard | Self::Both)
     }
@@ -212,15 +194,20 @@ mod tests {
         }
     }
     #[test]
-    fn recapture_restores_mouse_even_before_a_fresh_camera_hint() {
-        for previous in Capture::ALL {
-            for input in [3, 4] {
-                let capture = previous.resumed(true, input);
-                assert!(capture.mouse());
-                assert_eq!(capture.keyboard(), previous.keyboard());
-                assert_eq!(previous.resumed(false, input), previous);
-            }
-            assert_eq!(previous.resumed(true, 0), previous);
+    fn release_keeps_absolute_free_until_explicit_switch() {
+        for capture in Capture::ALL {
+            let mut prefs = Controls {
+                capture,
+                ..Default::default()
+            };
+            let mut state = evoparseq_core::control::State {
+                input: 4,
+                ..Default::default()
+            };
+            release_capture(&mut prefs, &mut state);
+            assert!(!confine(prefs, state.input, true));
+            assert_eq!(switched(state.input, true), Some(4));
+            assert_eq!(switched(state.input, false), None);
         }
     }
     #[test]

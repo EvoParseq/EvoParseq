@@ -10,7 +10,7 @@ key chords instead of applying the client's local Escape/F11 actions. Windows'
 secure attention sequence remains OS-owned. Focus loss, closing and disconnect
 release local capture and remote held keys/buttons.
 
-- Ctrl+Shift+G toggles HID absolute and HID relative. Leaving relative releases capture. Returning by shortcut restores saved capture. Off and host input denial remain authoritative.
+- Ctrl+Shift+G toggles HID absolute and HID relative. Leaving relative releases capture. Clicking sends pointer input without restoring capture or changing modes. Returning by shortcut restores saved capture. Off and host input denial remain authoritative.
 - Ctrl+Shift+H completely hides/restores both overlay windows.
 - Ctrl+Shift+O retains the existing compact/expanded overlay control.
 
