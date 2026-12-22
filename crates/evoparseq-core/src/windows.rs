@@ -1798,7 +1798,6 @@ impl Capture {
                                         info.AccumulatedFrames,
                                         self.video.fps,
                                         &self.output,
-                                        &self._device,
                                     );
                                 }
                             }
