@@ -1027,20 +1027,14 @@ fn run(
         }
         // Poll once before rotating the reference even if input woke us first.
         // Do not wait, replay across IDRs or spend a slot when already behind.
-        #[cfg(evoparseq_product)]
-        let ready_compute = retry_display
+        let ready_picture = retry_display
             && frame.as_ref().is_some_and(|f| f.picture && !f.idr)
-            && session
-                .as_ref()
-                .is_some_and(|s| matches!(s.hardware, Some(Hardware::Evo(..))))
             && !shared
                 .0
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .compute_display_backlog(Instant::now());
-        #[cfg(not(evoparseq_product))]
-        let ready_compute = false;
-        if retry_display && (frame.is_none() || ready_compute) {
+        if retry_display && (frame.is_none() || ready_picture) {
             if let Some(session) = &mut session {
                 shared
                     .0
@@ -1958,22 +1952,7 @@ impl Session {
                 );
             }
         }
-        let refreshed = match renderer.try_present(shared)? {
-            Some(Presentation::Presented) => {
-                update(shared, |s| {
-                    s.frames_presented = s.frames_presented.saturating_add(1);
-                    s.post_cabac_presents += u64::from(after_cabac);
-                });
-                window.set_video_ready_for(self.surface_generation, true);
-                true
-            }
-            Some(Presentation::NotVisible) => {
-                update(shared, |s| s.presentations_not_visible += 1);
-                true
-            }
-            _ => false,
-        };
-        Ok(refreshed)
+        renderer.retry_output(shared, window, self.surface_generation, after_cabac)
     }
     fn renderer_name(&self) -> &'static str {
         #[cfg(feature = "vendor-video")]
@@ -2631,6 +2610,23 @@ impl Session {
                         bottom: height as i32,
                     };
                     let color = crate::video_color::processor_color(Some(1), Some(2));
+                    // AMF/oneVPL may have freed a DXGI slot during decode.
+                    // Retry the existing RGB backbuffer only with playout slack.
+                    if renderer.pending_present
+                        && can_finish_previous(frame, Instant::now())
+                        && !shared
+                            .0
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .compute_display_backlog(Instant::now())
+                    {
+                        renderer
+                            .retry_output(shared, window, generation, false)
+                            .map_err(|e| {
+                                presentation_error = Some(e);
+                                anyhow::anyhow!("presentation retry failed")
+                            })?;
+                    }
                     let presented = renderer
                         .present_ready(texture, 0, source, color, shared, window, ready)
                         .map_err(|e| {
@@ -3948,6 +3944,31 @@ impl Renderer {
         Ok(back)
     }
     #[allow(clippy::too_many_arguments)] // GPU surface and its observed CPU-ready boundary.
+    unsafe fn retry_output(
+        &mut self,
+        shared: &Shared,
+        window: &crate::window::Window,
+        generation: u64,
+        after_cabac: bool,
+    ) -> Result<bool> {
+        let refreshed = match self.try_present(shared)? {
+            Some(Presentation::Presented) => {
+                update(shared, |s| {
+                    s.frames_presented = s.frames_presented.saturating_add(1);
+                    s.post_cabac_presents += u64::from(after_cabac);
+                });
+                window.set_video_ready_for(generation, true);
+                true
+            }
+            Some(Presentation::NotVisible) => {
+                update(shared, |s| s.presentations_not_visible += 1);
+                true
+            }
+            _ => false,
+        };
+
+        Ok(refreshed)
+    }
     unsafe fn present_ready(
         &mut self,
         texture: &ID3D11Texture2D,
@@ -3966,9 +3987,7 @@ impl Renderer {
                 .surface_dispatch
                 .record(dispatched.duration_since(ready));
             let skip = q.should_skip_display();
-            if skip {
-                q.report.display_updates_skipped += 1;
-            }
+
             (
                 skip,
                 q.report.queue_depth > 0 && q.decode_wait(Instant::now()).is_none(),
@@ -3977,7 +3996,8 @@ impl Renderer {
         // Reference decoding continues. No conversion/output write for stale
         // display updates; no waiting for a monitor on the decoder worker.
         let slot_ready = skip || self.poll_slot(shared);
-        let result = if skip || (!slot_ready && more_input) {
+        let skipped = skip || (!slot_ready && more_input);
+        let result = if skipped {
             Ok(Presentation::Busy)
         } else {
             // Preserve the newest RGB output even if the display slot is busy.
@@ -3985,6 +4005,7 @@ impl Renderer {
             self.present_with_fallback(texture, subresource, source, color, shared, window)
         };
         update(shared, |s| {
+            s.display_updates_skipped += u64::from(skipped);
             s.local_timing.output_service_ns = s
                 .local_timing
                 .output_service_ns
@@ -4558,8 +4579,9 @@ impl Renderer {
         }
         // The converted backbuffer can be retried while input is idle. Never
         // retain a decoded surface or repeat conversion just for a busy Present.
-        self.pending_present = true;
+        let replaced = std::mem::replace(&mut self.pending_present, true);
         update(shared, |s| {
+            s.display_updates_skipped += u64::from(replaced);
             s.local_timing
                 .presentation_prepare
                 .record(prepare_started.elapsed());
