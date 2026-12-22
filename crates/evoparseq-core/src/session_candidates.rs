@@ -1,10 +1,10 @@
 //! Full Trickle ICE on authenticated EvoParseq signaling v3. Complete ordered
 //! snapshots tolerate Nostr duplication/reordering without repeating ICE adds.
 #[cfg(any(feature = "host-capture", test))]
-use crate::signaling::Description;
+use crate::signaling::{Description, Inbox};
 use crate::{
     candidate_exchange::{Remote, Snapshot},
-    signaling::{Body, Inbox, Signal},
+    signaling::{Body, Signal},
     transport::{Endpoint, Gathering},
 };
 #[cfg(any(feature = "host-capture", test))]

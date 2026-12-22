@@ -282,9 +282,9 @@ impl Native {
             fullscreen: layout.is_some_and(|l| l.fullscreen),
         })
     }
-    pub(super) fn before_present(&mut self) {
+    pub(super) fn before_present(&mut self, diagnostics: bool) {
         if let Some(presentation) = &self.presentation
-            && crate::event_log::enabled()
+            && diagnostics
             && self.state.feedback.request()
         {
             presentation.feedback(&self.handles.surface, &self.queue.handle(), ());
@@ -972,6 +972,10 @@ fn isolated_linux_wayland_session() {
         });
     }
     queue.submit([encoder.finish()]);
+    native.before_present(false);
+    assert!(!native.state.feedback.pending);
+    native.before_present(true);
+    assert_eq!(native.state.feedback.pending, native.presentation.is_some());
     frame.present();
     let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !native.state.focused {
@@ -983,7 +987,17 @@ fn isolated_linux_wayland_session() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     window.panel.change(|s| s.input = ABSOLUTE);
+    window.shown.store(true, Ordering::Release);
     native.dispatch().unwrap();
+    let sample = native.sample();
+    assert_eq!(sample["idle_requested"], native.idle.is_some());
+    assert_eq!(
+        sample["feedback"].is_object(),
+        native.presentation.is_some()
+    );
+    window.shown.store(false, Ordering::Release);
+    native.dispatch().unwrap();
+    assert!(native.inhibitor.is_none());
     assert!(!desktop.active(1));
     *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
         permissions: [true, false, false],

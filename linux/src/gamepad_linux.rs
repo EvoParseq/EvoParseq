@@ -53,7 +53,7 @@ impl Vibration {
         self.target = levels;
         // A stop is always immediate. Coalesce changing levels during
         // a device error instead of retrying at input frequency.
-        if levels == (0, 0) {
+        if levels == (0, 0) || self.retry.is_none() {
             self.failures = 0;
         }
         self.failures == 0 || self.due(now)
@@ -156,6 +156,9 @@ fn rumble_retries_are_finite_and_stops_preempt_renewal() {
         v.result(at, None);
     }
     assert!(!v.due(t + Duration::from_secs(2)));
+    assert!(!v.request((2, 3), t + Duration::from_secs(2)));
+    assert!(v.request((5, 7), t + Duration::from_secs(2)));
+    assert_eq!(v.failures, 0);
     assert!(v.request((0, 0), t));
     v.result(t, Some("controller"));
     assert!(v.request((1, 2), t));

@@ -478,29 +478,57 @@ pub struct Stats {
 }
 #[cfg(any(all(windows, feature = "host-capture"), test))]
 pub(crate) fn status_bytes(report: &Stats) -> Result<Vec<u8>> {
-    let bytes = serde_json::to_vec(report)?;
-    if bytes.len() > 544 {
-        let mut essential = report.clone();
-        essential.load = None;
-        let trimmed = serde_json::to_vec(&essential)?;
-        if trimmed.len() <= 544 {
-            return Ok(trimmed);
-        }
-        // Preserve the negotiated input capability and motor stop/start
-        // commands ahead of optional diagnostic fields. Defaults remain
-        // readable by older clients. Never exceed a minimum-MTU packet.
-        essential.capture_health = None;
-        essential.input_health = None;
-        let compact = serde_json::to_vec(&essential)?;
-        if compact.len() <= 544 {
-            return Ok(compact);
-        }
-        essential.capture_us = None;
-        essential.encode_us = None;
-        let compact = serde_json::to_vec(&essential)?;
-        anyhow::ensure!(compact.len() <= 544, "control report exceeds wire limit");
-        return Ok(compact);
+    const LIMIT: usize = 544;
+    let mut bytes = serde_json::to_vec(report)?;
+    if bytes.len() <= LIMIT {
+        return Ok(bytes);
     }
+    // Use the same allocation on the exceptional compact path. Preserve
+    // motor stops and permission state even for worst-case counters.
+    let mut essential = report.clone();
+    for step in 0..5 {
+        match step {
+            0 => essential.load = None,
+            1 => {
+                essential.capture_health = None;
+                essential.input_health = None;
+            }
+            2 => {
+                essential.capture_us = None;
+                essential.encode_us = None;
+            }
+            3 => {
+                essential.rtt_us = None;
+                essential.jitter_us = None;
+                essential.encoder = None;
+            }
+            _ => {
+                essential.video = None;
+                essential.audio_codec = None;
+            }
+        }
+        bytes.clear();
+        serde_json::to_writer(&mut bytes, &essential)?;
+        if bytes.len() <= LIMIT {
+            return Ok(bytes);
+        }
+    }
+    // A future optional field must not make every status update fail.
+    let minimal = Stats {
+        input: report.input,
+        display: report.display,
+        audio: report.audio,
+        permissions: report.permissions,
+        pad_protocol: report.pad_protocol,
+        motors: report.motors,
+        bitrate: report.bitrate,
+        parity: report.parity,
+        retries: report.retries,
+        ..Default::default()
+    };
+    bytes.clear();
+    serde_json::to_writer(&mut bytes, &minimal)?;
+    anyhow::ensure!(bytes.len() <= LIMIT, "minimal status exceeds wire limit");
     Ok(bytes)
 }
 /// Metadata on the existing bounded queue, not another event queue.
@@ -890,6 +918,10 @@ mod tests {
         let measured: Stats = serde_json::from_slice(&wire).unwrap();
         assert_eq!(measured.pad_protocol, Some(true));
         assert_eq!(measured.motors, worst.motors);
+        assert_eq!(measured.permissions, worst.permissions);
+        worst.motors = Some([0; 4]);
+        let stop: Stats = serde_json::from_slice(&status_bytes(&worst).unwrap()).unwrap();
+        assert_eq!(stop.motors, Some([0; 4]));
         assert_eq!(
             serde_json::from_slice::<Stats>(&wire).unwrap().video,
             report.video

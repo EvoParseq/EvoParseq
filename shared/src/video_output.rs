@@ -105,9 +105,10 @@ pub struct LocalTiming {
     pub surface_dispatch: Timing,
     pub presentation_prepare: Timing,
     /// Host-side waits, not GPU execution time. Display wait can overlap audio.
-    pub display_event_wait: Timing,
-    pub decoder_slot_wait: Timing,
-    pub swapchain_acquire: Timing,
+    pub display_event_wait: SampleTime,
+    pub decoder_slot_wait: SampleTime,
+    pub swapchain_acquire: SampleTime,
+    pub swapchain_acquire_peak_ms: f64,
     pub present_call: Timing,
     /// Interval between accepted Present calls; not GPU/scanout timing.
     pub present_interval: Timing,
@@ -499,7 +500,8 @@ impl Queue {
         let ready = self
             .frames
             .iter()
-            .filter(|f| f.present_at.is_none_or(|at| at <= now))
+            .filter(|f| f.picture && f.present_at.is_none_or(|at| at <= now))
+            .take(2)
             .count();
         skip_display_for_backlog(ready)
             || (self.display_catch_up.aggressive && self.compute_display_backlog(now))
@@ -524,6 +526,7 @@ impl Queue {
             frame.present_at = present_at;
         }
     }
+    #[cfg(any(target_os = "linux", test))]
     pub fn decode_wait(&self, now: Instant) -> Option<Duration> {
         self.decode_wait_for_display(now, false)
     }
@@ -1062,6 +1065,9 @@ mod tests {
             queued.present_at = None;
         }
         assert!(queue.should_skip_display());
+        queue.set_last_packet(0, false);
+        assert!(!queue.should_skip_display());
+        queue.set_last_packet(0, true);
         assert_eq!(queue.pop().unwrap().timestamp_100ns, 1);
         assert_eq!(queue.pop().unwrap().timestamp_100ns, 2);
     }

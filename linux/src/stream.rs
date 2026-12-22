@@ -61,7 +61,7 @@ fn dequeue(
     window: &Window,
     now: Instant,
     deadline: &mut Instant,
-) -> Result<(Option<crate::video_output::Frame>, u64, bool)> {
+) -> Result<(Option<crate::video_output::Frame>, u64)> {
     let mut queue = window.frames.lock().unwrap();
     ensure!(queue.report.failure_stage.is_none(), "Video queue failed");
     let reset = queue.reset_generation;
@@ -69,7 +69,7 @@ fn dequeue(
     if let Some(wait) = wait {
         *deadline = (*deadline).min(now + wait);
     }
-    Ok((frame, reset, queue.should_skip_display()))
+    Ok((frame, reset))
 }
 // A fence wait or submission can overlap a stream restart. Keep the queue
 // unlocked across Vulkan calls and retire output from either kind of race.
@@ -77,7 +77,6 @@ fn submit_current(
     window: &Window,
     generation: u64,
     frame: crate::video_output::Frame,
-    skip: bool,
     submit: impl FnOnce(&crate::video_output::Frame) -> Result<bool>,
 ) -> Result<(u64, bool)> {
     let current = generation == window.frames.lock().unwrap().reset_generation;
@@ -85,13 +84,16 @@ fn submit_current(
     let selected = current && submit(&frame)?;
     let elapsed = started.elapsed();
     let mut queue = window.frames.lock().unwrap();
+    // Decide only after the slot wait and decode submission. Packets may
+    // arrive during either, and this lock is already held for accounting.
+    let skip = selected && frame.picture && queue.should_skip_display();
     if current && generation == queue.reset_generation && frame.picture {
         queue.report.record_decoder_input(frame.bytes.len());
         queue.report.local_timing.decoder_service.record(elapsed);
         if selected && !frame.idr {
             queue.observe_submission(elapsed);
         }
-        if skip && selected {
+        if skip {
             queue.report.display_updates_skipped += 1;
         }
     }
@@ -414,7 +416,7 @@ pub fn run(
                 sample = now + Duration::from_secs(1);
             }
             let mut deadline = sample;
-            let (frame, reset, skip) = dequeue(&window, now, &mut deadline)?;
+            let (frame, reset) = dequeue(&window, now, &mut deadline)?;
             if reset != generation {
                 decoder = Decoder::for_stream(context.clone(), config.format, video.hdr, requested);
                 generation = reset;
@@ -431,7 +433,7 @@ pub fn run(
                         .record(wait.elapsed());
                 }
                 let (next_generation, present) =
-                    submit_current(&window, generation, frame, skip, |frame| {
+                    submit_current(&window, generation, frame, |frame| {
                         decoder.submit_oriented(&frame.bytes, frame.codec, frame.rotation)
                     })?;
                 if generation != next_generation {
@@ -442,9 +444,9 @@ pub fn run(
                     if let Some(size) = decoder.frame_size() {
                         native.source = size;
                     }
-                    let shown = match decoder
-                        .present_with(&surface, extent, || native.before_present())
-                    {
+                    let shown = match decoder.present_with(&surface, extent, || {
+                        native.before_present(crate::event_log::enabled())
+                    }) {
                         Ok(shown) => shown,
                         Err(err) => {
                             surface = recover_surface(
@@ -456,7 +458,9 @@ pub fn run(
                                 video.hdr,
                                 &config,
                             )?;
-                            decoder.present_with(&surface, extent, || native.before_present())?
+                            decoder.present_with(&surface, extent, || {
+                                native.before_present(crate::event_log::enabled())
+                            })?
                         }
                     };
                     if shown {
@@ -498,7 +502,7 @@ fn paired_sink_keeps_decoder_deadlines_and_retires_old_generations() {
     let mut deadline = now + Duration::from_secs(1);
     assert!(dequeue(&window, now, &mut deadline).unwrap().0.is_none());
     assert!(runtime.block_on(video.frame(picture)).unwrap());
-    let (frame, generation, _) = dequeue(&window, now, &mut deadline).unwrap();
+    let (frame, generation) = dequeue(&window, now, &mut deadline).unwrap();
     let frame = frame.unwrap();
     assert_eq!(frame.bytes, picture);
     assert!(frame.idr && frame.picture);
@@ -507,7 +511,7 @@ fn paired_sink_keeps_decoder_deadlines_and_retires_old_generations() {
     assert!(!video.request_idr());
     assert!(runtime.block_on(video.frame(picture)).unwrap());
     video.configuration_changed();
-    let (old, reset, _) = dequeue(&window, now, &mut deadline).unwrap();
+    let (old, reset) = dequeue(&window, now, &mut deadline).unwrap();
     assert_ne!(generation, reset);
     assert!(old.is_none());
     window.panel.change(|s| s.audio = true);
@@ -637,14 +641,14 @@ fn restart_before_or_during_submission_never_presents_or_acknowledges_the_old_id
     };
     let stale = generation();
     restart();
-    let result = submit_current(&window, stale, frame(true), false, |_| {
+    let result = submit_current(&window, stale, frame(true), |_| {
         panic!("submitted a frame retired during the fence wait")
     })
     .unwrap();
     assert_eq!(result, (generation(), false));
     assert!(window.frames.lock().unwrap().report.waiting_for_idr);
 
-    let result = submit_current(&window, generation(), frame(true), false, |packet| {
+    let result = submit_current(&window, generation(), frame(true), |packet| {
         assert_eq!(packet.bytes, [1, 2, 3]);
         restart();
         Ok(true)
@@ -659,11 +663,29 @@ fn restart_before_or_during_submission_never_presents_or_acknowledges_the_old_id
         (true, true, true, false),
         (false, true, false, false),
     ] {
-        let result = submit_current(&window, generation(), frame(picture), skip, |_| {
+        let result = submit_current(&window, generation(), frame(picture), |_| {
+            if skip {
+                let mut queue = window.frames.lock().unwrap();
+                for stamp in [1, 2] {
+                    assert!(queue.submit_native_codec(
+                        vec![1, 2, 3],
+                        false,
+                        false,
+                        stamp,
+                        Codec::H264
+                    ));
+                    queue.set_last_packet(0, true);
+                }
+            }
             Ok(selected)
         })
         .unwrap();
         assert_eq!(result, (generation(), visible));
+        if skip {
+            let mut queue = window.frames.lock().unwrap();
+            assert_eq!(queue.report.display_updates_skipped, 1);
+            assert!(queue.pop().is_some() && queue.pop().is_some());
+        }
         assert!(!window.frames.lock().unwrap().report.waiting_for_idr);
     }
     restart();
@@ -679,7 +701,7 @@ fn restart_before_or_during_submission_never_presents_or_acknowledges_the_old_id
             q.report.frames_submitted
         );
     }
-    let error = submit_current(&window, generation(), frame(true), false, |_| {
+    let error = submit_current(&window, generation(), frame(true), |_| {
         anyhow::bail!("decoder failure")
     })
     .unwrap_err();

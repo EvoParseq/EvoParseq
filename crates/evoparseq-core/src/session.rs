@@ -1344,7 +1344,7 @@ async fn send_worker(
                         log::info!(target:crate::diagnostics::TARGET,"{stage} handoff_peak_us={handoff_peak_us:?} capture_to_sender_peak_us={source_peak_us:?} acquire_peak_us={:?} prepare_peak_us={:?} encode_peak_us={:?} retry_late_checks={} retry_wait_checks={} retry_exhausted_checks={} repeats_sent={}",peak(&worker.meters.acquire_peak),peak(&worker.meters.prepare_peak),peak(&worker.meters.encode_peak),retry.late,retry.waiting,retry.exhausted,retry.repeated);
                         handoff_peak_us=None;source_peak_us=None;
                         encoder_window=(queued_at_us,0,0,0);
-                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={idr_coalesced} redundant_retries={redundant_retries} stale_repairs={stale_repairs} primary_priority={primary_priority} retries_total={retries_total} retry_wire_bytes={retry_wire_bytes} repeat_plans={repeat_plans} gate_late_peak_us={gate_late_peak_us} limited_plans={limited_plans} retired_units={retired_units} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us} send_wake_peak_us={send_wake_peak_us} capture_hints={capture_hints} spacing_peak_us={spacing_peak_us} fec_rows_saved={fec_saved_rows} late_parity={late_parity} idr_guard_us={idr_guard_us} relay_refreshes={relay_refreshes}",
+                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={idr_coalesced} redundant_retries={redundant_retries} stale_repairs={stale_repairs} primary_priority={primary_priority} retries_total={retries_total} retry_wire_bytes={retry_wire_bytes} repeat_plans={repeat_plans} gate_late_peak_us={gate_late_peak_us} limited_plans={limited_plans} burst_credit_bytes={burst_credit_bytes} retired_units={retired_units} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us} send_wake_peak_us={send_wake_peak_us} capture_hints={capture_hints} spacing_peak_us={spacing_peak_us} fec_rows_saved={fec_saved_rows} late_parity={late_parity} idr_guard_us={idr_guard_us} relay_refreshes={relay_refreshes}",
                             relay_refreshes=crate::diagnostics::active_relay_refreshes(),
                             idr_coalesced=key_requests.coalesced,
                             redundant_retries=outbox.acknowledged,
@@ -1355,6 +1355,7 @@ async fn send_worker(
                             repeat_plans=repair.repeat_plans,
                             gate_late_peak_us=gate_timing.peak,
                             limited_plans=outbox.limited,
+                            burst_credit_bytes=std::mem::take(&mut outbox.surplus_used),
                             retired_units=repair.retired,
                             capture_hints=pressure.hints,
                             spacing_peak_us=pressure.peak,
@@ -1476,7 +1477,7 @@ async fn send_worker(
                 let sent_at=start.elapsed().as_micros() as u64;
                 let sent=crate::deadline::host_send(connection,&packet,start+Duration::from_micros(sending.expires())).await?;
                 controller.queued(began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,start.elapsed().as_micros() as u64);
-                if sent{controller.sent(sequence,packet.len()+64,sent_at)?;outbox.original_sent(packet.len()+64);}else{controller.abandoned(sequence)?;}
+                if sent{controller.sent(sequence,packet.len()+64,sent_at)?;outbox.original_sent(packet.len()+64,sent_at);}else{controller.abandoned(sequence)?;}
                 sequence=sequence.wrapping_add(1);
                 if !sent{
                     if sent_at>=expiry_log_at{
@@ -1714,6 +1715,9 @@ impl Av1Recovery {
 struct ReceiveTiming {
     last_video: Option<(u32, u32, u64)>,
     handling_since: Option<u64>,
+    repaired_by_fec: u64,
+    nack_reports: u64,
+    full_reports: u64,
     gap: u64,
     handling: u64,
     report_at: u64,
@@ -1735,7 +1739,10 @@ impl ReceiveTiming {
         self.handling = self.handling.max(now.saturating_sub(at));
         if now >= self.report_at {
             if self.report_at != 0 {
-                log::info!(target:crate::diagnostics::TARGET,"video_receive_window intra_unit_read_gap_peak_us={} handler_peak_us={}",self.gap,self.handling);
+                log::info!(target:crate::diagnostics::TARGET,"video_receive_window intra_unit_read_gap_peak_us={} handler_peak_us={} fec_recovered={} nack_reports={} full_nack_reports={}",self.gap,self.handling,self.repaired_by_fec,self.nack_reports,self.full_reports);
+                self.repaired_by_fec = 0;
+                self.nack_reports = 0;
+                self.full_reports = 0;
                 self.gap = 0;
                 self.handling = 0;
             }
@@ -1866,6 +1873,10 @@ async fn receive_frames(
             .encode(&body, &mut feedback)?;
             crate::deadline::send(connection,&feedback,Instant::now()+Duration::from_millis(20)).await?;
             sequence = sequence.wrapping_add(1);
+            if !request && missing_count>0 {
+                timing.nack_reports+=1;
+                timing.full_reports+=u64::from(missing_count==8);
+            }
             cadence.sent();if request {last_request=now;}
         }
         _=async {if let Some(panel)=&damage_panel{panel.av1_resync.notified().await;}},if damage_panel.is_some()=>{
@@ -1909,6 +1920,7 @@ async fn receive_frames(
         }
         assembly.push(header,payload,now).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=reassembly"))?;
         for sequence in assembly.take_recovered(){
+            timing.repaired_by_fec+=1;
             if ack.observe(sequence){if ack.newest==Some(sequence){newest_at=now;}cadence.force(now);}
             if let Some(panel)=&services.panel{panel.recovered.fetch_add(1,Ordering::Relaxed);}
         }

@@ -418,7 +418,11 @@ impl Decoder {
         report.frames_decoded = self.decoded;
         report.frames_presented = self.presented;
         report.local_timing.present_call = self.present_call.clone();
-        report.local_timing.swapchain_acquire = self.acquire.clone();
+        report.local_timing.swapchain_acquire = crate::video_output::SampleTime {
+            count: self.acquire.count,
+            latest_ms: self.acquire.latest_ms,
+        };
+        report.local_timing.swapchain_acquire_peak_ms = self.acquire.peak_ms;
         report.local_timing.presentation_prepare = self.prepare.clone();
         describe_decoder(
             report,

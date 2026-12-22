@@ -277,10 +277,13 @@ impl Repair {
         let s = self.history.get_mut(pos).or(current).unwrap();
         let seq = s.sequence(i);
         let data = s.part(i, limit);
-        if queue
-            .as_mut()
-            .is_some_and(|q| !q.can_plan((crate::protocol::HEADER + data.len()) as u16))
-        {
+        if queue.as_mut().is_some_and(|q| {
+            !q.admit(
+                (crate::protocol::HEADER + data.len()) as u16,
+                &request,
+                repeated,
+            )
+        }) {
             return Ok(false);
         }
         Header {
@@ -429,6 +432,10 @@ pub struct Outbox {
     queue: VecDeque<Queued>,
     retry_credit: usize,
     allowance: usize,
+    // Byte counters only. No additional queued packet or media storage.
+    surplus: usize,
+    surplus_until: u64,
+    pub surplus_used: u64,
     pub limited: u64,
     pub retry_wire: u64,
     pub acknowledged: u64,
@@ -442,6 +449,9 @@ impl Default for Outbox {
             queue: VecDeque::with_capacity(4),
             retry_credit: MAX_DATAGRAM + 64,
             allowance: Self::BURST,
+            surplus: 0,
+            surplus_until: 0,
+            surplus_used: 0,
             limited: 0,
             retry_wire: 0,
             acknowledged: 0,
@@ -455,6 +465,25 @@ impl Outbox {
     const BURST: usize = 4 * (MAX_DATAGRAM + 64);
 
     // Charge the actual candidate size before marking it attempted.
+    // Only first repairs of explicitly reported clusters on short paths
+    // can use recent overflow. Admission, pacing and arrival checks still
+    // apply, including the primary-video priority and the four-entry limit.
+    fn admit(&mut self, datagram: u16, request: &Request<'_>, repeated: bool) -> bool {
+        let needed = (usize::from(datagram) + 64).saturating_sub(self.allowance);
+        if needed > 0
+            && !self.is_full()
+            && !repeated
+            && request.missing.len() >= 2
+            && (1..=25_000).contains(&request.rtt)
+            && request.now < self.surplus_until
+            && self.surplus >= needed
+        {
+            self.allowance += needed;
+            self.surplus -= needed;
+            self.surplus_used += needed as u64;
+        }
+        self.can_plan(datagram)
+    }
     pub fn can_plan(&mut self, datagram: u16) -> bool {
         if self.is_full() {
             return false;
@@ -473,6 +502,7 @@ impl Outbox {
         self.queue.is_empty()
     }
     pub fn clear(&mut self) {
+        self.surplus = 0;
         self.queue.clear();
     }
     // The queued datagram itself reserves the sequence until successful
@@ -528,11 +558,22 @@ impl Outbox {
     // The existing pacer charges all wire bytes. While primary data is
     // pending, allow one initial retry and earn one retry byte per four
     // original bytes. Don't delay the last repair of an idle desktop.
-    pub fn original_sent(&mut self, wire: usize) {
+    pub fn original_sent(&mut self, wire: usize, now: u64) {
         // Across both busy and idle periods, at most one retry byte per
         // eight original wire bytes plus the bounded initial burst. A stale
         // reservation is not refunded, so churn cannot create new credit.
-        self.allowance = self.allowance.saturating_add(wire / 8).min(Self::BURST);
+        // Keep only credit otherwise discarded at the bucket cap, for a
+        // fixed 50 ms epoch. A new transmission cannot refresh old credit.
+        let earned = self.allowance.saturating_add(wire / 8);
+        self.allowance = earned.min(Self::BURST);
+        if now >= self.surplus_until {
+            self.surplus = 0;
+            self.surplus_until = now.saturating_add(50_000);
+        }
+        self.surplus = self
+            .surplus
+            .saturating_add(earned - self.allowance)
+            .min(2 * (MAX_DATAGRAM + 64));
         self.retry_credit = self
             .retry_credit
             .saturating_add(wire / 4)
@@ -801,15 +842,15 @@ mod tests {
         q.pop();
         assert!(!plan(&mut repair, &mut q, &mut current, 11_999, 0));
         assert_eq!(q.limited, 1);
-        q.original_sent(1000);
+        q.original_sent(1000, 1);
         assert!(plan(&mut repair, &mut q, &mut current, 12_001, 32));
         repair.retry_sent(Some(&mut current), q.next(12_001).unwrap(), 12_001);
         q.pop();
-        q.original_sent(1000);
+        q.original_sent(1000, 1);
         assert!(plan(&mut repair, &mut q, &mut current, 12_002, 0));
         repair.retry_sent(Some(&mut current), q.next(12_002).unwrap(), 12_002);
         q.pop();
-        q.original_sent(1000);
+        q.original_sent(1000, 1);
         assert!(!plan(&mut repair, &mut q, &mut current, 24_000, 0));
         assert!(plan(&mut repair, &mut q, &mut current, 24_000, 32));
         q.pop();
@@ -955,7 +996,7 @@ mod tests {
         // Fund a new burst after the acknowledged reservation. This test
         // exercises the separate send-time pacing and deadline checks.
         for _ in 0..8 {
-            q.original_sent(packet.len() + 64);
+            q.original_sent(packet.len() + 64, 1);
         }
         for expiry in [1, 5500, 100_000, 100_000] {
             assert!(q.push(&packet, expiry, Kind::Retry).unwrap());
@@ -984,7 +1025,7 @@ mod tests {
         assert!(q.queue[0].kind == Kind::Retry);
         assert!(q.ready(3, 5000, &pacer, None).is_some());
         for _ in 0..4 {
-            q.original_sent(1164);
+            q.original_sent(1164, 1);
         }
         assert!(q.ready(4, 5000, &pacer, Some(&frame)).is_some());
         frame.queued_at_us = 0;
@@ -994,6 +1035,38 @@ mod tests {
         assert!(q.ready(10_000, 5000, &pacer, None).is_none());
     }
 
+    #[test]
+    fn burst_credit_is_earned_expires_and_cannot_fund_duplicates() {
+        let mut q = Outbox::default();
+        for _ in 0..64 {
+            q.original_sent(1024, 10);
+        }
+        assert_eq!(q.surplus, 2 * (MAX_DATAGRAM + 64));
+        q.allowance = 0;
+        let mut req = Request {
+            ack: Ack::default(),
+            missing: &[1, 2],
+            rtt: 4000,
+            now: 20,
+        };
+        assert!(!q.admit(1000, &req, true));
+        req.missing = &[1];
+        assert!(!q.admit(1000, &req, false));
+        req.missing = &[1, 2];
+        req.rtt = 25_001;
+        assert!(!q.admit(1000, &req, false));
+        req.rtt = 8000;
+        assert!(q.admit(1000, &req, false));
+        assert_eq!((q.allowance, q.surplus_used), (1064, 1064));
+        q.allowance = 0;
+        req.now = 50010;
+        assert!(!q.admit(1000, &req, false));
+        q.original_sent(1024, 50010);
+        assert_eq!((q.allowance, q.surplus), (128, 0));
+        q.original_sent(100_000, 51000);
+        q.clear();
+        assert_eq!(q.surplus, 0);
+    }
     #[test]
     fn idle_feedback_cannot_bypass_the_wire_allowance() {
         let mut q = Outbox::default();
@@ -1015,7 +1088,7 @@ mod tests {
         assert_eq!(q.limited, 2);
         assert!(q.push(&packet, 200_000, Kind::Parity).unwrap());
         for _ in 0..8 {
-            q.original_sent(cost);
+            q.original_sent(cost, 1);
         }
         assert!(q.can_plan(1100));
         assert!(q.push(&packet, 200_000, Kind::Retry).unwrap());
