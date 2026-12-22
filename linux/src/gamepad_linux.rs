@@ -199,3 +199,41 @@ impl Drop for Devices {
         unsafe { SDL_QuitSubSystem(SUBSYSTEM) };
     }
 }
+
+#[test]
+#[ignore = "Runs only on disposable Linux CI runners without physical controllers"]
+fn isolated_linux_virtual_pad() {
+    unsafe extern "C" {
+        fn SDL_JoystickAttachVirtual(kind: i32, axes: i32, buttons: i32, hats: i32) -> i32;
+        fn SDL_JoystickDetachVirtual(index: i32) -> i32;
+        fn SDL_JoystickSetVirtualButton(joystick: *mut c_void, button: i32, value: u8) -> i32;
+        fn SDL_JoystickSetVirtualAxis(joystick: *mut c_void, axis: i32, value: i16) -> i32;
+    }
+    let mut devices = Devices::new().unwrap();
+    // SAFETY: SDL is initialized on this thread. Only operate on the virtual
+    // joystick owned by the test. Its controller stays open until detachment.
+    unsafe {
+        assert_eq!(SDL_NumJoysticks(), 0);
+        const GAME_CONTROLLER: i32 = 1;
+        let index = SDL_JoystickAttachVirtual(GAME_CONTROLLER, 6, 15, 0);
+        assert!(index >= 0);
+        assert!(devices.read(4).is_none());
+        assert!(devices.read(0).is_some());
+        let pad = devices.pads[0].as_ref().unwrap();
+        assert_eq!(pad.id, SDL_JoystickGetDeviceInstanceID(index));
+        let joystick = SDL_GameControllerGetJoystick(pad.raw.as_ptr());
+        assert!(!joystick.is_null());
+        assert_eq!(SDL_JoystickSetVirtualButton(joystick, 0, 1), 0);
+        assert_eq!(SDL_JoystickSetVirtualAxis(joystick, 0, i16::MAX), 0);
+        devices.updated = Instant::now();
+        devices.discovery = Instant::now();
+        let pressed = devices.read(0).unwrap();
+        assert_eq!(pressed.buttons & 0x1000, 0x1000);
+        assert!(pressed.lx > 0);
+        devices.rumble(0, 10, 20);
+        devices.rumble(0, 0, 0);
+        assert_eq!(SDL_JoystickDetachVirtual(index), 0);
+        assert!(devices.read(0).is_none());
+        assert!(devices.pads[0].is_none());
+    }
+}

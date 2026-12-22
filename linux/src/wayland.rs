@@ -312,6 +312,44 @@ fn scan(code: u32) -> Option<usize> {
         _ => return None,
     })
 }
+fn keyboard_input(window: &Window, key: u32, down: bool) {
+    let panel = &window.panel;
+    let Some(key) = scan(key) else { return };
+
+    let current = panel.state();
+    if panel.clipboard_key(1, key, down, current.pressed(key)) {
+        return;
+    }
+    if down
+        && (current.pressed(29) || current.pressed(157))
+        && (current.pressed(42) || current.pressed(54))
+        && !current.pressed(56)
+        && !current.pressed(184)
+    {
+        match key {
+            34 => {
+                window.toggle_input();
+                return;
+            }
+            24 => {
+                panel.release();
+                window.toggle_overlay();
+                return;
+            }
+            35 => {
+                let mut controls = window.controls();
+                controls.overlay_hidden = !controls.overlay_hidden;
+                window.set_controls(controls);
+                return;
+            }
+            _ => {}
+        }
+    }
+    if current.input != 0 {
+        panel.change(|v| v.key(key, down));
+    }
+}
+
 events!(wl_keyboard, WlKeyboard, |s, keyboard, event, _q| {
     if s.keyboard.as_ref() != Some(keyboard) {
         return;
@@ -332,40 +370,7 @@ events!(wl_keyboard, WlKeyboard, |s, keyboard, event, _q| {
             state: WEnum::Value(state),
             ..
         } if s.focused => {
-            let Some(key) = scan(key) else { return };
-            let down = state == wl_keyboard::KeyState::Pressed;
-            let current = panel.state();
-            if panel.clipboard_key(1, key, down, current.pressed(key)) {
-                return;
-            }
-            if down
-                && (current.pressed(29) || current.pressed(157))
-                && (current.pressed(42) || current.pressed(54))
-                && !current.pressed(56)
-                && !current.pressed(184)
-            {
-                match key {
-                    34 => {
-                        s.window.toggle_input();
-                        return;
-                    }
-                    24 => {
-                        panel.release();
-                        s.window.toggle_overlay();
-                        return;
-                    }
-                    35 => {
-                        let mut controls = s.window.controls();
-                        controls.overlay_hidden = !controls.overlay_hidden;
-                        s.window.set_controls(controls);
-                        return;
-                    }
-                    _ => {}
-                }
-            }
-            if current.input != 0 {
-                panel.change(|v| v.key(key, down));
-            }
+            keyboard_input(&s.window, key, state == wl_keyboard::KeyState::Pressed);
         }
         _ => {}
     }
@@ -491,7 +496,7 @@ mod tests {
 
 #[test]
 #[ignore = "Requires the isolated Mutter compositor in CI"]
-fn isolated_wayland_session() {
+fn isolated_linux_wayland_session() {
     let window = Arc::new(Window::new(Default::default()));
     let mut native = Native::new(window.clone(), (1920, 1080)).unwrap();
     native.dispatch().unwrap();
@@ -510,4 +515,49 @@ fn isolated_wayland_session() {
     native.dispatch().unwrap();
     assert!(window.closing.load(Ordering::Acquire));
     assert!(!window.controller_active());
+}
+
+#[test]
+fn keyboard_hid_and_local_shortcuts_are_separate() {
+    let window = Window::new(Default::default());
+    let panel = &window.panel;
+    let key = |key, down| keyboard_input(&window, key, down);
+    panel.change(|s| s.input = 0);
+    key(30, true);
+    assert!(!panel.state().pressed(30));
+    panel.change(|s| s.input = ABSOLUTE);
+    key(97, true);
+    key(54, true);
+    key(100, true);
+    key(24, true);
+    assert!(window.overlay_collapsed.load(Ordering::Acquire));
+    assert!(panel.state().pressed(24));
+    key(24, false);
+    key(100, false);
+    key(24, true);
+    assert!(!window.overlay_collapsed.load(Ordering::Acquire));
+    assert!(!panel.state().pressed(157));
+    key(29, true);
+    key(42, true);
+    key(35, true);
+    assert!(window.controls().overlay_hidden);
+    assert!(!panel.state().pressed(42));
+    key(29, true);
+    key(47, true);
+    assert!(!panel.state().pressed(47));
+    key(29, false);
+    key(47, true);
+    assert!(panel.state().pressed(47));
+    panel.release();
+    assert!(!panel.state().pressed(47));
+    key(255, true);
+    for code in [
+        96, 97, 98, 99, 100, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 125, 126, 127,
+    ] {
+        key(code, true);
+        let index = scan(code).unwrap();
+        assert!(index >= 128 && panel.state().pressed(index));
+        key(code, false);
+        assert!(!panel.state().pressed(index));
+    }
 }

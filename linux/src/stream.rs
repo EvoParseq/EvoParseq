@@ -17,18 +17,14 @@ use std::{
 #[path = "wayland.rs"]
 mod wayland;
 
-fn receive(
+fn sink(
     window: &Window,
-    settings: Settings,
-    network: network::Settings,
-    turn: network::Service,
-) -> Result<()> {
-    let keys = crate::identity::load_secure(&settings.identity)?;
-    let mut provider = turn.provider(network);
-    let mut video = Video::new(
-        settings.video.codec,
+    codec: evoparseq_core::config::VideoCodec,
+) -> impl session::VideoSink + '_ {
+    Video::new(
+        codec,
         window.panel.clone(),
-        |bytes: &[u8], info: PacketInfo, at| {
+        move |bytes: &[u8], info: PacketInfo, at| {
             let mut queue = window.frames.lock().unwrap();
             let mut buffer = queue.take_buffer();
             buffer.extend_from_slice(bytes);
@@ -42,7 +38,7 @@ fn receive(
             window.wake.notify_one();
             accepted
         },
-        || {
+        move || {
             window
                 .frames
                 .lock()
@@ -50,7 +46,7 @@ fn receive(
                 .take_keyframe_request(Instant::now())
                 .is_some()
         },
-        || {
+        move || {
             window
                 .frames
                 .lock()
@@ -58,7 +54,35 @@ fn receive(
                 .encoder_rebuilt(Instant::now());
             window.wake.notify_one();
         },
-    );
+    )
+}
+
+fn dequeue(
+    window: &Window,
+    now: Instant,
+    deadline: &mut Instant,
+) -> Result<(Option<crate::video_output::Frame>, u64, bool)> {
+    let mut queue = window.frames.lock().unwrap();
+    ensure!(queue.report.failure_stage.is_none(), "Video queue failed");
+    let reset = queue.reset_generation;
+    let frame = match queue.decode_wait(now) {
+        Some(wait) if !wait.is_zero() => {
+            *deadline = (*deadline).min(now + wait);
+            None
+        }
+        _ => queue.pop(),
+    };
+    Ok((frame, reset, queue.should_skip_display()))
+}
+fn receive(
+    window: &Window,
+    settings: Settings,
+    network: network::Settings,
+    turn: network::Service,
+) -> Result<()> {
+    let keys = crate::identity::load_secure(&settings.identity)?;
+    let mut provider = turn.provider(network);
+    let mut video = sink(window, settings.video.codec);
     let stop = async {
         window.stop.notified().await;
         Ok(())
@@ -136,19 +160,7 @@ pub fn run(
                 sample = now + Duration::from_secs(1);
             }
             let mut deadline = sample;
-            let (frame, reset, skip) = {
-                let mut queue = window.frames.lock().unwrap();
-                ensure!(queue.report.failure_stage.is_none(), "Video queue failed");
-                let reset = queue.reset_generation;
-                let frame = match queue.decode_wait(now) {
-                    Some(wait) if !wait.is_zero() => {
-                        deadline = deadline.min(now + wait);
-                        None
-                    }
-                    _ => queue.pop(),
-                };
-                (frame, reset, queue.should_skip_display())
-            };
+            let (frame, reset, skip) = dequeue(&window, now, &mut deadline)?;
             if reset != generation {
                 decoder = Decoder::new(context.clone(), config.format);
                 generation = reset;
@@ -231,4 +243,52 @@ pub fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("Session worker failed"))?;
     result.and(outcome)
+}
+
+#[test]
+fn paired_sink_keeps_decoder_deadlines_and_retires_old_generations() {
+    use evoparseq_core::config::VideoCodec;
+    use session::VideoSink;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let data = include_bytes!("../tests/data/h264-40-frames.bin");
+    let len = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
+    let picture = &data[4..4 + len];
+    let window = Window::new(Default::default());
+    let mut video = sink(&window, VideoCodec::H264);
+    assert!(runtime.block_on(video.frame(&[])).is_err());
+    let now = Instant::now();
+    let mut deadline = now + Duration::from_secs(1);
+    assert!(dequeue(&window, now, &mut deadline).unwrap().0.is_none());
+    assert!(runtime.block_on(video.frame(picture)).unwrap());
+    let (frame, generation, _) = dequeue(&window, now, &mut deadline).unwrap();
+    let frame = frame.unwrap();
+    assert_eq!(frame.bytes, picture);
+    assert!(frame.idr && frame.picture);
+    assert_eq!(frame.present_at, None);
+    window.frames.lock().unwrap().recycle(frame.bytes);
+    assert!(!video.request_idr());
+    assert!(runtime.block_on(video.frame(picture)).unwrap());
+    video.configuration_changed();
+    let (old, reset, _) = dequeue(&window, now, &mut deadline).unwrap();
+    assert_ne!(generation, reset);
+    assert!(old.is_none());
+    window.panel.change(|s| s.audio = true);
+    window
+        .panel
+        .playout
+        .lock()
+        .unwrap()
+        .observe(1000, now + Duration::from_millis(28), now);
+    assert!(runtime.block_on(video.frame_timed(picture, 1000)).unwrap());
+    assert!(dequeue(&window, now, &mut deadline).unwrap().0.is_none());
+    assert!(deadline > now && deadline <= now + Duration::from_millis(28));
+    let frame = dequeue(&window, now + Duration::from_millis(50), &mut deadline)
+        .unwrap()
+        .0
+        .unwrap();
+    assert!(frame.present_at.is_some());
+    window.frames.lock().unwrap().fail("synthetic-close", None);
+    assert!(dequeue(&window, now, &mut deadline).is_err());
 }

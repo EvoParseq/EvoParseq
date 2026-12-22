@@ -118,6 +118,50 @@ pub fn start(panel: &Arc<Panel>) -> Result<Output> {
         .map_err(|_| anyhow::anyhow!("Audio sink already attached"))?;
     Ok(output)
 }
+fn enqueue(panel: &Panel, playback: &mut (Decode, rtrb::Producer<[i16; 2]>), packet: Packet) {
+    let now = Instant::now();
+    let timestamp = packet.timestamp_us;
+    let desired = panel.state();
+    if !desired.audio || desired.codec != packet.codec {
+        return;
+    }
+    let (decoder, output) = playback;
+    if let Ok(samples) = decoder.packet(packet) {
+        let space = output.slots();
+        if space < samples.len() / 2 {
+            return;
+        }
+        let at = now + Duration::from_secs_f64((3072 - space) as f64 / RATE as f64);
+        for pair in samples.chunks_exact(2) {
+            let _ = output.push([pair[0], pair[1]]);
+        }
+        panel.playout.lock().unwrap().observe(timestamp, at, now);
+    } else {
+        *decoder = Decode::default();
+    }
+}
+fn fill(
+    panel: &Panel,
+    input: &mut rtrb::Consumer<[i16; 2]>,
+    bytes: &mut [u8],
+    requested: usize,
+) -> usize {
+    let frames = (bytes.len() / 4).min(if requested == 0 { 480 } else { requested });
+    let mut active = false;
+    if !panel.state().audio {
+        while input.pop().is_ok() {}
+    }
+    for dst in bytes[..frames * 4].chunks_exact_mut(4) {
+        let frame = input.pop().ok();
+        active |= frame.is_some();
+        let [l, r] = frame.unwrap_or_default();
+        dst[..2].copy_from_slice(&l.to_le_bytes());
+        dst[2..].copy_from_slice(&r.to_le_bytes());
+    }
+    panel.playback.store(active, Ordering::Release);
+    frames * 4
+}
+
 fn play(
     rx: pw::channel::Receiver<Command>,
     panel: Weak<Panel>,
@@ -153,26 +197,7 @@ fn play(
             quit.quit();
             return;
         };
-        let now = Instant::now();
-        let timestamp = packet.timestamp_us;
-        let desired = panel.state();
-        if !desired.audio || desired.codec != packet.codec {
-            return;
-        }
-        let (decoder, output) = &mut *playback.borrow_mut();
-        if let Ok(samples) = decoder.packet(packet) {
-            let space = output.slots();
-            if space < samples.len() / 2 {
-                return;
-            }
-            let at = now + Duration::from_secs_f64((3072 - space) as f64 / RATE as f64);
-            for pair in samples.chunks_exact(2) {
-                let _ = output.push([pair[0], pair[1]]);
-            }
-            panel.playout.lock().unwrap().observe(timestamp, at, now);
-        } else {
-            *decoder = Decode::default();
-        }
+        enqueue(&panel, &mut playback.borrow_mut(), packet);
     });
     let _listener = stream
         .add_local_listener_with_user_data(())
@@ -185,23 +210,9 @@ fn play(
                 return;
             };
             let Some(panel) = panel.upgrade() else { return };
-            let enabled = panel.state().audio;
-            let size = data.data().map_or(0, |bytes| {
-                let frames = (bytes.len() / 4).min(if requested == 0 { 480 } else { requested });
-                let mut active = false;
-                if !enabled {
-                    while input.pop().is_ok() {}
-                }
-                for dst in bytes[..frames * 4].chunks_exact_mut(4) {
-                    let frame = input.pop().ok();
-                    active |= frame.is_some();
-                    let [l, r] = frame.unwrap_or_default();
-                    dst[..2].copy_from_slice(&l.to_le_bytes());
-                    dst[2..].copy_from_slice(&r.to_le_bytes());
-                }
-                panel.playback.store(active, Ordering::Release);
-                frames * 4
-            });
+            let size = data
+                .data()
+                .map_or(0, |bytes| fill(&panel, &mut input, bytes, requested));
             let chunk = data.chunk_mut();
             *chunk.offset_mut() = 0;
             *chunk.stride_mut() = 4;
@@ -266,4 +277,61 @@ mod tests {
             );
         }
     }
+}
+
+#[test]
+fn stereo_queue_bounds_latency_and_silences_underrun_and_mute() {
+    let panel = Panel::default();
+    let (producer, mut input) = rtrb::RingBuffer::new(3072);
+    let mut playback = (Decode::default(), producer);
+    let packet = || Packet {
+        codec: Codec::Pcm,
+        timestamp_us: 1000,
+        bytes: vec![1, 0, 255, 255],
+    };
+    panel.change(|s| {
+        s.audio = false;
+        s.codec = Codec::Pcm;
+    });
+    enqueue(&panel, &mut playback, packet());
+    assert_eq!(input.slots(), 0);
+    panel.change(|s| s.audio = true);
+    enqueue(
+        &panel,
+        &mut playback,
+        Packet {
+            codec: Codec::Aac,
+            ..packet()
+        },
+    );
+    assert_eq!(input.slots(), 0);
+    for _ in 0..3073 {
+        enqueue(&panel, &mut playback, packet());
+    }
+    assert_eq!(input.slots(), 3072);
+    let mut bytes = [0xaa; 11];
+    assert_eq!(fill(&panel, &mut input, &mut bytes, 1), 4);
+    assert_eq!(&bytes[..4], &[1, 0, 255, 255]);
+    assert!(panel.playback.load(Ordering::Acquire));
+    assert_eq!(bytes[4], 0xaa);
+    panel.change(|s| s.audio = false);
+    assert_eq!(fill(&panel, &mut input, &mut bytes, 0), 8);
+    assert_eq!(input.slots(), 0);
+    assert_eq!(&bytes[..8], &[0; 8]);
+    assert_eq!(bytes[8], 0xaa);
+    panel.change(|s| s.audio = true);
+    fill(&panel, &mut input, &mut bytes, 2);
+    assert!(!panel.playback.load(Ordering::Acquire));
+    panel.change(|s| s.codec = Codec::Aac);
+    enqueue(
+        &panel,
+        &mut playback,
+        Packet {
+            codec: Codec::Aac,
+            bytes: vec![0xff],
+            ..packet()
+        },
+    );
+    assert_eq!(input.slots(), 0);
+    assert!(playback.0.aac.is_none());
 }
