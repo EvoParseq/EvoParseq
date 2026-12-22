@@ -658,7 +658,7 @@ fn isolated_linux_wayland_session() {
         }
         // Reconcile each constraint with the live compositor before switching.
         let mut controls = window.controls();
-        controls.capture = crate::session_controls::Capture::Both;
+        controls.capture = crate::session_controls::Capture::Mouse;
         window.set_controls(controls);
         native.dispatch().unwrap();
         native.queue.roundtrip(&mut native.state).unwrap();
@@ -748,4 +748,26 @@ fn keyboard_hid_and_local_shortcuts_are_separate() {
         key(code, false);
         assert!(!panel.state().pressed(index));
     }
+}
+
+#[test]
+#[ignore = "Requires the isolated Sway compositor in CI"]
+fn isolated_linux_keyboard_inhibitor() {
+    let runtime = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+    let socket = std::os::unix::net::UnixStream::connect(runtime.join("wayland-1")).unwrap();
+    let conn = Connection::from_socket(socket).unwrap();
+    let (globals, queue) = registry_queue_init::<State>(&conn).unwrap();
+    let q = &queue.handle();
+    let compositor: wl_compositor::WlCompositor = globals.bind(q, 1..=4, ()).unwrap();
+    let surface = compositor.create_surface(q, ());
+    let mut shortcuts = crate::wayland_keys::Shortcuts::new(conn.clone(), surface.clone()).unwrap();
+    assert!(shortcuts.available());
+    for requested in [true, true, false, true, false] {
+        shortcuts.update(requested);
+        conn.roundtrip().unwrap();
+        assert_eq!(shortcuts.requested(), requested);
+    }
+    drop(shortcuts);
+    surface.destroy();
+    conn.roundtrip().unwrap();
 }

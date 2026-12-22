@@ -20,7 +20,7 @@ mutter --headless --wayland --no-x11 --virtual-monitor=800x600 --virtual-monitor
 compositor=$!
 pipewire >"$XDG_RUNTIME_DIR/pipewire.log" 2>&1 &
 audio=$!
-trap 'kill "$compositor" "$audio" 2>/dev/null || true; cat "$log" "$XDG_RUNTIME_DIR/pipewire.log"; rm -rf "$XDG_RUNTIME_DIR"' EXIT
+trap 'if [[ -n "${sway_pid:-}" ]]; then kill "$sway_pid" 2>/dev/null || true; cat "$XDG_RUNTIME_DIR/sway.log"; fi; kill "$compositor" "$audio" 2>/dev/null || true; cat "$log" "$XDG_RUNTIME_DIR/pipewire.log"; rm -rf "$XDG_RUNTIME_DIR"' EXIT
 for attempt in {1..80}; do
     if test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" && test -S "$PIPEWIRE_RUNTIME_DIR/$PIPEWIRE_REMOTE"; then break; fi
     kill -0 "$compositor" "$audio"
@@ -29,6 +29,17 @@ done
 test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
 test -S "$PIPEWIRE_RUNTIME_DIR/$PIPEWIRE_REMOTE"
 if [[ " $* " == *" isolated_linux_ "* ]]; then
+    # Standalone Mutter lacks GNOME Shell's shortcut permission dialog.
+    printf 'seat seat0 fallback true\n' >"$XDG_RUNTIME_DIR/sway.conf"
+    WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_HEADLESS_OUTPUTS=1 \
+        sway -c "$XDG_RUNTIME_DIR/sway.conf" >"$XDG_RUNTIME_DIR/sway.log" 2>&1 &
+    sway_pid=$!
+    for attempt in {1..80}; do
+        if test -S "$XDG_RUNTIME_DIR/wayland-1"; then break; fi
+        kill -0 "$sway_pid"
+        sleep 0.1
+    done
+    test -S "$XDG_RUNTIME_DIR/wayland-1"
     /usr/bin/python3 "$(dirname "$0")/seat.py" "$compositor" "$@"
 else
     "$@"

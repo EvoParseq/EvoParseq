@@ -80,6 +80,10 @@ impl Shortcuts {
             _registry: registry,
         })
     }
+    #[cfg(test)]
+    pub fn requested(&self) -> bool {
+        self.state.requested && self.state.inhibitor.is_some()
+    }
     pub fn available(&self) -> bool {
         self.state.manager.is_some() && self.state.seat.is_some()
     }
