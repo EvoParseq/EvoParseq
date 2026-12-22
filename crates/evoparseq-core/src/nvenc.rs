@@ -281,7 +281,7 @@ impl RecoveryQuality {
         let Some((at, bytes)) = self.last else {
             return 19;
         };
-        if at.elapsed().as_secs() >= 2 || self.rate == 0 {
+        if at.elapsed().as_secs() >= 2 || self.rate == 0 || fps == 0 {
             return 19;
         }
         let budget = u64::from(self.rate) / 8 / u64::from(fps);
@@ -537,24 +537,23 @@ impl Encoder {
         }
         .validate()?;
         let mut config = configuration(*self.config, video, self.rows);
+        status(self.reconfigure(video, &mut config), "bitrate_update")?;
+        *self.config = config;
+        self.video = video;
+        Ok(())
+    }
+    fn reconfigure(&mut self, video: Video, config: &mut NV_ENC_CONFIG) -> NVENCSTATUS {
         let mut params = NV_ENC_RECONFIGURE_PARAMS {
             version: VERSION.reconfigure_params_ver(),
-            reInitEncodeParams: initialization(video, &mut config),
+            reInitEncodeParams: initialization(video, config),
             ..pod()
         };
         params
             .reInitEncodeParams
             .set_reportSliceOffsets(u32::from(!self.offsets.is_empty()));
-        // SAFETY: session/configuration remain alive through this synchronous call.
-        unsafe {
-            status(
-                (self.api.table.nvEncReconfigureEncoder.unwrap())(self.session, &mut params),
-                "bitrate_update",
-            )?;
-        }
-        *self.config = config;
-        self.video = video;
-        Ok(())
+        // SAFETY: the previous bitstream has been unlocked and its input
+        // unmapped. The configuration remains live throughout this call.
+        unsafe { (self.api.table.nvEncReconfigureEncoder.unwrap())(self.session, &mut params) }
     }
     fn recovery_quality(&mut self) {
         if !self.video.evohevc || self.recovery.unsupported || !self.force.get() {
@@ -568,15 +567,7 @@ impl Encoder {
             return;
         }
         config.rcParams.constQP.qpIntra = qp;
-        let mut params = NV_ENC_RECONFIGURE_PARAMS {
-            version: VERSION.reconfigure_params_ver(),
-            reInitEncodeParams: initialization(self.video, &mut config),
-            ..pod()
-        };
-        // SAFETY: the previous bitstream has been unlocked and its input
-        // unmapped. The configuration remains live throughout this call.
-        let rc =
-            unsafe { (self.api.table.nvEncReconfigureEncoder.unwrap())(self.session, &mut params) };
+        let rc = self.reconfigure(self.video, &mut config);
         if rc == NVENCSTATUS::SUCCESS {
             *self.config = config;
         } else {
@@ -1362,6 +1353,7 @@ mod tests {
             );
             assert_eq!(enc.recovery.unsupported, fail.is_some());
             enc.recovery.last = Some((Instant::now(), 150000));
+            assert_eq!(enc.recovery.target(0, 28), 19);
             assert_eq!(enc.recovery.target(60, 28), 29);
             assert_eq!(enc.recovery.target(60, 19), 22);
             enc.recovery.last = Some((Instant::now() - Duration::from_secs(3), 300000));
