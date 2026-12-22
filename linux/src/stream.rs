@@ -71,6 +71,29 @@ fn dequeue(
     }
     Ok((frame, reset, queue.should_skip_display()))
 }
+// A fence wait or submission can overlap a stream restart. Keep the queue
+// unlocked across Vulkan calls and retire output from either kind of race.
+fn submit_current(
+    window: &Window,
+    generation: u64,
+    frame: crate::video_output::Frame,
+    skip: bool,
+    submit: impl FnOnce(&crate::video_output::Frame) -> Result<bool>,
+) -> Result<(u64, bool)> {
+    let current = generation == window.frames.lock().unwrap().reset_generation;
+    let selected = current && submit(&frame)?;
+    let mut queue = window.frames.lock().unwrap();
+    queue.recycle(frame.bytes);
+    let current = generation == queue.reset_generation;
+    if current && frame.idr {
+        queue.recovered(Instant::now());
+    }
+    Ok((
+        queue.reset_generation,
+        current && selected && frame.picture && !skip,
+    ))
+}
+
 fn receive(
     window: &Window,
     settings: Settings,
@@ -201,24 +224,14 @@ pub fn run(
                 if decoder.available()? == 0 {
                     decoder.wait_for_slot()?;
                 }
-                // A fence wait can overlap a stream restart. Never hold the
-                // receiver's queue mutex across Vulkan submission.
-                let selected = generation == window.frames.lock().unwrap().reset_generation;
-                let selected = selected
-                    && decoder.submit_oriented(&frame.bytes, frame.codec, frame.rotation)?;
-                let next_generation = {
-                    let mut queue = window.frames.lock().unwrap();
-                    queue.recycle(frame.bytes);
-                    let current = generation == queue.reset_generation;
-                    if current && frame.idr {
-                        queue.recovered(Instant::now());
-                    }
-                    queue.reset_generation
-                };
+                let (next_generation, present) =
+                    submit_current(&window, generation, frame, skip, |frame| {
+                        decoder.submit_oriented(&frame.bytes, frame.codec, frame.rotation)
+                    })?;
                 if generation != next_generation {
                     decoder = Decoder::new(context.clone(), config.format);
                     generation = next_generation;
-                } else if selected && frame.picture && !skip {
+                } else if present {
                     if let Some(size) = decoder.frame_size() {
                         native.source = size;
                     }
@@ -387,4 +400,70 @@ fn isolated_linux_missing_adapter_fails_before_network() {
     assert!(error.contains("selected Vulkan adapter"), "{error}");
     assert!(session.finished().is_none());
     assert!(!session.window.ready());
+}
+
+#[test]
+fn restart_before_or_during_submission_never_presents_or_acknowledges_the_old_idr() {
+    use crate::video_output::Frame;
+    use crate::video_stream::Codec;
+    let window = Window::new(Default::default());
+    let generation = || window.frames.lock().unwrap().reset_generation;
+    let restart = || {
+        assert!(
+            window
+                .frames
+                .lock()
+                .unwrap()
+                .encoder_rebuilt(Instant::now())
+        )
+    };
+    let frame = |picture| Frame {
+        present_at: None,
+        picture,
+        rotation: 0,
+        queued_at: Instant::now(),
+        codec: Codec::H264,
+        bytes: vec![1, 2, 3],
+        idr: true,
+        parameters: true,
+        timestamp_100ns: 0,
+    };
+    let stale = generation();
+    restart();
+    let result = submit_current(&window, stale, frame(true), false, |_| {
+        panic!("submitted a frame retired during the fence wait")
+    })
+    .unwrap();
+    assert_eq!(result, (generation(), false));
+    assert!(window.frames.lock().unwrap().report.waiting_for_idr);
+
+    let result = submit_current(&window, generation(), frame(true), false, |packet| {
+        assert_eq!(packet.bytes, [1, 2, 3]);
+        restart();
+        Ok(true)
+    })
+    .unwrap();
+    assert_eq!(result, (generation(), false));
+    assert!(window.frames.lock().unwrap().report.waiting_for_idr);
+
+    for (picture, selected, skip, visible) in [
+        (true, true, false, true),
+        (true, false, false, false),
+        (true, true, true, false),
+        (false, true, false, false),
+    ] {
+        let result = submit_current(&window, generation(), frame(picture), skip, |_| {
+            Ok(selected)
+        })
+        .unwrap();
+        assert_eq!(result, (generation(), visible));
+        assert!(!window.frames.lock().unwrap().report.waiting_for_idr);
+    }
+    restart();
+    let error = submit_current(&window, generation(), frame(true), false, |_| {
+        anyhow::bail!("decoder failure")
+    })
+    .unwrap_err();
+    assert_eq!(error.to_string(), "decoder failure");
+    assert!(window.frames.lock().unwrap().report.waiting_for_idr);
 }
