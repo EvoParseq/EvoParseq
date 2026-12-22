@@ -12,12 +12,6 @@ pub use device::{Context, adapters, create};
 use lowlat_decode::h264::{Read, Stream};
 use std::sync::Arc;
 
-/// Existing frontend wakeup registration; implementations retain their bounded queue.
-pub trait Backlog {
-    fn has_queued_video(&self) -> bool;
-    fn defer_gpu(&self, ready: impl Fn() -> bool + Send + Sync + 'static);
-}
-
 pub struct Decoder {
     context: Arc<Context>,
     stream: Option<Stream>,
@@ -35,7 +29,6 @@ pub struct Decoder {
     pub decoded: u64,
     completed_in_session: u64,
     presented: std::cell::Cell<u64>,
-    profile: Option<u8>,
     output_depth: Option<u8>,
 }
 
@@ -47,6 +40,26 @@ struct Frame {
     size: (u32, u32),
 }
 
+fn describe_decoder(
+    report: &mut crate::video_output::Snapshot,
+    codec: crate::video_stream::Codec,
+    format: Option<crate::video_format::Format>,
+) {
+    use crate::video_stream::Codec;
+    report.decoder_initialized = format.is_some();
+    report.gpu_surface_output = format.is_some();
+    report.hardware_decode = None;
+    report.codec = format.map(|_| codec);
+    report.decoder = match report.codec {
+        Some(Codec::H264) => Some("Vulkan Video H.264"),
+        Some(Codec::Hevc) => Some("Vulkan Video HEVC"),
+        _ => None,
+    };
+    report.renderer = format.map(|f| f.renderer());
+    report.native_decoder_surface = format.map(|f| f.surface());
+    report.decoded_bit_depth = format.map(|f| if f.ten_bit { 10 } else { 8 });
+    report.decoded_chroma = format.map(|f| f.chroma());
+}
 impl Decoder {
     pub fn new(context: Arc<Context>, format: wgpu::TextureFormat) -> Self {
         let device = &context.device;
@@ -110,7 +123,6 @@ impl Decoder {
             decoded: 0,
             completed_in_session: 0,
             presented: std::cell::Cell::new(0),
-            profile: None,
             output_depth: match format {
                 wgpu::TextureFormat::Rgba8Unorm
                 | wgpu::TextureFormat::Rgba8UnormSrgb
@@ -122,17 +134,6 @@ impl Decoder {
         }
     }
 
-    /// Nonblocking retirement. The two native submission slots bound CPU/GPU
-    /// lead without dropping compressed references or blocking the UI thread.
-    pub fn defer_backlog(&self, playback: &impl Backlog) {
-        if let Some(sync) = self
-            .session
-            .as_ref()
-            .and_then(|session| session.sync.as_ref())
-        {
-            sync.defer_backlog(playback);
-        }
-    }
     pub fn frame_size(&self) -> Option<(u32, u32)> {
         self.frame.as_ref().map(|frame| frame.size)
     }
@@ -200,7 +201,6 @@ impl Decoder {
                 if self.session.is_none() {
                     self.session = Some(session::Session::new(self.context.clone(), &job.sps)?);
                 }
-                self.profile = Some(job.sps.profile_idc);
                 self.session.as_mut().unwrap().decode(job, bytes)?;
                 let result = (
                     job.sps.visible(),
@@ -260,7 +260,6 @@ impl Decoder {
                         header,
                     )?);
                 }
-                self.profile = Some(job.sps.profile_idc);
                 self.session
                     .as_mut()
                     .unwrap()
@@ -345,62 +344,19 @@ impl Decoder {
         Ok(output.is_some())
     }
 
-    /// CPU wall-clock waits, not GPU execution or scanout measurements.
-    pub fn timing_summary(&self) -> String {
-        self.session.as_ref().map_or_else(
-            || format!("{} decoded pictures; decoder not initialized", self.decoded),
-            |session| format!("{} decoded pictures; graphics wait last/avg/peak {:.1}/{:.1}/{:.1} ms; decode completion wait {:.1}/{:.1}/{:.1} ms",
-                self.decoded, session.graphics_wait.latest_ms, session.graphics_wait.average_ms,
-                session.graphics_wait.peak_ms, session.decode_wait.latest_ms,
-                session.decode_wait.average_ms, session.decode_wait.peak_ms),
-        )
-    }
-
-    pub fn snapshot(&self, report: &mut crate::video_output::Snapshot) -> Option<u8> {
+    pub fn snapshot(&self, report: &mut crate::video_output::Snapshot) {
         report.enabled = true;
-        report.decoder_initialized = self.session.is_some();
         report.frames_decoded = self.decoded;
         report.frames_presented = self.presented.get();
-        report.decoder = Some(match self.codec {
-            crate::video_stream::Codec::H264 => "Vulkan Video H.264",
-            crate::video_stream::Codec::Av1 => return None,
-            crate::video_stream::Codec::Hevc => "Vulkan Video HEVC",
-        });
-        let format = self
-            .session
-            .as_ref()
-            .map_or(crate::video_format::Format::NV12, |s| s.format());
-        report.renderer = Some(format.renderer());
-        report.native_decoder_surface = Some(format.surface());
-        report.hardware_decode = None;
-        report.gpu_surface_output = self.session.is_some();
-        report.decoded_bit_depth = self
-            .session
-            .as_ref()
-            .map(|s| if s.ten_bit { 10 } else { 8 });
-        report.decoded_chroma = self.session.as_ref().map(|s| s.format().chroma());
-        report.display_rgb_bit_depth = self.output_depth;
-        report.codec = Some(self.codec);
-        report.adapter = Some(self.context.adapter_name.clone());
-        report.presentation_mode = Some(
-            match self
-                .context
-                .frame_latency
-                .load(std::sync::atomic::Ordering::Acquire)
-            {
-                1 => {
-                    "Vulkan / vsync; requested maximum frame latency 1 (driver/compositor controlled)"
-                }
-                3 => {
-                    "Vulkan / adaptive presentation requested (AutoNoVsync); monitor VRR/scanout unverified"
-                }
-                2 => {
-                    "Vulkan / vsync; requested maximum frame latency 2 (driver/compositor controlled)"
-                }
-                _ => "Vulkan / compositor-managed (vsync requested)",
-            },
+        describe_decoder(
+            report,
+            self.codec,
+            self.session.as_ref().map(|session| session.format()),
         );
-        report.vsr_status = Some("Not enabled on Linux");
+        report.display_rgb_bit_depth = self.output_depth;
+        report.adapter = Some(self.context.adapter_name.clone());
+        report.presentation_mode =
+            Some("Vulkan / AutoNoVsync requested, maximum frame latency 1 requested");
         if let Some(frame) = &self.frame {
             report.width = Some(frame.size.0);
             report.height = Some(frame.size.1);
@@ -409,7 +365,6 @@ impl Decoder {
             report.native_graphics_wait = Some(session.graphics_wait.clone());
             report.native_decode_wait = Some(session.decode_wait.clone());
         }
-        self.profile
     }
 
     /// Present only a freshly selected decoder output. The draw samples the
@@ -481,5 +436,35 @@ impl Drop for Decoder {
         self.frame = None;
         self.frames.clear();
         self.session = None;
+    }
+}
+
+#[test]
+fn startup_and_rebuild_do_not_report_an_assumed_decoder_format() {
+    use crate::{video_format::Format, video_stream::Codec};
+    let mut report = crate::video_output::Snapshot::default();
+    for (codec, format, depth) in [
+        (Codec::H264, Format::NV12, 8),
+        (
+            Codec::Hevc,
+            Format {
+                full_chroma: true,
+                ten_bit: true,
+            },
+            10,
+        ),
+    ] {
+        describe_decoder(&mut report, codec, Some(format));
+        assert_eq!(report.codec, Some(codec));
+        assert_eq!(report.decoded_bit_depth, Some(depth));
+        assert_eq!(report.native_decoder_surface, Some(format.surface()));
+        assert_eq!(report.decoded_chroma, Some(format.chroma()));
+        assert!(report.decoder_initialized && report.gpu_surface_output);
+        assert!(report.hardware_decode.is_none());
+        describe_decoder(&mut report, codec, None);
+        assert!(report.decoder.is_none() && report.codec.is_none());
+        assert!(report.native_decoder_surface.is_none() && report.renderer.is_none());
+        assert!(report.decoded_bit_depth.is_none() && report.decoded_chroma.is_none());
+        assert!(!report.decoder_initialized && !report.gpu_surface_output);
     }
 }

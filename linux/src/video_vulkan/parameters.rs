@@ -59,7 +59,7 @@ pub fn sps(
             && source.chroma_format_idc == 1
             && source.bit_depth_luma_minus8 == 0
             && source.bit_depth_chroma_minus8 == 0,
-        "The Linux preview supports progressive H.264 8-bit 4:2:0"
+        "This decoder requires progressive H.264 8-bit 4:2:0"
     );
     let crop = source.crop.unwrap_or_default();
     let mut result = n::StdVideoH264SequenceParameterSet {

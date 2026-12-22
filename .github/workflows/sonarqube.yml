@@ -217,7 +217,7 @@ jobs:
       - name: Prepare isolated software Vulkan and native build tools
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends libpipewire-0.3-dev libclang-dev libwayland-dev libxkbcommon-dev libsdl2-dev libvulkan1 mesa-vulkan-drivers vulkan-validationlayers mutter adwaita-icon-theme python3-gi dbus-daemon libgl1-mesa-dri
+          sudo apt-get install --yes --no-install-recommends libpipewire-0.3-dev libclang-dev libwayland-dev libxkbcommon-dev libsdl2-dev libvulkan1 mesa-vulkan-drivers vulkan-validationlayers mutter adwaita-icon-theme python3-gi dbus-daemon libgl1-mesa-dri pipewire pipewire-bin
           mkdir -p "$XDG_RUNTIME_DIR"
           chmod 700 "$XDG_RUNTIME_DIR"
           curl --proto '=https' --proto-redir '=https' --fail --location --retry 3 https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.1/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz -o "$RUNNER_TEMP/llvm-cov.tar.gz"

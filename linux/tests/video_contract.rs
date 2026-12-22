@@ -3,8 +3,6 @@ extern crate alloc;
 mod video_format;
 #[path = "../src/video_layout.rs"]
 mod video_layout;
-#[path = "../src/video_planes.rs"]
-mod video_planes;
 
 #[path = "../src/video_vulkan/hevc_parameters.rs"]
 mod hevc_parameters;
@@ -37,6 +35,13 @@ fn presentation_releases_output_leases_beyond_the_dpb_capacity() {
         let unit = &bytes[4..4 + size];
         bytes = &bytes[4 + size..];
         assert_eq!(healthy.read(unit).unwrap(), Read::Picture);
+        let job = healthy.job().unwrap();
+        let sps_lists = parameters::scaling(&job.sps.scaling);
+        let pps_lists = parameters::scaling(&job.pps.scaling);
+        let sps = parameters::sps(&job.sps, &sps_lists).unwrap();
+        let pps = parameters::pps(&job.pps, &pps_lists);
+        assert_eq!(sps.seq_parameter_set_id, pps.seq_parameter_set_id);
+        assert_eq!(pps.pic_parameter_set_id, job.pps.id);
         healthy.finish().unwrap();
         assert!(drain_output(&mut healthy.dpb).is_some());
         assert!(drain_output(&mut healthy.dpb).is_none());
@@ -499,4 +504,17 @@ fn desktop_queue_preserves_compressed_bursts_and_codec() {
         assert_eq!(queue.report.queue_bytes, 0);
         assert!(!queue.submit_native_codec(vec![0; MAX_BYTES + 1], true, true, 0, codec));
     }
+}
+
+#[test]
+fn timeline_append_transfers_waits_out_of_the_source_list() {
+    use semaphore_submit_contract::SemaphoreList;
+    let mut batch = SemaphoreList::default();
+    let mut pending = SemaphoreList::default();
+    assert!(pending.is_empty());
+    pending.push_timeline(ash::vk::Semaphore::null(), 5);
+    assert!(!pending.is_empty());
+    batch.append(&mut pending);
+    assert!(pending.is_empty());
+    assert!(!batch.is_empty());
 }

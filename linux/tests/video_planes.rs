@@ -267,11 +267,11 @@ unsafe fn exercise(device: &wgpu::Device, queue: &wgpu::Queue, case: video_refer
         .map(|(i, plane)| {
             vk::BufferImageCopy::default()
                 .buffer_offset(
-                    (i as u64
+                    i as u64
                         * u64::from(case.width)
                         * u64::from(case.height)
                         * 2
-                        * if ten_bit { 2 } else { 1 }),
+                        * if ten_bit { 2 } else { 1 },
                 )
                 .image_subresource(
                     vk::ImageSubresourceLayers::default()

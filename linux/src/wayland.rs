@@ -501,6 +501,37 @@ fn isolated_linux_wayland_session() {
     let mut native = Native::new(window.clone(), (1920, 1080)).unwrap();
     native.dispatch().unwrap();
     assert!(native.size.0 > 0 && native.size.1 > 0);
+    assert!(native.handles.display_handle().is_ok());
+    assert!(native.handles.window_handle().is_ok());
+    let desktop = window.panel.desktop.get().unwrap();
+    assert!(!desktop.active(0));
+    assert!(desktop.read(0).is_none());
+    assert!(
+        desktop
+            .write(0, "not authorized", desktop.sequence())
+            .is_none()
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        use std::time::{Duration, Instant};
+        let socket = super::register_display(&native).unwrap();
+        let limit = Instant::now() + Duration::from_secs(2);
+        // A decoded frame must not make an idle socket a blocking dependency.
+        super::wait_for_event(&native, &window, &socket, true, limit)
+            .await
+            .unwrap();
+        window.wake.notify_one();
+        super::wait_for_event(&native, &window, &socket, false, limit)
+            .await
+            .unwrap();
+        assert!(Instant::now() < limit);
+        super::wait_for_event(&native, &window, &socket, false, Instant::now())
+            .await
+            .unwrap();
+    });
     assert!(!window.ready());
     assert!(!window.controller_active());
     for fullscreen in [true, false] {
@@ -508,6 +539,70 @@ fn isolated_linux_wayland_session() {
         native.dispatch().unwrap();
         assert_eq!(native.fullscreen, fullscreen);
         native.queue.roundtrip(&mut native.state).unwrap();
+    }
+    let q = native.queue.handle();
+    if let Some(keyboard) = native.state.keyboard.clone() {
+        let surface = native.handles.surface.clone();
+        let mut dispatch = |event| {
+            <State as Dispatch<wl_keyboard::WlKeyboard, ()>>::event(
+                &mut native.state,
+                &keyboard,
+                event,
+                &(),
+                &native.connection,
+                &q,
+            )
+        };
+        window.panel.change(|s| s.input = ABSOLUTE);
+        dispatch(wl_keyboard::Event::Enter {
+            serial: 1,
+            surface: surface.clone(),
+            keys: vec![],
+        });
+        dispatch(wl_keyboard::Event::Key {
+            serial: 2,
+            time: 0,
+            key: 30,
+            state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+        });
+        assert!(window.panel.state().pressed(30));
+        dispatch(wl_keyboard::Event::Leave { serial: 3, surface });
+        assert!(!window.panel.state().pressed(30));
+    }
+    if let Some(pointer) = native.state.pointer.clone() {
+        native.state.focused = true;
+        window.panel.change(|s| s.input = ABSOLUTE);
+        let mut dispatch = |event| {
+            <State as Dispatch<wl_pointer::WlPointer, ()>>::event(
+                &mut native.state,
+                &pointer,
+                event,
+                &(),
+                &native.connection,
+                &q,
+            )
+        };
+        dispatch(wl_pointer::Event::Motion {
+            time: 0,
+            surface_x: 640.,
+            surface_y: 360.,
+        });
+        assert!(window.panel.state().x > 0);
+        for (button, mask) in [(272, 1), (273, 2), (274, 4), (275, 0)] {
+            for (state, expected) in [
+                (wl_pointer::ButtonState::Pressed, mask),
+                (wl_pointer::ButtonState::Released, 0),
+            ] {
+                dispatch(wl_pointer::Event::Button {
+                    serial: 0,
+                    time: 0,
+                    button,
+                    state: WEnum::Value(state),
+                });
+                assert_eq!(window.panel.state().buttons, expected);
+            }
+        }
+        native.state.focused = false;
     }
     window.toggle_overlay();
     assert!(window.overlay_collapsed.load(Ordering::Acquire));

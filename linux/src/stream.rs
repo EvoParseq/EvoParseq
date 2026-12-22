@@ -95,6 +95,46 @@ fn receive(
             &mut provider,
         ))
 }
+
+type DisplayFd = tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>;
+
+fn register_display(native: &wayland::Native) -> Result<DisplayFd> {
+    let fd = native.connection.as_fd().try_clone_to_owned()?;
+    // SAFETY: AsyncFd exclusively owns this duplicate for its entire
+    // registration. The descriptor is never replaced or closed externally.
+    let socket = unsafe {
+        tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE)?
+    };
+
+    Ok(socket)
+}
+
+async fn wait_for_event(
+    native: &wayland::Native,
+    window: &Window,
+    socket: &DisplayFd,
+    busy: bool,
+    deadline: Instant,
+) -> Result<()> {
+    let Some(guard) = native.connection.prepare_read() else {
+        return Ok(());
+    };
+    tokio::select! {
+        biased;
+        ready=socket.readable()=>{
+            let mut ready=ready?;
+            ready.clear_ready();
+            if let Err(error)=guard.read(){
+                if !matches!(&error,wayland_client::backend::WaylandError::Io(e) if e.kind()==std::io::ErrorKind::WouldBlock){return Err(error.into());}
+            }
+        },
+        _=tokio::task::yield_now(), if busy=>{},
+        _=window.wake.notified(), if !busy=>{},
+        _=tokio::time::sleep_until(deadline.into()), if !busy=>{},
+    }
+    Ok(())
+}
+
 pub fn run(
     window: Arc<Window>,
     settings: Settings,
@@ -106,19 +146,18 @@ pub fn run(
         .enable_all()
         .build()?;
     let instance = platform::instance();
-    let (render, context) = video_vulkan::create(&instance, gpu.as_ref())?;
+    let context = video_vulkan::create(&instance, gpu.as_ref())?;
     let mut native = wayland::Native::new(
         window.clone(),
         (settings.video.width, settings.video.height),
     )?;
     let mut surface = instance.create_surface(native.handles.clone())?;
     let mut config = surface
-        .get_default_config(&render.adapter, native.size.0, native.size.1)
+        .get_default_config(&context.adapter, native.size.0, native.size.1)
         .context("No compatible Wayland swapchain on this GPU")?;
     config.present_mode = wgpu::PresentMode::AutoNoVsync;
     config.desired_maximum_frame_latency = 1;
-    context.frame_latency.store(3, Ordering::Relaxed);
-    surface.configure(&render.device, &config);
+    surface.configure(&context.device, &config);
     let mut decoder = Decoder::new(context.clone(), config.format);
     let _audio = crate::sound::start(&window.panel)?;
     let _controllers = crate::controller::start(window.clone());
@@ -135,19 +174,14 @@ pub fn run(
             }
         })?;
     let pump = async {
-        let fd = native.connection.as_fd().try_clone_to_owned()?;
-        // SAFETY: AsyncFd exclusively owns this duplicate for its entire
-        // registration. The descriptor is never replaced or closed externally.
-        let socket = unsafe {
-            tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE)?
-        };
+        let socket = register_display(&native)?;
         let mut generation = 0;
         let mut sample = Instant::now();
         while !window.closing.load(Ordering::Acquire) {
             native.dispatch()?;
             if (config.width, config.height) != native.size {
                 (config.width, config.height) = native.size;
-                surface.configure(&render.device, &config);
+                surface.configure(&context.device, &config);
             }
             let now = Instant::now();
             if now >= sample {
@@ -197,7 +231,7 @@ pub fn run(
                                     surface = instance.create_surface(native.handles.clone())?;
                                     ensure!(
                                         surface
-                                            .get_capabilities(&render.adapter)
+                                            .get_capabilities(&context.adapter)
                                             .formats
                                             .contains(&config.format),
                                         "Wayland surface format changed"
@@ -206,7 +240,7 @@ pub fn run(
                                 Some(wgpu::SurfaceError::Outdated) => {}
                                 _ => return Err(err),
                             }
-                            surface.configure(&render.device, &config);
+                            surface.configure(&context.device, &config);
                             decoder.present(&surface, native.size)?
                         }
                     };
@@ -215,22 +249,7 @@ pub fn run(
                     }
                 }
             }
-            let Some(guard) = native.connection.prepare_read() else {
-                continue;
-            };
-            tokio::select! {
-                biased;
-                ready=socket.readable()=>{
-                    let mut ready=ready?;
-                    ready.clear_ready();
-                    if let Err(error)=guard.read(){
-                        if !matches!(&error,wayland_client::backend::WaylandError::Io(e) if e.kind()==std::io::ErrorKind::WouldBlock){return Err(error.into());}
-                    }
-                },
-                _=tokio::task::yield_now(), if busy=>{},
-                _=window.wake.notified(), if !busy=>{},
-                _=tokio::time::sleep_until(deadline.into()), if !busy=>{},
-            }
+            wait_for_event(&native, &window, &socket, busy, deadline).await?;
         }
         Ok(())
     };

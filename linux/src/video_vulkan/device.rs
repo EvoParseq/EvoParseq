@@ -3,17 +3,8 @@ use anyhow::{Context as _, Result, bail, ensure};
 use ash::vk;
 use std::{ffi::CStr, sync::Arc};
 
-/// Opaque same-device handles transferred once to the presentation adapter.
-pub struct RenderSetup {
-    pub instance: wgpu::Instance,
-    pub adapter: wgpu::Adapter,
-    pub device: wgpu::Device,
-    pub queue: wgpu::Queue,
-}
-
 pub struct Context {
     pub adapter_name: String,
-    pub frame_latency: Arc<std::sync::atomic::AtomicU32>,
     pub instance: ash::Instance,
     pub raw: ash::Device,
     pub physical: vk::PhysicalDevice,
@@ -30,7 +21,7 @@ pub struct Context {
     pub properties: vk::PhysicalDeviceMemoryProperties,
     // Keep the instance/adapter alive while native session resources exist.
     _instance: wgpu::Instance,
-    _adapter: wgpu::Adapter,
+    pub adapter: wgpu::Adapter,
 }
 
 pub fn adapters(instance: &wgpu::Instance) -> Vec<crate::connection_settings::GpuPreference> {
@@ -90,34 +81,27 @@ fn identity(
 pub fn create(
     instance: &wgpu::Instance,
     preference: Option<&crate::connection_settings::GpuPreference>,
-) -> Result<(RenderSetup, Arc<Context>)> {
-    let requested = requested_adapter(std::env::args().skip(1))?;
+) -> Result<Arc<Context>> {
     crate::event_log::record(
         "INFO",
         "vulkan_adapter_requested",
         serde_json::json!({
-            "source": if requested.is_some() { "command_line" } else if preference.is_some() { "settings" } else { "automatic" },
+            "source": if preference.is_some() { "settings" } else { "automatic" },
             "stored_vendor_id": preference.map(|p| p.vendor_id), "stored_device_id": preference.map(|p| p.device_id),
         }),
     );
     let mut reasons = Vec::new();
     let adapters = instance.enumerate_adapters(wgpu::Backends::VULKAN);
     let identities: Vec<_> = adapters.iter().map(|a| identity(instance, a)).collect();
-    let preferred_index = if requested.is_none() {
-        preference
-            .map(|p| {
-                p.match_index(&identities)
-                    .context("The selected Vulkan adapter is unavailable or ambiguous")
-            })
-            .transpose()?
-    } else {
-        None
-    };
+    let preferred_index = preference
+        .map(|p| {
+            p.match_index(&identities)
+                .context("The selected Vulkan adapter is unavailable or ambiguous")
+        })
+        .transpose()?;
     for (index, adapter) in adapters.into_iter().enumerate() {
         let info = adapter.get_info();
-        if !matches_adapter(&info.name, requested.as_deref())
-            || preferred_index.is_some_and(|selected| index != selected)
-        {
+        if preferred_index.is_some_and(|selected| index != selected) {
             continue;
         }
         match unsafe { create_on(instance, &adapter) } {
@@ -129,42 +113,17 @@ pub fn create(
                         "adapter": info.name, "vendor_id": info.vendor, "device_id": info.device,
                     }),
                 );
-                let setup = RenderSetup {
-                    instance: instance.clone(),
-                    adapter,
-                    device: context.device.clone(),
-                    queue: context.queue.clone(),
-                };
-                return Ok((setup, Arc::new(context)));
+                return Ok(Arc::new(context));
             }
             Err(error) => reasons.push(format!("{}: {error:#}", adapter.get_info().name)),
         }
     }
-    if reasons.is_empty() && (requested.is_some() || preference.is_some()) {
+    if reasons.is_empty() && preference.is_some() {
         bail!("The selected Vulkan adapter is unavailable");
     }
     bail!("H.264 Vulkan Video unavailable. {}", reasons.join("; "))
 }
 
-fn requested_adapter(mut args: impl Iterator<Item = String>) -> Result<Option<String>> {
-    let mut requested = None;
-    while let Some(arg) = args.next() {
-        if arg == "--video-adapter" {
-            let name = args
-                .next()
-                .context("--video-adapter requires an adapter name")?;
-            ensure!(
-                !name.trim().is_empty() && requested.is_none(),
-                "Specify --video-adapter once, with a nonempty name"
-            );
-            requested = Some(name.to_ascii_lowercase());
-        }
-    }
-    Ok(requested)
-}
-fn matches_adapter(name: &str, requested: Option<&str>) -> bool {
-    requested.is_none_or(|needle| name.to_ascii_lowercase().contains(needle))
-}
 #[cfg(test)]
 fn matches_preference(
     name: &str,
@@ -228,15 +187,6 @@ mod tests {
             }]),
             None
         );
-    }
-    #[test]
-    fn linux_adapter_selection_never_falls_back_to_a_different_vendor() {
-        let selected =
-            requested_adapter(["--video-adapter".into(), "NVIDIA".into()].into_iter()).unwrap();
-        assert!(matches_adapter("NVIDIA GeForce", selected.as_deref()));
-        assert!(!matches_adapter("Intel HD", selected.as_deref()));
-        assert!(matches_adapter("AMD Radeon", Some("amd")));
-        assert!(requested_adapter(["--video-adapter".into()].into_iter()).is_err());
     }
     #[test]
     fn linux_saved_gpu_selection_survives_enumeration_order_and_rejects_stale_identity() {
@@ -445,7 +395,6 @@ unsafe fn create_on(instance: &wgpu::Instance, adapter: &wgpu::Adapter) -> Resul
     }?;
     Ok(Context {
         adapter_name: adapter.get_info().name,
-        frame_latency: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         instance: raw_instance.clone(),
         physical,
         decode_family,
@@ -461,7 +410,7 @@ unsafe fn create_on(instance: &wgpu::Instance, adapter: &wgpu::Adapter) -> Resul
         device,
         queue,
         _instance: instance.clone(),
-        _adapter: adapter.clone(),
+        adapter: adapter.clone(),
     })
 }
 

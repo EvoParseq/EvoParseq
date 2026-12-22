@@ -347,3 +347,47 @@ fn stereo_queue_bounds_latency_and_silences_underrun_and_mute() {
     assert_eq!(input.slots(), 0);
     assert!(playback.0.aac.is_none());
 }
+
+#[test]
+#[ignore = "Requires CI's private PipeWire server without hardware outputs"]
+fn isolated_linux_pipewire_queue_and_shutdown() {
+    let panel = Arc::new(Panel::default());
+    panel.change(|s| {
+        s.audio = true;
+        s.codec = Codec::Pcm;
+    });
+    let worker = start(&panel).unwrap();
+    let sink = panel.audio_sink.get().unwrap();
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        sink(Packet {
+            timestamp_us: 1000,
+            bytes: vec![0; evoparseq_core::audio::PCM_BLOCK],
+            codec: Codec::Pcm,
+        });
+        std::thread::sleep(Duration::from_millis(10));
+        if panel
+            .playout
+            .lock()
+            .unwrap()
+            .target(1000, Instant::now())
+            .is_some()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "PipeWire main loop never queued the test packet"
+        );
+    }
+    drop(worker);
+    assert!(!panel.playback.load(Ordering::Acquire));
+    assert!(
+        panel
+            .playout
+            .lock()
+            .unwrap()
+            .target(1000, Instant::now())
+            .is_none()
+    );
+}
