@@ -7,7 +7,7 @@ pub mod audio;
 pub mod candidate_exchange;
 #[cfg(any(windows, all(target_os = "linux", feature = "linux-client")))]
 mod clipboard;
-#[cfg(all(target_os="linux",feature="linux-client"))]
+#[cfg(all(target_os = "linux", feature = "linux-client"))]
 pub use clipboard::Desktop as ClipboardDesktop;
 #[cfg(windows)]
 mod clipboard_windows;

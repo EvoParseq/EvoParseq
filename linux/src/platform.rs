@@ -111,6 +111,23 @@ pub struct Window {
     controls: Mutex<Controls>,
 }
 impl Window {
+    pub(crate) fn new(panel: Arc<Panel>) -> Self {
+        Window {
+            panel,
+            video_report: Default::default(),
+            overlay_collapsed: AtomicBool::new(true),
+            frames: Mutex::new(Queue::with_display_policy(
+                crate::video_output::DisplayCatchUpPolicy::Fixed,
+            )),
+            wake: Default::default(),
+            stop: Default::default(),
+            closing: Default::default(),
+            fullscreen_requested: Default::default(),
+            focused: Default::default(),
+            shown: Default::default(),
+            controls: Default::default(),
+        }
+    }
     pub fn controller_active(&self) -> bool {
         self.focused.load(Ordering::Acquire)
             && !self.closing.load(Ordering::Acquire)
@@ -128,9 +145,7 @@ impl Window {
     }
     pub fn toggle_overlay(&self) {
         self.overlay_collapsed.fetch_xor(true, Ordering::AcqRel);
-        let mut c = self.controls();
-        c.overlay_hidden = false;
-        self.set_controls(c)
+        self.wake.notify_one();
     }
     pub fn fullscreen(&self) {
         self.fullscreen_requested.fetch_xor(true, Ordering::AcqRel);
@@ -166,21 +181,7 @@ impl Session {
             video: settings.video,
             slice_rows: settings.slice_rows,
         })?;
-        let window = Arc::new(Window {
-            panel,
-            video_report: Default::default(),
-            overlay_collapsed: AtomicBool::new(true),
-            frames: Mutex::new(Queue::with_display_policy(
-                crate::video_output::DisplayCatchUpPolicy::Fixed,
-            )),
-            wake: Default::default(),
-            stop: Default::default(),
-            closing: Default::default(),
-            fullscreen_requested: Default::default(),
-            focused: Default::default(),
-            shown: Default::default(),
-            controls: Default::default(),
-        });
+        let window = Arc::new(Window::new(panel));
         let owner = std::thread::Builder::new()
             .name("evoparseq-wayland".into())
             .spawn({

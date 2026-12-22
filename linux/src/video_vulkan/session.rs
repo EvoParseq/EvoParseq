@@ -230,6 +230,26 @@ impl Session {
         resources.reap(false)?;
         Ok(resources.jobs.iter().filter(|job| !job.pending).count())
     }
+    pub fn wait_for_slot(&mut self) -> Result<()> {
+        let resources = self.resources.as_mut().context("Video session closed")?;
+        if let Some(job) = resources
+            .jobs
+            .iter()
+            .filter(|j| j.pending)
+            .min_by_key(|j| j.started)
+        {
+            // SAFETY: this session owns the submitted fence, device and command pool
+            // until reap has observed completion. No concurrent reset is possible.
+            unsafe {
+                resources
+                    .context
+                    .raw
+                    .wait_for_fences(&[job.fence], true, WAIT_NS)?;
+            }
+            resources.reap(false)?;
+        }
+        Ok(())
+    }
     pub fn finish(&mut self) -> Result<()> {
         self.resources
             .as_mut()

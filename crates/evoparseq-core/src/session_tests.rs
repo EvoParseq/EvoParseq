@@ -38,6 +38,17 @@ async fn cancelled_receiver_never_opens_identity_or_network() {
         route: "automatic".into(),
     };
     let mut output = Vec::new();
+    #[cfg(target_os = "linux")]
+    receive_into_with_turn(
+        crate::secure::Identity::generate(),
+        &settings,
+        &mut Recording(&mut output),
+        async { Ok(()) },
+        &mut crate::transport::EnvironmentTurn,
+    )
+    .await
+    .unwrap();
+    #[cfg(windows)]
     receive_into(&settings, &mut Recording(&mut output), async { Ok(()) })
         .await
         .unwrap();

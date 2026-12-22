@@ -67,8 +67,8 @@ pub struct Shortcuts {
     _registry: wl_registry::WlRegistry,
 }
 impl Shortcuts {
-    pub fn new(connection:Connection,surface:wl_surface::WlSurface)->Result<Self>{
-        let mut queue=connection.new_event_queue();
+    pub fn new(connection: Connection, surface: wl_surface::WlSurface) -> Result<Self> {
+        let mut queue = connection.new_event_queue();
         let registry = connection.display().get_registry(&queue.handle(), ());
         let mut state = State::default();
         queue.roundtrip(&mut state)?; // Once at native window creation only.

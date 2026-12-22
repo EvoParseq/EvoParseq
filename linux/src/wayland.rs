@@ -65,6 +65,7 @@ struct State {
     source: (u32, u32),
     configured: bool,
     focused: bool,
+    relative_pointer: Option<relative::ZwpRelativePointerV1>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     relative: Option<relative_manager::ZwpRelativePointerManagerV1>,
@@ -93,6 +94,7 @@ impl Native {
             configured: false,
             focused: false,
             pointer: None,
+            relative_pointer: None,
             keyboard: None,
             relative: globals.bind(q, 1..=1, ()).ok(),
             constraints: globals.bind(q, 1..=1, ()).ok(),
@@ -248,6 +250,7 @@ events!(wl_seat, WlSeat, |s, seat, event, q| {
             s.keyboard.get_or_insert_with(|| seat.get_keyboard(q, ()));
         } else if let Some(keyboard) = s.keyboard.take() {
             keyboard.release();
+            s.window.panel.clipboard_window(0);
             s.focused = false;
             s.window.panel.release();
         }
@@ -255,7 +258,7 @@ events!(wl_seat, WlSeat, |s, seat, event, q| {
             if s.pointer.is_none() {
                 let pointer = seat.get_pointer(q, ());
                 if let Some(manager) = &s.relative {
-                    manager.get_relative_pointer(&pointer, q, ());
+                    s.relative_pointer = Some(manager.get_relative_pointer(&pointer, q, ()));
                 }
                 s.pointer = Some(pointer);
             }
@@ -267,6 +270,10 @@ events!(wl_seat, WlSeat, |s, seat, event, q| {
             if let Some(bound) = s.confinement.take() {
                 bound.destroy();
             }
+            if let Some(relative) = s.relative_pointer.take() {
+                relative.destroy();
+            }
+            s.remainder = [0.; 2];
             pointer.release();
             s.window.panel.release();
         }
@@ -296,7 +303,10 @@ fn scan(code: u32) -> Option<usize> {
         _ => return None,
     })
 }
-events!(wl_keyboard, WlKeyboard, |s, _keyboard, event, _q| {
+events!(wl_keyboard, WlKeyboard, |s, keyboard, event, _q| {
+    if s.keyboard.as_ref() != Some(keyboard) {
+        return;
+    }
     let panel = &s.window.panel;
     match event {
         wl_keyboard::Event::Enter { .. } => {
@@ -371,7 +381,10 @@ fn delta(value: f64, remainder: &mut f64) -> u16 {
     *remainder = total - whole;
     whole as i32 as u16
 }
-events!(relative, ZwpRelativePointerV1, |s, _rel, event, _q| {
+events!(relative, ZwpRelativePointerV1, |s, rel, event, _q| {
+    if s.relative_pointer.as_ref() != Some(rel) {
+        return;
+    }
     if let relative::Event::RelativeMotion {
         dx_unaccel,
         dy_unaccel,
@@ -397,7 +410,10 @@ fn absolute(source: (u32, u32), client: (u32, u32), x: f64, y: f64) -> Option<(u
     };
     Some((scale(x, l, r), scale(y, t, b)))
 }
-events!(wl_pointer, WlPointer, |s, _pointer, event, _q| {
+events!(wl_pointer, WlPointer, |s, pointer, event, _q| {
+    if s.pointer.as_ref() != Some(pointer) {
+        return;
+    }
     let panel = &s.window.panel;
     if !s.focused || panel.state().input == 0 {
         return;
@@ -468,4 +484,27 @@ mod tests {
         assert_eq!(scan(103), Some(200));
         assert_eq!(scan(255), None);
     }
+}
+
+#[test]
+#[ignore = "Requires the isolated Mutter compositor in CI"]
+fn isolated_wayland_session() {
+    let window = Arc::new(Window::new(Default::default()));
+    let mut native = Native::new(window.clone(), (1920, 1080)).unwrap();
+    native.dispatch().unwrap();
+    assert!(native.size.0 > 0 && native.size.1 > 0);
+    assert!(!window.ready());
+    assert!(!window.controller_active());
+    for fullscreen in [true, false] {
+        window.fullscreen();
+        native.dispatch().unwrap();
+        assert_eq!(native.fullscreen, fullscreen);
+        native.queue.roundtrip(&mut native.state).unwrap();
+    }
+    window.toggle_overlay();
+    assert!(!window.overlay_collapsed.load(Ordering::Acquire));
+    window.request_stop();
+    native.dispatch().unwrap();
+    assert!(window.closing.load(Ordering::Acquire));
+    assert!(!window.controller_active());
 }

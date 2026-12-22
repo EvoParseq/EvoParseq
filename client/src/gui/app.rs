@@ -166,6 +166,13 @@ pub fn run() -> Result<()> {
     let public = identity::public_pairing_key(&identity)?;
     let path = directory.join("evoparseq-hosts.json");
     let book = Book::load(&path)?;
+    #[cfg(target_os = "linux")]
+    let book = {
+        let mut loaded = book;
+        loaded.video.hdr = false;
+        loaded.video.evohevc = false;
+        loaded
+    };
     let enable_logging = options.log.is_some() || book.logging;
     let log_path = options
         .log
@@ -721,11 +728,21 @@ impl App {
             }
             Message::Resized(id) if id == self.main => {
                 #[cfg(target_os = "linux")]
-                return window::size(id).map(|size| {
-                    Message::RememberSize(Some(desktop::WindowSize {
-                        width: size.width,
-                        height: size.height,
-                    }))
+                return window::is_maximized(id).then(move |maximized| {
+                    if maximized {
+                        return Task::none();
+                    }
+                    window::mode(id).then(move |mode| {
+                        if !matches!(mode, window::Mode::Windowed) {
+                            return Task::none();
+                        }
+                        window::size(id).map(|size| {
+                            Message::RememberSize(Some(desktop::WindowSize {
+                                width: size.width,
+                                height: size.height,
+                            }))
+                        })
+                    })
                 });
                 #[cfg(windows)]
                 return window::run(id, |w| {

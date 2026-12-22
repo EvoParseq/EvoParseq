@@ -35,7 +35,7 @@ use std::{
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 #[cfg(windows)]
 use {crate::transport::EnvironmentTurn, std::path::Path};
@@ -120,9 +120,9 @@ pub trait VideoSink {
         false
     }
 }
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 struct Recording<'a, W>(&'a mut W);
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 impl<W: AsyncWrite + Unpin> VideoSink for Recording<'_, W> {
     async fn frame(&mut self, bytes: &[u8]) -> Result<bool> {
         self.0.write_all(bytes).await?;
@@ -1355,7 +1355,7 @@ async fn send_worker(
         }
     }
 }
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 async fn finish_recording<W: AsyncWrite + Unpin>(file: &mut W, result: Result<()>) -> Result<()> {
     file.flush().await?;
     result

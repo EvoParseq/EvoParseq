@@ -1,7 +1,8 @@
 name: Linux desktop
 on:
-  push:
-    branches: [codex/linux-next-flatpak]
+  pull_request:
+    branches: [evoparsec-next]
+    paths: ['linux/**', 'client/**', 'shared/**', 'crates/**', '.github/workflows/linux-desktop.yml']
 permissions:
   contents: read
 env:
@@ -19,4 +20,4 @@ jobs:
         with:
           toolchain: stable
       - run: sudo apt-get update && sudo apt-get install -y libsdl2-dev libpipewire-0.3-dev libwayland-dev libxkbcommon-dev
-      - run: cargo test --manifest-path linux/next/Cargo.toml --locked --target x86_64-unknown-linux-gnu
+      - run: cargo test --manifest-path linux/Cargo.toml --locked --target x86_64-unknown-linux-gnu

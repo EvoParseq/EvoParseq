@@ -90,7 +90,7 @@ pub fn run(
         window.clone(),
         (settings.video.width, settings.video.height),
     )?;
-    let surface = instance.create_surface(native.handles.clone())?;
+    let mut surface = instance.create_surface(native.handles.clone())?;
     let mut config = surface
         .get_default_config(&render.adapter, native.size.0, native.size.1)
         .context("No compatible Wayland swapchain on this GPU")?;
@@ -113,67 +113,113 @@ pub fn run(
                 result.map_err(|_| anyhow::anyhow!("Session worker failed"))?
             }
         })?;
-    let result:Result<()>=runtime.block_on(async {
-        let fd=native.connection.as_fd().try_clone_to_owned()?;
+    let pump = async {
+        let fd = native.connection.as_fd().try_clone_to_owned()?;
         // SAFETY: AsyncFd exclusively owns this duplicate for its entire
         // registration. The descriptor is never replaced or closed externally.
-        let socket=unsafe{tokio::io::unix::AsyncFd::register_with_interest(fd,tokio::io::Interest::READABLE)?};
-        let mut generation=0;
-        let mut last=None;
-        while !window.closing.load(Ordering::Acquire){
+        let socket = unsafe {
+            tokio::io::unix::AsyncFd::register_with_interest(fd, tokio::io::Interest::READABLE)?
+        };
+        let mut generation = 0;
+        let mut sample = Instant::now();
+        while !window.closing.load(Ordering::Acquire) {
             native.dispatch()?;
-            if (config.width,config.height)!=native.size{
-                (config.width,config.height)=native.size;
-                surface.configure(&render.device,&config);
+            if (config.width, config.height) != native.size {
+                (config.width, config.height) = native.size;
+                surface.configure(&render.device, &config);
             }
-            let (frame,reset,skip)={
-                let mut queue=window.frames.lock().unwrap();
-                ensure!(queue.report.failure_stage.is_none(),"Video queue failed");
-                let reset=queue.reset_generation;
-                let frame=queue.pop();
-                (frame,reset,queue.should_skip_display())
+            let now = Instant::now();
+            if now >= sample {
+                let mut snapshot = window.frames.lock().unwrap().report.clone();
+                decoder.snapshot(&mut snapshot);
+                *window.video_report.lock().unwrap() = Some(snapshot);
+                sample = now + Duration::from_secs(1);
+            }
+            let mut deadline = sample;
+            let (frame, reset, skip) = {
+                let mut queue = window.frames.lock().unwrap();
+                ensure!(queue.report.failure_stage.is_none(), "Video queue failed");
+                let reset = queue.reset_generation;
+                let frame = match queue.decode_wait(now) {
+                    Some(wait) if !wait.is_zero() => {
+                        deadline = deadline.min(now + wait);
+                        None
+                    }
+                    _ => queue.pop(),
+                };
+                (frame, reset, queue.should_skip_display())
             };
-            if reset!=generation {
-                decoder=Decoder::new(context.clone(),config.format);
-                generation=reset;
+            if reset != generation {
+                decoder = Decoder::new(context.clone(), config.format);
+                generation = reset;
             }
-            if let Some(frame)=frame{
-                if decoder.available()?==0 {decoder.finish_pending()?;}
-                decoder.submit_oriented(&frame.bytes,frame.codec,frame.rotation)?;
-                {
-                    let mut queue=window.frames.lock().unwrap();
-                    queue.recycle(frame.bytes);
-                    if frame.idr{queue.recovered(Instant::now());}
-                    if generation!=queue.reset_generation{continue}
+            let busy = frame.is_some();
+            if let Some(frame) = frame {
+                if decoder.available()? == 0 {
+                    decoder.wait_for_slot()?;
                 }
-                if frame.picture && !skip {
-                    if let Some(size)=decoder.frame_size(){native.source=size;}
-                    if decoder.present(&surface,native.size)?{
-                        window.shown.store(true,Ordering::Release);
+                decoder.submit_oriented(&frame.bytes, frame.codec, frame.rotation)?;
+                {
+                    let mut queue = window.frames.lock().unwrap();
+                    queue.recycle(frame.bytes);
+                    if frame.idr {
+                        queue.recovered(Instant::now());
+                    }
+                    if generation != queue.reset_generation {
+                        continue;
                     }
                 }
-                if last.is_none_or(|t:Instant|t.elapsed()>=Duration::from_secs(1)){
-                    let mut snapshot=window.frames.lock().unwrap().report.clone();
-                    decoder.snapshot(&mut snapshot);
-                    *window.video_report.lock().unwrap()=Some(snapshot);
-                    last=Some(Instant::now());
+                if frame.picture && !skip {
+                    if let Some(size) = decoder.frame_size() {
+                        native.source = size;
+                    }
+                    let shown = match decoder.present(&surface, native.size) {
+                        Ok(shown) => shown,
+                        Err(err) => {
+                            match err.downcast_ref::<wgpu::SurfaceError>() {
+                                Some(wgpu::SurfaceError::Lost) => {
+                                    drop(surface);
+                                    surface = instance.create_surface(native.handles.clone())?;
+                                    ensure!(
+                                        surface
+                                            .get_capabilities(&render.adapter)
+                                            .formats
+                                            .contains(&config.format),
+                                        "Wayland surface format changed"
+                                    );
+                                }
+                                Some(wgpu::SurfaceError::Outdated) => {}
+                                _ => return Err(err),
+                            }
+                            surface.configure(&render.device, &config);
+                            decoder.present(&surface, native.size)?
+                        }
+                    };
+                    if shown {
+                        window.shown.store(true, Ordering::Release);
+                    }
                 }
-                continue;
             }
-            let Some(guard)=native.connection.prepare_read() else {continue};
-            tokio::select!{
-                _=window.wake.notified()=>{},
+            let Some(guard) = native.connection.prepare_read() else {
+                continue;
+            };
+            tokio::select! {
+                biased;
                 ready=socket.readable()=>{
                     let mut ready=ready?;
                     ready.clear_ready();
                     if let Err(error)=guard.read(){
                         if !matches!(&error,wayland_client::backend::WaylandError::Io(e) if e.kind()==std::io::ErrorKind::WouldBlock){return Err(error.into());}
                     }
-                }
+                },
+                _=tokio::task::yield_now(), if busy=>{},
+                _=window.wake.notified(), if !busy=>{},
+                _=tokio::time::sleep_until(deadline.into()), if !busy=>{},
             }
         }
         Ok(())
-    });
+    };
+    let result: Result<()> = runtime.block_on(pump);
     window.request_stop();
     let outcome = receiver
         .join()

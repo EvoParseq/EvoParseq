@@ -10,7 +10,7 @@ mod input_capture;
 #[cfg(windows)]
 mod platform;
 #[cfg(target_os = "linux")]
-#[path = "../../../linux/next/src/platform.rs"]
+#[path = "../../../linux/src/platform.rs"]
 pub(crate) mod platform;
 mod style;
 #[cfg(windows)]

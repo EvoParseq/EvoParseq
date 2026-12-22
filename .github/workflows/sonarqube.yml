@@ -228,7 +228,8 @@ jobs:
         run: |
           # HAL generic forwarding is instantiated in wgpu-core/wgpu too.
           # Instrument those call sites so executed dispatch is measured.
-          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --test adapter_tests -- --test-threads=1
+          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --bin evoparseq-desktop-linux -- --test-threads=1
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="timeout 90s dbus-run-session -- bash $PWD/ci-tests/wayland-input/run.sh" cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --bin evoparseq-desktop-linux isolated_wayland_session -- --ignored --test-threads=1
           cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --test video_contract -- --test-threads=1
           cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --test video_planes -- --ignored --test-threads=1
           cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --test video_gpu -- --ignored --test-threads=1
@@ -252,16 +253,6 @@ jobs:
             "$llvm/llvm-profdata" merge -sparse coverage/hal-*.profraw -o coverage/hal.profdata
             "$llvm/llvm-cov" export --format=lcov --instr-profile=coverage/hal.profdata --object "$binary" > coverage/hal-raw.info
           )
-          # Reuse the real production Wayland adapter in a disposable compositor.
-          # Keep its instrumentation scoped to the fixture's own target directory.
-          (
-            eval "$(cargo llvm-cov show-env --manifest-path ci-tests/wayland-input/Cargo.toml --target x86_64-unknown-linux-gnu --sh)"
-            cargo build --locked --manifest-path ci-tests/wayland-input/Cargo.toml --target x86_64-unknown-linux-gnu --message-format=json > coverage/wayland-build.jsonl
-            binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "evoparseq-wayland-input-fixture" and .executable != null) | .executable' coverage/wayland-build.jsonl)
-            test -n "$binary" && test -f "$binary"
-            timeout 90s dbus-run-session -- bash ci-tests/wayland-input/run.sh "$binary"
-            cargo llvm-cov report --manifest-path ci-tests/wayland-input/Cargo.toml --target x86_64-unknown-linux-gnu --no-default-ignore-filename-regex --lcov --output-path coverage/wayland-raw.info
-          )
           python3 - <<'PY'
           from pathlib import Path
           root = Path.cwd().resolve()
@@ -269,7 +260,7 @@ jobs:
           keep = False
           current = None
           executed = set()
-          reports = (Path('coverage/linux-raw.info'), Path('coverage/wayland-raw.info'), Path('coverage/hal-raw.info'))
+          reports = (Path('coverage/linux-raw.info'), Path('coverage/hal-raw.info'))
           for line in (line for report in reports for line in report.read_text().splitlines()):
               if line.startswith('SF:'):
                   path = Path(line[3:]).resolve()
@@ -282,7 +273,7 @@ jobs:
                   if line.startswith('DA:') and int(line.split(',')[1]) > 0:
                       executed.add(current)
           assert any(line.startswith('SF:linux/src/') for line in lines), 'Missing measured Linux coverage'
-          required = {'linux/src/video_planes.rs', 'linux/src/video_vulkan/hevc_parameters.rs', 'shared/src/video_format.rs', 'linux/src/wayland_drag.rs', 'linux/vendor/wgpu-hal/src/dynamic/device.rs', 'linux/vendor/wgpu-hal/src/dynamic/command.rs', 'linux/vendor/wgpu-hal/src/dynamic/queue.rs'}
+          required = {'linux/src/video_planes.rs', 'linux/src/video_vulkan/hevc_parameters.rs', 'shared/src/video_format.rs', 'linux/src/wayland.rs', 'linux/vendor/wgpu-hal/src/dynamic/device.rs', 'linux/vendor/wgpu-hal/src/dynamic/command.rs', 'linux/vendor/wgpu-hal/src/dynamic/queue.rs'}
           assert required <= executed, f'Missing executed production-module coverage: {required - executed}'
           Path('coverage/linux.info').write_text('\n'.join(lines) + '\n')
           PY
