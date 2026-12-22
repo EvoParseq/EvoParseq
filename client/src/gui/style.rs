@@ -161,9 +161,12 @@ impl Palette {
                 )
                 .into(),
         ));
-        // The native compositor owns outer corner coverage. Fill the client
-        // rectangle without a second contour/shadow behind those rounded edges.
-        style.border = Border::default();
+        // Windows clips the native window. Linux draws these panels inside the stream.
+        style.border = if cfg!(target_os = "linux") {
+            iced::border::rounded(crate::desktop::OVERLAY_RADIUS)
+        } else {
+            Border::default()
+        };
         style.shadow = Shadow::default();
         style
     }
@@ -315,7 +318,14 @@ mod tests {
             let palette = Palette::new(appearance);
             let glass = palette.glass();
             assert_eq!(glass.border.width, 0.);
-            assert_eq!(glass.border.radius, 0.into());
+            assert_eq!(
+                glass.border.radius,
+                if cfg!(target_os = "linux") {
+                    crate::desktop::OVERLAY_RADIUS.into()
+                } else {
+                    0.into()
+                }
+            );
             assert_eq!(glass.shadow, Shadow::default());
             assert!(glass.background.is_some());
             assert_eq!(palette.well().border.width, 1.);

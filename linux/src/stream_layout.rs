@@ -6,6 +6,7 @@ pub const EDGE: f32 = 5.;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Layout {
     pub size: Size,
+    pub scale: f32,
     pub fullscreen: bool,
     pub bar: Option<Rectangle>,
     pub flyout: Option<Rectangle>,
@@ -15,6 +16,7 @@ pub struct Layout {
 impl Default for Layout {
     fn default() -> Self {
         Self {
+            scale: 1.,
             size: Size::new(1280., 720. + desktop::CAPTION_HEIGHT),
             fullscreen: false,
             bar: None,
@@ -36,6 +38,14 @@ impl Layout {
         (
             self.size.width.max(1.).round() as u32,
             (self.size.height - self.caption()).max(1.).round() as u32,
+        )
+    }
+    pub fn buffer_size(self) -> (u32, u32) {
+        let scale = self.scale;
+        let (w, h) = self.video_size();
+        (
+            (w as f32 * scale).round().max(1.) as u32,
+            (h as f32 * scale).round().max(1.) as u32,
         )
     }
     pub fn local(self, p: Point) -> bool {

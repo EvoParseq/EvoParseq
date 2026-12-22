@@ -15,6 +15,7 @@ mod vpl_decode;
 pub use evoparseq_core::connection_settings;
 #[cfg(windows)]
 mod controller;
+pub mod decoder_diagnostics;
 pub mod desktop;
 #[cfg(windows)]
 pub mod encoded;

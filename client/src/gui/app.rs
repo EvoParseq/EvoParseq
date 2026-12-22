@@ -46,6 +46,7 @@ pub struct App {
     learned_gpus: bool,
     pub presence: Vec<evoparseq_core::presence::Entry>,
     monitor_enabled: bool,
+    #[cfg(windows)]
     rate_sampler: crate::video_rates::RateSampler,
     pub throughput: Option<crate::video_output::Throughput>,
 }
@@ -66,6 +67,8 @@ pub enum Message {
     Maximize(window::Id),
     #[cfg(target_os = "linux")]
     Resize(window::Id, window::Direction),
+    #[cfg(target_os = "linux")]
+    StreamScale(window::Id, f32),
     #[cfg(target_os = "linux")]
     MoveWindow(window::Id),
 
@@ -258,6 +261,7 @@ pub fn run() -> Result<()> {
             size_changed: None,
             learned_gpus: false,
             presence: Vec::new(),
+            #[cfg(windows)]
             rate_sampler: Default::default(),
             throughput: None,
             monitor_enabled: true,
@@ -349,6 +353,7 @@ impl App {
             size_changed: None,
             learned_gpus: false,
             presence: Vec::new(),
+            #[cfg(windows)]
             rate_sampler: Default::default(),
             throughput: None,
             monitor_enabled: false,
@@ -492,7 +497,10 @@ impl App {
         self.book.network.validate()?;
         self.peer = Some(settings.peer.clone());
         self.starting = true;
-        self.rate_sampler = Default::default();
+        #[cfg(windows)]
+        {
+            self.rate_sampler = Default::default();
+        }
         self.throughput = None;
         self.edit.error = None;
         let decoder = self.book.decoder.clone();
@@ -519,9 +527,18 @@ impl App {
             self.save_size();
         }
         if let Some(active) = &mut self.active {
+            #[cfg(target_os = "linux")]
+            active
+                .load
+                .sample(std::time::Instant::now(), &active.window.panel.client_load);
             self.live_video
                 .reconcile(&mut self.live_slice_rows, &active.window.panel);
             if let Some(report) = active.window.video_report.lock().unwrap().as_ref() {
+                #[cfg(target_os = "linux")]
+                {
+                    self.throughput = report.throughput;
+                }
+                #[cfg(windows)]
                 if let Some(rate) = self.rate_sampler.sample(std::time::Instant::now(), report) {
                     self.throughput = Some(rate);
                 }
@@ -935,10 +952,20 @@ impl App {
             #[cfg(target_os = "linux")]
             Message::MoveWindow(id) => return window::drag(id),
             #[cfg(target_os = "linux")]
+            Message::StreamScale(id, scale) => {
+                if self.overlay == Some(id) && scale.is_finite() && scale > 0. {
+                    self.layout.scale = scale;
+                    return self.resize_overlay();
+                }
+            }
+            #[cfg(target_os = "linux")]
             Message::Resized(id, size) => {
                 if self.overlay == Some(id) && size.width > 0. && size.height > 0. {
                     self.layout.size = size;
-                    return self.resize_overlay();
+                    return Task::batch([
+                        self.resize_overlay(),
+                        window::scale_factor(id).map(move |scale| Message::StreamScale(id, scale)),
+                    ]);
                 }
             }
             #[cfg(target_os = "linux")]

@@ -125,7 +125,18 @@ pub fn create_for(
                 );
                 return Ok(Arc::new(context));
             }
-            Err(error) => reasons.push(format!("{}: {error:#}", adapter.get_info().name)),
+            Err(error) => {
+                let info = adapter.get_info();
+                crate::event_log::record(
+                    "WARN",
+                    "vulkan_adapter_rejected",
+                    serde_json::json!({
+                        "vendor_id":info.vendor,"device_id":info.device,"av1_required":require_av1,"ten_bit":ten_bit,
+                        "reason":error.to_string()
+                    }),
+                );
+                reasons.push(format!("{}: {error:#}", info.name));
+            }
         }
     }
     if reasons.is_empty() && preference.is_some() {

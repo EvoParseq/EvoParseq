@@ -128,13 +128,20 @@ pub fn start(window: Arc<Window>) -> Option<mpsc::Sender<()>> {
         .name("controller".into())
         .spawn(move || {
             #[cfg(target_os = "linux")]
-            if let Ok(devices) = crate::gamepad_linux::Devices::new() {
-                run(
-                    &std::cell::RefCell::new(devices),
-                    &window.panel,
-                    || window.controller_active(),
-                    stop,
-                );
+            match crate::gamepad_linux::Devices::new() {
+                Ok(devices) => {
+                    run(
+                        &std::cell::RefCell::new(devices),
+                        &window.panel,
+                        || window.controller_active(),
+                        stop,
+                    );
+                }
+                Err(_) => crate::event_log::record(
+                    "WARN",
+                    "controller_initialization_failed",
+                    serde_json::json!({"backend":"SDL"}),
+                ),
             }
             #[cfg(windows)]
             run(&Xbox, &window.panel, || window.controller_active(), stop);

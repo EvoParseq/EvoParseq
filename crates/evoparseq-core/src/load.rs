@@ -68,7 +68,7 @@ impl Latest {
             .filter(|s| now.saturating_duration_since(s.at) < Duration::from_secs(3))
     }
     #[cfg(any(windows, test, all(target_os = "linux", feature = "linux-client")))]
-    pub(crate) fn publish(&self, sample: Sample) {
+    pub fn publish(&self, sample: Sample) {
         *self.0.lock().unwrap() = Some(sample);
     }
     #[cfg(any(all(windows, feature = "host-capture"), test))]

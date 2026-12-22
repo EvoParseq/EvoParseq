@@ -9,6 +9,7 @@ use std::{
 };
 #[link(name = "SDL2")]
 unsafe extern "C" {
+    fn SDL_SetHint(name: *const std::ffi::c_char, value: *const std::ffi::c_char) -> i32;
     fn SDL_InitSubSystem(flags: u32) -> i32;
     fn SDL_QuitSubSystem(flags: u32);
     fn SDL_NumJoysticks() -> i32;
@@ -64,9 +65,19 @@ pub struct Devices {
     pads: [Option<Pad>; 4],
     discovery: Instant,
     updated: Instant,
+    observed: Option<(i32, usize, usize)>,
 }
 impl Devices {
     pub fn new() -> anyhow::Result<Self> {
+        // SDL owns no video window here. The controller poller gates every
+        // read on the Wayland stream focus and the host input permission.
+        // SAFETY: both NUL-terminated strings are static.
+        unsafe {
+            SDL_SetHint(
+                c"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS".as_ptr(),
+                c"1".as_ptr(),
+            );
+        }
         anyhow::ensure!(
             unsafe { SDL_InitSubSystem(SUBSYSTEM) } == 0,
             "Controller subsystem unavailable"
@@ -82,6 +93,7 @@ impl Devices {
             pads: std::array::from_fn(|_| None),
             discovery: now,
             updated: now,
+            observed: None,
         })
     }
     fn update(&mut self) {
@@ -99,17 +111,19 @@ impl Devices {
             return;
         }
         self.discovery = now + Duration::from_secs(1);
-        let count = unsafe { SDL_NumJoysticks() }.clamp(0, 64);
-        for index in 0..count {
+        let count = unsafe { SDL_NumJoysticks() };
+        let mut mapped = 0;
+        for index in 0..count.clamp(0, 64) {
+            if unsafe { SDL_IsGameController(index) } == 0 {
+                continue;
+            }
+            mapped += 1;
             let id = unsafe { SDL_JoystickGetDeviceInstanceID(index) };
-            if id < 0
-                || self.pads.iter().flatten().any(|pad| pad.id == id)
-                || unsafe { SDL_IsGameController(index) } == 0
-            {
+            if id < 0 || self.pads.iter().flatten().any(|pad| pad.id == id) {
                 continue;
             }
             let Some(slot) = self.pads.iter_mut().find(|pad| pad.is_none()) else {
-                break;
+                continue;
             };
             if let Some(raw) = NonNull::new(unsafe { SDL_GameControllerOpen(index) }) {
                 let id =
@@ -121,6 +135,19 @@ impl Devices {
                     renew: now,
                 });
             }
+        }
+        let opened = self.pads.iter().flatten().count();
+        if self.observed.replace((count, mapped, opened)) != Some((count, mapped, opened))
+            && crate::event_log::enabled()
+        {
+            crate::event_log::record(
+                "INFO",
+                "controller_discovery",
+                serde_json::json!({
+                    "joysticks":count,"mapped":mapped,"opened":opened,
+                    "input_directory":std::path::Path::new("/dev/input").is_dir()
+                }),
+            );
         }
     }
 }
@@ -219,6 +246,7 @@ fn isolated_linux_virtual_pad() {
         assert!(index >= 0);
         assert!(devices.read(4).is_none());
         assert!(devices.read(0).is_some());
+        assert_eq!(devices.observed, Some((1, 1, 1)));
         let pad = devices.pads[0].as_ref().unwrap();
         assert_eq!(pad.id, SDL_JoystickGetDeviceInstanceID(index));
         let joystick = SDL_GameControllerGetJoystick(pad.raw.as_ptr());

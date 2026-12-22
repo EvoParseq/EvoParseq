@@ -81,8 +81,17 @@ fn submit_current(
     submit: impl FnOnce(&crate::video_output::Frame) -> Result<bool>,
 ) -> Result<(u64, bool)> {
     let current = generation == window.frames.lock().unwrap().reset_generation;
+    let started = Instant::now();
     let selected = current && submit(&frame)?;
+    let elapsed = started.elapsed();
     let mut queue = window.frames.lock().unwrap();
+    if current && generation == queue.reset_generation && frame.picture {
+        queue.report.record_decoder_input(frame.bytes.len());
+        queue.report.local_timing.decoder_service.record(elapsed);
+        if skip && selected {
+            queue.report.display_updates_skipped += 1;
+        }
+    }
     queue.recycle(frame.bytes);
     let current = generation == queue.reset_generation;
     if current && frame.idr {
@@ -230,6 +239,7 @@ pub fn run(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    crate::decoder_diagnostics::request(&settings, &network);
     let instance = platform::instance();
     let video = settings.video;
     let requested = (video.width, video.height);
@@ -250,7 +260,7 @@ pub fn run(
         &surface,
         &context.adapter,
         &context.device,
-        native.size,
+        native.buffer_size(),
         video.hdr,
     )?;
     let mut decoder = Decoder::for_stream(context.clone(), config.format, video.hdr, requested);
@@ -272,16 +282,44 @@ pub fn run(
         let socket = register_display(&native)?;
         let mut generation = 0;
         let mut sample = Instant::now();
+        let mut rates = crate::video_rates::RateSampler::default();
+        let mut last_present = None;
+        let mut display = crate::video_output::Snapshot::default();
         while !window.closing.load(Ordering::Acquire) {
             native.dispatch()?;
-            if (config.width, config.height) != native.size {
-                (config.width, config.height) = native.size;
+            let extent = native.buffer_size();
+            if (config.width, config.height) != extent {
+                (config.width, config.height) = extent;
                 surface.configure(&context.device, &config);
             }
             let now = Instant::now();
             if now >= sample {
                 let mut snapshot = window.frames.lock().unwrap().report.clone();
+                decoder.available()?;
                 decoder.snapshot(&mut snapshot);
+                snapshot.local_timing.present_interval =
+                    display.local_timing.present_interval.clone();
+                snapshot.present_gaps_25ms = display.present_gaps_25ms;
+                snapshot.gaps_during_refresh = display.gaps_during_refresh;
+                snapshot.throughput = rates.sample(now, &snapshot);
+
+                crate::decoder_diagnostics::record(&snapshot, &window.panel.client_load);
+                if crate::event_log::enabled() {
+                    let state = window.panel.state();
+                    let pad_allowed = window.panel.pad_status.lock().unwrap().is_some();
+                    let connected = window.panel.pads.lock().unwrap().iter().flatten().count();
+                    crate::event_log::record(
+                        "INFO",
+                        "linux_session_sample",
+                        serde_json::json!({
+                            "buffer_extent":extent,"video_extent":native.size,"source":native.source,
+                            "split_transport":window.panel.split_picture.load(Ordering::Relaxed),
+                            "split_after_encode":window.panel.split_after_encode.load(Ordering::Relaxed),
+                            "input":state.input,"focus":window.focused.load(Ordering::Acquire),
+                            "pad_negotiated":pad_allowed,"pad_active":window.controller_active(),"connected_pads":connected,
+                        }),
+                    );
+                }
                 *window.video_report.lock().unwrap() = Some(snapshot);
                 sample = now + Duration::from_secs(1);
             }
@@ -308,7 +346,7 @@ pub fn run(
                     if let Some(size) = decoder.frame_size() {
                         native.source = size;
                     }
-                    let shown = match decoder.present(&surface, native.size) {
+                    let shown = match decoder.present(&surface, extent) {
                         Ok(shown) => shown,
                         Err(err) => {
                             surface = recover_surface(
@@ -320,10 +358,17 @@ pub fn run(
                                 video.hdr,
                                 &config,
                             )?;
-                            decoder.present(&surface, native.size)?
+                            decoder.present(&surface, extent)?
                         }
                     };
                     if shown {
+                        let at = Instant::now();
+                        if let Some(last) = last_present.replace(at) {
+                            display.record_present_gap(
+                                at.duration_since(last),
+                                evoparseq_core::diagnostics::active_relay_refreshes() > 0,
+                            );
+                        }
                         window.shown.store(true, Ordering::Release);
                     }
                 }
@@ -526,6 +571,18 @@ fn restart_before_or_during_submission_never_presents_or_acknowledges_the_old_id
         assert!(!window.frames.lock().unwrap().report.waiting_for_idr);
     }
     restart();
+    {
+        let q = window.frames.lock().unwrap();
+        assert!(q.report.frames_submitted > 0);
+        assert_eq!(
+            q.report.decoder_input_bytes,
+            Some(q.report.frames_submitted * 3)
+        );
+        assert_eq!(
+            q.report.local_timing.decoder_service.count,
+            q.report.frames_submitted
+        );
+    }
     let error = submit_current(&window, generation(), frame(true), false, |_| {
         anyhow::bail!("decoder failure")
     })

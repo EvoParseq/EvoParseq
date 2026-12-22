@@ -15,6 +15,7 @@ use wayland_client::{
         wl_subsurface, wl_surface,
     },
 };
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols::wp::{
     pointer_constraints::zv1::client::{
         zwp_confined_pointer_v1 as confined, zwp_locked_pointer_v1 as locked,
@@ -95,6 +96,7 @@ pub struct Native {
     fullscreen: bool,
     top: Option<xdg_toplevel::XdgToplevel>,
     child: Option<wl_subsurface::WlSubsurface>,
+    viewport: Option<wp_viewport::WpViewport>,
 }
 struct State {
     target: wl_surface::WlSurface,
@@ -146,6 +148,16 @@ impl Native {
             let top = shell.get_toplevel(q, ());
             (surface.clone(), None, Some(top), None)
         };
+        // Keep a surface-local destination while Vulkan replaces its swapchain.
+        // This also resizes the last committed buffer when the host is idle.
+        let viewport = layout.and_then(|l| {
+            let manager: wp_viewporter::WpViewporter = globals.bind(q, 1..=1, ()).ok()?;
+            let viewport = manager.get_viewport(&surface, q, ());
+            manager.destroy();
+            let (w, h) = l.video_size();
+            viewport.set_destination(w as i32, h as i32);
+            Some(viewport)
+        });
         let mut state = State {
             target,
             layout,
@@ -190,15 +202,32 @@ impl Native {
             state,
             top,
             child,
+            viewport,
             fullscreen: layout.is_some_and(|l| l.fullscreen),
         })
+    }
+    pub fn buffer_size(&self) -> (u32, u32) {
+        if self.viewport.is_some()
+            && let Some(l) = self.state.layout
+        {
+            l.buffer_size()
+        } else {
+            self.size
+        }
     }
     pub fn dispatch(&mut self) -> Result<()> {
         self.state.source = self.source;
         if let Some(child) = &self.child {
             let l = *self.state.window.layout.lock().unwrap();
             self.state.layout = Some(l);
-            self.state.size = l.video_size();
+            let size = l.video_size();
+            if self.state.size != size {
+                if let Some(viewport) = &self.viewport {
+                    viewport.set_destination(size.0 as i32, size.1 as i32);
+                    self.handles.surface.commit();
+                }
+                self.state.size = size;
+            }
             if self.fullscreen != l.fullscreen {
                 child.set_position(0, l.caption() as i32);
                 self.state.target.commit();
@@ -300,12 +329,17 @@ impl Drop for Native {
             if let Some(keyboard) = self.state.keyboard.take() {
                 keyboard.release();
             }
+            if let Some(viewport) = self.viewport.take() {
+                viewport.destroy();
+            }
             child.destroy();
             self.handles.surface.destroy();
             let _ = self.connection.flush();
         }
     }
 }
+delegate_noop!(State:ignore wp_viewporter::WpViewporter);
+delegate_noop!(State:ignore wp_viewport::WpViewport);
 delegate_noop!(State:ignore wl_subcompositor::WlSubcompositor);
 delegate_noop!(State:ignore wl_subsurface::WlSubsurface);
 delegate_noop!(State:ignore wl_region::WlRegion);
@@ -659,6 +693,23 @@ fn isolated_linux_wayland_session() {
         assert!(video.child.is_some() && video.top.is_none());
         video.dispatch().unwrap();
         assert_eq!(video.size, (1280, 720));
+        assert!(video.viewport.is_some());
+        for (width, height, scale) in [(976., 576., 1.5), (1200., 700., 2.), (1280., 755., 1.)] {
+            {
+                let mut l = session.layout.lock().unwrap();
+                l.size = iced::Size::new(width, height);
+                l.scale = scale;
+            }
+            video.dispatch().unwrap();
+            assert_eq!(video.size, (width as u32, height as u32 - 35));
+            assert_eq!(
+                video.buffer_size(),
+                (
+                    (width * scale).round() as u32,
+                    ((height - 35.) * scale).round() as u32
+                )
+            );
+        }
         session.layout.lock().unwrap().fullscreen = true;
         video.dispatch().unwrap();
         assert_eq!(video.size, (1280, 755));

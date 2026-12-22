@@ -11,6 +11,7 @@ mod gamepad_linux;
 #[path = "../../client/src/gui/mod.rs"]
 mod gui;
 mod identity;
+mod process_load;
 mod secure_storage;
 mod sound;
 mod stream;

@@ -230,6 +230,7 @@ impl Window {
     }
 }
 pub struct Session {
+    pub load: crate::process_load::Sampler,
     pub window: Arc<Window>,
     owner: Option<std::thread::JoinHandle<Result<()>>>,
 }
@@ -238,6 +239,7 @@ impl Session {
     pub fn fixture() -> Self {
         Self {
             window: Arc::new(Window::new(Default::default())),
+            load: Default::default(),
             owner: None,
         }
     }
@@ -263,6 +265,7 @@ impl Session {
             })?;
         Ok(Self {
             window,
+            load: Default::default(),
             owner: Some(owner),
         })
     }

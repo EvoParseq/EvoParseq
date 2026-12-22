@@ -44,6 +44,7 @@ struct Resources {
     jobs: Vec<Submission>,
     active: usize,
     completed: u64,
+    residence: crate::video_output::Timing,
     pool: vk::CommandPool,
 }
 
@@ -98,6 +99,7 @@ impl Resources {
             jobs: Vec::new(),
             active: 0,
             completed: 0,
+            residence: Default::default(),
             pool: vk::CommandPool::null(),
         })
     }
@@ -139,6 +141,8 @@ impl Resources {
                     "Vulkan decoder rejected the picture: {status:?}"
                 );
             }
+            // Observed submit-to-fence time includes polling delay; it is not GPU execution time.
+            self.residence.record(job.started.elapsed());
             job.pending = false;
             self.completed += 1;
         }
@@ -255,6 +259,9 @@ impl Session {
             .as_mut()
             .context("Video session closed")?
             .wait()
+    }
+    pub fn residence(&self) -> Option<&crate::video_output::Timing> {
+        self.resources.as_ref().map(|r| &r.residence)
     }
     pub fn completed(&self) -> u64 {
         self.resources.as_ref().map_or(0, |r| r.completed)

@@ -32,7 +32,8 @@ pub struct Decoder {
     srgb: bool,
     pub decoded: u64,
     completed_in_session: u64,
-    presented: std::cell::Cell<u64>,
+    presented: u64,
+    present_call: crate::video_output::Timing,
     output_depth: Option<u8>,
 }
 
@@ -130,7 +131,8 @@ impl Decoder {
             srgb: format.is_srgb(),
             decoded: 0,
             completed_in_session: 0,
-            presented: std::cell::Cell::new(0),
+            presented: 0,
+            present_call: Default::default(),
             output_depth: match format {
                 wgpu::TextureFormat::Rgba8Unorm
                 | wgpu::TextureFormat::Rgba8UnormSrgb
@@ -410,7 +412,8 @@ impl Decoder {
     pub fn snapshot(&self, report: &mut crate::video_output::Snapshot) {
         report.enabled = true;
         report.frames_decoded = self.decoded;
-        report.frames_presented = self.presented.get();
+        report.frames_presented = self.presented;
+        report.local_timing.present_call = self.present_call.clone();
         describe_decoder(
             report,
             self.codec,
@@ -428,6 +431,9 @@ impl Decoder {
             report.height = Some(frame.size.1);
         }
         if let Some(session) = &self.session {
+            if let Some(t) = session.residence() {
+                report.local_timing.decoder_residence = t.clone();
+            }
             report.native_graphics_wait = Some(session.graphics_wait.clone());
             report.native_decode_wait = Some(session.decode_wait.clone());
         }
@@ -435,7 +441,7 @@ impl Decoder {
 
     /// Present only a freshly selected decoder output. The draw samples the
     /// original planes directly into the swapchain, including color conversion.
-    pub fn present(&self, surface: &wgpu::Surface<'_>, size: (u32, u32)) -> Result<bool> {
+    pub fn present(&mut self, surface: &wgpu::Surface<'_>, size: (u32, u32)) -> Result<bool> {
         let Some(frame) = &self.frame else {
             return Ok(false);
         };
@@ -492,8 +498,10 @@ impl Decoder {
         if let Some(sync) = &frame.sync {
             sync.after_submit();
         }
+        let start = std::time::Instant::now();
         target.present();
-        self.presented.set(self.presented.get().saturating_add(1));
+        self.present_call.record(start.elapsed());
+        self.presented = self.presented.saturating_add(1);
         Ok(true)
     }
 }

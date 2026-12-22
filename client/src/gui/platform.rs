@@ -139,7 +139,7 @@ pub fn material(raw: RawWindowHandle, dark: bool, overlay: bool) {
                     usize::from(native),
                 );
                 if !native {
-                    shape(hwnd, 16., false);
+                    shape(hwnd, 2. * crate::desktop::OVERLAY_RADIUS, false);
                 }
             } else {
                 let native = native_corners(hwnd);
@@ -267,7 +267,11 @@ unsafe extern "system" fn overlay_proc(
     }
     let result = DefSubclassProc(hwnd, msg, wp, lp);
     if data == 0 && matches!(msg, WM_SIZE | WM_DPICHANGED | WM_WINDOWPOSCHANGED) {
-        shape(hwnd, 16., msg == WM_DPICHANGED);
+        shape(
+            hwnd,
+            2. * crate::desktop::OVERLAY_RADIUS,
+            msg == WM_DPICHANGED,
+        );
     }
     result
 }
@@ -1017,7 +1021,7 @@ mod tests {
             if native {
                 assert_eq!(GetWindowRgn(bar, region), 0);
             }
-            shape(bar, 16., true);
+            shape(bar, 2. * crate::desktop::OVERLAY_RADIUS, true);
             assert_ne!(GetWindowRgn(bar, region), 0);
             assert_eq!(PtInRegion(region, 0, 0), 0);
             assert_ne!(PtInRegion(region, 380, 33), 0);

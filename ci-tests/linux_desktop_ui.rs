@@ -184,6 +184,11 @@ fn active_stream_uses_the_desktop_bar_flyouts_and_compact_dimensions() {
     use iced::{Point, Size};
     let _ = app.update(Message::Resized(bar, Size::new(1024., 600.)));
     assert_eq!(app.layout.video_size(), (1024, 565));
+    let _ = app.update(Message::StreamScale(bar, 1.5));
+    assert_eq!(app.layout.buffer_size(), (1536, 848));
+    let _ = app.update(Message::StreamScale(bar, f32::NAN));
+    assert_eq!(app.layout.scale, 1.5);
+    assert_eq!(app.layout.video_size(), (1024, 565));
     assert!(app.layout.local(Point::new(30., 10.)));
     assert!(!app.layout.local(Point::new(500., 300.)));
     let _ = app.update(Message::Drag(bar));

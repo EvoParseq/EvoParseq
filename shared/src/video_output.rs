@@ -334,7 +334,6 @@ impl Snapshot {
             self.gaps_during_refresh += u64::from(refreshing);
         }
     }
-    #[cfg(any(windows, test))]
     pub fn record_decoder_input(&mut self, bytes: usize) {
         self.frames_submitted = self.frames_submitted.saturating_add(1);
         self.decoder_input_bytes = Some(
