@@ -484,11 +484,9 @@ impl Monitor {
             .get(index)
             .ok_or_else(|| anyhow::anyhow!("no hardware render GPU"))?;
         let (w, h, hz) = dimensions(video, mode);
-        let initial = if broaden {
-            crate::display_mode::arrival_hz((w, h, hz))
-        } else {
-            hz
-        };
+        // Fullscreen games can restore the driver preferred rate after Windows
+        // confirmed the requested timing. Match the successful recreation path.
+        let initial = preferred_refresh((w, h, hz), gpu.vendor_id, broaden);
         log::info!(target:crate::diagnostics::TARGET,"vdd_mode_arrival width={w} height={h} preferred_hz={initial} requested_hz={hz}");
         let physical = PhysicalGuard::snapshot();
         let added = match driver.add(gpu.luid, w, h, initial) {
@@ -508,6 +506,29 @@ impl Monitor {
         })
     }
 }
+fn preferred_refresh(timing: (u32, u32, u32), vendor: u32, broaden: bool) -> u32 {
+    if broaden && vendor != 0x10de {
+        crate::display_mode::arrival_hz(timing)
+    } else {
+        timing.2
+    }
+}
+
+#[test]
+fn nvidia_initial_and_recreated_virtual_timings_match() {
+    for hz in [30, 60, 120, 240] {
+        let timing = (1920, 1080, hz);
+        for broaden in [true, false] {
+            assert_eq!(preferred_refresh(timing, 0x10de, broaden), hz);
+        }
+        assert_eq!(preferred_refresh(timing, 0x1002, false), hz);
+        assert_eq!(
+            preferred_refresh(timing, 0x8086, true),
+            crate::display_mode::arrival_hz(timing)
+        );
+    }
+}
+
 fn dimensions(v: Video, _mode: u8) -> (u32, u32, u32) {
     (v.width, v.height, v.fps)
 }

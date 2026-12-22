@@ -302,6 +302,7 @@ pub(crate) struct Encoder {
     resources: Vec<Resource>,
     offsets: Vec<u32>,
     whole_output: bool,
+    pub(super) phases_us: [u64; 4],
     tail: Option<Vec<u8>>,
     config: Box<NV_ENC_CONFIG>,
     video: Video,
@@ -330,6 +331,7 @@ impl Encoder {
             resources: Vec::with_capacity(2),
             offsets: Vec::new(),
             whole_output: false,
+            phases_us: [0; 4],
             tail: None,
             config: Box::new(pod()),
             video,
@@ -584,6 +586,7 @@ impl Encoder {
         // SAFETY: GPU samples belong to the same device as this session. They
         // are held by the caller until blocking bitstream completion and unmap.
         unsafe {
+            let start = std::time::Instant::now();
             let handle = if let Some(resource) = self
                 .resources
                 .iter()
@@ -667,11 +670,13 @@ impl Encoder {
                 },
                 ..pod()
             };
+            let mapped_at = std::time::Instant::now();
             let encoded = (self.api.table.nvEncEncodePicture.unwrap())(self.session, &mut picture);
             mapped.pending.set(
                 encoded == NVENCSTATUS::SUCCESS || encoded == NVENCSTATUS::ERR_NEED_MORE_INPUT,
             );
             status(encoded, "encode_picture")?;
+            let submitted = std::time::Instant::now();
             let mut locked = NV_ENC_LOCK_BITSTREAM {
                 sliceOffsets: if self.offsets.is_empty() {
                     null_mut()
@@ -687,6 +692,7 @@ impl Encoder {
                 (self.api.table.nvEncLockBitstream.unwrap())(self.session, &mut locked),
                 "lock_bitstream",
             )?;
+            let ready = std::time::Instant::now();
             mapped.pending.set(false);
             let lock = Locked {
                 api: &self.api,
@@ -734,6 +740,13 @@ impl Encoder {
             };
             lock.release()?;
             mapped.release()?;
+            self.phases_us = [
+                mapped_at - start,
+                submitted - mapped_at,
+                ready - submitted,
+                ready.elapsed(),
+            ]
+            .map(|d| d.as_micros() as u64);
             Ok((bytes, timestamp / 10))
         }
     }
