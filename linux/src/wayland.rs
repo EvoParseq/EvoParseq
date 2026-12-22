@@ -556,8 +556,23 @@ fn isolated_linux_wayland_session() {
     let (device, queue) = runtime
         .block_on(adapter.request_device(&Default::default()))
         .unwrap();
-    let config = surface.get_default_config(&adapter, 640, 360).unwrap();
-    surface.configure(&device, &config);
+    let config = super::configure_surface(&surface, &adapter, &device, (640, 360)).unwrap();
+    assert_eq!(config.present_mode, wgpu::PresentMode::AutoNoVsync);
+    assert_eq!(config.desired_maximum_frame_latency, 1);
+    // Inject presentation errors, then acquire and present on the real recovered surface.
+    let mut surface = surface;
+    for error in [wgpu::SurfaceError::Outdated, wgpu::SurfaceError::Lost] {
+        surface = super::recover_surface(
+            error.into(),
+            surface,
+            &gpu,
+            &native,
+            &adapter,
+            &device,
+            &config,
+        )
+        .unwrap();
+    }
     let frame = surface.get_current_texture().unwrap();
     let view = frame.texture.create_view(&Default::default());
     let mut encoder = device.create_command_encoder(&Default::default());

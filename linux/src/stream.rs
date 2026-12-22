@@ -158,6 +158,51 @@ async fn wait_for_event(
     Ok(())
 }
 
+fn configure_surface(
+    surface: &wgpu::Surface<'_>,
+    adapter: &wgpu::Adapter,
+    device: &wgpu::Device,
+    size: (u32, u32),
+) -> Result<wgpu::SurfaceConfiguration> {
+    let mut config = surface
+        .get_default_config(adapter, size.0, size.1)
+        .context("No compatible Wayland swapchain on this GPU")?;
+    config.present_mode = wgpu::PresentMode::AutoNoVsync;
+    config.desired_maximum_frame_latency = 1;
+    surface.configure(device, &config);
+    Ok(config)
+}
+
+// Consume the failed surface so a lost swapchain is dropped before recreating
+// it for this window. The caller retries presentation only once.
+fn recover_surface(
+    error: anyhow::Error,
+    mut surface: wgpu::Surface<'static>,
+    instance: &wgpu::Instance,
+    native: &wayland::Native,
+    adapter: &wgpu::Adapter,
+    device: &wgpu::Device,
+    config: &wgpu::SurfaceConfiguration,
+) -> Result<wgpu::Surface<'static>> {
+    match error.downcast_ref::<wgpu::SurfaceError>() {
+        Some(wgpu::SurfaceError::Lost) => {
+            drop(surface);
+            surface = instance.create_surface(native.handles.clone())?;
+            ensure!(
+                surface
+                    .get_capabilities(adapter)
+                    .formats
+                    .contains(&config.format),
+                "Wayland surface format changed"
+            );
+        }
+        Some(wgpu::SurfaceError::Outdated) => {}
+        _ => return Err(error),
+    }
+    surface.configure(device, config);
+    Ok(surface)
+}
+
 pub fn run(
     window: Arc<Window>,
     settings: Settings,
@@ -175,12 +220,7 @@ pub fn run(
         (settings.video.width, settings.video.height),
     )?;
     let mut surface = instance.create_surface(native.handles.clone())?;
-    let mut config = surface
-        .get_default_config(&context.adapter, native.size.0, native.size.1)
-        .context("No compatible Wayland swapchain on this GPU")?;
-    config.present_mode = wgpu::PresentMode::AutoNoVsync;
-    config.desired_maximum_frame_latency = 1;
-    surface.configure(&context.device, &config);
+    let mut config = configure_surface(&surface, &context.adapter, &context.device, native.size)?;
     let mut decoder = Decoder::new(context.clone(), config.format);
     let _audio = crate::sound::start(&window.panel)?;
     let _controllers = crate::controller::start(window.clone());
@@ -238,22 +278,15 @@ pub fn run(
                     let shown = match decoder.present(&surface, native.size) {
                         Ok(shown) => shown,
                         Err(err) => {
-                            match err.downcast_ref::<wgpu::SurfaceError>() {
-                                Some(wgpu::SurfaceError::Lost) => {
-                                    drop(surface);
-                                    surface = instance.create_surface(native.handles.clone())?;
-                                    ensure!(
-                                        surface
-                                            .get_capabilities(&context.adapter)
-                                            .formats
-                                            .contains(&config.format),
-                                        "Wayland surface format changed"
-                                    );
-                                }
-                                Some(wgpu::SurfaceError::Outdated) => {}
-                                _ => return Err(err),
-                            }
-                            surface.configure(&context.device, &config);
+                            surface = recover_surface(
+                                err,
+                                surface,
+                                &instance,
+                                &native,
+                                &context.adapter,
+                                &context.device,
+                                &config,
+                            )?;
                             decoder.present(&surface, native.size)?
                         }
                     };
