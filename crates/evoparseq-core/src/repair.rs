@@ -30,16 +30,12 @@ impl Sending {
         let at = n * limit;
         &self.bytes[at..(at + limit).min(self.bytes.len())]
     }
-    fn mark_retry(&mut self, i: u16) -> bool {
+    fn mark_retry(&mut self, i: u16) {
         if self.retry_bits.is_empty() {
             self.retry_bits
                 .resize(usize::from(self.header.parts).div_ceil(64), 0);
         }
-        let bits = &mut self.retry_bits[usize::from(i) / 64];
-        let mask = 1u64 << (i % 64);
-        let first = *bits & mask == 0;
-        *bits |= mask;
-        first
+        self.retry_bits[usize::from(i) / 64] |= 1u64 << (i % 64);
     }
     fn sequence(&self, i: u16) -> u32 {
         self.header
@@ -60,9 +56,11 @@ pub struct Repair {
     rows: u8,
     planned_deadline: u64,
     awaiting_key: bool,
-    // Direct-mapped metadata only. A collision forfeits a second chance,
-    // never the initial repair. The bitmap still prevents a third attempt.
+    // Keep the last 32 first-send timestamps independently of sequence
+    // spacing. Eviction only forfeits a repeat, never an initial repair.
     attempts: [Option<(u32, u64)>; 32],
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    next_attempt: usize,
     pub repeat_plans: u64,
     pub retired: u64,
     pub parity: u64,
@@ -227,28 +225,28 @@ impl Repair {
     // from the active sender into the history.
     #[cfg(any(all(windows, feature = "host-capture"), test))]
     pub(crate) fn retry_sent(&mut self, current: Option<&mut Sending>, queued: &Queued, now: u64) {
-        let Some(s) = current
+        // A successful write can outlive the history entry. Commit its
+        // timestamp independently, even after eviction under memory pressure.
+        if queued.repeated {
+            for entry in &mut self.attempts {
+                if entry.is_some_and(|(id, _)| id == queued.sequence) {
+                    *entry = None;
+                    break;
+                }
+            }
+            return;
+        }
+        self.attempts[self.next_attempt] = Some((queued.sequence, now));
+        self.next_attempt = (self.next_attempt + 1) % self.attempts.len();
+        if let Some(s) = current
             .filter(|s| s.header.frame == queued.frame)
             .or_else(|| {
                 self.history
                     .iter_mut()
                     .find(|s| s.header.frame == queued.frame)
             })
-        else {
-            return;
-        };
-        if s.header.part == 0 {
-            return;
-        }
-        let i = queued.sequence.wrapping_sub(s.sequence(0));
-        if i >= u32::from(s.header.part) {
-            return;
-        }
-        let slot = queued.sequence as usize % self.attempts.len();
-        if s.mark_retry(i as u16) {
-            self.attempts[slot] = Some((queued.sequence, now));
-        } else if self.attempts[slot].is_some_and(|(seq, _)| seq == queued.sequence) {
-            self.attempts[slot] = None;
+        {
+            s.mark_retry(queued.part);
         }
     }
 
@@ -283,7 +281,7 @@ impl Repair {
         }
         .encode(data, out)?;
         if let Some(q) = queue {
-            if !q.push(out, s.expires(), Kind::Retry)? {
+            if !q.enqueue(out, s.expires(), Kind::Retry, repeated)? {
                 return Ok(false);
             }
             self.repeat_plans += u64::from(repeated);
@@ -347,13 +345,7 @@ impl Repair {
             // Avoid spending their budget on inferred gaps of a newer frame.
             for i in explicit.chain(bitmap.take(if missing.is_empty() { 65 } else { 0 })) {
                 let seq = s.sequence(i);
-                if ack.contains(seq)
-                    || queue.is_some_and(|q| {
-                        q.queue
-                            .iter()
-                            .any(|p| p.kind == Kind::Retry && p.sequence == seq)
-                    })
-                {
+                if ack.contains(seq) || queue.is_some_and(|q| q.reserved(seq)) {
                     continue;
                 }
                 let index = usize::from(i) / 64;
@@ -364,10 +356,12 @@ impl Repair {
                 // Never repeat on bitmap inference alone. Prefer first attempts
                 // for all explicitly requested holes before spending spare credit.
                 if queue.is_some() && !missing.is_empty() && repeat.is_none() {
-                    let slot = seq as usize % self.attempts.len();
-                    if self.attempts[slot].is_some_and(|(id, sent)| {
-                        id == seq && now.saturating_sub(sent) >= rtt.max(10_000)
-                    }) {
+                    if self
+                        .attempts
+                        .iter()
+                        .flatten()
+                        .any(|&(id, sent)| id == seq && now.saturating_sub(sent) >= rtt.max(10_000))
+                    {
                         repeat = Some((pos, i, true));
                     }
                 }
@@ -388,6 +382,10 @@ pub struct Queued {
     pub kind: Kind,
     pub sequence: u32,
     frame: u32,
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    part: u16,
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    repeated: bool,
 }
 impl Queued {
     pub fn update_budget(&mut self, now: u64) {
@@ -448,7 +446,18 @@ impl Outbox {
     pub fn clear(&mut self) {
         self.queue.clear();
     }
+    // The queued datagram itself reserves the sequence until successful
+    // send or removal. No stale pending bit remains after a drop.
+    fn reserved(&self, sequence: u32) -> bool {
+        self.queue
+            .iter()
+            .any(|p| p.kind == Kind::Retry && p.sequence == sequence)
+    }
     pub fn push(&mut self, bytes: &[u8], expires: u64, kind: Kind) -> Result<bool> {
+        self.enqueue(bytes, expires, kind, false)
+    }
+    fn enqueue(&mut self, bytes: &[u8], expires: u64, kind: Kind, repeated: bool) -> Result<bool> {
+        debug_assert!(!repeated || kind == Kind::Retry);
         let (header, _) = Header::decode(bytes)?;
         if self.queue.len() == 4 {
             return Ok(false);
@@ -479,6 +488,10 @@ impl Outbox {
                 kind,
                 sequence: header.sequence,
                 frame: header.frame,
+                #[cfg(any(all(windows, feature = "host-capture"), test))]
+                part: header.part,
+                #[cfg(any(all(windows, feature = "host-capture"), test))]
+                repeated,
             },
         );
         Ok(true)
@@ -662,7 +675,10 @@ mod tests {
                 .unwrap()
         };
         assert!(plan(&mut repair, &mut q, 1000, &[0], 0));
-        assert!(!plan(&mut repair, &mut q, 30_000, &[0], 0));
+        for _ in 0..4 {
+            assert!(!plan(&mut repair, &mut q, 30_000, &[0], 0));
+        }
+        assert_eq!(q.queue.len(), 1);
         q.clear();
         // An unsent reservation must not suppress a new request.
         assert!(plan(&mut repair, &mut q, 31_000, &[0], 0));
@@ -718,9 +734,33 @@ mod tests {
         assert!(plan(&mut repair, &mut q, &mut current, 12_001, 32));
         repair.retry_sent(Some(&mut current), q.next(12_001).unwrap(), 12_001);
         q.pop();
-        assert!(!plan(&mut repair, &mut q, &mut current, 12_002, 0));
+        q.original_sent(1000);
+        assert!(plan(&mut repair, &mut q, &mut current, 12_002, 0));
+        repair.retry_sent(Some(&mut current), q.next(12_002).unwrap(), 12_002);
+        q.pop();
+        q.original_sent(1000);
+        assert!(!plan(&mut repair, &mut q, &mut current, 24_000, 0));
+        assert!(plan(&mut repair, &mut q, &mut current, 24_000, 32));
+        q.pop();
         assert!(!plan(&mut repair, &mut q, &mut current, 196_000, 32));
         assert_eq!(q.limited, 1);
+    }
+
+    #[test]
+    fn successful_send_records_time_even_after_history_eviction() {
+        let mut r = Repair::default();
+        let mut q = Outbox::default();
+        let mut packet = Vec::new();
+        let header = Header {
+            part: 0,
+            sequence: 7,
+            ..sending(0, 3).header
+        };
+        header.encode(&[7; 3], &mut packet).unwrap();
+        q.push(&packet, 100_000, Kind::Retry).unwrap();
+        r.retry_sent(None, q.next(10).unwrap(), 10);
+        assert_eq!(r.attempts[0], Some((7, 10)));
+        assert_eq!(r.next_attempt, 1);
     }
 
     #[test]
