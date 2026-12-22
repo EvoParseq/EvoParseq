@@ -16,6 +16,8 @@ pub use evoparseq_core::connection_settings;
 #[cfg(windows)]
 mod controller;
 pub mod desktop;
+#[cfg(windows)]
+pub mod encoded;
 #[path = "../../shared/src/event_log.rs"]
 pub mod event_log;
 #[path = "../../shared/src/frame_timing.rs"]
@@ -27,7 +29,7 @@ pub mod gpu_windows;
 pub mod gui;
 #[cfg(windows)]
 mod loading_windows;
-mod logging;
+pub mod logging;
 #[cfg(windows)]
 #[path = "../../shared/src/media_scheduling.rs"]
 pub mod media_scheduling;

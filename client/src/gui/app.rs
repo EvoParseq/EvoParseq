@@ -1,10 +1,14 @@
 use super::{platform, view};
+#[cfg(target_os = "linux")]
+use crate::identity;
 use crate::{
     desktop::{self, Appearance, Editor, Page},
     model::{Book, Options},
     network,
 };
 use anyhow::{Context, Result};
+#[cfg(windows)]
+use evoparseq_core::identity;
 use iced::{window, Subscription, Task, Theme};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use zeroize::Zeroizing;
@@ -125,27 +129,41 @@ fn overlay_settings(w: f32, h: f32) -> window::Settings {
         exit_on_close_request: false,
         ..Default::default()
     };
-    settings.platform_specific.skip_taskbar = true;
+    #[cfg(windows)]
+    {
+        settings.platform_specific.skip_taskbar = true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        settings.visible = true;
+    }
     settings
 }
 pub fn run() -> Result<()> {
     platform::configure_renderer();
     let options = Options::parse(std::env::args_os().skip(1))?;
+    #[cfg(windows)]
     let directory =
         PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is unavailable")?)
             .join("EvoParseq");
+    #[cfg(target_os = "linux")]
+    let directory = platform::data_directory()?;
     std::fs::create_dir_all(&directory)?;
-    let identity = options
-        .identity
-        .unwrap_or_else(|| directory.join("client-identity-p384.dpapi"));
+    let identity = options.identity.unwrap_or_else(|| {
+        directory.join(if cfg!(windows) {
+            "client-identity-p384.dpapi"
+        } else {
+            "client-identity-p384.portal"
+        })
+    });
     match std::fs::metadata(&identity) {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            evoparseq_core::identity::create(&identity)?;
+            identity::create(&identity)?;
         }
         Err(e) => return Err(e.into()),
     };
-    let public = evoparseq_core::identity::public_pairing_key(&identity)?;
+    let public = identity::public_pairing_key(&identity)?;
     let path = directory.join("evoparseq-hosts.json");
     let book = Book::load(&path)?;
     let enable_logging = options.log.is_some() || book.logging;
@@ -190,7 +208,10 @@ pub fn run() -> Result<()> {
             stats: false,
             engines: [false; 2],
             active: None,
+            #[cfg(windows)]
             turn: Default::default(),
+            #[cfg(target_os = "linux")]
+            turn: network::Service::with_storage(identity::token),
             quitting: false,
             starting: false,
             peer: None,
@@ -232,7 +253,7 @@ fn presence_stream(data: &(PathBuf, Vec<String>)) -> impl iced::futures::Stream<
             .filter_map(|key| evoparseq_core::secure::Peer::parse(key).ok())
             .collect::<Vec<_>>();
         loop {
-            if let Ok(identity) = evoparseq_core::identity::load_secure(&path) {
+            if let Ok(identity) = identity::load_secure(&path) {
                 let result =
                     evoparseq_core::presence::monitor(identity, peers.clone(), |entries| {
                         output.try_send(Message::Presence(entries)).is_ok()
@@ -247,11 +268,11 @@ fn presence_stream(data: &(PathBuf, Vec<String>)) -> impl iced::futures::Stream<
     })
 }
 impl App {
-    #[cfg(test)]
+    #[cfg(all(test, windows))]
     pub(super) fn path_for_test(&self) -> PathBuf {
         self.path.clone()
     }
-    #[cfg(any(test, feature = "ui-preview"))]
+    #[cfg(all(windows, any(test, feature = "ui-preview")))]
     pub(super) fn fixture(directory: PathBuf, book: Book, main: window::Id) -> Self {
         Self {
             updates: Default::default(),
@@ -308,6 +329,7 @@ impl App {
         self.edit.settings_saved = false;
         self.edit.error = Some(error.to_string());
     }
+    #[cfg(windows)]
     fn native_material(&self, id: window::Id) -> Task<Message> {
         let dark = self.book.appearance == Appearance::Dark;
         let overlay = self.overlay == Some(id) || self.flyout == Some(id);
@@ -317,6 +339,10 @@ impl App {
             }
         })
         .map(|_| Message::Ignore)
+    }
+    #[cfg(target_os = "linux")]
+    fn native_material(&self, _: window::Id) -> Task<Message> {
+        Task::none()
     }
     fn resize_overlay(&mut self) -> Task<Message> {
         if self.expanded || self.stats {
@@ -328,6 +354,7 @@ impl App {
             }
         } else if let Some(id) = self.flyout.take() {
             self.flyout_handle = None;
+            #[cfg(windows)]
             if let Some(active) = &self.active {
                 platform::track(&active.window, self.overlay_handle, None);
             }
@@ -456,13 +483,14 @@ impl App {
                 );
             }
         }
-        let Some(active) = &self.active else {
+        let Some(_active) = &self.active else {
             if self.quitting && !self.starting {
                 return iced::exit();
             }
             return Task::none();
         };
-        platform::track(&active.window, self.overlay_handle, self.flyout_handle);
+        #[cfg(windows)]
+        platform::track(&_active.window, self.overlay_handle, self.flyout_handle);
         Task::none()
     }
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -661,6 +689,14 @@ impl App {
                 }
             }
             Message::Resized(id) if id == self.main => {
+                #[cfg(target_os = "linux")]
+                return window::size(id).map(|size| {
+                    Message::RememberSize(Some(desktop::WindowSize {
+                        width: size.width,
+                        height: size.height,
+                    }))
+                });
+                #[cfg(windows)]
                 return window::run(id, |w| {
                     w.window_handle()
                         .ok()
@@ -681,6 +717,9 @@ impl App {
                     return Task::perform(
                         async {
                             tokio::task::spawn_blocking(|| {
+                                #[cfg(target_os = "linux")]
+                                return platform::check_updates();
+                                #[cfg(windows)]
                                 evoparseq_core::update_http::check(
                                     evoparseq_core::updates::Component::Client,
                                 )
@@ -768,11 +807,18 @@ impl App {
             Message::Maximize => return window::toggle_maximize(self.main),
             Message::Navigate(page) => {
                 if page == Page::Settings {
-                    self.edit.local_gpus = crate::gpu_windows::enumerate()
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|gpu| gpu.preference)
-                        .collect();
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.edit.local_gpus = platform::gpus();
+                    }
+                    #[cfg(windows)]
+                    {
+                        self.edit.local_gpus = crate::gpu_windows::enumerate()
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(|gpu| gpu.preference)
+                            .collect();
+                    }
                 }
                 self.edit.page = page;
                 self.edit.error = None
@@ -812,7 +858,7 @@ impl App {
             Message::Save => {
                 if !self.busy() {
                     let next = self.edit.settings(&self.book, |bytes| {
-                        Ok(evoparseq_core::identity::protect_secret(bytes)?.to_vec())
+                        Ok(identity::protect_secret(bytes)?.to_vec())
                     });
                     match next.and_then(|next| self.persist(next)) {
                         Ok(()) => {
@@ -830,6 +876,7 @@ impl App {
                 if let Err(e) = self.persist(next) {
                     self.error(e)
                 } else {
+                    #[cfg(windows)]
                     if let Some(s) = &self.active {
                         s.window.appearance(theme == Appearance::Dark);
                     }
@@ -877,10 +924,12 @@ impl App {
                             if self.quitting {
                                 session.window.request_stop()
                             }
+                            #[cfg(windows)]
                             session
                                 .window
                                 .appearance(self.book.appearance == Appearance::Dark);
                             if !self.quitting {
+                                #[cfg(windows)]
                                 platform::focus_stream_if_app_active(&session.window);
                             }
                             session.window.set_controls(self.book.controls);
@@ -941,7 +990,9 @@ impl App {
                                 s.input = mode;
                             });
                             if let Some(active) = &self.active {
+                                #[cfg(windows)]
                                 active.window.manual_input(mode);
+                                #[cfg(windows)]
                                 active.window.refresh_capture();
                             }
                         }
@@ -1088,7 +1139,7 @@ impl App {
         Ok(())
     }
 }
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
     #[test]

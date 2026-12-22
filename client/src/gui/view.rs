@@ -801,7 +801,7 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                     evoparseq_core::config::VideoCodec::ALL
                         .iter()
                         .map(|c| c.label().to_string())
-                        .chain(std::iter::once(desktop::EVOHEVC.to_string()))
+                        .chain(cfg!(windows).then(|| desktop::EVOHEVC.to_string()))
                         .collect(),
                     app.edit.video.codec_label().into(),
                     Message::VideoCodec,
@@ -1233,7 +1233,7 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
         .height(Length::Fill)
         .into()
 }
-#[cfg(any(test, feature = "ui-preview"))]
+#[cfg(all(windows, any(test, feature = "ui-preview")))]
 pub(super) fn overlay_preview(app: &App) -> Element<'_, Message> {
     let p = Palette::new(app.book.appearance);
     column![

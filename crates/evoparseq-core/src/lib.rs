@@ -5,7 +5,7 @@ mod aac;
 mod amf;
 pub mod audio;
 pub mod candidate_exchange;
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", feature = "linux-client")))]
 mod clipboard;
 #[cfg(windows)]
 mod clipboard_windows;
@@ -61,9 +61,9 @@ mod relay_policy;
 pub mod repair;
 pub mod route;
 pub mod secure;
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", feature = "linux-client")))]
 mod services;
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", feature = "linux-client")))]
 pub mod session;
 pub mod signaling;
 #[cfg(windows)]

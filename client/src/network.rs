@@ -199,8 +199,17 @@ struct Cached {
 #[derive(Clone, Default)]
 pub struct Service {
     cache: Arc<Mutex<Option<Cached>>>,
+    #[cfg(target_os = "linux")]
+    open_token: Option<fn(&[u8]) -> Result<Zeroizing<String>>>,
 }
 impl Service {
+    #[cfg(target_os = "linux")]
+    pub fn with_storage(open: fn(&[u8]) -> Result<Zeroizing<String>>) -> Self {
+        Self {
+            open_token: Some(open),
+            ..Default::default()
+        }
+    }
     pub fn clear(&self) {
         *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
@@ -303,6 +312,8 @@ impl TurnProvider for Provider {
                 return Ok(cache.turn.clone());
             }
         }
+        #[cfg(target_os = "linux")]
+        let unprotect_token = self.service.open_token.unwrap_or(unprotect_token);
         let token = unprotect_token(&self.settings.protected_api_token)?;
         let endpoint = format!(
             "https://rtc.live.cloudflare.com/v1/turn/keys/{}/credentials/generate-ice-servers",

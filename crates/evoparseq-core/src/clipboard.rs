@@ -1,6 +1,5 @@
 //! Explicit paste barrier and bounded reliable text on the authenticated session.
 use crate::{
-    clipboard_windows as os,
     control::{Panel, QueuedState},
     protocol::{newer, Channel},
 };
@@ -191,7 +190,20 @@ pub async fn run(
     if !allowed || (!host && panel.is_none()) {
         return std::future::pending().await;
     }
-    exchange(conn, panel, incoming, host, os::Windows).await;
+    #[cfg(windows)]
+    exchange(
+        conn,
+        panel,
+        incoming,
+        host,
+        crate::clipboard_windows::Windows,
+    )
+    .await;
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (conn, incoming);
+        std::future::pending::<()>().await;
+    }
 }
 pub(crate) trait Desktop: Clone + Send + 'static {
     fn active(&self, owner: usize) -> bool;

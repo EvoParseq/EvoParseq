@@ -1,0 +1,207 @@
+use crate::{
+    network,
+    session_controls::Controls,
+    video_output::{Queue, Snapshot},
+    video_vulkan,
+};
+use anyhow::{Context, Result, ensure};
+use evoparseq_core::{
+    config::Settings,
+    connection_settings::GpuPreference,
+    control::{LiveVideo, Panel},
+    updates,
+};
+use std::{
+    io::Read,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+pub fn data_directory() -> Result<PathBuf> {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(".local/share"))
+        })
+        .context("No application data directory")?;
+    Ok(base.join("EvoParseq"))
+}
+pub fn configure_renderer() {
+    // Iced reads this during startup. The streaming device is always Vulkan.
+    if std::env::var_os("WGPU_BACKEND").is_none() {
+        // SAFETY: executable startup before worker or toolkit initialization.
+        unsafe { std::env::set_var("WGPU_BACKEND", "vulkan") };
+    }
+}
+pub fn fatal(message: &str) {
+    eprintln!("EvoParseq: {message}")
+}
+pub fn instance() -> wgpu::Instance {
+    wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: wgpu::Backends::VULKAN,
+        ..Default::default()
+    })
+}
+pub fn gpus() -> Vec<GpuPreference> {
+    video_vulkan::adapters(&instance())
+}
+
+pub fn check_updates() -> Result<updates::Outcome> {
+    let http = reqwest::blocking::Client::builder()
+        .user_agent("EvoParseq")
+        .timeout(Duration::from_secs(12))
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()?;
+    updates::check_with(updates::Component::Flatpak, updates::version(), |page| {
+        let response = http
+            .get(format!(
+                "https://api.github.com/repos/EvoParseq/EvoParseq/releases?per_page={}&page={page}",
+                updates::PAGE_SIZE
+            ))
+            .send()?;
+        ensure!(response.status().is_success(), "Release query failed");
+        let mut bytes = Vec::new();
+        response
+            .take(updates::MAX_METADATA as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    })
+}
+pub fn open_release_url(url: &str) -> Result<()> {
+    ensure!(updates::allowed_url(url), "Untrusted update link");
+    let url = url.to_owned();
+    std::thread::Builder::new()
+        .name("release-link".into())
+        .spawn(move || {
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                rt.block_on(async move {
+                    if let Ok(uri) = ashpd::Uri::parse(&url) {
+                        let _ = ashpd::desktop::open_uri::OpenFileRequest::default()
+                            .send_uri(&uri)
+                            .await;
+                    }
+                });
+            }
+        })?;
+    Ok(())
+}
+pub struct Window {
+    pub panel: Arc<Panel>,
+    pub video_report: Mutex<Option<Snapshot>>,
+    pub overlay_collapsed: AtomicBool,
+    pub frames: Mutex<Queue>,
+    pub wake: tokio::sync::Notify,
+    pub stop: tokio::sync::Notify,
+    pub closing: AtomicBool,
+    pub fullscreen_requested: AtomicBool,
+    pub shown: AtomicBool,
+    controls: Mutex<Controls>,
+}
+impl Window {
+    pub fn ready(&self) -> bool {
+        self.shown.load(Ordering::Acquire)
+    }
+    pub fn controls(&self) -> Controls {
+        *self.controls.lock().unwrap()
+    }
+    pub fn set_controls(&self, value: Controls) {
+        *self.controls.lock().unwrap() = value;
+        self.wake.notify_one();
+    }
+    pub fn toggle_overlay(&self) {
+        let mut c = self.controls();
+        c.overlay_hidden = !c.overlay_hidden;
+        self.set_controls(c)
+    }
+    pub fn fullscreen(&self) {
+        self.fullscreen_requested.fetch_xor(true, Ordering::AcqRel);
+        self.wake.notify_one();
+    }
+    pub fn request_stop(&self) {
+        self.closing.store(true, Ordering::Release);
+        self.panel.release();
+        self.wake.notify_one();
+        self.stop.notify_one();
+    }
+}
+pub struct Session {
+    pub window: Arc<Window>,
+    owner: Option<std::thread::JoinHandle<Result<()>>>,
+}
+impl Session {
+    pub fn start(
+        settings: Settings,
+        network: network::Settings,
+        turn: network::Service,
+        decoder: Option<GpuPreference>,
+    ) -> Result<Self> {
+        ensure!(
+            !settings.video.evohevc
+                && !settings.video.hdr
+                && settings.video.codec != evoparseq_core::config::VideoCodec::Av1,
+            "Select H.264 or HEVC SDR for this Vulkan decoder."
+        );
+        let panel = Arc::new(Panel::default());
+        panel.change(|state| *state = settings.defaults.state());
+        panel.configure(LiveVideo {
+            video: settings.video,
+            slice_rows: settings.slice_rows,
+        })?;
+        let window = Arc::new(Window {
+            panel,
+            video_report: Default::default(),
+            overlay_collapsed: AtomicBool::new(true),
+            frames: Mutex::new(Queue::with_display_policy(
+                crate::video_output::DisplayCatchUpPolicy::Fixed,
+            )),
+            wake: Default::default(),
+            stop: Default::default(),
+            closing: Default::default(),
+            fullscreen_requested: Default::default(),
+            shown: Default::default(),
+            controls: Default::default(),
+        });
+        let owner = std::thread::Builder::new()
+            .name("evoparseq-wayland".into())
+            .spawn({
+                let window = window.clone();
+                move || crate::stream::run(window, settings, network, turn, decoder)
+            })?;
+        Ok(Self {
+            window,
+            owner: Some(owner),
+        })
+    }
+    pub fn finished(&mut self) -> Option<Result<(), String>> {
+        if !self.owner.as_ref()?.is_finished() {
+            return None;
+        }
+        Some(
+            self.owner
+                .take()?
+                .join()
+                .map_err(|_| "Session worker stopped unexpectedly".to_owned())
+                .and_then(|result| result.map_err(|e| format!("{e:#}"))),
+        )
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.window.request_stop();
+        if let Some(worker) = self.owner.take() {
+            let _ = worker.join();
+        }
+    }
+}

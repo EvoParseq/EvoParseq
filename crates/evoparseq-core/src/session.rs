@@ -17,7 +17,7 @@ use crate::{
     recovery::{Ack, AckCadence},
     route::{Attempt, Failure, Plan},
     signaling::{session_id, Body, Inbox, Signal},
-    transport::{Endpoint, EnvironmentTurn, Turn, TurnProvider, Unreachable},
+    transport::{Endpoint, Turn, TurnProvider, Unreachable},
 };
 #[cfg(any(feature = "host-capture", test))]
 use crate::{
@@ -32,17 +32,23 @@ use anyhow::anyhow;
 use anyhow::{bail, ensure, Result};
 use dtls::conn::DTLSConn;
 use std::{
-    path::Path,
     sync::atomic::Ordering,
     time::{Duration, Instant},
 };
+#[cfg(windows)]
 use tokio::io::{AsyncWrite, AsyncWriteExt};
+#[cfg(windows)]
+use {crate::transport::EnvironmentTurn, std::path::Path};
 
+#[cfg(windows)]
 async fn mailbox(settings: &Settings) -> Result<Inbox> {
     let keys = step("identity_load", async {
         crate::identity::load_secure(&settings.identity)
     })
     .await?;
+    paired_mailbox(settings, keys).await
+}
+async fn paired_mailbox(settings: &Settings, keys: crate::secure::Identity) -> Result<Inbox> {
     let mut inbox = step(
         "nostr_connect",
         Inbox::open_secure(
@@ -79,6 +85,7 @@ fn route(value: u8) -> Result<Attempt> {
 
 /// Each attempt has fresh ICE credentials, ephemeral DTLS agreement and session id. No live
 /// route switching and no fallback on Nostr or DTLS authentication failure.
+#[cfg(windows)]
 pub async fn receive(settings: &Settings, output: &Path) -> Result<()> {
     // create_new prevents overwriting an existing recording. Recording is a
     // deliberate diagnostic command, not the eventual product client GUI.
@@ -113,7 +120,9 @@ pub trait VideoSink {
         false
     }
 }
+#[cfg(windows)]
 struct Recording<'a, W>(&'a mut W);
+#[cfg(windows)]
 impl<W: AsyncWrite + Unpin> VideoSink for Recording<'_, W> {
     async fn frame(&mut self, bytes: &[u8]) -> Result<bool> {
         self.0.write_all(bytes).await?;
@@ -123,6 +132,7 @@ impl<W: AsyncWrite + Unpin> VideoSink for Recording<'_, W> {
 
 /// Explicit experimental connection. It uses only EvoParseq pairing/policy and
 /// never changes an existing WebRTC or LOWLAT session or its saved settings.
+#[cfg(windows)]
 pub async fn receive_into(
     settings: &Settings,
     sink: &mut impl VideoSink,
@@ -165,13 +175,18 @@ async fn signal_offer(
     .await
 }
 pub async fn receive_into_with_turn(
+    #[cfg(target_os = "linux")] keys: crate::secure::Identity,
     settings: &Settings,
     sink: &mut impl VideoSink,
     stop: impl std::future::Future<Output = Result<()>>,
     provider: &mut impl TurnProvider,
 ) -> Result<()> {
     let mut standby = None;
-    let result = receive_attempts(settings, sink, stop, provider, &mut standby).await;
+    #[cfg(windows)]
+    let opening = mailbox(settings);
+    #[cfg(target_os = "linux")]
+    let opening = paired_mailbox(settings, keys);
+    let result = receive_attempts(settings, sink, stop, provider, &mut standby, opening).await;
     standby::discard(&mut standby).await;
     result
 }
@@ -181,10 +196,11 @@ async fn receive_attempts(
     stop: impl std::future::Future<Output = Result<()>>,
     provider: &mut impl TurnProvider,
     standby: &mut Option<standby::Ready>,
+    opening: impl std::future::Future<Output = Result<Inbox>>,
 ) -> Result<()> {
     tokio::pin!(stop);
     let mut mailbox =
-        tokio::select! {biased;result=&mut stop=>return result,result=mailbox(settings)=>result?};
+        tokio::select! {biased;result=&mut stop=>return result,result=opening=>result?};
     let mut plan = Plan::new(settings.mode()?, provider.available())?;
     while let Some(attempt) = plan.current() {
         let id = session_id()?;
@@ -1339,6 +1355,7 @@ async fn send_worker(
         }
     }
 }
+#[cfg(windows)]
 async fn finish_recording<W: AsyncWrite + Unpin>(file: &mut W, result: Result<()>) -> Result<()> {
     file.flush().await?;
     result

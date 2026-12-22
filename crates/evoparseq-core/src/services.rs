@@ -1,10 +1,11 @@
 //! Side channels share only the authenticated DTLS session with video.
+#[cfg(windows)]
+use crate::sound;
 #[cfg(any(feature = "host-capture", test))]
 use crate::{congestion::Controller, control::State, media::Worker, repair::Repair};
 use crate::{
     control::{Panel, Stats},
     protocol::{newer, Channel, Header},
-    sound,
 };
 #[cfg(any(feature = "host-capture", test))]
 use anyhow::ensure;
@@ -586,6 +587,7 @@ impl Host {
 #[derive(Default)]
 pub struct Receiver {
     pub panel: Option<Arc<Panel>>,
+    #[cfg(windows)]
     playback: Option<sound::Playback>,
     last: Option<u32>,
     last_sample: Option<std::time::Instant>,
@@ -644,6 +646,7 @@ impl Receiver {
                         .rtt_us
                         .zip(report.jitter_us)
                         .map(|(r, j)| (std::time::Instant::now(), r, j));
+                    #[cfg(windows)]
                     if !report.audio || !panel.state().audio {
                         self.playback = None;
                     }
@@ -667,6 +670,7 @@ impl Receiver {
                         }
                         log::info!(target:crate::diagnostics::TARGET,"host_stats bitrate={} capture_us={:?} encode_us={:?} rtt_us={:?} jitter_us={:?} retries={} parity={} input={} audio={} display={} requested_input={} input_allowed={} input_failures={:?} input_recoveries={:?} capture_health={:?} cursor={:?} cursor_shape={:?} cursor_embedded={:?} host_selected_predicted={:?}",report.bitrate,report.capture_us,report.encode_us,report.rtt_us,report.jitter_us,report.retries,report.parity,report.input,report.audio,report.display,panel.state().input,report.permissions[0],report.input_health.map(|h|h.failures),report.input_health.map(|h|h.recoveries),report.capture_health,report.cursor,report.cursor_shape,report.cursor_embedded,report.host_probe);
                     }
+                    #[cfg(windows)]
                     panel.playback.store(
                         self.playback
                             .as_ref()
@@ -691,6 +695,7 @@ impl Receiver {
                         panel
                             .audio_received_bytes
                             .fetch_add(packet.bytes.len() as u64, Ordering::Relaxed);
+                        #[cfg(windows)]
                         self.playback
                             .get_or_insert_with(|| sound::Playback::open(panel.clone()))
                             .submit(packet);

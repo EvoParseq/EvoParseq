@@ -549,7 +549,7 @@ pub struct Panel {
     pub av1_major_damage: std::sync::atomic::AtomicBool,
     pub split_picture: std::sync::atomic::AtomicBool,
     pub split_after_encode: std::sync::atomic::AtomicBool,
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", feature = "linux-client")))]
     pub(crate) clipboard: crate::clipboard::Commands,
     pub synchronizing: std::sync::atomic::AtomicBool,
     pub playout: Mutex<crate::audio::Playout>,

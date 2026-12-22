@@ -1,91 +1,11 @@
 //! Encoded access units go directly into the shared GPU decoder pipeline.
-use crate::{video_stream::Inspector, video_windows::Pipeline, window::Window};
-use anyhow::{Context, Result};
-use evoparseq_core::{
-    config::Settings,
-    session::{self, VideoSink},
-};
+use crate::{encoded::Video, video_windows::Pipeline, window::Window};
+use anyhow::Result;
+use evoparseq_core::{config::Settings, session};
 use std::{
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
-struct Video<S, R, B> {
-    submit: S,
-    request: R,
-    rebuild: B,
-    inspector: Inspector,
-    av1: evoparseq_core::h264::Av1Inspector,
-    codec: evoparseq_core::config::VideoCodec,
-    need_sequence: bool,
-    panel: Option<Arc<evoparseq_core::control::Panel>>,
-}
-impl<S, R, B> VideoSink for Video<S, R, B>
-where
-    S: FnMut(&[u8], crate::video_stream::PacketInfo, Option<Instant>) -> bool,
-    R: FnMut() -> bool,
-    B: FnMut(),
-{
-    fn configuration_changed(&mut self) {
-        self.av1 = Default::default();
-        self.need_sequence = true;
-        (self.rebuild)();
-    }
-    fn panel(&self) -> Option<Arc<evoparseq_core::control::Panel>> {
-        self.panel.clone()
-    }
-    async fn frame(&mut self, bytes: &[u8]) -> Result<bool> {
-        self.frame_timed(bytes, 0).await
-    }
-    async fn frame_timed(&mut self, bytes: &[u8], timestamp_us: u64) -> Result<bool> {
-        use crate::video_stream::{Codec, PacketInfo};
-        use evoparseq_core::config::VideoCodec;
-        let info = if self.codec == VideoCodec::Av1 {
-            let (idr, parameters) = self
-                .av1
-                .inspect(bytes)
-                .context(evoparseq_core::h264::InvalidAv1)?;
-            if self.need_sequence && !(idr && parameters) {
-                return Err(anyhow::anyhow!(
-                    "AV1 startup requires a sequence header and key picture"
-                )
-                .context(evoparseq_core::h264::InvalidAv1));
-            }
-            PacketInfo {
-                codec: Codec::Av1,
-                idr,
-                picture: true,
-                parameters,
-            }
-        } else {
-            self.inspector.enable_hevc(self.codec == VideoCodec::Hevc);
-            self.inspector
-                .receive(bytes)
-                .filter(|i| (i.codec == Codec::Hevc) == (self.codec == VideoCodec::Hevc))
-                .context("Invalid negotiated video access unit")?
-        };
-        let at = self
-            .panel
-            .as_ref()
-            .filter(|p| p.state().audio && timestamp_us > 0)
-            .and_then(|p| {
-                p.playout
-                    .lock()
-                    .unwrap()
-                    .align(timestamp_us, Instant::now())
-            });
-        if let Some(panel) = &self.panel {
-            panel.synchronizing.store(at.is_some(), Ordering::Relaxed);
-        }
-        let accepted = (self.submit)(bytes, info, at);
-        if accepted {
-            self.need_sequence = false;
-        }
-        Ok(accepted)
-    }
-    fn request_idr(&mut self) -> bool {
-        (self.request)()
-    }
-}
 // Explicit fields only. Snapshot also contains OS strings and adapter names.
 fn decoder_sample(s: &crate::video_output::Snapshot) -> serde_json::Value {
     let sample = |t: &crate::video_output::SampleTime| (t.count > 0).then_some(t.latest_ms);
@@ -144,7 +64,7 @@ pub fn run(
     );
     let start = Instant::now();
     let result=runtime.block_on(async {
-        let mut video=Video{submit:|bytes:&[u8],info,at|pipeline.submit_at(bytes,info,at),request:||pipeline.take_keyframe_request().is_some(),rebuild:||pipeline.encoder_rebuilt(),inspector:Inspector::default(),av1:Default::default(),codec:settings.video.codec,need_sequence:true,panel:Some(window.panel.clone())};
+        let mut video=Video::new(settings.video.codec,window.panel.clone(),|bytes:&[u8],info,at|pipeline.submit_at(bytes,info,at),||pipeline.take_keyframe_request().is_some(),||pipeline.encoder_rebuilt());
         let stop=async {
             if window.closing.load(Ordering::Acquire){return Ok(())}
             let mut tick=tokio::time::interval(Duration::from_millis(50));let mut reported=false;let mut uncovered=false;let mut last=Instant::now();let mut cursor=None;let mut dimensions=None;
@@ -228,70 +148,6 @@ mod tests {
         assert_eq!(decoder_sample(&s)["decode_submission"], "complete_picture");
         assert!(sample["timing_ms"]["queue"].is_null());
         assert_eq!(sample["timing_ms"]["service"], 3.0);
-    }
-    #[test]
-    fn av1_requires_a_valid_key_picture_after_each_rebuild() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap();
-        let mut video = Video {
-            submit: |_: &[u8], _: crate::video_stream::PacketInfo, _: Option<Instant>| true,
-            request: || false,
-            rebuild: || (),
-            inspector: Inspector::default(),
-            av1: Default::default(),
-            codec: evoparseq_core::config::VideoCodec::Av1,
-            need_sequence: true,
-            panel: None,
-        };
-        let delta = [50, 1, 48];
-        for _ in 0..2 {
-            for bad in [&delta[..], &[50, 1, 16], &[10, 1, 0, 50, 1, 48]] {
-                assert!(runtime
-                    .block_on(video.frame(bad))
-                    .unwrap_err()
-                    .is::<evoparseq_core::h264::InvalidAv1>());
-            }
-            assert!(runtime
-                .block_on(video.frame(&[10, 1, 0, 26, 1, 16, 34, 2, 0x80, 1, 34, 2, 0xe0, 2]))
-                .unwrap());
-            assert!(runtime.block_on(video.frame(&delta)).unwrap());
-            video.configuration_changed();
-        }
-    }
-    #[test]
-    fn encoded_sink_retains_validation_and_backpressure() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let mut frames = Vec::new();
-        {
-            let mut video = Video {
-                submit: |bytes: &[u8], info: crate::video_stream::PacketInfo, _at| {
-                    frames.push((bytes.to_vec(), info.idr));
-                    frames.len() == 1
-                },
-                request: || true,
-                rebuild: || (),
-                inspector: Inspector::default(),
-                av1: Default::default(),
-                codec: Default::default(),
-                need_sequence: true,
-                panel: None,
-            };
-            assert!(runtime
-                .block_on(video.frame(&[0, 0, 1, 0x65, 0x88, 0x84]))
-                .unwrap());
-            assert!(!runtime
-                .block_on(video.frame(&[0, 0, 1, 0x41, 0x88]))
-                .unwrap());
-            assert!(runtime.block_on(video.frame(&[99])).is_err());
-            assert!(video.request_idr());
-        }
-        assert_eq!(frames.len(), 2);
-        assert!(frames[0].1);
-        assert!(!frames[1].1);
     }
     #[test]
     fn cancellation_before_connect_avoids_network_and_releases_the_video_window() {
