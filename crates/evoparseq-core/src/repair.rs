@@ -62,9 +62,18 @@ pub struct Repair {
     #[cfg(any(all(windows, feature = "host-capture"), test))]
     next_attempt: usize,
     pub repeat_plans: u64,
+    pub(crate) policy: RetryPolicyCounts,
     pub retired: u64,
     pub parity: u64,
     pub retries: u64,
+}
+#[derive(Default)]
+pub(crate) struct RetryPolicyCounts {
+    pub late: u64,
+    pub waiting: u64,
+    pub exhausted: u64,
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub repeated: u64,
 }
 impl Repair {
     pub fn protect(&mut self, now: u64) {
@@ -228,6 +237,7 @@ impl Repair {
         // A successful write can outlive the history entry. Commit its
         // timestamp independently, even after eviction under memory pressure.
         if queued.repeated {
+            self.policy.repeated += 1;
             for entry in &mut self.attempts {
                 if entry.is_some_and(|(id, _)| id == queued.sequence) {
                     *entry = None;
@@ -295,7 +305,7 @@ impl Repair {
     }
 
     fn candidate(
-        &self,
+        &mut self,
         current: Option<&Sending>,
         request: &Request<'_>,
         queue: Option<&Outbox>,
@@ -320,9 +330,16 @@ impl Repair {
         // burst on newer pictures which cannot yet be decoded.
         let mut repeat = None;
         for (pos, s) in self.history.iter().chain(current).enumerate() {
-            if s.header.part == 0
-                || now.saturating_add(rtt.div_ceil(2)).saturating_add(3_000) >= s.expires()
-            {
+            if s.header.part == 0 {
+                continue;
+            }
+            if now.saturating_add(rtt.div_ceil(2)).saturating_add(3_000) >= s.expires() {
+                if missing
+                    .iter()
+                    .any(|seq| seq.wrapping_sub(s.sequence(0)) < u32::from(s.header.part))
+                {
+                    self.policy.late += 1;
+                }
                 continue;
             }
             let base = s.sequence(0);
@@ -353,19 +370,23 @@ impl Repair {
                 if s.retry_bits.get(index).is_none_or(|bits| bits & bit == 0) {
                     return Ok(Some((pos, i, false)));
                 }
-                // Never repeat on bitmap inference alone. Prefer first attempts
-                // for all explicitly requested holes before spending spare credit.
-                if queue.is_some()
-                    && !missing.is_empty()
-                    && repeat.is_none()
-                    && self
-                        .attempts
-                        .iter()
-                        .flatten()
-                        .any(|&(id, sent)| id == seq && now.saturating_sub(sent) >= rtt.max(10_000))
-                {
-                    repeat = Some((pos, i, true));
+                // Bitmap holes can be reordered packets. Repeat only on
+                // explicit feedback and after a successful first write.
+                if queue.is_none() || missing.is_empty() || repeat.is_some() {
+                    continue;
                 }
+                match self.attempts.iter().flatten().find(|&&(id, _)| id == seq) {
+                    None => self.policy.exhausted += 1,
+                    Some(&(_, sent)) if now.saturating_sub(sent) < rtt.max(4_000) => {
+                        self.policy.waiting += 1
+                    }
+                    Some(_) => repeat = Some((pos, i, true)),
+                }
+            }
+            // New holes in this dependency have priority over its repeats.
+            // A newer unit cannot unblock the chain while this one is missing.
+            if repeat.is_some() {
+                break;
             }
         }
         Ok(repeat)
@@ -654,6 +675,48 @@ mod tests {
                 budget_10ms: 20,
             },
         }
+    }
+    #[test]
+    fn short_path_repeat_precedes_later_units_but_never_outlives_the_deadline() {
+        let mut repair = Repair::default();
+        repair.finish(sending(0, 4));
+        repair.finish(sending(1, 4));
+        let mut q = Outbox::default();
+        let mut bytes = Vec::new();
+        let mut plan = |repair: &mut Repair, q: &mut Outbox, now, missing: &[u32]| {
+            repair
+                .plan_retry(
+                    None,
+                    Request {
+                        ack: Ack {
+                            newest: Some(103),
+                            previous: 0,
+                        },
+                        missing,
+                        now,
+                        rtt: 3500,
+                    },
+                    3,
+                    &mut bytes,
+                    Some(q),
+                )
+                .unwrap()
+        };
+        assert!(plan(&mut repair, &mut q, 10, &[0]));
+        repair.retry_sent(None, q.next(10).unwrap(), 10);
+        q.pop();
+        assert!(!plan(&mut repair, &mut q, 4009, &[0]));
+        assert_eq!(repair.policy.waiting, 1);
+        assert!(plan(&mut repair, &mut q, 4010, &[0, 101]));
+        let p = q.next(4010).unwrap();
+        assert_eq!(p.sequence, 0);
+        repair.retry_sent(None, p, 4010);
+        q.pop();
+        assert_eq!(repair.policy.repeated, 1);
+        assert!(!plan(&mut repair, &mut q, 19000, &[0]));
+        assert_eq!(repair.policy.exhausted, 1);
+        assert!(!plan(&mut repair, &mut q, 199000, &[101]));
+        assert_eq!(repair.policy.late, 1);
     }
     #[test]
     fn explicit_repeat_waits_for_send_and_rtt_and_yields_to_new_holes() {

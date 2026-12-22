@@ -135,6 +135,11 @@ pub struct Join {
     pending: Option<(Complete, u8, u64)>,
 }
 impl Join {
+    pub(crate) fn pending_key(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|(first, _, _)| first.header.keyframe)
+    }
     pub fn deadline(&self) -> Option<u64> {
         self.pending.as_ref().map(|p| p.2)
     }

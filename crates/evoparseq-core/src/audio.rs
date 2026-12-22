@@ -34,8 +34,8 @@ impl Playout {
             (us, now)
         });
         // Keep the measured offset above intact. A transient audio backlog
-        // must not stall video for the full lifetime of the audio anchor.
-        at.map(|target| target.min(now + std::time::Duration::from_millis(32)))
+        // must not hold a picture for more than one 60 Hz interval.
+        at.map(|target| target.min(now + std::time::Duration::from_millis(16)))
     }
     pub fn alignment_ms(&self, now: std::time::Instant) -> Option<f64> {
         let (us, at) = self.aligned?;
@@ -439,7 +439,7 @@ mod measurement_tests {
         clock.observe(1_000_000, now + Duration::from_millis(90), now);
         assert_eq!(
             clock.align(1_000_000, now),
-            Some(now + Duration::from_millis(32))
+            Some(now + Duration::from_millis(16))
         );
         assert_eq!(clock.alignment_ms(now), Some(90.));
         assert_eq!(

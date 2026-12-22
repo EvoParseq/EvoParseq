@@ -145,6 +145,7 @@ pub struct Complete {
     pub header: Header,
     pub bytes: Vec<u8>,
 }
+type RepairPage = (([u32; 8], u8), Option<(u32, u16)>);
 pub struct Window {
     generation: Option<u32>,
     next: Option<u32>,
@@ -152,6 +153,7 @@ pub struct Window {
     waiting_keyframe: bool,
     slots: VecDeque<Slot>,
     recovered: Vec<u32>,
+    repair_cursor: Option<(u32, u16)>,
     deadline: u64,
 }
 impl Window {
@@ -164,6 +166,7 @@ impl Window {
             waiting_keyframe: true,
             slots: VecDeque::with_capacity(FRAMES),
             recovered: Vec::new(),
+            repair_cursor: None,
             deadline,
         })
     }
@@ -174,6 +177,7 @@ impl Window {
         self.next = None;
         self.waiting_keyframe = true;
         self.slots.clear();
+        self.repair_cursor = None;
     }
     // Only inspect a blocked head at an existing full NACK opportunity.
     // Neither a later slot nor an unobserved suffix proves a missing run.
@@ -448,27 +452,35 @@ impl Window {
     /// NACK only observed holes after a short reordering grace. No fabricated
     /// sequence numbers for an entirely unobserved frame or an unsent tail.
     pub fn next_repair_us(&self, last_nack: u64) -> Option<u64> {
-        self.slots
-            .iter()
-            .filter_map(Slot::repair_at)
-            .map(|due| {
-                due.max(if last_nack == 0 {
-                    0
-                } else {
-                    last_nack.saturating_add(10_000)
-                })
-            })
-            .min()
+        self.repair_wake(last_nack, || None)
+    }
+    pub(crate) fn repair_wake(
+        &self,
+        last_nack: u64,
+        path: impl FnOnce() -> Option<(u64, u64)>,
+    ) -> Option<u64> {
+        let due = self.slots.iter().filter_map(Slot::repair_at).min()?;
+        if last_nack == 0 {
+            return Some(due);
+        }
+        let interval = path()
+            .filter(|(rtt, _)| *rtt > 0)
+            .map_or(10_000, |(rtt, jitter)| {
+                rtt.saturating_add(jitter.saturating_mul(2))
+                    .clamp(4_000, 10_000)
+            });
+        Some(due.max(last_nack.saturating_add(interval)))
     }
     // A due repair wake must make progress even if expiry or recovery
     // removed the last hole. An unrelated ACK must not defer a first NACK.
     pub(crate) fn poll_repair(
-        &self,
+        &mut self,
         now: u64,
         due: Option<u64>,
         last_check: &mut u64,
     ) -> ([u32; 8], u8) {
-        let missing = self.missing(now);
+        let (missing, next) = self.page(now, self.repair_cursor);
+        self.repair_cursor = next;
         if missing.1 > 0 || due.is_some_and(|at| at <= now) {
             *last_check = now;
         }
@@ -476,6 +488,13 @@ impl Window {
     }
 
     pub fn missing(&self, now: u64) -> ([u32; 8], u8) {
+        self.page(now, None).0
+    }
+
+    // Keep the first known hole of the blocked dependency in every report.
+    // Rotate the other entries within that unit so a lost reply cannot hide
+    // parts 9..N. Never extrapolate an unobserved suffix.
+    fn page(&self, now: u64, page: Option<(u32, u16)>) -> RepairPage {
         let mut out = [0; 8];
         let mut len = 0;
         for slot in &self.slots {
@@ -497,17 +516,28 @@ impl Window {
             } else {
                 slot.seen_end
             };
-            for part in slot.cursor..end {
+            if end <= slot.cursor {
+                continue;
+            }
+            let start = page
+                .filter(|&(frame, _)| frame == slot.header.frame)
+                .map_or(slot.cursor, |(_, next)| next.clamp(slot.cursor, end));
+            let after = slot.cursor + 1;
+            let split = start.max(after);
+            for part in std::iter::once(slot.cursor)
+                .chain(split..end)
+                .chain(after..split)
+            {
                 if a.fragment(part).is_none() {
                     out[len] = base.wrapping_add(u32::from(part));
                     len += 1;
                     if len == 8 {
-                        return (out, 8);
+                        return ((out, 8), Some((slot.header.frame, part + 1)));
                     }
                 }
             }
         }
-        (out, len as u8)
+        ((out, len as u8), None)
     }
 }
 #[cfg(test)]
@@ -779,6 +809,38 @@ mod tests {
         w.require_keyframe();
         assert!(w.needs_keyframe());
         assert_eq!(w.storage(), 0);
+    }
+    #[test]
+    fn burst_reports_cover_wrapping_holes_and_keep_the_head() {
+        let mut w = Window::new(100_000).unwrap();
+        let header = Header {
+            sequence: 10,
+            part: 18,
+            parts: 20,
+            ..h(1, 1, true)
+        };
+        w.push(header, b"x", 10).unwrap();
+        let mut last = 0;
+        let mut seen = std::collections::BTreeSet::new();
+        for now in [2100, 6100, 10100] {
+            let (page, n) = w.poll_repair(now, None, &mut last);
+            assert_eq!(n, 8);
+            assert_eq!(page[0], 10u32.wrapping_sub(18));
+            assert_eq!(
+                page.iter().collect::<std::collections::BTreeSet<_>>().len(),
+                8
+            );
+            seen.extend(page);
+        }
+        assert_eq!(seen.len(), 18);
+        assert!(!seen.contains(&11));
+        assert_eq!(w.repair_wake(last, || Some((2000, 500))), Some(last + 4000));
+        assert_eq!(
+            w.repair_wake(last, || Some((30000, 500))),
+            Some(last + 10000)
+        );
+        w.require_keyframe();
+        assert_eq!(w.repair_cursor, None);
     }
     #[test]
     fn empty_repair_wake_advances_timer_but_plain_ack_does_not() {

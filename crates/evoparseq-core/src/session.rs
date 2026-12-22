@@ -282,8 +282,8 @@ async fn receive_attempts(
         endpoint.close().await;
         match result {
             Err(error) if error.is::<Unreachable>() => {
-                mailbox = signaling.finish().await?;
                 plan.failed(Failure::Unreachable);
+                mailbox = signaling.finish().await;
             }
             other => return other,
         }
@@ -437,7 +437,7 @@ pub(crate) async fn serve_sessions<F: std::future::Future<Output = Result<Inbox>
             result=session.run(&mut signaling,request,limit,loopback,&start)=>Control::Session(result),
         };
         session.close().await;
-        inbox = signaling.finish().await?;
+        inbox = signaling.finish().await;
         if let Control::Session(Err(error)) = &outcome {
             crate::diagnostics::observe_error(error);
         }
@@ -1054,8 +1054,10 @@ impl GateTiming {
         if gate.waited && gate.release != 0 && now >= gate.release {
             let late = now - gate.release;
             self.peak = self.peak.max(late);
-            if late >= 4_000 {
-                self.resume = now.saturating_add(250_000);
+            // An optional split saves at most 2 ms. Back off proportionally
+            // when the scheduler misses even that entire interval.
+            if late >= 2_000 {
+                self.resume = now.saturating_add(if late >= 4000 { 250_000 } else { 100_000 });
             }
         }
     }
@@ -1076,6 +1078,9 @@ fn optional_split_cools_down_only_after_a_late_gate() {
     timing.observe(&gate, 2100);
     assert_eq!(timing.peak, 100);
     assert_eq!(timing.threshold(2100, Some(32)), Some(32));
+    timing.observe(&gate, 4000);
+    assert_eq!(timing.threshold(103999, Some(32)), None);
+    assert_eq!(timing.threshold(104000, Some(32)), Some(32));
     timing.observe(&gate, 6000);
     assert_eq!(timing.peak, 4000);
     assert_eq!(timing.threshold(255_999, Some(32)), None);
@@ -1180,6 +1185,8 @@ async fn send_worker(
     datagram: u16,
     mut worker: Worker,
 ) -> Result<()> {
+    #[cfg(windows)]
+    let _timer = MediaTimer::start();
     use crate::repair::{Kind, Outbox, Repair, Request, Sending};
     ensure!(
         (576..=1100).contains(&datagram),
@@ -1305,10 +1312,11 @@ async fn send_worker(
                     if elapsed>=1_000_000 {
                         let sample=|n:u32|(n>0).then_some(n);
                         log::info!(target:crate::diagnostics::TARGET,"encoder_window elapsed_us={elapsed} width={} height={} requested_fps={} frames={count} idr={idrs} idr_feedback_requests={feedback_requests} idr_budget_requests={budget_requests} idr_capture_requests={capture_requests} idr_send_requests={send_requests} payload_bytes={size} payload_bps={} target_bps={} cap_bps={} capture_us={:?} encode_us={:?} fec_rows={} wire_budget_bps={} retries={} parity={} rtt_us={:?} jitter_us={:?}",video.width,video.height,video.fps,size.saturating_mul(8_000_000)/elapsed,controller.bitrate(),video.bitrate,sample(worker.meters.capture.load(Ordering::Relaxed)),sample(worker.meters.encode.load(Ordering::Relaxed)),controller.parity_rows(),controller.wire_budget(),repair.retries,repair.parity,controller.rtt_us(),controller.jitter_us());
-                        if video.evohevc {
-                            log::info!(target:crate::diagnostics::TARGET,"evohevc_host_window handoff_peak_us={handoff_peak_us:?} capture_to_sender_peak_us={source_peak_us:?}");
-                            handoff_peak_us=None;source_peak_us=None;
-                        }
+                        let stage=if video.evohevc {"evohevc_host_window"}else{"video_host_window"};
+                        let peak=|v:&std::sync::atomic::AtomicU32|sample(v.swap(0,Ordering::Relaxed));
+                        let retry=std::mem::take(&mut repair.policy);
+                        log::info!(target:crate::diagnostics::TARGET,"{stage} handoff_peak_us={handoff_peak_us:?} capture_to_sender_peak_us={source_peak_us:?} acquire_peak_us={:?} prepare_peak_us={:?} encode_peak_us={:?} retry_late_checks={} retry_wait_checks={} retry_exhausted_checks={} repeats_sent={}",peak(&worker.meters.acquire_peak),peak(&worker.meters.prepare_peak),peak(&worker.meters.encode_peak),retry.late,retry.waiting,retry.exhausted,retry.repeated);
+                        handoff_peak_us=None;source_peak_us=None;
                         encoder_window=(queued_at_us,0,0,0);
                         log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={idr_coalesced} redundant_retries={redundant_retries} stale_repairs={stale_repairs} primary_priority={primary_priority} retries_total={retries_total} retry_wire_bytes={retry_wire_bytes} repeat_plans={repeat_plans} gate_late_peak_us={gate_late_peak_us} limited_plans={limited_plans} retired_units={retired_units} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us} send_wake_peak_us={send_wake_peak_us} capture_hints={capture_hints} spacing_peak_us={spacing_peak_us} fec_rows_saved={fec_saved_rows} late_parity={late_parity} idr_guard_us={idr_guard_us} relay_refreshes={relay_refreshes}",
                             relay_refreshes=crate::diagnostics::active_relay_refreshes(),
@@ -1726,6 +1734,28 @@ fn read_gaps_exclude_idle_between_frames_and_track_handler_separately() {
     t.finish(|| 2000010);
     assert_eq!((t.gap, t.handling), (0, 0));
 }
+// Scope timer resolution to live media. No busy waits or global policy
+// changes, and no matching end call for a failed request.
+#[cfg(windows)]
+struct MediaTimer(bool);
+#[cfg(windows)]
+impl MediaTimer {
+    fn start() -> Self {
+        let active = unsafe { ::windows::Win32::Media::timeBeginPeriod(1) } == 0;
+        log::info!(target:crate::diagnostics::TARGET,"media_timer_1ms={active}");
+        Self(active)
+    }
+}
+#[cfg(windows)]
+impl Drop for MediaTimer {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                ::windows::Win32::Media::timeEndPeriod(1);
+            }
+        }
+    }
+}
 async fn receive_frames(
     connection: &DTLSConn,
     sink: &mut impl VideoSink,
@@ -1733,6 +1763,8 @@ async fn receive_frames(
     codec: crate::config::VideoCodec,
 ) -> Result<()> {
     let start = Instant::now();
+    #[cfg(windows)]
+    let _timer = MediaTimer::start();
     let mut services = crate::services::Receiver::default();
     services.panel = sink.panel();
     let (clip_tx, clip_rx) = crate::clipboard::queue();
@@ -1760,7 +1792,9 @@ async fn receive_frames(
     let mut generation = None;
     loop {
         timing.finish(|| start.elapsed().as_micros() as u64);
-        let repair_due = ack.newest.and(assembly.next_repair_us(last_repair_check));
+        let repair_due = ack
+            .newest
+            .and_then(|_| assembly.repair_wake(last_repair_check, || services.repair_path()));
         let assembly_due = assembly.next_deadline_us();
         let next = cadence
             .due()
@@ -1786,9 +1820,8 @@ async fn receive_frames(
             }
             let request=want_idr && assembly.needs_keyframe() && (last_request==0 || now.saturating_sub(last_request)>=100_000);
             let (missing,missing_count)=assembly.poll_repair(now,repair_due,&mut last_repair_check);
-            // Later chunks of an IDR do not carry the key flag. Preserve the
-            // original budget throughout a pending subframe picture.
-            if !request && missing_count==8 && picture.deadline().is_none(){
+            // Protect all IDR chunks, including continuations without the key flag.
+            if !request && missing_count==8 && !picture.pending_key(){
                 assembly.observe_burst(now,services.repair_path());
             }
             if cadence.due().is_none() && !request && missing_count==0 {continue;}

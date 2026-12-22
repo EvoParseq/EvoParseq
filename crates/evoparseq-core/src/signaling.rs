@@ -305,8 +305,15 @@ impl Rejections {
     fn flush(&mut self) {
         if self.count > 0 {
             log::warn!(target:crate::diagnostics::TARGET,"envelope_not_accepted count={} processing_peak_us={}", self.count,self.peak_us);
-            *self = Self::default();
+            self.count = 0;
+            self.peak_us = 0;
+            self.since = None;
         }
+    }
+}
+impl Drop for Rejections {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 #[test]

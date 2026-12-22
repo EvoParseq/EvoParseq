@@ -71,7 +71,8 @@ mod tests;
 pub(crate) struct SessionInbox {
     local: Option<Inbox>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
-    task: Option<tokio::task::JoinHandle<Inbox>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    remote: Option<Arc<tokio::sync::Mutex<Option<Inbox>>>>,
 }
 impl SessionInbox {
     pub(crate) fn new(inbox: Inbox) -> Self {
@@ -79,6 +80,7 @@ impl SessionInbox {
             local: Some(inbox),
             stop: None,
             task: None,
+            remote: None,
         }
     }
 
@@ -106,7 +108,9 @@ impl SessionInbox {
         log::info!(target:crate::diagnostics::TARGET,"relay_maintenance_isolated={}",executor.is_some());
         let Some(handle) = executor.map(|e| e.handle.clone()) else {
             // Resource exhaustion must not disconnect an authenticated peer.
-            let _ = self.local().maintain().await;
+            if self.local().maintain().await.is_err() {
+                log::warn!(target:crate::diagnostics::TARGET,"relay_maintenance_failed isolated=false");
+            }
             return;
         };
         self.launch(handle, manual);
@@ -115,26 +119,34 @@ impl SessionInbox {
     fn launch(&mut self, handle: tokio::runtime::Handle, manual: Option<RefreshExecutor>) {
         let (stop, stopped) = tokio::sync::oneshot::channel();
         self.stop = Some(stop);
-        let mut inbox = self.local.take().expect("only one inbox reader");
+        // Keep ownership outside the task. This lock is taken once per
+        // session, never on a media packet, and is released even on abort.
+        let remote = Arc::new(tokio::sync::Mutex::new(self.local.take()));
+        self.remote = Some(remote.clone());
         self.task = Some(handle.spawn(async move {
             let _lifetime = manual;
+            let mut slot=remote.lock().await;
+            let inbox=slot.as_mut().expect("single signaling reader");
             tokio::select! {
                 biased;
                 _ = stopped => {},
-                _ = inbox.maintain() => {},
+                result = inbox.maintain() => if result.is_err(){log::warn!(target:crate::diagnostics::TARGET,"relay_maintenance_failed isolated=true");},
             }
             inbox.mailbox_mut().rejected.flush();
-            inbox
         }));
     }
 
-    pub(crate) async fn finish(mut self) -> Result<Inbox> {
-        // Dropping the owner on external cancellation also closes this sender.
+    pub(crate) async fn finish(mut self) -> Inbox {
         drop(self.stop.take());
-        match self.task.take() {
-            Some(task) => task.await.context("signaling maintenance stopped"),
-            None => self.local.take().context("missing session inbox"),
+        if let Some(task) = self.task.take() {
+            if task.await.is_err() {
+                log::warn!(target:crate::diagnostics::TARGET,"relay_maintenance_interrupted=true");
+            }
         }
+        if let Some(remote) = self.remote.take() {
+            self.local = remote.lock().await.take();
+        }
+        self.local.take().expect("mailbox retained for route retry")
     }
 }
 
