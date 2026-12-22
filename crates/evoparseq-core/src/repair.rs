@@ -49,6 +49,10 @@ pub struct Repair {
     rows: u8,
     planned_deadline: u64,
     awaiting_key: bool,
+    // Direct-mapped metadata only. A collision forfeits a second chance,
+    // never the initial repair. The bitmap still prevents a third attempt.
+    attempts: [Option<(u32, u64)>; 32],
+    pub repeat_plans: u64,
     pub retired: u64,
     pub parity: u64,
     pub retries: u64,
@@ -75,6 +79,7 @@ impl Repair {
     }
     pub fn clear(&mut self) {
         self.history.clear();
+        self.attempts.fill(None);
         self.awaiting_key = false;
     }
 
@@ -83,6 +88,7 @@ impl Repair {
     pub fn retire(&mut self, outbox: &mut Outbox) {
         self.retired += self.history.len() as u64;
         self.history.clear();
+        self.attempts.fill(None);
         outbox.clear();
         self.awaiting_key = true;
     }
@@ -201,26 +207,87 @@ impl Repair {
         limit: usize,
         out: &mut Vec<u8>,
     ) -> Result<bool> {
+        self.plan_retry(current, request, limit, out, |_| true)
+    }
+
+    // Only successful socket writes start the RTT guard. A queued retry
+    // must not race a second NACK while the pacer is holding it.
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub(crate) fn retry_sent(&mut self, sequence: u32, now: u64) {
+        let index = sequence as usize % self.attempts.len();
+        if self.attempts[index] == Some((sequence, u64::MAX)) {
+            self.attempts[index] = Some((sequence, now));
+        }
+    }
+
+    pub(crate) fn plan_retry(
+        &mut self,
+        current: Option<&mut Sending>,
+        request: Request<'_>,
+        limit: usize,
+        out: &mut Vec<u8>,
+        allow: impl FnOnce(u16) -> bool,
+    ) -> Result<bool> {
+        self.history.retain(|s| s.expires() > request.now);
+        let Some((pos, i, repeated)) = self.candidate(current.as_deref(), &request)? else {
+            return Ok(false);
+        };
+        let s = self.history.get_mut(pos).or(current).unwrap();
+        let seq = s.sequence(i);
+        let data = s.part(i, limit);
+        if !allow((crate::protocol::HEADER + data.len()) as u16) {
+            return Ok(false);
+        }
+        Header {
+            part: i,
+            sequence: seq,
+            budget_10ms: crate::deadline::budget(request.now, s.expires()).unwrap(),
+            ..s.header
+        }
+        .encode(data, out)?;
+        let slot = seq as usize % self.attempts.len();
+        if repeated {
+            self.attempts[slot] = None;
+            self.repeat_plans += 1;
+        } else {
+            self.attempts[slot] = Some((seq, u64::MAX));
+            if s.retry_bits.is_empty() {
+                s.retry_bits
+                    .resize(usize::from(s.header.parts).div_ceil(64), 0);
+            }
+            s.retry_bits[usize::from(i) / 64] |= 1u64 << (i % 64);
+        }
+        self.planned_deadline = s.expires();
+        self.rows = self.rows.max(1);
+        self.until = request.now.saturating_add(2_000_000);
+        Ok(true)
+    }
+
+    fn candidate(
+        &self,
+        current: Option<&Sending>,
+        request: &Request<'_>,
+    ) -> Result<Option<(usize, u16, bool)>> {
         let Request {
             ack,
             missing,
             now,
             rtt,
-        } = request;
+        } = *request;
         ensure!(
             missing.len() <= 8,
             "too many selective retransmission requests"
         );
         if self.awaiting_key {
-            return Ok(false);
+            return Ok(None);
         }
-        self.history.retain(|s| s.expires() > now);
         let Some(latest) = ack.newest else {
-            return Ok(false);
+            return Ok(None);
         };
         // Repair the earliest missing dependency before spending the bounded
         // burst on newer pictures which cannot yet be decoded.
-        for s in self.history.iter_mut().chain(current) {
+        let mut repeat = None;
+        for (pos, s) in self.history.iter().chain(current).enumerate() {
             if s.header.part == 0
                 || now.saturating_add(rtt.div_ceil(2)).saturating_add(3_000) >= s.expires()
             {
@@ -246,31 +313,27 @@ impl Repair {
             // Avoid spending their budget on inferred gaps of a newer frame.
             for i in explicit.chain(bitmap.take(if missing.is_empty() { 65 } else { 0 })) {
                 let seq = s.sequence(i);
-                let index = usize::from(i) / 64;
-                let bit = 1u64 << (i % 64);
-                if ack.contains(seq) || s.retry_bits.get(index).is_some_and(|bits| bits & bit != 0)
-                {
+                if ack.contains(seq) {
                     continue;
                 }
-                Header {
-                    part: i,
-                    sequence: seq,
-                    budget_10ms: crate::deadline::budget(now, s.expires()).unwrap(),
-                    ..s.header
+                let index = usize::from(i) / 64;
+                let bit = 1u64 << (i % 64);
+                if s.retry_bits.get(index).is_none_or(|bits| bits & bit == 0) {
+                    return Ok(Some((pos, i, false)));
                 }
-                .encode(s.part(i, limit), out)?;
-                if s.retry_bits.is_empty() {
-                    s.retry_bits
-                        .resize(usize::from(s.header.parts).div_ceil(64), 0);
+                // Never repeat on bitmap inference alone. Prefer first attempts
+                // for all explicitly requested holes before spending spare credit.
+                if !missing.is_empty() && repeat.is_none() {
+                    let slot = seq as usize % self.attempts.len();
+                    if self.attempts[slot].is_some_and(|(id, sent)| {
+                        id == seq && now.saturating_sub(sent) >= rtt.max(10_000)
+                    }) {
+                        repeat = Some((pos, i, true));
+                    }
                 }
-                s.retry_bits[index] |= bit;
-                self.planned_deadline = s.expires();
-                self.rows = self.rows.max(1);
-                self.until = now.saturating_add(2_000_000);
-                return Ok(true);
             }
         }
-        Ok(false)
+        Ok(repeat)
     }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -324,8 +387,7 @@ impl Default for Outbox {
 impl Outbox {
     const BURST: usize = 4 * (MAX_DATAGRAM + 64);
 
-    // Check before retry_requested marks a sequence as attempted. Reserve
-    // enough for a whole negotiated datagram, even between original frames.
+    // Charge the actual candidate size before marking it attempted.
     pub fn can_plan(&mut self, datagram: u16) -> bool {
         if self.is_full() {
             return false;
@@ -539,6 +601,120 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn explicit_repeat_waits_for_send_and_rtt_and_yields_to_new_holes() {
+        let mut repair = Repair::default();
+        repair.finish(sending(0, 4));
+        let mut packet = Vec::new();
+        let ack = Ack {
+            newest: Some(3),
+            previous: 0,
+        };
+        let request = |now| Request {
+            ack,
+            missing: &[0],
+            now,
+            rtt: 20_000,
+        };
+        assert!(repair
+            .retry_requested(None, request(1000), 3, &mut packet)
+            .unwrap());
+        assert!(!repair
+            .retry_requested(None, request(30_000), 3, &mut packet)
+            .unwrap());
+        repair.retry_sent(0, 30_000);
+        assert!(!repair
+            .retry_requested(None, request(49_999), 3, &mut packet)
+            .unwrap());
+        let mut two = request(50_000);
+        two.missing = &[0, 1];
+        assert!(repair.retry_requested(None, two, 3, &mut packet).unwrap());
+        assert_eq!(Header::decode(&packet).unwrap().0.sequence, 1);
+        assert!(!repair
+            .retry(None, ack, 3, 50_000, 20_000, &mut packet)
+            .unwrap());
+        let mut covered = request(50_000);
+        covered.ack.previous = u64::MAX;
+        assert!(!repair
+            .retry_requested(None, covered, 3, &mut packet)
+            .unwrap());
+        assert!(!repair
+            .plan_retry(None, request(50_000), 3, &mut packet, |_| false)
+            .unwrap());
+        assert!(repair
+            .retry_requested(None, request(50_000), 3, &mut packet)
+            .unwrap());
+        let (header, _) = Header::decode(&packet).unwrap();
+        assert_eq!((header.sequence, header.budget_10ms), (0, 15));
+        repair.retry_sent(0, 51_000);
+        assert!(!repair
+            .retry_requested(None, request(80_000), 3, &mut packet)
+            .unwrap());
+        assert_eq!(repair.repeat_plans, 1);
+    }
+
+    #[test]
+    fn slot_collision_cannot_rearm_or_repeat_the_wrong_packet() {
+        let mut r = Repair::default();
+        r.finish(sending(0, 40));
+        let mut packet = Vec::new();
+        let mut plan = |r: &mut Repair, sequence, now| {
+            let req = Request {
+                ack: Ack {
+                    newest: Some(39),
+                    previous: 0,
+                },
+                missing: &[sequence],
+                now,
+                rtt: 5000,
+            };
+            r.retry_requested(None, req, 3, &mut packet).unwrap()
+        };
+        assert!(plan(&mut r, 0, 1000));
+        assert!(plan(&mut r, 32, 2000));
+        r.retry_sent(0, 3000);
+        assert!(!plan(&mut r, 32, 20_000));
+        r.retry_sent(32, 21_000);
+        assert!(!plan(&mut r, 0, 32_000));
+        assert!(plan(&mut r, 32, 32_000));
+        assert!(!plan(&mut r, 32, 50_000));
+    }
+
+    #[test]
+    fn only_a_viable_repair_can_consume_or_exhaust_credit() {
+        let mut repair = Repair::default();
+        let mut current = sending(0, 4);
+        let mut packet = Vec::new();
+        let mut q = Outbox {
+            allowance: 0,
+            ..Default::default()
+        };
+        let mut plan = |repair: &mut Repair, q: &mut Outbox, now| {
+            let req = Request {
+                ack: Ack {
+                    newest: Some(3),
+                    previous: 0,
+                },
+                missing: &[1],
+                now,
+                rtt: 2000,
+            };
+            repair
+                .plan_retry(Some(&mut current), req, 3, &mut packet, |n| q.can_plan(n))
+                .unwrap()
+        };
+        assert!(!plan(&mut repair, &mut q, 1000));
+        assert_eq!(q.limited, 1);
+        q.allowance = crate::protocol::HEADER + 3 + 64;
+        assert!(plan(&mut repair, &mut q, 2000));
+        repair.retry_sent(1, 2000);
+        q.allowance = 0;
+        assert!(!plan(&mut repair, &mut q, 11_999));
+        assert!(!plan(&mut repair, &mut q, 196_000));
+        assert_eq!(q.limited, 1);
+        assert!(!plan(&mut repair, &mut q, 197_000));
+    }
+
     #[test]
     fn explicit_nack_repairs_beyond_ack_bitmap_and_expires_without_extending_lifetime() {
         let mut r = Repair::default();

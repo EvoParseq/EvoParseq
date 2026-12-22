@@ -482,7 +482,8 @@ impl Controller {
         });
         // Require distinct, outstanding packets. Repeated feedback for a
         // single hole must not hold the burst limiter open.
-        if self.evidence.nacked - previously_nacked >= 2 {
+        let fresh_holes = self.evidence.nacked - previously_nacked;
+        if fresh_holes >= 2 {
             self.last_cluster = Some(now);
         }
         self.evidence.reports += u64::from(delivered);
@@ -494,7 +495,9 @@ impl Controller {
             self.repair_activity = true;
         }
         let old_rows = self.parity_rows;
-        if !report.nacks().is_empty() || pressure || report.request_idr {
+        // Repeated NACKs still request selective repair, but cannot keep
+        // extending a two-row FEC window without new loss evidence.
+        if fresh_holes > 0 || pressure || report.request_idr {
             self.parity_rows = if report.nacks().len() >= 2
                 || (report.request_idr && self.burst_threshold(now).is_some())
             {
@@ -1057,6 +1060,8 @@ mod tests {
         c.feedback(f, 6000).unwrap();
         assert_eq!(c.burst_threshold(6000), Some(32));
         c.feedback(f, 7000).unwrap();
+        assert_eq!(c.protection_until, 2_006_000);
+        assert_eq!(c.parity_rows(), 2);
         assert_eq!(c.burst_threshold(506_000), Some(48));
         assert_eq!(c.burst_threshold(1_006_000), None);
     }

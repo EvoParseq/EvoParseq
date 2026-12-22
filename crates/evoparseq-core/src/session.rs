@@ -1034,6 +1034,50 @@ fn sender_pressure_ignores_isolated_spikes_and_clears_on_recovery() {
     assert_eq!((p.streak, p.peak, p.hints), (0, 8000, 3));
 }
 
+// An optional burst split is counterproductive when its wake runs much
+// later than the entire split interval. Keep mandatory wire pacing intact.
+#[cfg(any(all(windows, feature = "host-capture"), test))]
+#[derive(Default)]
+struct GateTiming {
+    resume: u64,
+    peak: u64,
+}
+
+#[cfg(any(all(windows, feature = "host-capture"), test))]
+impl GateTiming {
+    fn observe(&mut self, gate: &BurstGate, now: u64) {
+        if gate.waited && gate.release != 0 && now >= gate.release {
+            let late = now - gate.release;
+            self.peak = self.peak.max(late);
+            if late >= 4_000 {
+                self.resume = now.saturating_add(250_000);
+            }
+        }
+    }
+
+    fn threshold(&self, now: u64, limit: Option<usize>) -> Option<usize> {
+        limit.filter(|_| now >= self.resume)
+    }
+}
+
+#[test]
+fn optional_split_cools_down_only_after_a_late_gate() {
+    let mut timing = GateTiming::default();
+    let mut gate = BurstGate::plan(0, 40, Some(32), 4000, 3);
+    timing.observe(&gate, 9000);
+    assert_eq!(timing.peak, 0);
+    assert_eq!(gate.wait_until(20, 100, 30_000), Some(2000));
+    timing.observe(&gate, 1000);
+    timing.observe(&gate, 2100);
+    assert_eq!(timing.peak, 100);
+    assert_eq!(timing.threshold(2100, Some(32)), Some(32));
+    timing.observe(&gate, 6000);
+    assert_eq!(timing.peak, 4000);
+    assert_eq!(timing.threshold(255_999, Some(32)), None);
+    assert_eq!(timing.threshold(256_000, Some(40)), Some(40));
+    assert_eq!(timing.threshold(256_000, None), None);
+}
+
 // A single release point for large, fully funded P pictures after a
 // cluster of holes. Never debit the shared audio/repair bucket in advance.
 #[cfg(any(all(windows, feature = "host-capture"), test))]
@@ -1177,6 +1221,7 @@ async fn send_worker(
     let mut trimmed_bursts = 0u64;
     let mut picture = PictureBurst::default();
     let mut gate = BurstGate::default();
+    let mut gate_timing = GateTiming::default();
     let mut gated_pictures = 0u64;
     let mut peak_wire_us = 0u64;
     let mut peak_send_us = 0u64;
@@ -1260,7 +1305,7 @@ async fn send_worker(
                             handoff_peak_us=None;source_peak_us=None;
                         }
                         encoder_window=(queued_at_us,0,0,0);
-                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={idr_coalesced} redundant_retries={redundant_retries} stale_repairs={stale_repairs} primary_priority={primary_priority} retries_total={retries_total} retry_wire_bytes={retry_wire_bytes} limited_plans={limited_plans} retired_units={retired_units} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us} send_wake_peak_us={send_wake_peak_us} capture_hints={capture_hints} spacing_peak_us={spacing_peak_us} fec_rows_saved={fec_saved_rows} late_parity={late_parity} idr_guard_us={idr_guard_us} relay_refreshes={relay_refreshes}",
+                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={idr_coalesced} redundant_retries={redundant_retries} stale_repairs={stale_repairs} primary_priority={primary_priority} retries_total={retries_total} retry_wire_bytes={retry_wire_bytes} repeat_plans={repeat_plans} gate_late_peak_us={gate_late_peak_us} limited_plans={limited_plans} retired_units={retired_units} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us} send_wake_peak_us={send_wake_peak_us} capture_hints={capture_hints} spacing_peak_us={spacing_peak_us} fec_rows_saved={fec_saved_rows} late_parity={late_parity} idr_guard_us={idr_guard_us} relay_refreshes={relay_refreshes}",
                             relay_refreshes=crate::diagnostics::active_relay_refreshes(),
                             idr_coalesced=key_requests.coalesced,
                             redundant_retries=outbox.acknowledged,
@@ -1268,6 +1313,8 @@ async fn send_worker(
                             primary_priority=outbox.yielded,
                             retries_total=repair.retries,
                             retry_wire_bytes=outbox.retry_wire,
+                            repeat_plans=repair.repeat_plans,
+                            gate_late_peak_us=gate_timing.peak,
                             limited_plans=outbox.limited,
                             retired_units=repair.retired,
                             capture_hints=pressure.hints,
@@ -1277,6 +1324,8 @@ async fn send_worker(
                         pressure.peak=0;pressure.hints=0;fec_saved_rows=0;outbox.late_parity=0;trimmed_bursts=0;gated_pictures=0;peak_wire_us=0;peak_send_us=0;send_wake_peak_us=0;
                         outbox.retry_wire=0;
                         outbox.limited=0;
+                        repair.repeat_plans=0;
+                        gate_timing.peak=0;
                         repair.retired=0;
                         key_requests.coalesced=0;
                         outbox.acknowledged=0;
@@ -1333,7 +1382,7 @@ async fn send_worker(
                     trimmed_bursts+=1;
                     picture.shaped=true;
                 }
-                gate=picture.gate(parts,threshold,budget_10ms,serialized);
+                gate=picture.gate(parts,gate_timing.threshold(queued_at_us,threshold),budget_10ms,serialized);
                 repair.begin_picture(keyframe);
                 pending=Some(Sending{queued_at_us,bytes,ends,retry_bits:Vec::new(),parity_rows:rows,header:Header{channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:encoded.generation,budget_10ms},offset:0});
                 wake=Instant::now();frame=frame.wrapping_add(1);
@@ -1351,7 +1400,7 @@ async fn send_worker(
                     let began=Instant::now();
                     let sent=crate::deadline::host_send(connection,queued.bytes(),start+Duration::from_micros(queued.expires)).await?;
                     controller.queued(began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,start.elapsed().as_micros() as u64);
-                    if sent{match queued.kind{Kind::Parity=>repair.parity+=1,Kind::Retry=>{repair.retries+=1;outbox.retry_wire+=queued_wire as u64;}}}
+                    if sent{match queued.kind{Kind::Parity=>repair.parity+=1,Kind::Retry=>{repair.retry_sent(queued.sequence,start.elapsed().as_micros() as u64);repair.retries+=1;outbox.retry_wire+=queued_wire as u64;}}}
                     outbox.pop_at(index);wake=Instant::now();continue;
                 }
                 if pending.is_none() && services.cursor_pending() {
@@ -1370,6 +1419,7 @@ async fn send_worker(
                     send_requests+=1;pending=None;key_requests.abandon(&mut repair,&mut outbox);
                     need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;
                 };
+                gate_timing.observe(&gate,now);
                 let waited=gate.waited;
                 if let Some(at)=gate.wait_until(sending.header.part,now,sending.expires()) {
                     gated_pictures+=u64::from(!waited);
@@ -1435,7 +1485,15 @@ async fn send_worker(
                 let report=Feedback::decode(payload)?;let old=controller.bitrate();let now=start.elapsed().as_micros() as u64;
                 controller.feedback(report,now).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=feedback_window"))?;repair.level(controller.parity_rows(),now);
                 outbox.acknowledge(report.ack);
-                if !report.request_idr {for _ in 0..4{if !outbox.can_plan(datagram) || !repair.retry_requested(pending.as_mut(),Request{ack:report.ack,missing:report.nacks(),now,rtt:controller.repair_rtt()},payload_limit,&mut extra)?{break;}outbox.push(&extra,repair.deadline(),Kind::Retry)?;wake=Instant::now();}}
+                if !report.request_idr {
+                    for _ in 0..4 {
+                        if outbox.is_full(){break;}
+                        let request=Request{ack:report.ack,missing:report.nacks(),now,rtt:controller.repair_rtt()};
+                        if !repair.plan_retry(pending.as_mut(),request,payload_limit,&mut extra,|size|outbox.can_plan(size))?{break;}
+                        outbox.push(&extra,repair.deadline(),Kind::Retry)?;
+                        wake=Instant::now();
+                    }
+                }
                 if report.request_idr {
                     let admitted=key_requests.fixed_feedback(now,controller.rtt_us(),need_idr || pending.as_ref().is_some_and(|s|s.header.keyframe),report.ack);
                     if admitted{
