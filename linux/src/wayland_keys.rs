@@ -78,7 +78,7 @@ impl Shortcuts {
         ) else {
             anyhow::bail!("Wayland surface unavailable")
         };
-        // The eframe app is dropped before its root native window. The foreign
+        // The Iced app is dropped before its root native window. The foreign
         // display and surface remain owned exclusively by winit.
         let backend = unsafe {
             wayland_client::backend::Backend::from_foreign_display(display.display.as_ptr().cast())

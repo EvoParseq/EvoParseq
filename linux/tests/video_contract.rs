@@ -46,7 +46,7 @@ mod viewport;
 
 #[test]
 fn native_transport_sink_feeds_linux_playback_and_obeys_cancellation() {
-    let playback = playback::Playback::new(eframe::egui::Context::default());
+    let playback = playback::Playback::new(crate::playback::Wake::default());
     let sink: std::sync::Arc<dyn video_output::NativeSink> = playback.clone();
     let bytes = [0, 0, 1, 0x65, 0x88];
     let info = video_stream::Inspector::default().receive(&bytes).unwrap();
@@ -67,7 +67,7 @@ fn native_transport_sink_feeds_linux_playback_and_obeys_cancellation() {
 
 #[test]
 fn background_backlog_defers_recovery_until_focus_and_restarts_from_cached_parameters() {
-    let playback = playback::Playback::new(eframe::egui::Context::default());
+    let playback = playback::Playback::new(crate::playback::Wake::default());
     let fixture = include_bytes!("data/h264-40-frames.bin");
     let size = u32::from_le_bytes(fixture[..4].try_into().unwrap()) as usize;
     let first = &fixture[4..4 + size];
@@ -142,7 +142,7 @@ fn background_backlog_defers_recovery_until_focus_and_restarts_from_cached_param
 
 #[test]
 fn resumed_stream_uses_shared_keyframe_deadline_and_send_failure_policy() {
-    let playback = playback::Playback::new(eframe::egui::Context::default());
+    let playback = playback::Playback::new(crate::playback::Wake::default());
     for _ in 0..MAX_FRAMES + 1 {
         playback.submit(&[0]).unwrap();
     }
@@ -151,7 +151,7 @@ fn resumed_stream_uses_shared_keyframe_deadline_and_send_failure_policy() {
         .take_keyframe_request_at(std::time::Instant::now() + std::time::Duration::from_secs(6))
         .unwrap_err();
     assert!(error.to_string().contains("video-recovery-timeout"));
-    let playback = playback::Playback::new(eframe::egui::Context::default());
+    let playback = playback::Playback::new(crate::playback::Wake::default());
     for _ in 0..MAX_FRAMES + 1 {
         playback.submit(&[0]).unwrap();
     }
@@ -169,7 +169,7 @@ fn resumed_stream_uses_shared_keyframe_deadline_and_send_failure_policy() {
 
 #[test]
 fn resumed_packet_keeps_its_parameter_snapshot_when_later_updates_arrive() {
-    let playback = playback::Playback::new(eframe::egui::Context::default());
+    let playback = playback::Playback::new(crate::playback::Wake::default());
     let fixture = include_bytes!("data/h264-40-frames.bin");
     let size = u32::from_le_bytes(fixture[..4].try_into().unwrap()) as usize;
     let first = &fixture[4..4 + size];
@@ -221,7 +221,7 @@ fn resumed_packet_keeps_its_parameter_snapshot_when_later_updates_arrive() {
 
 #[test]
 fn decode_handoff_handles_60_fps_on_a_59_94_hz_display_without_losing_references() {
-    let healthy = playback::Playback::new(eframe::egui::Context::default());
+    let healthy = playback::Playback::new(crate::playback::Wake::default());
     let mut legacy = std::collections::VecDeque::new();
     let mut next_input = 0u64;
     let mut sent = 0u32;
@@ -261,7 +261,7 @@ fn decode_handoff_handles_60_fps_on_a_59_94_hz_display_without_losing_references
 
 #[test]
 fn decode_batch_preserves_bursts_and_is_bounded_despite_new_arrivals() {
-    let playback = playback::Playback::new(eframe::egui::Context::default());
+    let playback = playback::Playback::new(crate::playback::Wake::default());
     let limit = MAX_FRAMES as u8;
     for id in 0..limit {
         playback.submit(&[id]).unwrap();
@@ -413,7 +413,7 @@ use video_output::MAX_FRAMES;
 
 #[test]
 fn observed_nine_packet_burst_is_preserved_without_waiting_for_a_repaint() {
-    let playback = playback::Playback::new(eframe::egui::Context::default());
+    let playback = playback::Playback::new(crate::playback::Wake::default());
     // Live report: 8 queued packets / 69 KiB arrived within 7.6 ms, with a
     // ninth packet rejected. No elapsed-time simulation proves GPU throughput;
     // this reproduces the complete burst before the UI next consumes input.
@@ -438,7 +438,7 @@ fn observed_nine_packet_burst_is_preserved_without_waiting_for_a_repaint() {
 
 #[test]
 fn shared_byte_limit_still_bounds_memory_and_consumption_releases_it() {
-    let playback = playback::Playback::new(eframe::egui::Context::default());
+    let playback = playback::Playback::new(crate::playback::Wake::default());
     let count = video_output::MAX_BYTES / control::MAX_CHANNEL_MESSAGE;
     for _ in 0..2 {
         for _ in 0..count {
@@ -457,7 +457,7 @@ fn shared_byte_limit_still_bounds_memory_and_consumption_releases_it() {
 
 #[test]
 fn lowlat_encoder_rebuild_retires_old_references_and_resumes_with_parameters() {
-    let playback = playback::Playback::new(eframe::egui::Context::default());
+    let playback = playback::Playback::new(crate::playback::Wake::default());
     let fixture = include_bytes!("data/h264-40-frames.bin");
     let size = u32::from_le_bytes(fixture[..4].try_into().unwrap()) as usize;
     let first = &fixture[4..4 + size];
@@ -590,7 +590,7 @@ fn hevc_rejects_reordering_and_truncated_parameter_sets() {
 }
 #[test]
 fn hevc_packets_keep_their_codec_through_the_existing_queue() {
-    let playback = playback::Playback::new(eframe::egui::Context::default());
+    let playback = playback::Playback::new(crate::playback::Wake::default());
     let fixture = include_bytes!("data/hevc-40-frames.bin");
     let size = u32::from_le_bytes(fixture[..4].try_into().unwrap()) as usize;
     let bytes = &fixture[4..4 + size];
@@ -617,7 +617,7 @@ mod semaphore_submit_contract;
 
 #[test]
 fn linux_gpu_backpressure_keeps_compressed_references_in_order() {
-    let playback = playback::Playback::new(eframe::egui::Context::default());
+    let playback = playback::Playback::new(crate::playback::Wake::default());
     let fixture = include_bytes!("data/h264-40-frames.bin");
     let mut remaining = fixture.as_slice();
     let mut packets = Vec::new();
@@ -659,7 +659,7 @@ fn linux_gpu_backpressure_keeps_compressed_references_in_order() {
     assert_eq!(index, 3);
     // Readiness may be refreshed after each decode. A fast GPU can recycle
     // the same bounded slot within one UI drain; capacity is not an FPS cap.
-    let retry = playback::Playback::new(eframe::egui::Context::default());
+    let retry = playback::Playback::new(crate::playback::Wake::default());
     let mut inspector = video_stream::Inspector::default();
     for bytes in &packets {
         retry
@@ -700,7 +700,7 @@ fn linux_gpu_wakeup_is_one_shot_and_only_polled_when_deferred() {
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
-    let playback = playback::Playback::new(eframe::egui::Context::default());
+    let playback = playback::Playback::new(crate::playback::Wake::default());
     let ready = Arc::new(AtomicBool::new(false));
     let polls = Arc::new(AtomicUsize::new(0));
     let (r, p) = (ready.clone(), polls.clone());
@@ -981,7 +981,7 @@ fn linux_chroma_selection_reaches_additional_outputs_for_both_protocols() {
         displays.ten_bit.store(true, Ordering::Release);
         displays.full_chroma.store(full, Ordering::Release);
         assert_eq!(displays.flags(), 8 | 1 | 16 | if full { 2 } else { 0 });
-        let ctx = eframe::egui::Context::default();
+        let ctx = crate::playback::Wake::default();
         displays.open(1, &ctx).unwrap();
         let parsec = displays.get(1).unwrap();
         assert!(parsec.playback.hevc());
@@ -1001,7 +1001,7 @@ fn linux_chroma_selection_reaches_additional_outputs_for_both_protocols() {
 
 #[test]
 fn linux_large_hevc_access_unit_uses_video_budget_without_growing_the_queue() {
-    let playback = playback::Playback::new(eframe::egui::Context::default());
+    let playback = playback::Playback::new(crate::playback::Wake::default());
     let fixture = include_bytes!("data/hevc-main10-lowlat-8-frames.bin");
     let size = u32::from_le_bytes(fixture[..4].try_into().unwrap()) as usize;
     let mut bytes = fixture[4..4 + size].to_vec();

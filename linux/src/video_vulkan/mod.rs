@@ -9,9 +9,6 @@ mod sync;
 
 use anyhow::{Context as _, Result, ensure};
 pub use device::{Context, adapters, create};
-#[cfg(feature = "desktop-telemetry")]
-#[path = "../legacy_present.rs"]
-mod legacy_present;
 use lowlat_decode::h264::{Read, Stream};
 use std::sync::Arc;
 

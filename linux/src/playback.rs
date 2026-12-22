@@ -12,6 +12,8 @@ use std::{
     time::Instant,
 };
 
+pub type Wake = Arc<tokio::sync::Notify>;
+
 #[derive(Default)]
 struct Pending {
     queue: Queue,
@@ -47,7 +49,7 @@ pub struct Playback {
     ten_bit: AtomicBool,
     full_chroma: AtomicBool,
     packets: Mutex<Pending>,
-    ui: eframe::egui::Context,
+    ui: crate::playback::Wake,
     pub(crate) input: crate::input_handoff::Inbox,
     consumer: OnceLock<std::thread::Thread>,
     input_geometry: AtomicU64,
@@ -61,7 +63,7 @@ pub struct Playback {
     cursor_restore: Mutex<Option<(i32, i32)>>,
     cursor_image: Mutex<Option<Arc<crate::cursor_pixels::Pixels>>>,
     pub(crate) local_cursor: AtomicBool,
-    video_rect: Mutex<Option<eframe::egui::Rect>>,
+    video_rect: Mutex<Option<[f32; 4]>>,
     cursor_state: AtomicU64,
     input_active: AtomicBool,
     pub(crate) native_drag: AtomicBool,
@@ -101,7 +103,7 @@ impl Playback {
         let mut wake = self.gpu_wakeup.lock().unwrap_or_else(|e| e.into_inner());
         if wake.as_ref().is_some_and(|ready| ready()) {
             *wake = None;
-            self.ui.request_repaint();
+            self.ui.notify_one();
         }
     }
 
@@ -113,7 +115,7 @@ impl Playback {
             .use_drop_newest_policy();
     }
 
-    pub fn new(ui: eframe::egui::Context) -> Arc<Self> {
+    pub fn new(ui: crate::playback::Wake) -> Arc<Self> {
         Arc::new(Self {
             displays: OnceLock::new(),
             gpu_wakeup: Mutex::new(None),
@@ -192,13 +194,9 @@ impl Playback {
             .clone()
     }
     pub fn repaint(&self) {
-        self.ui.request_repaint();
-        if self.stream() != 0 {
-            self.ui
-                .request_repaint_of(crate::display_routes::viewport(self.stream()));
-        }
+        self.ui.notify_one();
     }
-    pub fn ui_context(&self) -> &eframe::egui::Context {
+    pub fn ui_context(&self) -> &crate::playback::Wake {
         &self.ui
     }
     pub fn attach_displays(&self, displays: &Arc<crate::display_routes::Displays>, stream: usize) {
@@ -240,19 +238,20 @@ impl Playback {
     }
     pub fn desktop_pointer(
         &self,
-        pos: eframe::egui::Pos2,
+        pos: [f32; 2],
         buttons: u32,
     ) -> Option<crate::desktop_input::Pointer> {
         let rect = (*self.video_rect.lock().unwrap_or_else(|e| e.into_inner()))?;
-        if !rect.contains(pos) {
+        let [left, top, right, bottom] = rect;
+        if !(left..=right).contains(&pos[0]) || !(top..=bottom).contains(&pos[1]) {
             return None;
         }
         Some(crate::desktop_input::Pointer {
-            x: f64::from(pos.x - rect.min.x),
-            y: f64::from(pos.y - rect.min.y),
+            x: f64::from(pos[0] - left),
+            y: f64::from(pos[1] - top),
             relative: false,
             moved: true,
-            viewport: (rect.width().round() as u32, rect.height().round() as u32),
+            viewport: ((right - left).round() as u32, (bottom - top).round() as u32),
             buttons,
             wheel: (0, 0),
         })
@@ -270,12 +269,12 @@ impl Playback {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(text.to_owned());
         self.clipboard_pending.store(true, Ordering::Release);
-        self.ui.request_repaint();
+        self.ui.notify_one();
         true // One pending native output; latest value supersedes stale text.
     }
-    pub fn finish_clipboard(&self, focused: bool) {
+    pub fn finish_clipboard(&self, focused: bool) -> Option<String> {
         if !self.clipboard_pending.swap(false, Ordering::AcqRel) {
-            return;
+            return None;
         }
         let text = self
             .clipboard_output
@@ -283,21 +282,9 @@ impl Playback {
             .unwrap_or_else(|e| e.into_inner())
             .take();
         if focused && self.clipboard_allowed.load(Ordering::Acquire) && !self.stopped() {
-            if let Some(text) = text {
-                self.ui.copy_text(text);
-            }
+            return text;
         }
-    }
-    pub fn clipboard_read(&self) {
-        self.ui.send_viewport_cmd_to(
-            if self.stream() == 0 {
-                eframe::egui::ViewportId::ROOT
-            } else {
-                crate::display_routes::viewport(self.stream())
-            },
-            eframe::egui::ViewportCommand::RequestPaste,
-        );
-        self.repaint();
+        None
     }
     pub fn controller_focus(&self, active: bool) {
         self.pad_focus.store(active, Ordering::Release);
@@ -357,7 +344,7 @@ impl Playback {
     }
     pub fn set_capture(&self, capture: bool) {
         if self.capture.swap(capture, Ordering::AcqRel) != capture {
-            self.ui.request_repaint();
+            self.ui.notify_one();
         }
     }
     pub fn phaze_pointer_mode(&self) -> (bool, bool) {
@@ -372,7 +359,7 @@ impl Playback {
         let visibility_changed = self.phaze_cursor_hidden.swap(hidden, Ordering::AcqRel) != hidden;
         self.set_capture(relative);
         if visibility_changed {
-            self.ui.request_repaint();
+            self.ui.notify_one();
         }
     }
     pub fn host_cursor(&self, capture: bool, x: i32, y: i32) {
@@ -408,7 +395,7 @@ impl Playback {
             (state & 65535) as i32,
         ))
     }
-    pub fn set_video_rect(&self, rect: Option<eframe::egui::Rect>) {
+    pub fn set_video_rect(&self, rect: Option<[f32; 4]>) {
         *self.video_rect.lock().unwrap_or_else(|e| e.into_inner()) = rect;
     }
     pub fn capture(&self) -> bool {
@@ -452,7 +439,7 @@ impl Playback {
             state.queue.report.frames_dropped = state.queue.report.frames_dropped.saturating_add(1);
             state.suspended = true;
             drop(state);
-            self.ui.request_repaint();
+            self.ui.notify_one();
             return Ok(false);
         }
         let mut buffer = state.queue.take_buffer();
@@ -474,7 +461,7 @@ impl Playback {
         state.check()?;
         drop(state);
         if accepted {
-            self.ui.request_repaint();
+            self.ui.notify_one();
         }
         Ok(accepted)
     }
@@ -691,7 +678,7 @@ impl Drop for Playback {
 mod rotation_tests {
     #[test]
     fn linux_rotation_stays_attached_to_its_encoded_packet() {
-        let p = super::Playback::new(eframe::egui::Context::default());
+        let p = super::Playback::new(crate::playback::Wake::default());
         let info = crate::video_stream::PacketInfo {
             picture: true,
             codec: crate::video_stream::Codec::H264,
@@ -713,7 +700,7 @@ mod rotation_tests {
 mod clipboard_output_tests {
     #[test]
     fn linux_pending_clipboard_is_latest_only_and_revoked_before_native_output() {
-        let ctx = eframe::egui::Context::default();
+        let ctx = crate::playback::Wake::default();
         let p = super::Playback::new(ctx.clone());
         p.clipboard_allowed
             .store(true, std::sync::atomic::Ordering::Release);
@@ -721,23 +708,19 @@ mod clipboard_output_tests {
         assert!(p.clipboard_write("two"));
         p.clipboard_allowed
             .store(false, std::sync::atomic::Ordering::Release);
-        let out = ctx.run(Default::default(), |_| p.finish_clipboard(true));
-        assert!(out.platform_output.commands.is_empty());
+        assert!(p.finish_clipboard(true).is_none());
         p.clipboard_allowed
             .store(true, std::sync::atomic::Ordering::Release);
         p.clipboard_write("three");
         p.clipboard_write("four");
-        let out = ctx.run(Default::default(), |_| p.finish_clipboard(true));
-        assert!(
-            matches!(out.platform_output.commands.as_slice(),[eframe::egui::OutputCommand::CopyText(text)] if text=="four")
-        );
+        assert_eq!(p.finish_clipboard(true).as_deref(), Some("four"));
     }
 }
 
 #[cfg(test)]
 #[test]
 fn linux_phaze_windows_share_latest_cursor_including_late_opened_displays() -> Result<()> {
-    let ctx = eframe::egui::Context::default();
+    let ctx = crate::playback::Wake::default();
     let root = Playback::new(ctx.clone());
     let displays = Arc::new(crate::display_routes::Displays::default());
     root.attach_displays(&displays, 0);
@@ -774,11 +757,11 @@ mod loading_tests {
     use super::*;
     #[test]
     fn linux_loading_first_displayed_video_latches_and_stop_never_restarts_loading() {
-        let playback = Playback::new(eframe::egui::Context::default());
+        let playback = Playback::new(crate::playback::Wake::default());
         assert!(playback.loading_frame(false).unwrap().animated);
         assert!(playback.loading_frame(true).is_none());
         assert!(playback.loading_frame(false).is_none());
-        let cancelled = Playback::new(eframe::egui::Context::default());
+        let cancelled = Playback::new(crate::playback::Wake::default());
         cancelled.stop();
         assert!(cancelled.loading_frame(false).is_none());
     }
@@ -786,7 +769,7 @@ mod loading_tests {
 
 #[test]
 fn phaze_queue_pressure_preserves_primary_and_secondary_backlogs() -> Result<()> {
-    let ctx = eframe::egui::Context::default();
+    let ctx = crate::playback::Wake::default();
     let root = Playback::new(ctx.clone());
     root.use_drop_newest_policy();
     let displays = Arc::new(crate::display_routes::Displays::default());

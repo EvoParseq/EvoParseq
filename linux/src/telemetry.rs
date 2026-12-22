@@ -927,7 +927,7 @@ mod command_tests {
         for mode in [Mode::Lowlat, Mode::WebRtc] {
             let session = Session::new(mode);
             let mut control = Control::default();
-            let ctx = eframe::egui::Context::default();
+            let ctx = crate::playback::Wake::default();
             session.displays.open(1, &ctx).unwrap();
             let command = || Command::DisplayResolution {
                 stream: 1,

@@ -625,7 +625,7 @@ fn linux_phaze_drop_and_cancel_restore_input_after_wayland_drag() -> Result<()> 
     use evoparseq_host_interop::Input;
     use std::sync::Arc;
 
-    let ctx = eframe::egui::Context::default();
+    let ctx = crate::playback::Wake::default();
     let manager = Manager::open(std::env::temp_dir().join(format!(
         "evoparseq-phaze-drag-{}-{}.json",
         std::process::id(),

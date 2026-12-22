@@ -114,7 +114,10 @@ pub fn run(
             }
         })?;
     let result:Result<()>=runtime.block_on(async {
-        let socket=tokio::io::unix::AsyncFd::register(native.connection.as_fd().try_clone_to_owned()?)?;
+        let fd=native.connection.as_fd().try_clone_to_owned()?;
+        // SAFETY: AsyncFd exclusively owns this duplicate for its entire
+        // registration. The descriptor is never replaced or closed externally.
+        let socket=unsafe{tokio::io::unix::AsyncFd::register_with_interest(fd,tokio::io::Interest::READABLE)?};
         let mut generation=0;
         let mut last=None;
         while !window.closing.load(Ordering::Acquire){

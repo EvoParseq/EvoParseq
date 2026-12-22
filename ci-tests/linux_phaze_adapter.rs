@@ -6,7 +6,7 @@ use evoparseq_host_interop::{CursorFormat, CursorImage, Output};
 use std::sync::Arc;
 
 fn fixture(run: impl FnOnce(&mut Adapter<'_>, &mut interop_client::State)) {
-    let ctx = eframe::egui::Context::default();
+    let ctx = crate::playback::Wake::default();
     let playback = Playback::new(ctx);
     let telemetry = telemetry::Session::new(crate::connection::Mode::Phaze);
     playback.attach_displays(&telemetry.displays, 0);

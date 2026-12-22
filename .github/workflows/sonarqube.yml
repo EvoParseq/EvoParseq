@@ -228,7 +228,7 @@ jobs:
         run: |
           # HAL generic forwarding is instantiated in wgpu-core/wgpu too.
           # Instrument those call sites so executed dispatch is measured.
-          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --bin evoparseq-linux -- --test-threads=1
+          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --test adapter_tests -- --test-threads=1
           cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --test video_contract -- --test-threads=1
           cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --test video_planes -- --ignored --test-threads=1
           cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --test video_gpu -- --ignored --test-threads=1

@@ -6,6 +6,12 @@ rust-version = "1.95"
 license = "MIT"
 publish = false
 
+autobins = false
+
+[[test]]
+name = "adapter_tests"
+path = "src/adapter_tests.rs"
+
 [features]
 default = ["lowlat", "desktop-telemetry"]
 lowlat = []
@@ -40,11 +46,10 @@ serde = { version = "1.0.230", features = ["derive"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "net"] }
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake", "rustls-tls-webpki-roots"] }
 webrtc = "=0.14.0"
-eframe = { version = "=0.33.3", default-features = false, features = ["default_fonts", "wayland", "wgpu"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 rustls-native-certs = "0.8"
 serde_json = "1.0.157"
-wgpu = { version = "27.0.1", default-features = false, features = ["vulkan"] }
+wgpu = { version = "27.0.1", default-features = false, features = ["vulkan","wgsl"] }
 zeroize = "1"
 smithay-clipboard = "=0.7.3"
 wayland-client = "=0.31.15"
@@ -60,8 +65,6 @@ lto = "thin"
 smithay-clipboard = { path = "vendor/smithay-clipboard" }
 wgpu-hal = { path = "vendor/wgpu-hal" }
 webrtc-util = { path = "../vendor/webrtc-util-0.12.0" }
-egui-winit = { path = "vendor/egui-winit" }
-egui-wgpu = { path = "vendor/egui-wgpu" }
 dtls = { path = "../vendor/dtls-0.13.0" }
 webrtc = { path = "../src-native/vendor/webrtc-0.14.0" }
 webrtc-ice = { path = "../vendor/webrtc-ice-0.14.0" }

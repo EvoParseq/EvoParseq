@@ -6,7 +6,7 @@ use crate::{
     playback::Playback,
 };
 use anyhow::{Context, Result};
-use eframe::egui;
+
 use std::sync::{Arc, Mutex, atomic::Ordering};
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle,
@@ -15,14 +15,9 @@ use wayland_client::{
         wl_shm, wl_surface,
     },
 };
-use winit::raw_window_handle::{
-    HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
-};
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 const MIME: &str = "application/x-evoparseq-pointer-drag";
-const KEY: &str = "native-display-drag";
-pub type Observer =
-    Arc<dyn Fn(egui::ViewportId, &winit::window::Window, &winit::event::WindowEvent) + Send + Sync>;
 struct Gesture {
     origin: Arc<Playback>,
     root: Arc<Playback>,
@@ -40,7 +35,6 @@ struct DragIcon {
     image: wayland_cursor::CursorImageBuffer,
 }
 struct State {
-    ctx: egui::Context,
     manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     drag: smithay_clipboard::DragContext,
     destination: Arc<Mutex<Destination>>,
@@ -58,7 +52,6 @@ struct Destination {
     gesture: Option<Gesture>,
     image: Option<wayland_cursor::CursorImageBuffer>,
     zoom: f64,
-    reset: Option<egui::ViewportId>,
 }
 impl Destination {
     fn show_icon(&mut self, visible: bool) {
@@ -105,9 +98,7 @@ impl Destination {
             return;
         };
         let zoom = self.zoom;
-        if let Some(pointer) =
-            target.desktop_pointer(egui::pos2((x / zoom) as f32, (y / zoom) as f32), 1)
-        {
+        if let Some(pointer) = target.desktop_pointer([(x / zoom) as f32, (y / zoom) as f32], 1) {
             g.inside_video = true;
             g.last = (stream, pointer);
             g.root.push_routed(Event::DisplayDrag {
@@ -144,12 +135,7 @@ impl Destination {
                 DragPhase::Drop
             },
         });
-        let id = if g.origin.stream() == 0 {
-            egui::ViewportId::ROOT
-        } else {
-            crate::display_routes::viewport(g.origin.stream())
-        };
-        self.reset = Some(id);
+
         crate::event_log::record(
             "INFO",
             "wayland_display_drag_ended",
@@ -315,65 +301,20 @@ pub struct Drag {
     _registry: wl_registry::WlRegistry,
 }
 impl Drag {
-    pub fn install(
-        ctx: &egui::Context,
-        window: &(impl HasDisplayHandle + HasWindowHandle),
-    ) -> Result<Arc<Mutex<Self>>> {
-        let RawDisplayHandle::Wayland(display) = window.display_handle()?.as_raw() else {
-            anyhow::bail!("Not Wayland")
-        };
-        // Lifetime is owned by Desktop and ends before eframe destroys its windows.
-        let backend = unsafe {
-            wayland_client::backend::Backend::from_foreign_display(display.display.as_ptr().cast())
-        };
-        let data_device = ctx
-            .data(|d| {
-                d.get_temp::<smithay_clipboard::DragContext>(egui::Id::new("native-data-device"))
-            })
-            .context("Shared Wayland data device unavailable")?;
-        let mut result =
-            Self::connect(Connection::from_backend(backend), ctx.clone(), data_device)?;
-        result.surface(0, window)?;
-        let result = Arc::new(Mutex::new(result));
-        let weak = Arc::downgrade(&result);
-        let observer: Observer = Arc::new(move |id, window, _event| {
-            if let Some(drag) = weak.upgrade() {
-                let mut d = drag.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(stream) = (0..crate::display_stream::DESKTOP_DISPLAYS).find(|s| {
-                    id == if *s == 0 {
-                        egui::ViewportId::ROOT
-                    } else {
-                        crate::display_routes::viewport(*s)
-                    }
-                }) {
-                    let _ = d.surface(stream, window);
-                }
-                d.dispatch();
-            }
-        });
-        ctx.data_mut(|d| {
-            d.insert_temp(egui::Id::new(KEY), Arc::downgrade(&result));
-            d.insert_temp(egui::Id::new("native-window-observer"), observer);
-        });
-        Ok(result)
-    }
     pub(crate) fn connect(
         connection: Connection,
-        ctx: egui::Context,
         drag: smithay_clipboard::DragContext,
     ) -> Result<Self> {
         let mut queue = connection.new_event_queue();
         let registry = connection.display().get_registry(&queue.handle(), ());
         let mut state = State {
-            ctx: ctx.clone(),
             manager: None,
             drag: drag.clone(),
             destination: Arc::new(Mutex::new(Destination {
                 surfaces: Default::default(),
                 gesture: None,
                 image: None,
-                zoom: f64::from(ctx.zoom_factor()),
-                reset: None,
+                zoom: 1.0,
             })),
             seat: None,
             pointer: None,
@@ -485,15 +426,14 @@ impl Drag {
         Ok(())
     }
     pub fn dispatch(&mut self) {
-        let zoom = f64::from(self.state.ctx.zoom_factor());
         if self.queue.dispatch_pending(&mut self.state).is_err() {
             let mut d = self.state.destination.lock().unwrap();
             d.end(true);
             d.clear();
         }
-        let reset = {
+        {
             let mut d = self.state.destination.lock().unwrap();
-            d.zoom = zoom;
+
             if d.gesture
                 .as_ref()
                 .is_some_and(|g| !g.ended && (!g.origin.input_active() || g.origin.stopped()))
@@ -501,16 +441,10 @@ impl Drag {
                 d.end(true);
                 d.clear();
             }
-            d.reset.take()
-        };
-        if let Some(id) = reset {
-            self.state
-                .ctx
-                .input_mut_for(id, |input| input.pointer = Default::default());
         }
         let _ = self.connection.flush();
     }
-    pub(crate) fn begin(&mut self, origin: &Arc<Playback>, point: egui::Pos2) -> Result<()> {
+    pub(crate) fn begin(&mut self, origin: &Arc<Playback>, point: [f32; 2]) -> Result<()> {
         self.dispatch();
         let mut destination = self.state.destination.lock().unwrap();
         anyhow::ensure!(
@@ -594,16 +528,6 @@ impl Drag {
         );
         Ok(())
     }
-}
-pub fn begin(ctx: &egui::Context, origin: &Arc<Playback>, point: egui::Pos2) -> bool {
-    ctx.data(|d| d.get_temp::<std::sync::Weak<Mutex<Drag>>>(egui::Id::new(KEY)))
-        .and_then(|d| d.upgrade())
-        .is_some_and(|d| {
-            d.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .begin(origin, point)
-                .is_ok()
-        })
 }
 impl Drop for Drag {
     fn drop(&mut self) {

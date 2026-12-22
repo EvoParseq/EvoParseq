@@ -1,7 +1,7 @@
 //! Linux compressed-stream routing and bounded lifecycle; no windows or renderer.
 use crate::{display_stream::DESKTOP_DISPLAYS, playback::Playback};
 use anyhow::{Result, ensure};
-use eframe::egui;
+
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicUsize, Ordering},
@@ -22,9 +22,6 @@ pub struct Channel {
     pub inspector: Arc<Mutex<crate::video_stream::Inspector>>,
     ingress: Mutex<crate::lowlat_ingress::VideoState>,
     opened: std::time::Instant,
-}
-pub fn viewport(stream: usize) -> egui::ViewportId {
-    egui::ViewportId::from_hash_of(("display-stream", stream))
 }
 impl Displays {
     pub fn flags(&self) -> i32 {
@@ -47,7 +44,7 @@ impl Displays {
             .get(stream.checked_sub(1)?)?
             .clone()
     }
-    pub fn open(self: &Arc<Self>, stream: usize, ctx: &egui::Context) -> Result<()> {
+    pub fn open(self: &Arc<Self>, stream: usize, ctx: &crate::playback::Wake) -> Result<()> {
         ensure!(
             (1..crate::display_stream::STREAMS).contains(&stream),
             "Invalid display stream"
@@ -59,7 +56,7 @@ impl Displays {
         self: &Arc<Self>,
         stream: usize,
         output: u32,
-        ctx: &egui::Context,
+        ctx: &crate::playback::Wake,
         hevc: bool,
     ) -> Result<()> {
         self.open_window(stream, ctx, Some(output), hevc)
@@ -77,7 +74,7 @@ impl Displays {
     fn open_window(
         self: &Arc<Self>,
         stream: usize,
-        ctx: &egui::Context,
+        ctx: &crate::playback::Wake,
         phaze_output: Option<u32>,
         hevc: bool,
     ) -> Result<()> {
@@ -223,7 +220,7 @@ mod tests {
     #[test]
     fn linux_bounded_screens_are_independent_and_never_stop_the_primary() {
         let displays = Arc::new(Displays::default());
-        let ctx = egui::Context::default();
+        let ctx = crate::playback::Wake::default();
         let primary = Playback::new(ctx.clone());
         primary.attach_displays(&displays, 0);
         assert!(displays.open(0, &ctx).is_err());

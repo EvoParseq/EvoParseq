@@ -1,9 +1,9 @@
 //! Exercise the production native adapter against a real, disposable compositor.
 //! Only playback/media is replaced: the tested Wayland protocol code is included
 //! directly from the Linux client. This executable is never shipped in Flatpak.
-extern crate self as eframe;
+
 use anyhow::{Context, Result};
-pub use egui;
+
 use std::{
     io::{BufRead, BufReader, Write},
     os::fd::{AsFd, FromRawFd},
@@ -72,11 +72,6 @@ mod event_log {
 #[allow(dead_code)]
 #[path = "../../../src-native/src/display_stream.rs"]
 mod display_stream;
-mod display_routes {
-    pub fn viewport(s: usize) -> egui::ViewportId {
-        egui::ViewportId::from_hash_of(("display-stream", s))
-    }
-}
 mod playback {
     use super::*;
     pub struct Playback {
@@ -126,12 +121,12 @@ mod playback {
         }
         pub fn desktop_pointer(
             &self,
-            pos: egui::Pos2,
+            pos: [f32; 2],
             buttons: u32,
         ) -> Option<desktop_input::Pointer> {
             Some(desktop_input::Pointer {
-                x: f64::from(pos.x),
-                y: f64::from(pos.y),
+                x: f64::from(pos[0]),
+                y: f64::from(pos[1]),
                 relative: false,
                 moved: true,
                 viewport: (800, 600),
@@ -390,8 +385,7 @@ fn main() -> Result<()> {
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
     anyhow::ensure!(f.configured >= 2, "surfaces were not mapped");
-    let mut drag =
-        wayland_drag::Drag::connect(connection.clone(), egui::Context::default(), shared)?;
+    let mut drag = wayland_drag::Drag::connect(connection.clone(), shared)?;
     for i in 0..2 {
         drag.surface(i, &SurfaceHandle(f.surfaces[i].clone()))?;
     }
@@ -435,10 +429,7 @@ fn main() -> Result<()> {
         );
         driver.command(serde_json::json!(["button", true]))?;
         pump(&mut drag, &mut f)?;
-        drag.begin(
-            &playback[source],
-            egui::pos2(f.point.0 as f32, f.point.1 as f32),
-        )?;
+        drag.begin(&playback[source], [f.point.0 as f32, f.point.1 as f32])?;
         pump(&mut drag, &mut f)?;
         // The real pointer can leave while the host-rendered cursor stays at
         // its video's edge. Show native DnD feedback on a non-stream surface.
@@ -509,10 +500,7 @@ fn main() -> Result<()> {
     driver.command(serde_json::json!(["button", true]))?;
     pump(&mut drag, &mut f)?;
     let source = f.current.context("No source for cancel test")?;
-    drag.begin(
-        &playback[source],
-        egui::pos2(f.point.0 as f32, f.point.1 as f32),
-    )?;
+    drag.begin(&playback[source], [f.point.0 as f32, f.point.1 as f32])?;
     pump(&mut drag, &mut f)?;
     driver.command(serde_json::json!(["escape"]))?;
     pump(&mut drag, &mut f)?;

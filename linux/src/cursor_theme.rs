@@ -13,7 +13,7 @@ pub fn prepare() {
     {
         return;
     }
-    // Called first in main, before eframe, Vulkan, networking or worker creation.
+    // Called first in main, before Iced, Vulkan, networking or worker creation.
     unsafe {
         std::env::set_var("XCURSOR_THEME", "Adwaita");
     }

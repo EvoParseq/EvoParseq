@@ -268,7 +268,7 @@ mod tests {
 
     #[test]
     fn linux_playback_keeps_host_certificate_policy_and_native_media_delivery() {
-        let playback = crate::playback::Playback::new(eframe::egui::Context::default());
+        let playback = crate::playback::Playback::new(crate::playback::Wake::default());
         let output = Output::new(Arc::new(|_| Ok(true)));
         let config = control::Config {
             video_protocol: VideoProtocol {
@@ -1048,7 +1048,7 @@ mod input_tests {
     use crate::desktop_input::{Event, Pointer};
     #[test]
     fn linux_screen_handoff_routes_first_click_and_ignores_late_old_focus_loss() {
-        let ctx = eframe::egui::Context::default();
+        let ctx = crate::playback::Wake::default();
         let displays = Arc::new(crate::display_routes::Displays::default());
         let primary = crate::playback::Playback::new(ctx.clone());
         primary.attach_displays(&displays, 0);
@@ -1121,7 +1121,7 @@ mod input_tests {
     }
     #[test]
     fn linux_normal_input_uses_shared_key_pointer_and_release_frames() {
-        let playback = crate::playback::Playback::new(eframe::egui::Context::default());
+        let playback = crate::playback::Playback::new(crate::playback::Wake::default());
         playback.set_input_geometry((1920, 1080));
         let mut input = Input::default();
         let mut cursor = vec![0; 34];
@@ -1203,7 +1203,7 @@ mod input_tests {
     }
     #[test]
     fn linux_input_overload_releases_host_instead_of_losing_button_edges() {
-        let playback = crate::playback::Playback::new(eframe::egui::Context::default());
+        let playback = crate::playback::Playback::new(crate::playback::Wake::default());
         let mut input = Input::default();
         for _ in 0..129 {
             playback.push_input(Event::Key {
@@ -1235,7 +1235,7 @@ mod clipboard_tests {
     use super::*;
     #[test]
     fn linux_clipboard_text_precedes_paste_and_focus_loss_blocks_transfer() {
-        let playback = crate::playback::Playback::new(eframe::egui::Context::default());
+        let playback = crate::playback::Playback::new(crate::playback::Wake::default());
         playback
             .clipboard_allowed
             .store(true, std::sync::atomic::Ordering::Release);
@@ -1289,7 +1289,7 @@ mod native_drag_wire_tests {
     };
     #[test]
     fn linux_native_drag_retains_button_across_streams_and_orders_drop_before_next_click() {
-        let ctx = eframe::egui::Context::default();
+        let ctx = crate::playback::Wake::default();
         let root = crate::playback::Playback::new(ctx.clone());
         let displays = std::sync::Arc::new(crate::display_routes::Displays::default());
         root.attach_displays(&displays, 0);
@@ -1408,7 +1408,7 @@ mod native_drag_wire_tests {
     #[test]
     fn linux_native_drag_cancel_and_closed_target_release_held_buttons() {
         for closed in [false, true] {
-            let ctx = eframe::egui::Context::default();
+            let ctx = crate::playback::Wake::default();
             let root = crate::playback::Playback::new(ctx.clone());
             let displays = std::sync::Arc::new(crate::display_routes::Displays::default());
             root.attach_displays(&displays, 0);

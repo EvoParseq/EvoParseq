@@ -274,7 +274,7 @@ impl App {
     pub(super) fn path_for_test(&self) -> PathBuf {
         self.path.clone()
     }
-    #[cfg(all(windows, any(test, feature = "ui-preview")))]
+    #[cfg(any(test, all(windows, feature = "ui-preview")))]
     pub(super) fn fixture(directory: PathBuf, book: Book, main: window::Id) -> Self {
         Self {
             updates: Default::default(),
@@ -1140,7 +1140,10 @@ impl App {
         Ok(())
     }
 }
-#[cfg(all(test, windows))]
+#[cfg(all(test, target_os = "linux"))]
+#[path = "../../../ci-tests/linux_desktop_ui.rs"]
+mod linux_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
@@ -1171,6 +1174,7 @@ mod tests {
         }
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[cfg(windows)]
     #[test]
     fn overlay_window_is_a_non_taskbar_control_from_creation() {
         let settings = overlay_settings(760., 48.);
@@ -1222,6 +1226,7 @@ mod tests {
         assert_eq!(Book::load(&app.path).unwrap().window_size, next);
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[cfg(windows)]
     #[test]
     fn saved_defaults_host_gpu_and_live_video_are_separate_and_audio_is_permission_gated() {
         let (mut app, dir) = fixture();
@@ -1434,6 +1439,7 @@ mod tests {
         let _ = app.update(Message::Close(app.main));
         std::fs::remove_dir_all(dir).unwrap();
     }
+    #[cfg(windows)]
     #[test]
     fn live_controls_require_host_permission_and_release_before_changing_mode() {
         let (mut app, dir) = fixture();

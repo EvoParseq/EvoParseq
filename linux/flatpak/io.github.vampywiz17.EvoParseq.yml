@@ -39,15 +39,15 @@ modules:
       - >-
         cargo test --manifest-path crates/socket-qos/Cargo.toml --target $(rustc -vV | sed -n 's/^host: //p') --target-dir target --locked --offline --release
       - >-
-        cargo test --manifest-path linux/Cargo.toml --bin evoparseq-linux linux_ --target $(rustc -vV | sed -n 's/^host: //p') --target-dir target --locked --offline --release
+        cargo test --manifest-path linux/Cargo.toml --test adapter_tests linux_ --target $(rustc -vV | sed -n 's/^host: //p') --target-dir target --locked --offline --release
       - >-
-        cargo test --manifest-path linux/Cargo.toml --bin evoparseq-linux lowlat_ingress::tests --target $(rustc -vV | sed -n 's/^host: //p') --target-dir target --locked --offline --release
+        cargo test --manifest-path linux/Cargo.toml --test adapter_tests lowlat_ingress::tests --target $(rustc -vV | sed -n 's/^host: //p') --target-dir target --locked --offline --release
       - >-
-        cargo test --manifest-path linux/Cargo.toml --bin evoparseq-linux sign_in::tests --target $(rustc -vV | sed -n 's/^host: //p') --target-dir target --locked --offline --release
+        cargo test --manifest-path linux/Cargo.toml --test adapter_tests sign_in::tests --target $(rustc -vV | sed -n 's/^host: //p') --target-dir target --locked --offline --release
       - >-
-        cargo test --manifest-path linux/Cargo.toml --bin evoparseq-linux stats --target $(rustc -vV | sed -n 's/^host: //p') --target-dir target --locked --offline --release
+        cargo test --manifest-path linux/Cargo.toml --test adapter_tests stats --target $(rustc -vV | sed -n 's/^host: //p') --target-dir target --locked --offline --release
       - >-
-        for filter in clipboard_sync hid_policy gamepad input_state event_log audio_recovery audio_layout audio_stream network_settings connection_settings::tests::credential_request connection_settings::tests::credential_service display_stream session_preferences host_video host_displays frame_timing input_handoff; do cargo test --manifest-path linux/Cargo.toml --bin evoparseq-linux "$filter" --target $(rustc -vV | sed -n 's/^host: //p') --target-dir target --locked --offline --release || exit; done
+        for filter in clipboard_sync hid_policy gamepad input_state event_log audio_recovery audio_layout audio_stream network_settings connection_settings::tests::credential_request connection_settings::tests::credential_service display_stream session_preferences host_video host_displays frame_timing input_handoff; do cargo test --manifest-path linux/Cargo.toml --test adapter_tests "$filter" --target $(rustc -vV | sed -n 's/^host: //p') --target-dir target --locked --offline --release || exit; done
       - >-
         cargo test --manifest-path linux/Cargo.toml --test video_contract --target $(rustc -vV | sed -n 's/^host: //p') --target-dir target --locked --offline --release -- --nocapture
       - >-
