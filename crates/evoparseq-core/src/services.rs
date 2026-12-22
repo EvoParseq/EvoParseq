@@ -312,6 +312,8 @@ pub struct Host {
     pads: Option<crate::devices::pads::Worker>,
     #[cfg(feature = "devices")]
     motors: crate::gamepad::Motors,
+    #[cfg(feature = "devices")]
+    motor_seen: bool,
     last_pad: Option<u32>,
     input_enabled: bool,
     pub(crate) load: crate::load::Latest,
@@ -516,6 +518,11 @@ impl Host {
         #[cfg(not(feature = "devices"))]
         let motors = None;
         let seq = self.cursor_feedback.report(now, cursor, composition)?;
+        #[cfg(feature = "devices")]
+        if !self.motor_seen && motors.is_some_and(|levels| levels != [0; 4]) {
+            self.motor_seen = true;
+            log::info!(target:crate::diagnostics::TARGET,"controller_feedback=host_requested");
+        }
         if self
             .custom
             .as_ref()
@@ -590,6 +597,7 @@ pub struct Receiver {
     #[cfg(windows)]
     playback: Option<sound::Playback>,
     last: Option<u32>,
+    motor_seen: bool,
     last_sample: Option<std::time::Instant>,
     repair_path: Option<(std::time::Instant, u64, u64)>,
     audio_seq: Option<u32>,
@@ -627,6 +635,10 @@ impl Receiver {
                 if self.last.is_none_or(|seq| newer(h.sequence, seq)) {
                     let mut report: Stats = serde_json::from_slice(payload)?;
                     report.host_probe = status_probe(h.frame);
+                    if !self.motor_seen && report.motors.is_some_and(|levels| levels != [0; 4]) {
+                        self.motor_seen = true;
+                        log::info!(target:crate::diagnostics::TARGET,"controller_feedback=client_received");
+                    }
                     *panel.pad_status.lock().unwrap() =
                         crate::gamepad::Status::from_report(&report, std::time::Instant::now());
                     if let Some(load) = report.load {

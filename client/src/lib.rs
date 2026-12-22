@@ -44,9 +44,8 @@ pub mod presentation;
 pub mod session;
 #[cfg(windows)]
 mod startup_logo;
-#[cfg(any(windows, test))]
 #[path = "../../shared/src/stream_loading.rs"]
-mod stream_loading;
+pub mod stream_loading;
 #[path = "../../shared/src/video_color.rs"]
 pub mod video_color;
 #[path = "../../shared/src/video_output.rs"]

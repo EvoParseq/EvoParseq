@@ -486,13 +486,20 @@ pub(crate) fn status_bytes(report: &Stats) -> Result<Vec<u8>> {
         if trimmed.len() <= 544 {
             return Ok(trimmed);
         }
-        essential.motors = None;
+        // Preserve the negotiated input capability and motor stop/start
+        // commands ahead of optional diagnostic fields. Defaults remain
+        // readable by older clients. Never exceed a minimum-MTU packet.
+        essential.capture_health = None;
+        essential.input_health = None;
         let compact = serde_json::to_vec(&essential)?;
         if compact.len() <= 544 {
             return Ok(compact);
         }
-        essential.pad_protocol = None;
-        return Ok(serde_json::to_vec(&essential)?);
+        essential.capture_us = None;
+        essential.encode_us = None;
+        let compact = serde_json::to_vec(&essential)?;
+        anyhow::ensure!(compact.len() <= 544, "control report exceeds wire limit");
+        return Ok(compact);
     }
     Ok(bytes)
 }
@@ -880,6 +887,9 @@ mod tests {
         worst.motors = Some([u16::MAX; 4]);
         let wire = status_bytes(&worst).unwrap();
         assert!(wire.len() <= 544);
+        let measured: Stats = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(measured.pad_protocol, Some(true));
+        assert_eq!(measured.motors, worst.motors);
         assert_eq!(
             serde_json::from_slice::<Stats>(&wire).unwrap().video,
             report.video
