@@ -47,7 +47,7 @@ impl Tiles {
             "Out of order AV1 tile group"
         );
         let base = end
-            .checked_sub(group.obu.data.len())
+            .checked_sub(group.obu.as_ref().len())
             .context("AV1 tile base")?;
         for tile in &group.tiles {
             let start = base + tile.tile_offset as usize;

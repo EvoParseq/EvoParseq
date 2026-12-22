@@ -336,7 +336,20 @@ unsafe fn create_on(
     if av1 && !required.contains(&ash::khr::video_decode_av1::NAME) {
         required.push(ash::khr::video_decode_av1::NAME);
     }
-    if !require_av1 {
+    if require_av1 {
+        let entry = unsafe { ash::Entry::load()? };
+        let video = ash::khr::video_queue::Instance::new(&entry, raw_instance);
+        crate::video_profile::available(
+            &video,
+            physical,
+            crate::video_profile::Codec::Av1,
+            crate::video_format::Format {
+                ten_bit,
+                full_chroma: false,
+            },
+        )
+        .context("AV1 Main original-surface path unavailable")?;
+    } else {
         codec_available(
             raw_instance,
             physical,
@@ -487,5 +500,14 @@ fn codec_available(
 ) -> Result<()> {
     let entry = unsafe { ash::Entry::load()? };
     let video = ash::khr::video_queue::Instance::new(&entry, instance);
-    crate::video_profile::available(&video, physical, hevc, format)
+    crate::video_profile::available(
+        &video,
+        physical,
+        if hevc {
+            crate::video_profile::Codec::Hevc
+        } else {
+            crate::video_profile::Codec::H264
+        },
+        format,
+    )
 }
