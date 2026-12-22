@@ -2883,6 +2883,8 @@ impl Session {
                         let skipped = decoded.saturating_sub(consumed) as u64;
                         s.frames_decoded = s.frames_decoded.saturating_add(skipped);
                         s.presentations_busy = s.presentations_busy.saturating_add(skipped);
+                        s.display_updates_skipped =
+                            s.display_updates_skipped.saturating_add(skipped);
                     })
                 })
                 .map_err(|error| {
@@ -3943,7 +3945,6 @@ impl Renderer {
         let back: ID3D11Texture2D = api("video-swapchain-buffer", self.swap.GetBuffer(0))?;
         Ok(back)
     }
-    #[allow(clippy::too_many_arguments)] // GPU surface and its observed CPU-ready boundary.
     unsafe fn retry_output(
         &mut self,
         shared: &Shared,
@@ -3969,6 +3970,7 @@ impl Renderer {
 
         Ok(refreshed)
     }
+    #[allow(clippy::too_many_arguments)] // GPU surface and its observed CPU-ready boundary.
     unsafe fn present_ready(
         &mut self,
         texture: &ID3D11Texture2D,
@@ -3997,6 +3999,8 @@ impl Renderer {
         // display updates; no waiting for a monitor on the decoder worker.
         let slot_ready = skip || self.poll_slot(shared);
         let skipped = skip || (!slot_ready && more_input);
+        // A skipped input cannot replace the pending backbuffer. Only the
+        // conversion branch below can supersede an earlier display update.
         let result = if skipped {
             Ok(Presentation::Busy)
         } else {
