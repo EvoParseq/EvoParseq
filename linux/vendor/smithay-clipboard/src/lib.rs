@@ -6,6 +6,7 @@
 #![deny(clippy::all, clippy::if_not_else, clippy::enum_glob_use)]
 use std::ffi::c_void;
 use std::io::Result;
+use std::sync::Mutex;
 use std::sync::mpsc::{self, Receiver};
 
 use sctk::reexports::calloop::channel::{self, Sender};
@@ -19,7 +20,7 @@ mod worker;
 /// Access to a Wayland clipboard.
 pub struct Clipboard {
     request_sender: Sender<worker::Command>,
-    request_receiver: Receiver<Result<String>>,
+    request_receiver: Mutex<Receiver<Result<String>>>,
     clipboard_thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -44,7 +45,7 @@ impl Clipboard {
         let clipboard_thread = worker::spawn(name, connection, rx_chan, clipboard_reply_sender);
 
         Self {
-            request_receiver,
+            request_receiver: Mutex::new(request_receiver),
             request_sender,
             clipboard_thread,
         }
@@ -54,15 +55,22 @@ impl Clipboard {
     ///
     /// Loads content from a clipboard on a last observed seat.
     pub fn load(&self) -> Result<String> {
-        let _ = self.request_sender.send(worker::Command::Load);
+        self.load_selection(worker::Command::Load)
+    }
 
-        if let Ok(reply) = self.request_receiver.recv() {
-            reply
-        } else {
-            // The clipboard thread is dead, however we shouldn't crash downstream, so
-            // propogating an error.
-            Err(std::io::Error::other("clipboard is dead."))
-        }
+    // Only loads share a response channel. Serializing readers here lets a
+    // store with its own acknowledgement progress during an asynchronous read.
+    fn load_selection(&self, command: worker::Command) -> Result<String> {
+        let receiver = self
+            .request_receiver
+            .lock()
+            .map_err(|_| std::io::Error::other("clipboard receiver poisoned"))?;
+        self.request_sender
+            .send(command)
+            .map_err(|_| std::io::Error::other("clipboard worker stopped"))?;
+        receiver
+            .recv()
+            .map_err(|_| std::io::Error::other("clipboard worker stopped"))?
     }
 
     /// Store to a clipboard.
@@ -88,15 +96,7 @@ impl Clipboard {
     ///
     /// Loads content from a  primary clipboard on a last observed seat.
     pub fn load_primary(&self) -> Result<String> {
-        let _ = self.request_sender.send(worker::Command::LoadPrimary);
-
-        if let Ok(reply) = self.request_receiver.recv() {
-            reply
-        } else {
-            // The clipboard thread is dead, however we shouldn't crash downstream, so
-            // propogating an error.
-            Err(std::io::Error::other("clipboard is dead."))
-        }
+        self.load_selection(worker::Command::LoadPrimary)
     }
 
     /// Store to a primary clipboard.

@@ -504,6 +504,8 @@ fn isolated_linux_wayland_session() {
     assert!(native.handles.display_handle().is_ok());
     assert!(native.handles.window_handle().is_ok());
     let desktop = window.panel.desktop.get().unwrap();
+    crate::clipboard::attach(&window, &native.connection);
+    assert!(Arc::ptr_eq(desktop, window.panel.desktop.get().unwrap()));
     assert!(!desktop.active(0));
     assert!(desktop.read(0).is_none());
     assert!(
@@ -584,6 +586,23 @@ fn isolated_linux_wayland_session() {
         );
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    window.panel.change(|s| s.input = ABSOLUTE);
+    native.dispatch().unwrap();
+    assert!(!desktop.active(1));
+    *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
+        permissions: [true, false, false],
+        ..Default::default()
+    });
+    assert!(desktop.active(1));
+    assert!(desktop.read(1).is_none());
+    assert!(desktop.write(1, &"x".repeat(32769), 0).is_none());
+    assert!(desktop.write(1, "stale", 1).is_none());
+    // Worker acknowledgement only. The compositor may deny selection ownership.
+    let stored = desktop.write(1, "isolated window", 0);
+    assert_eq!(desktop.sequence(), stored.unwrap_or(0));
+    *window.panel.stats.lock().unwrap() = None;
+    assert!(!desktop.active(1));
+    assert!(desktop.read(1).is_none());
     let q = native.queue.handle();
     {
         let keyboard = native

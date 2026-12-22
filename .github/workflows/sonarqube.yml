@@ -228,12 +228,12 @@ jobs:
         run: |
           # HAL generic forwarding is instantiated in wgpu-core/wgpu too.
           # Instrument those call sites so executed dispatch is measured.
-          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --bin evoparseq-desktop-linux -- --test-threads=1
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="timeout 90s dbus-run-session -- bash $PWD/ci-tests/wayland-input/run.sh" cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --bin evoparseq-desktop-linux -- isolated_linux_ --ignored --test-threads=1
-          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --test video_contract -- --test-threads=1
-          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --test video_planes -- --ignored --test-threads=1
-          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --test video_gpu -- --ignored --test-threads=1
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="timeout 90s dbus-run-session -- bash $PWD/ci-tests/wayland-input/run.sh" cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --test video_surface -- --ignored --test-threads=1
+          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu,smithay-clipboard --no-report --bin evoparseq-desktop-linux -- --test-threads=1
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="timeout 90s dbus-run-session -- bash $PWD/ci-tests/wayland-input/run.sh" cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu,smithay-clipboard --no-report --bin evoparseq-desktop-linux -- isolated_linux_ --ignored --test-threads=1
+          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu,smithay-clipboard --no-report --test video_contract -- --test-threads=1
+          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu,smithay-clipboard --no-report --test video_planes -- --ignored --test-threads=1
+          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu,smithay-clipboard --no-report --test video_gpu -- --ignored --test-threads=1
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="timeout 90s dbus-run-session -- bash $PWD/ci-tests/wayland-input/run.sh" cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu,smithay-clipboard --no-report --test video_surface -- --ignored --test-threads=1
           mkdir -p coverage
           # A #[path = "../src/..."] production module in an integration test
           # must not be discarded by the tool's default /tests/ path filter.
@@ -241,7 +241,7 @@ jobs:
           # Exercise the vendored backend's own pure contracts, including
           # feature negotiation for devices unlike the CI software adapter.
           (
-            eval "$(cargo llvm-cov show-env --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --sh)"
+            eval "$(cargo llvm-cov show-env --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu,smithay-clipboard --sh)"
             export LLVM_PROFILE_FILE="$PWD/coverage/hal-%m-%p.profraw"
             cargo tree --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu -p wgpu-hal --depth 0 --format '{f}' | grep -qw vulkan
             cargo test --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu -p wgpu-hal --lib --no-run --message-format=json > coverage/hal-build.jsonl

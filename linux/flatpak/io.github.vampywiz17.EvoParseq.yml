@@ -49,7 +49,8 @@ modules:
       - install -Dm644 linux/vendor/wgpu-hal/LICENSE.MIT /app/share/licenses/evoparseq/wgpu-hal-MIT
       - install -Dm644 linux/vendor/wgpu-hal/LICENSE.APACHE /app/share/licenses/evoparseq/wgpu-hal-APACHE
       - install -Dm644 linux/tests/data/LOWLAT-LICENSE /app/share/licenses/evoparseq/LOWLAT-LICENSE
-      - install -Dm644 .cargo-vendor/symphonia-core-0.5.5/LICENSE /app/share/licenses/evoparseq/SYMPHONIA-MPL-2.0.txt
+      # https://github.com/pdeljanov/Symphonia/blob/v0.5.5/LICENSE (absent from the core crate)
+      - install -Dm644 linux/flatpak/SYMPHONIA-MPL-2.0.txt /app/share/licenses/evoparseq/SYMPHONIA-MPL-2.0.txt
       - /app/bin/evoparseq-linux --version
     sources:
       - type: dir

@@ -9,23 +9,27 @@ use std::sync::{
 use wayland_client::Connection;
 
 struct Portal {
-    clipboard: Mutex<smithay_clipboard::Clipboard>,
+    clipboard: smithay_clipboard::Clipboard,
+    writer: Mutex<()>,
     // Drop the clipboard worker before releasing its display.
     _connection: Connection,
     window: Weak<Window>,
     revision: AtomicU32,
 }
 pub fn attach(window: &Arc<Window>, connection: &Connection) {
-    // SAFETY: the retained connection keeps wl_display live until the native
-    // worker has shut down, including after cancellation of a blocking read.
-    let clipboard =
-        unsafe { smithay_clipboard::Clipboard::new(connection.backend().display_ptr().cast()) };
-    let _ = window.panel.desktop.set(Arc::new(Portal {
-        clipboard: Mutex::new(clipboard),
-        _connection: connection.clone(),
-        window: Arc::downgrade(window),
-        revision: AtomicU32::new(0),
-    }));
+    window.panel.desktop.get_or_init(|| {
+        // SAFETY: the retained connection keeps wl_display live until the native
+        // worker has shut down, including after cancellation of a blocking read.
+        let clipboard =
+            unsafe { smithay_clipboard::Clipboard::new(connection.backend().display_ptr().cast()) };
+        Arc::new(Portal {
+            clipboard,
+            writer: Mutex::new(()),
+            _connection: connection.clone(),
+            window: Arc::downgrade(window),
+            revision: AtomicU32::new(0),
+        })
+    });
 }
 impl ClipboardDesktop for Portal {
     fn active(&self, owner: usize) -> bool {
@@ -44,26 +48,27 @@ impl ClipboardDesktop for Portal {
         self.revision.load(Ordering::Acquire)
     }
     fn read(&self, owner: usize) -> Option<String> {
-        let clipboard = self.clipboard.lock().ok()?;
+        let revision = self.sequence();
         if !self.active(owner) {
             return None;
         }
-        let text = clipboard.load().ok()?;
-        (self.active(owner) && text.len() <= 32768).then_some(text)
+        let text = self.clipboard.load().ok()?;
+        let _writer = self.writer.lock().ok()?;
+        (self.sequence() == revision && self.active(owner) && text.len() <= 32768).then_some(text)
     }
     fn write(&self, owner: usize, text: &str, expected: u32) -> Option<u32> {
-        let clipboard = self.clipboard.lock().ok()?;
+        let _writer = self.writer.lock().ok()?;
         if !self.active(owner) || text.len() > 32768 {
             return None;
         }
         // The worker acknowledges creation of the selection source, not compositor ownership.
         commit(&self.revision, expected, || {
-            clipboard.store_checked(text.to_owned())
+            self.clipboard.store_checked(text.to_owned())
         })
     }
 }
 
-// All writers hold the clipboard mutex across validation and worker acknowledgement.
+// All writers hold the writer mutex across validation and worker acknowledgement.
 fn commit(revision: &AtomicU32, expected: u32, store: impl FnOnce() -> bool) -> Option<u32> {
     if revision.load(Ordering::Acquire) != expected || !store() {
         return None;
