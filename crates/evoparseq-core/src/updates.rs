@@ -31,12 +31,16 @@ pub fn bundled_notes() -> &'static str {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Component {
+    #[cfg(all(target_os = "linux", feature = "linux-client"))]
+    Flatpak,
     Client,
     Host,
 }
 impl Component {
     pub fn asset(self, version: &Version) -> String {
         match self {
+            #[cfg(all(target_os = "linux", feature = "linux-client"))]
+            Self::Flatpak => format!("EvoParseq-Linux-v{version}-x86_64.flatpak"),
             Self::Client => format!("EvoParseq-Client-v{version}-win64.zip"),
             Self::Host => format!("EvoParseq-Host-v{version}-win64.msi"),
         }
@@ -180,9 +184,14 @@ pub fn allowed_url(url: &str) -> bool {
     let Some(v) = link_version(tag) else {
         return false;
     };
-    [Component::Client, Component::Host]
-        .into_iter()
-        .any(|c| name == c.asset(&v))
+    [
+        Component::Client,
+        Component::Host,
+        #[cfg(all(target_os = "linux", feature = "linux-client"))]
+        Component::Flatpak,
+    ]
+    .into_iter()
+    .any(|c| name == c.asset(&v))
 }
 /// Bounded public-catalog check. A truncated catalog cannot establish absence.
 pub fn check_with(

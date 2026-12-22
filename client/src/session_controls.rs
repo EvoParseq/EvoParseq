@@ -123,6 +123,82 @@ pub fn release_capture(controls: &mut Controls, state: &mut evoparseq_core::cont
         state.y = 0;
     }
 }
+#[cfg(any(windows, target_os = "linux"))]
+pub fn enter_relative(
+    panel: &evoparseq_core::control::Panel,
+    automatic: &std::sync::atomic::AtomicBool,
+) -> bool {
+    use evoparseq_core::control::{ABSOLUTE, RELATIVE};
+    if !panel
+        .stats
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|s| s.permissions[0])
+    {
+        return false;
+    }
+    let mut switched = false;
+    panel.change(|s| {
+        if s.input == ABSOLUTE {
+            automatic.store(false, std::sync::atomic::Ordering::Release);
+            s.release();
+            s.input = RELATIVE;
+            s.x = 0;
+            s.y = 0;
+            switched = true;
+        }
+    });
+    switched
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub fn follow_host_input(
+    panel: &evoparseq_core::control::Panel,
+    automatic_input: &std::sync::atomic::AtomicBool,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    if !automatic_input.load(Ordering::Acquire) {
+        return false;
+    }
+    let report = panel
+        .stats
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|s| (s.cursor, s.permissions[0]));
+    let Some((cursor, allowed)) = report else {
+        return false;
+    };
+    let state = panel.state();
+    if let Some(mode) = crate::session_controls::host_input_mode(
+        state.input,
+        cursor,
+        allowed,
+        automatic_input.load(Ordering::Acquire),
+        state.buttons,
+    ) {
+        let mut changed = false;
+        panel.change(|s| {
+            if s.input != state.input
+                || s.buttons != state.buttons
+                || !automatic_input.load(Ordering::Acquire)
+            {
+                return;
+            }
+            log::info!(target: evoparseq_core::diagnostics::TARGET,
+                "input_toggle source=host_cursor mode={mode}");
+            s.x = 0;
+            s.y = 0;
+            s.input = mode;
+            changed = true;
+        });
+
+        return changed;
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

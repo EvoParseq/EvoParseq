@@ -503,7 +503,9 @@ impl super::Device {
             None => vk::SwapchainKHR::null(),
         };
 
-        let color_space = if config.format == wgt::TextureFormat::Rgba16Float {
+        let color_space = if surface.hdr10() {
+            vk::ColorSpaceKHR::HDR10_ST2084_EXT
+        } else if config.format == wgt::TextureFormat::Rgba16Float {
             // Enable wide color gamut mode
             // Vulkan swapchain for Android only supports DISPLAY_P3_NONLINEAR_EXT and EXTENDED_SRGB_LINEAR_EXT
             vk::ColorSpaceKHR::EXTENDED_SRGB_LINEAR_EXT

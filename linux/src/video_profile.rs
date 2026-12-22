@@ -227,14 +227,25 @@ mod tests {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Codec {
+    H264,
+    Hevc,
+    Av1,
+}
+
 /// Query the exact codec profile and original output/reference image formats.
 /// Both the real adapter and isolated driver-response fixtures use this path.
 pub fn available(
     video: &ash::khr::video_queue::Instance,
     physical: vk::PhysicalDevice,
-    hevc: bool,
+    codec: Codec,
     format: crate::video_format::Format,
 ) -> anyhow::Result<()> {
+    let hevc = codec == Codec::Hevc;
+    let av1 = codec == Codec::Av1;
+    anyhow::ensure!(!av1 || !format.full_chroma, "AV1 Main requires 4:2:0");
+    let mut main = vk::VideoDecodeAV1ProfileInfoKHR::default().std_profile(0);
     let mut h264 = vk::VideoDecodeH264ProfileInfoKHR::default()
         .std_profile_idc(vk::native::StdVideoH264ProfileIdc_STD_VIDEO_H264_PROFILE_IDC_HIGH)
         .picture_layout(vk::VideoDecodeH264PictureLayoutFlagsKHR::PROGRESSIVE);
@@ -242,7 +253,9 @@ pub fn available(
         vk::VideoDecodeH265ProfileInfoKHR::default().std_profile_idc(format.hevc_profile());
     let mut usage = crate::video_profile::usage();
     let profile = vk::VideoProfileInfoKHR::default()
-        .video_codec_operation(if hevc {
+        .video_codec_operation(if av1 {
+            vk::VideoCodecOperationFlagsKHR::DECODE_AV1
+        } else if hevc {
             vk::VideoCodecOperationFlagsKHR::DECODE_H265
         } else {
             vk::VideoCodecOperationFlagsKHR::DECODE_H264
@@ -251,7 +264,9 @@ pub fn available(
         .luma_bit_depth(crate::video_layout::depth(format))
         .chroma_bit_depth(crate::video_layout::depth(format))
         .push_next(&mut usage);
-    let profile = if hevc {
+    let profile = if av1 {
+        profile.push_next(&mut main)
+    } else if hevc {
         profile.push_next(&mut h265)
     } else {
         profile.push_next(&mut h264)
@@ -260,7 +275,10 @@ pub fn available(
     let mut h265_caps = vk::VideoDecodeH265CapabilitiesKHR::default();
     let mut decode = vk::VideoDecodeCapabilitiesKHR::default();
     let caps = vk::VideoCapabilitiesKHR::default().push_next(&mut decode);
-    let mut caps = if hevc {
+    let mut av1_caps = vk::VideoDecodeAV1CapabilitiesKHR::default();
+    let mut caps = if av1 {
+        caps.push_next(&mut av1_caps)
+    } else if hevc {
         caps.push_next(&mut h265_caps)
     } else {
         caps.push_next(&mut h264_caps)
@@ -273,6 +291,10 @@ pub fn available(
         caps.flags,
         caps.max_dpb_slots,
         caps.max_active_reference_pictures,
+    );
+    anyhow::ensure!(
+        !av1 || (dpb >= 9 && references >= 7),
+        "AV1 requires eight retained pictures and a decode target"
     );
     let surfaces = crate::video_profile::original_surfaces(flags, dpb, references, decode.flags)?;
     unsafe { crate::video_profile::validate_formats(video, physical, &profile, surfaces)? };
@@ -465,7 +487,7 @@ mod driver_tests {
         }
     }
 
-    fn query(driver: &mut Driver, hevc: bool) -> anyhow::Result<()> {
+    fn query(driver: &mut Driver, codec: Codec) -> anyhow::Result<()> {
         let entry = unsafe {
             ash::Entry::from_static_fn(ash::StaticFn {
                 get_instance_proc_addr: load,
@@ -477,9 +499,49 @@ mod driver_tests {
         available(
             &video,
             vk::PhysicalDevice::from_raw(driver as *mut Driver as u64),
-            hevc,
+            codec,
             format,
         )
+    }
+
+    #[test]
+    fn av1_main_requires_sampleable_video_output_and_complete_reference_capacity() {
+        for ten_bit in [false, true] {
+            for distinct in [false, true] {
+                let mut d = Driver {
+                    format: crate::video_format::Format {
+                        ten_bit,
+                        full_chroma: false,
+                    },
+                    distinct,
+                    ..Default::default()
+                };
+                query(&mut d, Codec::Av1).unwrap();
+                let (op, chroma, luma, depth, _, streaming) = d.profiles[0];
+                assert_eq!(op, vk::VideoCodecOperationFlagsKHR::DECODE_AV1);
+                assert_eq!(chroma, vk::VideoChromaSubsamplingFlagsKHR::TYPE_420);
+                assert!(streaming);
+                assert_eq!(
+                    (luma, depth),
+                    (
+                        crate::video_layout::depth(d.format),
+                        crate::video_layout::depth(d.format)
+                    )
+                );
+                assert!(
+                    d.usages
+                        .iter()
+                        .any(|u| u.contains(vk::ImageUsageFlags::SAMPLED))
+                );
+                for error in [1, 2, 3, 4, 5, 9, 10] {
+                    d.failure = error;
+                    assert!(query(&mut d, Codec::Av1).is_err());
+                }
+                d.failure = 0;
+                d.format.full_chroma = true;
+                assert!(query(&mut d, Codec::Av1).is_err());
+            }
+        }
     }
 
     #[test]
@@ -496,7 +558,7 @@ mod driver_tests {
                         distinct,
                         ..Default::default()
                     };
-                    query(&mut driver, true).unwrap();
+                    query(&mut driver, Codec::Hevc).unwrap();
                     assert_eq!(
                         driver.profiles,
                         [(
@@ -525,7 +587,7 @@ mod driver_tests {
             }
         }
         let mut baseline = Driver::default();
-        query(&mut baseline, false).unwrap();
+        query(&mut baseline, Codec::H264).unwrap();
         assert_eq!(
             baseline.profiles[0].0,
             vk::VideoCodecOperationFlagsKHR::DECODE_H264
@@ -545,7 +607,10 @@ mod driver_tests {
                 failure,
                 ..Default::default()
             };
-            assert!(query(&mut driver, true).is_err(), "response {failure}");
+            assert!(
+                query(&mut driver, Codec::Hevc).is_err(),
+                "response {failure}"
+            );
             if failure <= 3 {
                 assert!(driver.usages.is_empty());
             } else {
@@ -574,7 +639,7 @@ mod driver_tests {
                         ..Default::default()
                     };
                     queried.push(format);
-                    query(&mut driver, true).is_ok()
+                    query(&mut driver, Codec::Hevc).is_ok()
                 });
                 assert_eq!(queried.len(), 2);
                 assert_ne!(queried[0].ten_bit, queried[1].ten_bit);

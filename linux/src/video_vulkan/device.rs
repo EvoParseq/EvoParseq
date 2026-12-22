@@ -3,21 +3,13 @@ use anyhow::{Context as _, Result, bail, ensure};
 use ash::vk;
 use std::{ffi::CStr, sync::Arc};
 
-/// Opaque same-device handles transferred once to the presentation adapter.
-pub struct RenderSetup {
-    pub instance: wgpu::Instance,
-    pub adapter: wgpu::Adapter,
-    pub device: wgpu::Device,
-    pub queue: wgpu::Queue,
-}
-
 pub struct Context {
     pub adapter_name: String,
-    pub frame_latency: Arc<std::sync::atomic::AtomicU32>,
     pub instance: ash::Instance,
     pub raw: ash::Device,
     pub physical: vk::PhysicalDevice,
     pub decode_family: u32,
+    pub av1: bool,
     pub hevc: bool,
     pub hevc10: bool,
     pub formats: crate::video_format::Capabilities,
@@ -30,7 +22,7 @@ pub struct Context {
     pub properties: vk::PhysicalDeviceMemoryProperties,
     // Keep the instance/adapter alive while native session resources exist.
     _instance: wgpu::Instance,
-    _adapter: wgpu::Adapter,
+    pub adapter: wgpu::Adapter,
 }
 
 pub fn adapters(instance: &wgpu::Instance) -> Vec<crate::connection_settings::GpuPreference> {
@@ -90,37 +82,39 @@ fn identity(
 pub fn create(
     instance: &wgpu::Instance,
     preference: Option<&crate::connection_settings::GpuPreference>,
-) -> Result<(RenderSetup, Arc<Context>)> {
-    let requested = requested_adapter(std::env::args().skip(1))?;
+) -> Result<Arc<Context>> {
+    create_for(instance, preference, false, false)
+}
+
+pub fn create_for(
+    instance: &wgpu::Instance,
+    preference: Option<&crate::connection_settings::GpuPreference>,
+    require_av1: bool,
+    ten_bit: bool,
+) -> Result<Arc<Context>> {
     crate::event_log::record(
         "INFO",
         "vulkan_adapter_requested",
         serde_json::json!({
-            "source": if requested.is_some() { "command_line" } else if preference.is_some() { "settings" } else { "automatic" },
+            "source": if preference.is_some() { "settings" } else { "automatic" },
             "stored_vendor_id": preference.map(|p| p.vendor_id), "stored_device_id": preference.map(|p| p.device_id),
         }),
     );
     let mut reasons = Vec::new();
     let adapters = instance.enumerate_adapters(wgpu::Backends::VULKAN);
     let identities: Vec<_> = adapters.iter().map(|a| identity(instance, a)).collect();
-    let preferred_index = if requested.is_none() {
-        preference
-            .map(|p| {
-                p.match_index(&identities)
-                    .context("The selected Vulkan adapter is unavailable or ambiguous")
-            })
-            .transpose()?
-    } else {
-        None
-    };
+    let preferred_index = preference
+        .map(|p| {
+            p.match_index(&identities)
+                .context("The selected Vulkan adapter is unavailable or ambiguous")
+        })
+        .transpose()?;
     for (index, adapter) in adapters.into_iter().enumerate() {
         let info = adapter.get_info();
-        if !matches_adapter(&info.name, requested.as_deref())
-            || preferred_index.is_some_and(|selected| index != selected)
-        {
+        if preferred_index.is_some_and(|selected| index != selected) {
             continue;
         }
-        match unsafe { create_on(instance, &adapter) } {
+        match unsafe { create_on(instance, &adapter, require_av1, ten_bit) } {
             Ok(context) => {
                 crate::event_log::record(
                     "INFO",
@@ -129,42 +123,31 @@ pub fn create(
                         "adapter": info.name, "vendor_id": info.vendor, "device_id": info.device,
                     }),
                 );
-                let setup = RenderSetup {
-                    instance: instance.clone(),
-                    adapter,
-                    device: context.device.clone(),
-                    queue: context.queue.clone(),
-                };
-                return Ok((setup, Arc::new(context)));
+                return Ok(Arc::new(context));
             }
-            Err(error) => reasons.push(format!("{}: {error:#}", adapter.get_info().name)),
+            Err(error) => {
+                let info = adapter.get_info();
+                crate::event_log::record(
+                    "WARN",
+                    "vulkan_adapter_rejected",
+                    serde_json::json!({
+                        "vendor_id":info.vendor,"device_id":info.device,"av1_required":require_av1,"ten_bit":ten_bit,
+                        "reason":error.to_string()
+                    }),
+                );
+                reasons.push(format!("{}: {error:#}", info.name));
+            }
         }
     }
-    if reasons.is_empty() && (requested.is_some() || preference.is_some()) {
+    if reasons.is_empty() && preference.is_some() {
         bail!("The selected Vulkan adapter is unavailable");
     }
-    bail!("H.264 Vulkan Video unavailable. {}", reasons.join("; "))
+    bail!(
+        "Requested Vulkan Video profile unavailable. {}",
+        reasons.join("; ")
+    )
 }
 
-fn requested_adapter(mut args: impl Iterator<Item = String>) -> Result<Option<String>> {
-    let mut requested = None;
-    while let Some(arg) = args.next() {
-        if arg == "--video-adapter" {
-            let name = args
-                .next()
-                .context("--video-adapter requires an adapter name")?;
-            ensure!(
-                !name.trim().is_empty() && requested.is_none(),
-                "Specify --video-adapter once, with a nonempty name"
-            );
-            requested = Some(name.to_ascii_lowercase());
-        }
-    }
-    Ok(requested)
-}
-fn matches_adapter(name: &str, requested: Option<&str>) -> bool {
-    requested.is_none_or(|needle| name.to_ascii_lowercase().contains(needle))
-}
 #[cfg(test)]
 fn matches_preference(
     name: &str,
@@ -230,15 +213,6 @@ mod tests {
         );
     }
     #[test]
-    fn linux_adapter_selection_never_falls_back_to_a_different_vendor() {
-        let selected =
-            requested_adapter(["--video-adapter".into(), "NVIDIA".into()].into_iter()).unwrap();
-        assert!(matches_adapter("NVIDIA GeForce", selected.as_deref()));
-        assert!(!matches_adapter("Intel HD", selected.as_deref()));
-        assert!(matches_adapter("AMD Radeon", Some("amd")));
-        assert!(requested_adapter(["--video-adapter".into()].into_iter()).is_err());
-    }
-    #[test]
     fn linux_saved_gpu_selection_survives_enumeration_order_and_rejects_stale_identity() {
         use crate::connection_settings::GpuPreference;
         let saved = GpuPreference {
@@ -271,20 +245,109 @@ mod tests {
     }
 }
 
-unsafe fn create_on(instance: &wgpu::Instance, adapter: &wgpu::Adapter) -> Result<Context> {
+fn sampling_features(available: wgpu::Features, ten_bit: bool) -> Result<wgpu::Features> {
+    let features = wgpu::Features::TEXTURE_FORMAT_NV12
+        | (available
+            & (wgpu::Features::TEXTURE_FORMAT_P010 | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM));
+    ensure!(available.contains(features), "NV12 sampling unavailable");
+    ensure!(
+        !ten_bit
+            || features.contains(
+                wgpu::Features::TEXTURE_FORMAT_P010 | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+            ),
+        "10-bit Vulkan sampling unavailable"
+    );
+    Ok(features)
+}
+fn decode_queue(
+    families: &[vk::QueueFamilyProperties],
+    operations: &[vk::QueueFamilyVideoPropertiesKHR<'_>],
+    require_av1: bool,
+    hevc_enabled: bool,
+    av1_enabled: bool,
+) -> Result<(u32, bool)> {
+    ensure!(
+        families.len() == operations.len(),
+        "Incomplete video queue properties"
+    );
+    ensure!(!require_av1 || av1_enabled, "Missing AV1 decode extension");
+    let codec_queue = |index: usize| {
+        families[index]
+            .queue_flags
+            .contains(vk::QueueFlags::VIDEO_DECODE_KHR)
+            && operations[index]
+                .video_codec_operations
+                .contains(if require_av1 {
+                    vk::VideoCodecOperationFlagsKHR::DECODE_AV1
+                } else {
+                    vk::VideoCodecOperationFlagsKHR::DECODE_H264
+                })
+    };
+    let decode_family = (0..families.len())
+        .find(|&i| {
+            codec_queue(i)
+                && hevc_enabled
+                && operations[i]
+                    .video_codec_operations
+                    .contains(vk::VideoCodecOperationFlagsKHR::DECODE_H265)
+        })
+        .or_else(|| (0..families.len()).find(|&i| codec_queue(i)))
+        .context("Requested Vulkan Video decode queue unavailable")? as u32;
+    let av1 = av1_enabled
+        && operations[decode_family as usize]
+            .video_codec_operations
+            .contains(vk::VideoCodecOperationFlagsKHR::DECODE_AV1);
+    Ok((decode_family, av1))
+}
+
+#[test]
+fn av1_requires_the_requested_queue_and_usable_pixel_format() {
+    use vk::VideoCodecOperationFlagsKHR as Codec;
+    use wgpu::Features as F;
+    let nv12 = F::TEXTURE_FORMAT_NV12;
+    let p010 = F::TEXTURE_FORMAT_P010 | F::TEXTURE_FORMAT_16BIT_NORM;
+    assert!(sampling_features(p010, false).is_err());
+    assert!(sampling_features(nv12 | F::TEXTURE_FORMAT_P010, true).is_err());
+    assert_eq!(sampling_features(nv12, false).unwrap(), nv12);
+    assert_eq!(sampling_features(nv12 | p010, true).unwrap(), nv12 | p010);
+    let graphics = vk::QueueFamilyProperties::default().queue_flags(vk::QueueFlags::GRAPHICS);
+    let video = vk::QueueFamilyProperties::default().queue_flags(vk::QueueFlags::VIDEO_DECODE_KHR);
+    let families = [graphics, video, video];
+    let ops = |codec| vk::QueueFamilyVideoPropertiesKHR::default().video_codec_operations(codec);
+    let operations = [
+        ops(Codec::DECODE_AV1),
+        ops(Codec::DECODE_H264),
+        ops(Codec::DECODE_AV1 | Codec::DECODE_H265 | Codec::DECODE_H264),
+    ];
+    assert!(decode_queue(&families, &operations, true, true, false).is_err());
+    assert!(decode_queue(&families[..2], &operations[..2], true, true, true).is_err());
+    assert_eq!(
+        decode_queue(&families, &operations, true, false, true).unwrap(),
+        (2, true)
+    );
+    assert_eq!(
+        decode_queue(&families, &operations, false, false, true).unwrap(),
+        (1, false)
+    );
+    assert_eq!(
+        decode_queue(&families, &operations, false, true, false).unwrap(),
+        (2, false)
+    );
+}
+
+unsafe fn create_on(
+    instance: &wgpu::Instance,
+    adapter: &wgpu::Adapter,
+    require_av1: bool,
+    ten_bit: bool,
+) -> Result<Context> {
     let hal_instance = unsafe { instance.as_hal::<wgpu::hal::api::Vulkan>() }
         .context("Vulkan instance unavailable")?;
     let hal_adapter = unsafe { adapter.as_hal::<wgpu::hal::api::Vulkan>() }
         .context("Vulkan adapter unavailable")?;
     let raw_instance = hal_instance.shared_instance().raw_instance();
     let physical = hal_adapter.raw_physical_device();
-    let features = wgpu::Features::TEXTURE_FORMAT_NV12
-        | (adapter.features()
-            & (wgpu::Features::TEXTURE_FORMAT_P010 | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM));
-    ensure!(
-        adapter.features().contains(features),
-        "NV12 sampling unavailable"
-    );
+    let features = sampling_features(adapter.features(), ten_bit)?;
     let extensions = unsafe { raw_instance.enumerate_device_extension_properties(physical)? };
     let available = |name: &CStr| {
         extensions
@@ -295,7 +358,11 @@ unsafe fn create_on(instance: &wgpu::Instance, adapter: &wgpu::Adapter) -> Resul
     for extension in [
         ash::khr::video_queue::NAME,
         ash::khr::video_decode_queue::NAME,
-        ash::khr::video_decode_h264::NAME,
+        if require_av1 {
+            ash::khr::video_decode_av1::NAME
+        } else {
+            ash::khr::video_decode_h264::NAME
+        },
     ] {
         ensure!(
             available(extension),
@@ -328,31 +395,38 @@ unsafe fn create_on(instance: &wgpu::Instance, adapter: &wgpu::Adapter) -> Resul
                 .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
         })
         .context("Graphics/compute queue unavailable")? as u32;
-    let h264_queue = |index: usize| {
-        families[index]
-            .queue_flags
-            .contains(vk::QueueFlags::VIDEO_DECODE_KHR)
-            && operations[index]
-                .video_codec_operations
-                .contains(vk::VideoCodecOperationFlagsKHR::DECODE_H264)
-    };
-    let decode_family = (0..families.len())
-        .find(|&i| {
-            h264_queue(i)
-                && available(ash::khr::video_decode_h265::NAME)
-                && operations[i]
-                    .video_codec_operations
-                    .contains(vk::VideoCodecOperationFlagsKHR::DECODE_H265)
-        })
-        .or_else(|| (0..families.len()).find(|&i| h264_queue(i)))
-        .context("H.264 decode queue unavailable")? as u32;
-    codec_available(
-        raw_instance,
-        physical,
-        false,
-        crate::video_format::Format::NV12,
-    )
-    .context("H.264 original-surface path unavailable")?;
+    let (decode_family, av1) = decode_queue(
+        &families,
+        &operations,
+        require_av1,
+        available(ash::khr::video_decode_h265::NAME),
+        available(ash::khr::video_decode_av1::NAME),
+    )?;
+    if av1 && !required.contains(&ash::khr::video_decode_av1::NAME) {
+        required.push(ash::khr::video_decode_av1::NAME);
+    }
+    if require_av1 {
+        let entry = unsafe { ash::Entry::load()? };
+        let video = ash::khr::video_queue::Instance::new(&entry, raw_instance);
+        crate::video_profile::available(
+            &video,
+            physical,
+            crate::video_profile::Codec::Av1,
+            crate::video_format::Format {
+                ten_bit,
+                full_chroma: false,
+            },
+        )
+        .context("AV1 Main original-surface path unavailable")?;
+    } else {
+        codec_available(
+            raw_instance,
+            physical,
+            false,
+            crate::video_format::Format::NV12,
+        )
+        .context("H.264 original-surface path unavailable")?;
+    }
     let hevc = available(ash::khr::video_decode_h265::NAME)
         && codec_available(
             raw_instance,
@@ -445,10 +519,10 @@ unsafe fn create_on(instance: &wgpu::Instance, adapter: &wgpu::Adapter) -> Resul
     }?;
     Ok(Context {
         adapter_name: adapter.get_info().name,
-        frame_latency: Arc::new(std::sync::atomic::AtomicU32::new(0)),
         instance: raw_instance.clone(),
         physical,
         decode_family,
+        av1,
         hevc,
         hevc10,
         formats,
@@ -461,7 +535,7 @@ unsafe fn create_on(instance: &wgpu::Instance, adapter: &wgpu::Adapter) -> Resul
         device,
         queue,
         _instance: instance.clone(),
-        _adapter: adapter.clone(),
+        adapter: adapter.clone(),
     })
 }
 
@@ -495,5 +569,14 @@ fn codec_available(
 ) -> Result<()> {
     let entry = unsafe { ash::Entry::load()? };
     let video = ash::khr::video_queue::Instance::new(&entry, instance);
-    crate::video_profile::available(&video, physical, hevc, format)
+    crate::video_profile::available(
+        &video,
+        physical,
+        if hevc {
+            crate::video_profile::Codec::Hevc
+        } else {
+            crate::video_profile::Codec::H264
+        },
+        format,
+    )
 }

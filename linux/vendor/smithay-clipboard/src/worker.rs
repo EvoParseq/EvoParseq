@@ -16,21 +16,20 @@ pub fn spawn(
     display: Connection,
     rx_chan: Channel<Command>,
     worker_replier: Sender<Result<String>>,
-    drag: crate::DragContext,
 ) -> Option<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name(name)
         .spawn(move || {
-            worker_impl(display, rx_chan, worker_replier, drag);
+            worker_impl(display, rx_chan, worker_replier);
         })
         .ok()
 }
 
 /// Clipboard worker thread command.
-#[derive(Eq, PartialEq)]
 pub enum Command {
     /// Store data to a clipboard.
     Store(String),
+    StoreChecked(String, Sender<bool>),
     /// Store data to a primary selection.
     StorePrimary(String),
     /// Load data from a clipboard.
@@ -46,7 +45,6 @@ fn worker_impl(
     connection: Connection,
     rx_chan: Channel<Command>,
     reply_tx: Sender<Result<String>>,
-    drag: crate::DragContext,
 ) {
     let (globals, event_queue) = match registry_queue_init(&connection) {
         Ok(data) => data,
@@ -61,7 +59,6 @@ fn worker_impl(
         &event_queue.handle(),
         loop_handle.clone(),
         reply_tx,
-        drag,
     ) {
         Some(state) => state,
         None => return,
@@ -73,6 +70,12 @@ fn worker_impl(
                 match event {
                     Command::StorePrimary(contents) => {
                         state.store_selection(SelectionTarget::Primary, contents);
+                    }
+                    Command::StoreChecked(contents, reply) => {
+                        let accepted = state
+                            .store_selection(SelectionTarget::Clipboard, contents)
+                            .is_some();
+                        let _ = reply.send(accepted);
                     }
                     Command::Store(contents) => {
                         state.store_selection(SelectionTarget::Clipboard, contents);
@@ -103,8 +106,10 @@ fn worker_impl(
         .unwrap();
 
     loop {
-        if event_loop.dispatch(None, &mut state).is_err() || state.exit {
+        let timeout = state.read_timeout();
+        if event_loop.dispatch(timeout, &mut state).is_err() || state.exit {
             break;
         }
+        state.expire_read();
     }
 }

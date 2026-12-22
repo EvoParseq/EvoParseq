@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 pub const UPDATES_NOTES_HEIGHT: f32 = 340.;
 pub const CAPTION_HEIGHT: f32 = 35.;
 pub const CAPTION_CENTER: f32 = CAPTION_HEIGHT / 2.;
+pub const OVERLAY_RADIUS: f32 = 8.;
 pub const WINDOW_RADIUS: f32 = 22.;
 pub const WINDOW_BUTTON_COLORS: [[u8; 3]; 3] = [[255, 96, 88], [255, 191, 47], [40, 201, 65]];
 pub fn caption_button(point: (f32, f32)) -> Option<usize> {
@@ -464,6 +465,13 @@ pub fn renderer_default(has_override: bool) -> Option<&'static str> {
         None
     } else {
         Some("dx12")
+    }
+}
+pub fn overlay_dimensions(expanded: bool, compact: bool) -> (f32, f32) {
+    if compact && !expanded {
+        (OVERLAY_MINI, OVERLAY_COLLAPSED)
+    } else {
+        overlay_size(expanded)
     }
 }
 pub fn overlay_size(expanded: bool) -> (f32, f32) {

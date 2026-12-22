@@ -217,7 +217,7 @@ jobs:
       - name: Prepare isolated software Vulkan and native build tools
         run: |
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends libpipewire-0.3-dev libclang-dev libwayland-dev libxkbcommon-dev libsdl2-dev libvulkan1 mesa-vulkan-drivers vulkan-validationlayers mutter adwaita-icon-theme python3-gi dbus-daemon libgl1-mesa-dri
+          sudo apt-get install --yes --no-install-recommends libpipewire-0.3-dev libclang-dev libwayland-dev libxkbcommon-dev libsdl2-dev libvulkan1 mesa-vulkan-drivers vulkan-validationlayers mutter sway aom-tools adwaita-icon-theme python3-gi dbus-daemon libgl1-mesa-dri pipewire pipewire-bin
           mkdir -p "$XDG_RUNTIME_DIR"
           chmod 700 "$XDG_RUNTIME_DIR"
           curl --proto '=https' --proto-redir '=https' --fail --location --retry 3 https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.1/cargo-llvm-cov-x86_64-unknown-linux-gnu.tar.gz -o "$RUNNER_TEMP/llvm-cov.tar.gz"
@@ -228,11 +228,12 @@ jobs:
         run: |
           # HAL generic forwarding is instantiated in wgpu-core/wgpu too.
           # Instrument those call sites so executed dispatch is measured.
-          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --bin evoparseq-linux -- --test-threads=1
-          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --test video_contract -- --test-threads=1
-          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --test video_planes -- --ignored --test-threads=1
-          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --test video_gpu -- --ignored --test-threads=1
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="timeout 90s dbus-run-session -- bash $PWD/ci-tests/wayland-input/run.sh" cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --no-report --test video_surface -- --ignored --test-threads=1
+          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu,smithay-clipboard --no-report --bin evoparseq-desktop-linux -- --test-threads=1
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="timeout 90s dbus-run-session -- bash $PWD/ci-tests/wayland-input/run.sh" cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu,smithay-clipboard --no-report --bin evoparseq-desktop-linux -- isolated_linux_ --ignored --test-threads=1
+          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu,smithay-clipboard --no-report --test video_contract -- --test-threads=1
+          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu,smithay-clipboard --no-report --test video_planes -- --ignored --test-threads=1
+          cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu,smithay-clipboard --no-report --test video_gpu -- --ignored --test-threads=1
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="timeout 90s dbus-run-session -- bash $PWD/ci-tests/wayland-input/run.sh" cargo llvm-cov --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu,smithay-clipboard --no-report --test video_surface -- --ignored --test-threads=1
           mkdir -p coverage
           # A #[path = "../src/..."] production module in an integration test
           # must not be discarded by the tool's default /tests/ path filter.
@@ -240,7 +241,7 @@ jobs:
           # Exercise the vendored backend's own pure contracts, including
           # feature negotiation for devices unlike the CI software adapter.
           (
-            eval "$(cargo llvm-cov show-env --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu --sh)"
+            eval "$(cargo llvm-cov show-env --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu --dep-coverage wgpu-hal,wgpu-core,wgpu,smithay-clipboard --sh)"
             export LLVM_PROFILE_FILE="$PWD/coverage/hal-%m-%p.profraw"
             cargo tree --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu -p wgpu-hal --depth 0 --format '{f}' | grep -qw vulkan
             cargo test --locked --manifest-path linux/Cargo.toml --target x86_64-unknown-linux-gnu -p wgpu-hal --lib --no-run --message-format=json > coverage/hal-build.jsonl
@@ -252,16 +253,6 @@ jobs:
             "$llvm/llvm-profdata" merge -sparse coverage/hal-*.profraw -o coverage/hal.profdata
             "$llvm/llvm-cov" export --format=lcov --instr-profile=coverage/hal.profdata --object "$binary" > coverage/hal-raw.info
           )
-          # Reuse the real production Wayland adapter in a disposable compositor.
-          # Keep its instrumentation scoped to the fixture's own target directory.
-          (
-            eval "$(cargo llvm-cov show-env --manifest-path ci-tests/wayland-input/Cargo.toml --target x86_64-unknown-linux-gnu --sh)"
-            cargo build --locked --manifest-path ci-tests/wayland-input/Cargo.toml --target x86_64-unknown-linux-gnu --message-format=json > coverage/wayland-build.jsonl
-            binary=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "evoparseq-wayland-input-fixture" and .executable != null) | .executable' coverage/wayland-build.jsonl)
-            test -n "$binary" && test -f "$binary"
-            timeout 90s dbus-run-session -- bash ci-tests/wayland-input/run.sh "$binary"
-            cargo llvm-cov report --manifest-path ci-tests/wayland-input/Cargo.toml --target x86_64-unknown-linux-gnu --no-default-ignore-filename-regex --lcov --output-path coverage/wayland-raw.info
-          )
           python3 - <<'PY'
           from pathlib import Path
           root = Path.cwd().resolve()
@@ -269,7 +260,7 @@ jobs:
           keep = False
           current = None
           executed = set()
-          reports = (Path('coverage/linux-raw.info'), Path('coverage/wayland-raw.info'), Path('coverage/hal-raw.info'))
+          reports = (Path('coverage/linux-raw.info'), Path('coverage/hal-raw.info'))
           for line in (line for report in reports for line in report.read_text().splitlines()):
               if line.startswith('SF:'):
                   path = Path(line[3:]).resolve()
@@ -282,7 +273,7 @@ jobs:
                   if line.startswith('DA:') and int(line.split(',')[1]) > 0:
                       executed.add(current)
           assert any(line.startswith('SF:linux/src/') for line in lines), 'Missing measured Linux coverage'
-          required = {'linux/src/video_planes.rs', 'linux/src/video_vulkan/hevc_parameters.rs', 'shared/src/video_format.rs', 'linux/src/wayland_drag.rs', 'linux/vendor/wgpu-hal/src/dynamic/device.rs', 'linux/vendor/wgpu-hal/src/dynamic/command.rs', 'linux/vendor/wgpu-hal/src/dynamic/queue.rs'}
+          required = {'linux/src/video_planes.rs', 'linux/src/video_vulkan/hevc_parameters.rs', 'shared/src/video_format.rs', 'linux/src/wayland.rs', 'linux/vendor/wgpu-hal/src/dynamic/device.rs', 'linux/vendor/wgpu-hal/src/dynamic/command.rs', 'linux/vendor/wgpu-hal/src/dynamic/queue.rs'}
           assert required <= executed, f'Missing executed production-module coverage: {required - executed}'
           Path('coverage/linux.info').write_text('\n'.join(lines) + '\n')
           PY

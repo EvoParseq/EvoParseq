@@ -456,6 +456,7 @@ impl Swapchain {
 }
 
 pub struct Surface {
+    hdr10: core::sync::atomic::AtomicBool,
     raw: vk::SurfaceKHR,
     functor: khr::surface::Instance,
     instance: Arc<InstanceShared>,
@@ -463,6 +464,15 @@ pub struct Surface {
 }
 
 impl Surface {
+    /// Request a PQ swapchain on this video surface before querying capabilities.
+    pub fn request_hdr10(&self) {
+        self.hdr10.store(true, core::sync::atomic::Ordering::Release);
+    }
+
+    fn hdr10(&self) -> bool {
+        self.hdr10.load(core::sync::atomic::Ordering::Acquire)
+    }
+
     pub unsafe fn raw_handle(&self) -> vk::SurfaceKHR {
         self.raw
     }

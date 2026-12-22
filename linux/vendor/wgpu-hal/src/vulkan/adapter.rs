@@ -2657,9 +2657,10 @@ impl crate::Adapter for super::Adapter {
             }
         };
 
+        let hdr10 = surface.hdr10();
         let formats = raw_surface_formats
             .into_iter()
-            .filter_map(conv::map_vk_surface_formats)
+            .filter_map(|sf| conv::video_surface_format(sf, hdr10))
             .collect();
         Some(crate::SurfaceCapabilities {
             formats,

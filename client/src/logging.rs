@@ -1,5 +1,9 @@
 //! Lazy access to the existing process-wide bounded logger. The GUI owns the
 //! initialization flag, so no additional logger, writer or global is introduced.
+pub fn install() -> anyhow::Result<()> {
+    crate::experimental_log::install()
+}
+
 pub fn configure(
     path: &std::path::Path,
     enable: bool,

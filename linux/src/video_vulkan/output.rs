@@ -1,16 +1,5 @@
 use lowlat_decode::h264::dpb::{Dpb, Slot};
 
-/// Isolated legacy/reference-chain fixture consumer.
-#[cfg(test)]
-pub fn latest(dpb: &mut Dpb) -> Option<Slot> {
-    let mut latest = None;
-    while let Some(output) = dpb.next_output() {
-        dpb.taken(output.slot);
-        latest = Some(output.slot);
-    }
-    latest
-}
-
 /// The parser already provides a spare slot for one retained output. Keep
 /// exactly that selected image leased, independently of reference marking.
 #[derive(Default)]

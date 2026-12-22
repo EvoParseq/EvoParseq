@@ -5,6 +5,7 @@ use std::mem;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
 
 use sctk::data_device_manager::data_device::{DataDevice, DataDeviceHandler};
 use sctk::data_device_manager::data_offer::{DataOfferError, DataOfferHandler, DragOffer};
@@ -21,7 +22,7 @@ use sctk::{
     delegate_seat, registry_handlers,
 };
 
-use sctk::reexports::calloop::{LoopHandle, PostAction};
+use sctk::reexports::calloop::{LoopHandle, PostAction, RegistrationToken};
 use sctk::reexports::client::globals::GlobalList;
 use sctk::reexports::client::protocol::wl_data_device::WlDataDevice;
 use sctk::reexports::client::protocol::wl_data_device_manager::DndAction;
@@ -44,8 +45,7 @@ pub struct State {
     pub data_device_manager_state: Option<DataDeviceManagerState>,
     pub reply_tx: Sender<Result<String>>,
     pub exit: bool,
-    drag: crate::DragContext,
-    drag_active: bool,
+    pending_read: Option<(RegistrationToken, Instant)>,
 
     registry_state: RegistryState,
     seat_state: SeatState,
@@ -71,7 +71,6 @@ impl State {
         queue_handle: &QueueHandle<Self>,
         loop_handle: LoopHandle<'static, Self>,
         reply_tx: Sender<Result<String>>,
-        drag: crate::DragContext,
     ) -> Option<Self> {
         // NOTE: while it's mutable, it's not part of the hash compute.
         #[allow(clippy::mutable_key_type)]
@@ -105,8 +104,7 @@ impl State {
             exit: false,
             seat_state,
             reply_tx,
-            drag,
-            drag_active: false,
+            pending_read: None,
             seats,
         })
     }
@@ -130,7 +128,7 @@ impl State {
                 self.data_selection_content = contents;
                 let source =
                     mgr.create_copy_paste_source(&self.queue_handle, ALLOWED_MIME_TYPES.iter());
-                source.set_selection(seat.data_device.as_ref().unwrap(), seat.latest_serial);
+                source.set_selection(seat.data_device.as_ref()?, seat.latest_serial);
                 self.data_sources.push(source);
             }
             SelectionTarget::Primary => {
@@ -138,7 +136,7 @@ impl State {
                 self.primary_selection_content = contents;
                 let source =
                     mgr.create_selection_source(&self.queue_handle, ALLOWED_MIME_TYPES.iter());
-                source.set_selection(seat.primary_device.as_ref().unwrap(), seat.latest_serial);
+                source.set_selection(seat.primary_device.as_ref()?, seat.latest_serial);
                 self.primary_sources.push(source);
             }
         }
@@ -146,7 +144,22 @@ impl State {
         Some(())
     }
 
-    /// Load selection for the given target.
+    /// Sleep indefinitely when there is no outstanding offer.
+    pub fn read_timeout(&self) -> Option<Duration> {
+        self.pending_read
+            .as_ref()
+            .map(|(_, end)| end.saturating_duration_since(Instant::now()))
+    }
+
+    pub fn expire_read(&mut self) {
+        if self.read_timeout() == Some(Duration::ZERO)
+            && let Some((token, _)) = self.pending_read.take()
+        {
+            self.loop_handle.remove(token);
+            let _ = self.reply_tx.send(Err(ErrorKind::TimedOut.into()));
+        }
+    }
+
     pub fn load_selection(&mut self, ty: SelectionTarget) -> Result<()> {
         let latest = self
             .latest_seat
@@ -209,7 +222,7 @@ impl State {
 
         let mut reader_buffer = [0; 4096];
         let mut content = Vec::new();
-        let _ = self
+        let token = self
             .loop_handle
             .insert_source(read_pipe, move |_, file, state| {
                 let file = unsafe { file.get_mut() };
@@ -235,21 +248,31 @@ impl State {
                                 MimeType::Utf8String => content,
                             };
 
+                            state.pending_read = None;
                             let _ = state.reply_tx.send(Ok(content));
                             break PostAction::Remove;
                         }
-                        Ok(n) => content.extend_from_slice(&reader_buffer[..n]),
+                        Ok(n) if content.len() + n <= 32768 => {
+                            content.extend_from_slice(&reader_buffer[..n])
+                        }
+                        Ok(_) => {
+                            state.pending_read = None;
+                            let _ = state.reply_tx.send(Err(ErrorKind::InvalidData.into()));
+                            break PostAction::Remove;
+                        }
                         Err(err) if err.kind() == ErrorKind::WouldBlock => {
                             break PostAction::Continue;
                         }
                         Err(err) => {
+                            state.pending_read = None;
                             let _ = state.reply_tx.send(Err(err));
                             break PostAction::Remove;
                         }
                     };
                 }
-            });
-
+            })
+            .map_err(|_| Error::other("cannot monitor clipboard offer"))?;
+        self.pending_read = Some((token, Instant::now() + Duration::from_secs(1)));
         Ok(())
     }
 
@@ -325,12 +348,6 @@ impl SeatHandler for State {
                         .map(|mgr| mgr.get_data_device(qh, &seat));
                 }
 
-                if let Some(device) = &seat_state.data_device {
-                    let mut drag = self.drag.0.lock().unwrap();
-                    if drag.device.is_none() {
-                        drag.device = Some(device.inner().clone());
-                    }
-                }
                 if seat_state.primary_device.is_none()
                     && self.primary_selection_manager_state.is_some()
                 {
@@ -357,12 +374,6 @@ impl SeatHandler for State {
         let seat_state = self.seats.get_mut(&seat.id()).unwrap();
         match capability {
             Capability::Keyboard => {
-                if let Some(device) = &seat_state.data_device {
-                    let mut drag = self.drag.0.lock().unwrap();
-                    if drag.device.as_ref() == Some(device.inner()) {
-                        drag.device = None;
-                    }
-                }
                 seat_state.data_device = None;
                 seat_state.primary_device = None;
 
@@ -427,60 +438,15 @@ impl DataDeviceHandler for State {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        device: &WlDataDevice,
-        x: f64,
-        y: f64,
-        surface: &WlSurface,
+        _: &WlDataDevice,
+        _: f64,
+        _: f64,
+        _: &WlSurface,
     ) {
-        use sctk::data_device_manager::data_device::DataDeviceData;
-        self.drag_active = false;
-        let handler = self.drag.0.lock().unwrap().handler.clone();
-        if let (Some((mime, callback)), Some(offer)) = (
-            handler,
-            device.data::<DataDeviceData>().and_then(|d| d.drag_offer()),
-        ) {
-            if offer.with_mime_types(|types| types.contains(&mime)) {
-                self.drag_active = callback(crate::DragEvent::Enter {
-                    surface: surface.clone(),
-                    x,
-                    y,
-                });
-                offer.accept_mime_type(offer.serial, self.drag_active.then_some(mime));
-                offer.set_actions(DndAction::Move, DndAction::Move);
-            }
-        }
     }
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {
-        if self.drag_active {
-            let handler = self.drag.0.lock().unwrap().handler.clone();
-            if let Some((_, callback)) = handler {
-                callback(crate::DragEvent::Leave);
-            }
-        }
-        self.drag_active = false;
-    }
-    fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, x: f64, y: f64) {
-        if self.drag_active {
-            let handler = self.drag.0.lock().unwrap().handler.clone();
-            if let Some((_, callback)) = handler {
-                callback(crate::DragEvent::Motion { x, y });
-            }
-        }
-    }
-    fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, device: &WlDataDevice) {
-        use sctk::data_device_manager::data_device::DataDeviceData;
-        if self.drag_active {
-            let handler = self.drag.0.lock().unwrap().handler.clone();
-            if let Some((_, callback)) = handler {
-                callback(crate::DragEvent::Drop);
-            }
-            if let Some(offer) = device.data::<DataDeviceData>().and_then(|d| d.drag_offer()) {
-                offer.finish();
-                offer.destroy();
-            }
-        }
-        self.drag_active = false;
-    }
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
+    fn motion(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice, _: f64, _: f64) {}
+    fn drop_performed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
     fn selection(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &WlDataDevice) {}
 }
 

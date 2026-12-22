@@ -1,0 +1,1053 @@
+//! Native Wayland video window. Iced owns the desktop and all controls.
+use crate::gui::platform::Window;
+use anyhow::{Result, ensure};
+use evoparseq_core::control::{ABSOLUTE, RELATIVE};
+use raw_window_handle::*;
+use std::{
+    ptr::NonNull,
+    sync::{Arc, atomic::Ordering},
+};
+use wayland_client::{
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop,
+    globals::{GlobalListContents, registry_queue_init},
+    protocol::{
+        wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_registry, wl_seat, wl_subcompositor,
+        wl_subsurface, wl_surface,
+    },
+};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+use wayland_protocols::wp::{
+    pointer_constraints::zv1::client::{
+        zwp_confined_pointer_v1 as confined, zwp_locked_pointer_v1 as locked,
+        zwp_pointer_constraints_v1 as constraints,
+    },
+    relative_pointer::zv1::client::{
+        zwp_relative_pointer_manager_v1 as relative_manager, zwp_relative_pointer_v1 as relative,
+    },
+};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+pub struct Handles {
+    surface: wl_surface::WlSurface,
+    connection: Connection,
+}
+impl HasDisplayHandle for Handles {
+    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        let display = NonNull::new(self.connection.backend().display_ptr().cast())
+            .ok_or(HandleError::Unavailable)?;
+        // SAFETY: the handle borrows our owned Wayland connection.
+        Ok(unsafe {
+            DisplayHandle::borrow_raw(RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+                display,
+            )))
+        })
+    }
+}
+impl HasWindowHandle for Handles {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        let surface =
+            NonNull::new(self.surface.id().as_ptr().cast()).ok_or(HandleError::Unavailable)?;
+        // SAFETY: wgpu retains Handles and its live connection until surface teardown.
+        Ok(unsafe {
+            WindowHandle::borrow_raw(RawWindowHandle::Wayland(WaylandWindowHandle::new(surface)))
+        })
+    }
+}
+pub(crate) struct Parent {
+    connection: Connection,
+    surface: wl_surface::WlSurface,
+}
+impl Parent {
+    pub(crate) fn from_window(
+        w: &(impl HasWindowHandle + HasDisplayHandle + ?Sized),
+    ) -> Result<Self> {
+        let (RawDisplayHandle::Wayland(d), RawWindowHandle::Wayland(s)) =
+            (w.display_handle()?.as_raw(), w.window_handle()?.as_raw())
+        else {
+            anyhow::bail!("A Wayland stream window is required")
+        };
+        // SAFETY: Iced owns the display and surface. The UI defers closing the
+        // stream window until Session::finished joins the video owner.
+        let backend = unsafe {
+            wayland_backend::client::Backend::from_foreign_display(d.display.as_ptr().cast())
+        };
+        let connection = Connection::from_backend(backend);
+        // SAFETY: the matched Wayland handle is a live wl_surface on this display.
+        let id = unsafe {
+            wayland_client::backend::ObjectId::from_ptr(
+                wl_surface::WlSurface::interface(),
+                s.surface.as_ptr().cast(),
+            )
+        }?;
+        let surface = wl_surface::WlSurface::from_id(&connection, id)?;
+        Ok(Self {
+            connection,
+            surface,
+        })
+    }
+}
+pub struct Native {
+    pub connection: Connection,
+    pub handles: Arc<Handles>,
+    pub source: (u32, u32),
+    pub size: (u32, u32),
+    shortcuts: Option<crate::wayland_keys::Shortcuts>,
+    queue: EventQueue<State>,
+    state: State,
+    fullscreen: bool,
+    top: Option<xdg_toplevel::XdgToplevel>,
+    child: Option<wl_subsurface::WlSubsurface>,
+    viewport: Option<wp_viewport::WpViewport>,
+}
+struct State {
+    target: wl_surface::WlSurface,
+    layout: Option<crate::stream_layout::Layout>,
+    pointer_inside: bool,
+    local: bool,
+    window: Arc<Window>,
+    size: (u32, u32),
+    source: (u32, u32),
+    configured: bool,
+    focused: bool,
+    relative_pointer: Option<relative::ZwpRelativePointerV1>,
+    pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    relative: Option<relative_manager::ZwpRelativePointerManagerV1>,
+    constraints: Option<constraints::ZwpPointerConstraintsV1>,
+    confinement: Option<confined::ZwpConfinedPointerV1>,
+    lock: Option<locked::ZwpLockedPointerV1>,
+    locked: bool,
+    remainder: [f64; 2],
+}
+impl Native {
+    pub fn new(window: Arc<Window>, source: (u32, u32), parent: Option<Parent>) -> Result<Self> {
+        let connection = match &parent {
+            Some(p) => p.connection.clone(),
+            None => Connection::connect_to_env()?,
+        };
+        let (globals, mut queue) = registry_queue_init::<State>(&connection)?;
+        let q = &queue.handle();
+        let compositor: wl_compositor::WlCompositor = globals.bind(q, 1..=4, ())?;
+        let surface = compositor.create_surface(q, ());
+        let (target, child, top, layout) = if let Some(parent) = parent {
+            let layout = *window.layout.lock().unwrap();
+            let sub: wl_subcompositor::WlSubcompositor = globals.bind(q, 1..=1, ())?;
+            let role = sub.get_subsurface(&surface, &parent.surface, q, ());
+            sub.destroy();
+            let empty = compositor.create_region(q, ());
+            surface.set_input_region(Some(&empty));
+            empty.destroy();
+            role.set_desync();
+            role.place_below(&parent.surface);
+            role.set_position(0, layout.caption() as i32);
+            parent.surface.commit();
+            (parent.surface, Some(role), None, Some(layout))
+        } else {
+            // The isolated Mutter fixture supplies its own top-level.
+            let wm: xdg_wm_base::XdgWmBase = globals.bind(q, 1..=3, ())?;
+            let shell = wm.get_xdg_surface(&surface, q, ());
+            let top = shell.get_toplevel(q, ());
+            (surface.clone(), None, Some(top), None)
+        };
+        // Keep a surface-local destination while Vulkan replaces its swapchain.
+        // This also resizes the last committed buffer when the host is idle.
+        let viewport = layout.and_then(|l| {
+            let manager: wp_viewporter::WpViewporter = globals.bind(q, 1..=1, ()).ok()?;
+            let viewport = manager.get_viewport(&surface, q, ());
+            manager.destroy();
+            let (w, h) = l.video_size();
+            viewport.set_destination(w as i32, h as i32);
+            Some(viewport)
+        });
+        let mut state = State {
+            target,
+            layout,
+            pointer_inside: layout.is_none(),
+            local: false,
+            window,
+            size: layout.map_or((source.0.min(1280), source.1.min(720)), |l| l.video_size()),
+            source,
+            configured: layout.is_some(),
+            focused: false,
+            pointer: None,
+            relative_pointer: None,
+            keyboard: None,
+            relative: globals.bind(q, 1..=1, ()).ok(),
+            constraints: globals.bind(q, 1..=1, ()).ok(),
+            confinement: None,
+            lock: None,
+            locked: false,
+            remainder: [0.; 2],
+        };
+        let _: wl_seat::WlSeat = globals.bind(q, 5..=7, ())?;
+        surface.commit();
+        queue.roundtrip(&mut state)?;
+        ensure!(
+            state.configured,
+            "Wayland did not configure the video window"
+        );
+        let handles = Arc::new(Handles {
+            surface,
+            connection: connection.clone(),
+        });
+        let shortcuts =
+            crate::wayland_keys::Shortcuts::new(connection.clone(), state.target.clone()).ok();
+        crate::clipboard::attach(&state.window, &connection);
+        Ok(Self {
+            shortcuts,
+            connection,
+            handles,
+            source,
+            size: state.size,
+            queue,
+            state,
+            top,
+            child,
+            viewport,
+            fullscreen: layout.is_some_and(|l| l.fullscreen),
+        })
+    }
+    pub fn buffer_size(&self) -> (u32, u32) {
+        if self.viewport.is_some()
+            && let Some(l) = self.state.layout
+        {
+            l.buffer_size()
+        } else {
+            self.size
+        }
+    }
+    pub fn dispatch(&mut self) -> Result<()> {
+        self.state.source = self.source;
+        if let Some(child) = &self.child {
+            let l = *self.state.window.layout.lock().unwrap();
+            self.state.layout = Some(l);
+            let size = l.video_size();
+            if self.state.size != size {
+                if let Some(viewport) = &self.viewport {
+                    viewport.set_destination(size.0 as i32, size.1 as i32);
+                    self.handles.surface.commit();
+                }
+                self.state.size = size;
+            }
+            if self.fullscreen != l.fullscreen {
+                child.set_position(0, l.caption() as i32);
+                self.state.target.commit();
+                self.fullscreen = l.fullscreen;
+            }
+        }
+        self.queue.dispatch_pending(&mut self.state)?;
+        self.state
+            .window
+            .focused
+            .store(self.state.focused, Ordering::Release);
+        self.size = self.state.size;
+        let window = &self.state.window;
+        if let Some(shortcuts) = self.shortcuts.as_mut() {
+            shortcuts.update(self.state.focused && window.controls().capture.keyboard());
+        }
+        let fullscreen = window.fullscreen_requested.load(Ordering::Acquire);
+        if fullscreen != self.fullscreen
+            && let Some(top) = &self.top
+        {
+            if fullscreen {
+                top.set_fullscreen(None)
+            } else {
+                top.unset_fullscreen()
+            }
+            self.fullscreen = fullscreen;
+        }
+        if self.state.focused
+            && self.state.constraints.is_some()
+            && self.state.relative_pointer.is_some()
+        {
+            // Capture is reconciled just below on every dispatch, including mode changes.
+            crate::session_controls::follow_host_input(&window.panel, &window.automatic_input);
+        }
+        let want = self.state.focused && window.panel.state().input == RELATIVE;
+        let confine = self.state.focused
+            && window.controls().capture.mouse()
+            && window.panel.state().input == ABSOLUTE;
+        if !confine && let Some(bound) = self.state.confinement.take() {
+            bound.destroy();
+        }
+        if want && self.state.lock.is_none() {
+            if let (Some(manager), Some(pointer), Some(_)) = (
+                &self.state.constraints,
+                &self.state.pointer,
+                &self.state.relative,
+            ) {
+                self.state.lock = Some(manager.lock_pointer(
+                    &self.state.target,
+                    pointer,
+                    None,
+                    constraints::Lifetime::Persistent,
+                    &self.queue.handle(),
+                    (),
+                ));
+            } else if self.state.pointer.is_some() {
+                anyhow::bail!(
+                    "Relative mouse mode requires Wayland pointer constraints and relative pointer support."
+                );
+            }
+        } else if !want && let Some(lock) = self.state.lock.take() {
+            lock.destroy();
+            self.state.locked = false;
+            self.state.remainder = [0.; 2];
+        }
+        if confine
+            && self.state.confinement.is_none()
+            && let (Some(manager), Some(pointer)) = (&self.state.constraints, &self.state.pointer)
+        {
+            self.state.confinement = Some(manager.confine_pointer(
+                &self.state.target,
+                pointer,
+                None,
+                constraints::Lifetime::Persistent,
+                &self.queue.handle(),
+                (),
+            ));
+        }
+        self.connection.flush()?;
+        Ok(())
+    }
+}
+impl Drop for Native {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.take() {
+            self.shortcuts.take();
+            if let Some(lock) = self.state.lock.take() {
+                lock.destroy();
+            }
+            if let Some(bound) = self.state.confinement.take() {
+                bound.destroy();
+            }
+            if let Some(relative) = self.state.relative_pointer.take() {
+                relative.destroy();
+            }
+            if let Some(pointer) = self.state.pointer.take() {
+                pointer.release();
+            }
+            if let Some(keyboard) = self.state.keyboard.take() {
+                keyboard.release();
+            }
+            if let Some(viewport) = self.viewport.take() {
+                viewport.destroy();
+            }
+            child.destroy();
+            self.handles.surface.destroy();
+            let _ = self.connection.flush();
+        }
+    }
+}
+delegate_noop!(State:ignore wp_viewporter::WpViewporter);
+delegate_noop!(State:ignore wp_viewport::WpViewport);
+delegate_noop!(State:ignore wl_subcompositor::WlSubcompositor);
+delegate_noop!(State:ignore wl_subsurface::WlSubsurface);
+delegate_noop!(State:ignore wl_region::WlRegion);
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+// Persistent confinement can reactivate after Unconfined. Release the object
+// only on a policy/focus change or seat loss, never duplicate the constraint.
+delegate_noop!(State:ignore confined::ZwpConfinedPointerV1);
+delegate_noop!(State:ignore wl_compositor::WlCompositor);
+delegate_noop!(State:ignore wl_surface::WlSurface);
+delegate_noop!(State:ignore relative_manager::ZwpRelativePointerManagerV1);
+delegate_noop!(State:ignore constraints::ZwpPointerConstraintsV1);
+macro_rules! events {
+    ($module:ident,$object:ident, |$s:ident,$obj:ident,$event:ident,$q:ident| $body:block)=>{
+        impl Dispatch<$module::$object,()> for State{
+            fn event($s:&mut Self,$obj:&$module::$object,$event:$module::Event,_:&(),_:&Connection,$q:&QueueHandle<Self>) $body
+        }
+    };
+}
+events!(xdg_wm_base, XdgWmBase, |_s, wm, event, _q| {
+    if let xdg_wm_base::Event::Ping { serial } = event {
+        wm.pong(serial);
+    }
+});
+events!(xdg_surface, XdgSurface, |s, surface, event, _q| {
+    if let xdg_surface::Event::Configure { serial } = event {
+        surface.ack_configure(serial);
+        s.configured = true;
+    }
+});
+events!(xdg_toplevel, XdgToplevel, |s, _top, event, _q| {
+    match event {
+        xdg_toplevel::Event::Close => s.window.request_stop(),
+        xdg_toplevel::Event::Configure { width, height, .. } if width > 0 && height > 0 => {
+            s.size = (width as u32, height as u32)
+        }
+        _ => {}
+    }
+});
+events!(wl_seat, WlSeat, |s, seat, event, q| {
+    if let wl_seat::Event::Capabilities {
+        capabilities: WEnum::Value(caps),
+    } = event
+    {
+        if caps.contains(wl_seat::Capability::Keyboard) {
+            s.keyboard.get_or_insert_with(|| seat.get_keyboard(q, ()));
+        } else if let Some(keyboard) = s.keyboard.take() {
+            keyboard.release();
+            s.window.panel.clipboard_window(0);
+            s.focused = false;
+            s.window.panel.release();
+        }
+        if caps.contains(wl_seat::Capability::Pointer) {
+            if s.pointer.is_none() {
+                let pointer = seat.get_pointer(q, ());
+                if let Some(manager) = &s.relative {
+                    s.relative_pointer = Some(manager.get_relative_pointer(&pointer, q, ()));
+                }
+                s.pointer = Some(pointer);
+            }
+        } else if let Some(pointer) = s.pointer.take() {
+            if let Some(lock) = s.lock.take() {
+                lock.destroy();
+            }
+            s.locked = false;
+            if let Some(bound) = s.confinement.take() {
+                bound.destroy();
+            }
+            if let Some(relative) = s.relative_pointer.take() {
+                relative.destroy();
+            }
+            s.remainder = [0.; 2];
+            pointer.release();
+            s.window.panel.release();
+        }
+    }
+});
+fn scan(code: u32) -> Option<usize> {
+    Some(match code {
+        1..=83 | 86..=88 => code as usize,
+        96 => 156,
+        97 => 157,
+        98 => 181,
+        99 => 183,
+        100 => 184,
+        102 => 199,
+        103 => 200,
+        104 => 201,
+        105 => 203,
+        106 => 205,
+        107 => 207,
+        108 => 208,
+        109 => 209,
+        110 => 210,
+        111 => 211,
+        125 => 219,
+        126 => 220,
+        127 => 221,
+        _ => return None,
+    })
+}
+fn keyboard_input(window: &Window, key: u32, down: bool) {
+    let panel = &window.panel;
+    let Some(key) = scan(key) else { return };
+
+    let current = panel.state();
+    if panel.clipboard_key(1, key, down, current.pressed(key)) {
+        return;
+    }
+    if down
+        && (current.pressed(29) || current.pressed(157))
+        && (current.pressed(42) || current.pressed(54))
+        && !current.pressed(56)
+        && !current.pressed(184)
+    {
+        match key {
+            34 => {
+                window.toggle_input();
+                return;
+            }
+            24 => {
+                panel.release();
+                window.toggle_overlay();
+                return;
+            }
+            35 => {
+                let mut controls = window.controls();
+                controls.overlay_hidden = !controls.overlay_hidden;
+                window.set_controls(controls);
+                return;
+            }
+            _ => {}
+        }
+    }
+    if current.input != 0 {
+        panel.change(|v| v.key(key, down));
+    }
+}
+
+events!(wl_keyboard, WlKeyboard, |s, keyboard, event, _q| {
+    if s.keyboard.as_ref() != Some(keyboard) {
+        return;
+    }
+    let panel = &s.window.panel;
+    match event {
+        wl_keyboard::Event::Enter { surface, .. }
+            if surface.id().protocol_id() == s.target.id().protocol_id() =>
+        {
+            s.focused = true;
+            panel.clipboard_window(1);
+        }
+        wl_keyboard::Event::Leave { .. } if s.focused => {
+            s.focused = false;
+            panel.clipboard_window(0);
+            panel.release();
+        }
+        wl_keyboard::Event::Key {
+            key,
+            state: WEnum::Value(state),
+            ..
+        } if s.focused => {
+            keyboard_input(&s.window, key, state == wl_keyboard::KeyState::Pressed);
+        }
+        _ => {}
+    }
+});
+events!(locked, ZwpLockedPointerV1, |s, lock, event, _q| {
+    if s.lock.as_ref() == Some(lock) {
+        s.locked = matches!(event, locked::Event::Locked);
+        if !s.locked {
+            s.window.panel.release();
+        }
+    }
+});
+fn delta(value: f64, remainder: &mut f64) -> u16 {
+    let total = value + *remainder;
+    let whole = total.trunc();
+    *remainder = total - whole;
+    whole as i32 as u16
+}
+events!(relative, ZwpRelativePointerV1, |s, rel, event, _q| {
+    if s.relative_pointer.as_ref() != Some(rel) {
+        return;
+    }
+    if let relative::Event::RelativeMotion {
+        dx_unaccel,
+        dy_unaccel,
+        ..
+    } = event
+        && s.locked
+        && s.focused
+    {
+        let dx = delta(dx_unaccel, &mut s.remainder[0]);
+        let dy = delta(dy_unaccel, &mut s.remainder[1]);
+        s.window.panel.change(|v| {
+            if v.input == RELATIVE {
+                v.x = v.x.wrapping_add(dx);
+                v.y = v.y.wrapping_add(dy);
+            }
+        });
+    }
+});
+fn absolute(source: (u32, u32), client: (u32, u32), x: f64, y: f64) -> Option<(u16, u16)> {
+    let [l, t, r, b] = (crate::viewport::Viewport { source, client }).rect()?;
+    let scale = |v: f64, lo: i32, hi: i32| {
+        (((v - lo as f64) / (hi - lo - 1).max(1) as f64).clamp(0., 1.) * 65535.).round() as u16
+    };
+    Some((scale(x, l, r), scale(y, t, b)))
+}
+events!(wl_pointer, WlPointer, |s, pointer, event, _q| {
+    if s.pointer.as_ref() != Some(pointer) {
+        return;
+    }
+    let panel = &s.window.panel;
+    match &event {
+        wl_pointer::Event::Enter { surface, .. } => {
+            s.pointer_inside = surface.id().protocol_id() == s.target.id().protocol_id()
+        }
+        wl_pointer::Event::Leave { .. } => s.pointer_inside = false,
+        _ => {}
+    }
+    if !s.pointer_inside {
+        return;
+    }
+    if let wl_pointer::Event::Enter {
+        surface_x,
+        surface_y,
+        ..
+    }
+    | wl_pointer::Event::Motion {
+        surface_x,
+        surface_y,
+        ..
+    } = &event
+    {
+        s.local = s
+            .layout
+            .is_some_and(|l| l.local(iced::Point::new(*surface_x as f32, *surface_y as f32)));
+    }
+    let release = matches!(
+        &event,
+        wl_pointer::Event::Button {
+            state: WEnum::Value(wl_pointer::ButtonState::Released),
+            ..
+        }
+    );
+    if !s.focused || panel.state().input == 0 || (s.local && !s.locked && !release) {
+        return;
+    }
+    match event {
+        wl_pointer::Event::Motion {
+            surface_x,
+            surface_y,
+            ..
+        }
+        | wl_pointer::Event::Enter {
+            surface_x,
+            surface_y,
+            ..
+        } => {
+            if let Some((x, y)) = absolute(
+                s.source,
+                s.size,
+                surface_x,
+                surface_y - s.layout.map_or(0., |l| l.caption() as f64),
+            ) {
+                panel.change(|v| {
+                    if v.input == ABSOLUTE {
+                        v.x = x;
+                        v.y = y;
+                    }
+                });
+            }
+        }
+        wl_pointer::Event::Button {
+            button,
+            state: WEnum::Value(state),
+            ..
+        } => {
+            let bit = match button {
+                272 => 1,
+                273 => 2,
+                274 => 4,
+                _ => return,
+            };
+            panel.change(|v| {
+                if state == wl_pointer::ButtonState::Pressed {
+                    v.buttons |= bit
+                } else {
+                    v.buttons &= !bit
+                }
+            });
+        }
+        wl_pointer::Event::Axis {
+            axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+            value,
+            ..
+        } => panel.wheel((-value * 12.).round() as i16),
+        _ => {}
+    }
+});
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_input_respects_letterboxing_and_relative_fractions() {
+        assert_eq!(absolute((100, 100), (200, 100), 50., 0.), Some((0, 0)));
+        assert_eq!(
+            absolute((100, 100), (200, 100), 149., 99.),
+            Some((65535, 65535))
+        );
+        assert_eq!(absolute((0, 100), (200, 100), 0., 0.), None);
+        let mut rem = 0.;
+        assert_eq!(delta(-0.75, &mut rem), 0);
+        assert_eq!(delta(-0.5, &mut rem), u16::MAX);
+        assert_eq!(delta(0.25, &mut rem), 0);
+        assert_eq!(scan(97), Some(157));
+        assert_eq!(scan(103), Some(200));
+        assert_eq!(scan(255), None);
+    }
+}
+
+#[test]
+#[ignore = "Requires the isolated Mutter compositor in CI"]
+fn isolated_linux_wayland_session() {
+    let window = Arc::new(Window::new(Default::default()));
+    let mut native = Native::new(window.clone(), (1920, 1080), None).unwrap();
+    native.dispatch().unwrap();
+    assert!(native.size.0 > 0 && native.size.1 > 0);
+    assert!(native.handles.display_handle().is_ok());
+    assert!(native.handles.window_handle().is_ok());
+    {
+        let session = Arc::new(Window::new(Default::default()));
+        session.layout.lock().unwrap().arrange(false, false, false);
+        session.attach(native.handles.as_ref());
+        let mut video = Native::new(
+            session.clone(),
+            (1920, 1080),
+            Some(session.take_parent().unwrap()),
+        )
+        .unwrap();
+        assert!(video.child.is_some() && video.top.is_none());
+        video.dispatch().unwrap();
+        assert_eq!(video.size, (1280, 720));
+        assert!(video.viewport.is_some());
+        for (width, height, scale) in [(976., 576., 1.5), (1200., 700., 2.), (1280., 755., 1.)] {
+            {
+                let mut l = session.layout.lock().unwrap();
+                l.size = iced::Size::new(width, height);
+                l.scale = scale;
+            }
+            video.dispatch().unwrap();
+            assert_eq!(video.size, (width as u32, height as u32 - 35));
+            assert_eq!(
+                video.buffer_size(),
+                (
+                    (width * scale).round() as u32,
+                    ((height - 35.) * scale).round() as u32
+                )
+            );
+        }
+        session.layout.lock().unwrap().fullscreen = true;
+        video.dispatch().unwrap();
+        assert_eq!(video.size, (1280, 755));
+        video.queue.roundtrip(&mut video.state).unwrap();
+        video.state.focused = true;
+        session.panel.change(|s| s.input = ABSOLUTE);
+        let pointer = video.state.pointer.clone().unwrap();
+        let q = video.queue.handle();
+        let mut send = |event| {
+            <State as Dispatch<wl_pointer::WlPointer, ()>>::event(
+                &mut video.state,
+                &pointer,
+                event,
+                &(),
+                &video.connection,
+                &q,
+            )
+        };
+        for (surface, y, expected) in [
+            (video.handles.surface.clone(), 300., 0),
+            (native.handles.surface.clone(), 62., 0),
+            (native.handles.surface.clone(), 300., 1),
+        ] {
+            send(wl_pointer::Event::Enter {
+                serial: 0,
+                surface,
+                surface_x: 500.,
+                surface_y: y,
+            });
+            send(wl_pointer::Event::Button {
+                serial: 1,
+                time: 0,
+                button: 272,
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+            });
+            assert_eq!(session.panel.state().buttons, expected);
+        }
+    }
+    let desktop = window.panel.desktop.get().unwrap();
+    crate::clipboard::attach(&window, &native.connection);
+    assert!(Arc::ptr_eq(desktop, window.panel.desktop.get().unwrap()));
+    assert!(!desktop.active(0));
+    assert!(desktop.read(0).is_none());
+    assert!(
+        desktop
+            .write(0, "not authorized", desktop.sequence())
+            .is_none()
+    );
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        use std::time::{Duration, Instant};
+        let socket = super::register_display(&native).unwrap();
+        let limit = Instant::now() + Duration::from_secs(2);
+        // A decoded frame must not make an idle socket a blocking dependency.
+        super::wait_for_event(&native, &window, &socket, true, limit)
+            .await
+            .unwrap();
+        window.wake.notify_one();
+        super::wait_for_event(&native, &window, &socket, false, limit)
+            .await
+            .unwrap();
+        assert!(Instant::now() < limit);
+        super::wait_for_event(&native, &window, &socket, false, Instant::now())
+            .await
+            .unwrap();
+    });
+    assert!(!window.ready());
+    assert!(!window.controller_active());
+    for fullscreen in [true, false] {
+        window.fullscreen();
+        native.dispatch().unwrap();
+        assert_eq!(native.fullscreen, fullscreen);
+        native.queue.roundtrip(&mut native.state).unwrap();
+    }
+    // A real session gets keyboard focus only after its first buffer is committed.
+    // Present a synthetic clear on Mesa before requesting seat constraints.
+    let gpu = crate::gui::platform::instance();
+    let surface = gpu.create_surface(native.handles.clone()).unwrap();
+    let adapter = runtime
+        .block_on(gpu.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: true,
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        }))
+        .unwrap();
+    let (device, queue) = runtime
+        .block_on(adapter.request_device(&Default::default()))
+        .unwrap();
+    let config = super::configure_surface(&surface, &adapter, &device, (640, 360), false).unwrap();
+    assert_eq!(config.present_mode, wgpu::PresentMode::AutoNoVsync);
+    assert_eq!(config.desired_maximum_frame_latency, 1);
+    // Inject presentation errors, then acquire and present on the real recovered surface.
+    let mut surface = surface;
+    for error in [wgpu::SurfaceError::Outdated, wgpu::SurfaceError::Lost] {
+        surface = super::recover_surface(
+            error.into(),
+            surface,
+            &gpu,
+            &native,
+            (&adapter, &device),
+            false,
+            &config,
+        )
+        .unwrap();
+    }
+    let frame = surface.get_current_texture().unwrap();
+    let view = frame.texture.create_view(&Default::default());
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+    }
+    queue.submit([encoder.finish()]);
+    frame.present();
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !native.state.focused {
+        native.queue.roundtrip(&mut native.state).unwrap();
+        assert!(
+            std::time::Instant::now() < limit,
+            "Test window did not receive Wayland keyboard focus"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    window.panel.change(|s| s.input = ABSOLUTE);
+    native.dispatch().unwrap();
+    assert!(!desktop.active(1));
+    *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
+        permissions: [true, false, false],
+        ..Default::default()
+    });
+    assert!(desktop.active(1));
+    assert!(desktop.read(1).is_none());
+    assert!(desktop.write(1, &"x".repeat(32769), 0).is_none());
+    assert!(desktop.write(1, "stale", 1).is_none());
+    // Worker acknowledgement only. The compositor may deny selection ownership.
+    let stored = desktop.write(1, "isolated window", 0);
+    assert_eq!(desktop.sequence(), stored.unwrap_or(0));
+    *window.panel.stats.lock().unwrap() = None;
+    assert!(!desktop.active(1));
+    assert!(desktop.read(1).is_none());
+    let q = native.queue.handle();
+    {
+        let keyboard = native
+            .state
+            .keyboard
+            .clone()
+            .expect("Mutter virtual keyboard");
+        let surface = native.handles.surface.clone();
+        let mut dispatch = |event| {
+            <State as Dispatch<wl_keyboard::WlKeyboard, ()>>::event(
+                &mut native.state,
+                &keyboard,
+                event,
+                &(),
+                &native.connection,
+                &q,
+            )
+        };
+        window.panel.change(|s| s.input = ABSOLUTE);
+        dispatch(wl_keyboard::Event::Enter {
+            serial: 1,
+            surface: surface.clone(),
+            keys: vec![],
+        });
+        dispatch(wl_keyboard::Event::Key {
+            serial: 2,
+            time: 0,
+            key: 30,
+            state: WEnum::Value(wl_keyboard::KeyState::Pressed),
+        });
+        assert!(window.panel.state().pressed(30));
+        dispatch(wl_keyboard::Event::Leave { serial: 3, surface });
+        assert!(!window.panel.state().pressed(30));
+    }
+    {
+        let pointer = native
+            .state
+            .pointer
+            .clone()
+            .expect("Mutter virtual pointer");
+        native.state.focused = true;
+        native.state.pointer_inside = true;
+        window.panel.change(|s| s.input = ABSOLUTE);
+        let mut dispatch = |event| {
+            <State as Dispatch<wl_pointer::WlPointer, ()>>::event(
+                &mut native.state,
+                &pointer,
+                event,
+                &(),
+                &native.connection,
+                &q,
+            )
+        };
+        dispatch(wl_pointer::Event::Motion {
+            time: 0,
+            surface_x: 640.,
+            surface_y: 360.,
+        });
+        assert!(window.panel.state().x > 0);
+        for (button, mask) in [(272, 1), (273, 2), (274, 4), (275, 0)] {
+            for (state, expected) in [
+                (wl_pointer::ButtonState::Pressed, mask),
+                (wl_pointer::ButtonState::Released, 0),
+            ] {
+                dispatch(wl_pointer::Event::Button {
+                    serial: 0,
+                    time: 0,
+                    button,
+                    state: WEnum::Value(state),
+                });
+                assert_eq!(window.panel.state().buttons, expected);
+            }
+        }
+        // Reconcile each constraint with the live compositor before switching.
+        let mut controls = window.controls();
+        controls.capture = crate::session_controls::Capture::Mouse;
+        window.set_controls(controls);
+        native.dispatch().unwrap();
+        native.queue.roundtrip(&mut native.state).unwrap();
+        assert!(native.state.confinement.is_some());
+        window.panel.change(|s| s.input = RELATIVE);
+        native.dispatch().unwrap();
+        native.queue.roundtrip(&mut native.state).unwrap();
+        assert!(native.state.lock.is_some() && native.state.confinement.is_none());
+        let proxy = native.state.relative_pointer.as_ref().unwrap().clone();
+        native.state.locked = true;
+        window.panel.change(|s| {
+            s.x = 0;
+            s.y = 0;
+        });
+        <State as Dispatch<relative::ZwpRelativePointerV1, ()>>::event(
+            &mut native.state,
+            &proxy,
+            relative::Event::RelativeMotion {
+                utime_hi: 0,
+                utime_lo: 0,
+                dx: 8.,
+                dy: 2.,
+                dx_unaccel: 4.,
+                dy_unaccel: -1.,
+            },
+            &(),
+            &native.connection,
+            &q,
+        );
+        assert_eq!(
+            (window.panel.state().x, window.panel.state().y),
+            (4, u16::MAX)
+        );
+        native.state.focused = false;
+        native.dispatch().unwrap();
+        assert!(native.state.lock.is_none() && !native.state.locked);
+        native.queue.roundtrip(&mut native.state).unwrap();
+    }
+    window.toggle_overlay();
+    assert!(window.overlay_collapsed.load(Ordering::Acquire));
+    window.request_stop();
+    native.dispatch().unwrap();
+    assert!(window.closing.load(Ordering::Acquire));
+    assert!(!window.controller_active());
+}
+
+#[test]
+fn keyboard_hid_and_local_shortcuts_are_separate() {
+    let window = Window::new(Default::default());
+    let panel = &window.panel;
+    let key = |key, down| keyboard_input(&window, key, down);
+    panel.change(|s| s.input = 0);
+    key(30, true);
+    assert!(!panel.state().pressed(30));
+    panel.change(|s| s.input = ABSOLUTE);
+    key(97, true);
+    key(54, true);
+    key(100, true);
+    key(24, true);
+    assert!(!window.overlay_collapsed.load(Ordering::Acquire));
+    assert!(panel.state().pressed(24));
+    key(24, false);
+    key(100, false);
+    key(24, true);
+    assert!(window.overlay_collapsed.load(Ordering::Acquire));
+    assert!(!panel.state().pressed(157));
+    key(29, true);
+    key(42, true);
+    key(35, true);
+    assert!(window.controls().overlay_hidden);
+    assert!(!panel.state().pressed(42));
+    key(29, true);
+    key(47, true);
+    assert!(!panel.state().pressed(47));
+    key(29, false);
+    key(47, true);
+    assert!(panel.state().pressed(47));
+    panel.release();
+    assert!(!panel.state().pressed(47));
+    key(255, true);
+    for code in [
+        96, 97, 98, 99, 100, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 125, 126, 127,
+    ] {
+        key(code, true);
+        let index = scan(code).unwrap();
+        assert!(index >= 128 && panel.state().pressed(index));
+        key(code, false);
+        assert!(!panel.state().pressed(index));
+    }
+}
+
+#[test]
+#[ignore = "Requires the isolated Sway compositor in CI"]
+fn isolated_linux_keyboard_inhibitor() {
+    let runtime = std::path::PathBuf::from(std::env::var_os("XDG_RUNTIME_DIR").unwrap());
+    let socket = std::os::unix::net::UnixStream::connect(runtime.join("wayland-1")).unwrap();
+    let conn = Connection::from_socket(socket).unwrap();
+    let (globals, queue) = registry_queue_init::<State>(&conn).unwrap();
+    let q = &queue.handle();
+    let compositor: wl_compositor::WlCompositor = globals.bind(q, 1..=4, ()).unwrap();
+    let surface = compositor.create_surface(q, ());
+    let mut shortcuts = crate::wayland_keys::Shortcuts::new(conn.clone(), surface.clone()).unwrap();
+    assert!(shortcuts.available());
+    for requested in [true, true, false, true, false] {
+        shortcuts.update(requested);
+        conn.roundtrip().unwrap();
+        assert_eq!(shortcuts.requested(), requested);
+    }
+    drop(shortcuts);
+    surface.destroy();
+    conn.roundtrip().unwrap();
+}

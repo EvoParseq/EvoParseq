@@ -591,6 +591,7 @@ impl super::Instance {
     ) -> super::Surface {
         let functor = khr::surface::Instance::new(&self.shared.entry, &self.shared.raw);
         super::Surface {
+            hdr10: Default::default(),
             raw: surface,
             functor,
             instance: Arc::clone(&self.shared),

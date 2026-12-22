@@ -44,6 +44,7 @@ struct Resources {
     jobs: Vec<Submission>,
     active: usize,
     completed: u64,
+    residence: crate::video_output::Timing,
     pool: vk::CommandPool,
 }
 
@@ -98,6 +99,7 @@ impl Resources {
             jobs: Vec::new(),
             active: 0,
             completed: 0,
+            residence: Default::default(),
             pool: vk::CommandPool::null(),
         })
     }
@@ -139,6 +141,8 @@ impl Resources {
                     "Vulkan decoder rejected the picture: {status:?}"
                 );
             }
+            // Observed submit-to-fence time includes polling delay; it is not GPU execution time.
+            self.residence.record(job.started.elapsed());
             job.pending = false;
             self.completed += 1;
         }
@@ -230,54 +234,98 @@ impl Session {
         resources.reap(false)?;
         Ok(resources.jobs.iter().filter(|job| !job.pending).count())
     }
+    pub fn wait_for_slot(&mut self) -> Result<()> {
+        let resources = self.resources.as_mut().context("Video session closed")?;
+        if let Some(job) = resources
+            .jobs
+            .iter()
+            .filter(|j| j.pending)
+            .min_by_key(|j| j.started)
+        {
+            // SAFETY: this session owns the submitted fence, device and command pool
+            // until reap has observed completion. No concurrent reset is possible.
+            unsafe {
+                resources
+                    .context
+                    .raw
+                    .wait_for_fences(&[job.fence], true, WAIT_NS)?;
+            }
+            resources.reap(false)?;
+        }
+        Ok(())
+    }
     pub fn finish(&mut self) -> Result<()> {
         self.resources
             .as_mut()
             .context("Video session closed")?
             .wait()
     }
+    pub fn residence(&self) -> Option<&crate::video_output::Timing> {
+        self.resources.as_ref().map(|r| &r.residence)
+    }
     pub fn completed(&self) -> u64 {
         self.resources.as_ref().map_or(0, |r| r.completed)
     }
     pub fn new(context: Arc<Context>, sps: &Sps) -> Result<Self> {
         parameters::sps(sps, &parameters::scaling(&sps.scaling))?;
-        let resources = Box::new(Resources::new(context)?);
-        let mut result = Self {
-            sync: resources.sync.clone(),
-            resources: Some(resources),
-            textures: Vec::new(),
-            planes: Vec::new(),
-            size: (sps.coded_width(), sps.coded_height()),
-            ten_bit: false,
-            full_chroma: false,
-            alignment: 1,
-            initialized: false,
-            slot_ids: [None; MAX_FRAMES],
-            slot_count: 0,
-            last_sets: None,
-            last_hevc: None,
-            graphics_wait: Default::default(),
-            decode_wait: Default::default(),
-        };
-        unsafe { result.initialize(Sequence::H264(sps))? };
-        Ok(result)
+        Self::open(
+            context,
+            Sequence::H264(sps),
+            (sps.coded_width(), sps.coded_height()),
+            false,
+            false,
+        )
     }
-
     pub fn new_hevc(
         context: Arc<Context>,
         sps: &lowlat_decode::hevc::sps::Sps,
         header: &super::hevc_parameters::Header,
     ) -> Result<Self> {
         super::hevc_parameters::validate(sps)?;
+        Self::open(
+            context,
+            Sequence::Hevc(sps, header),
+            (sps.width, sps.height),
+            sps.bit_depth_luma_minus8 == 2,
+            sps.chroma_format_idc == 3,
+        )
+    }
+
+    pub fn new_av1(context: Arc<Context>, p: &super::av1::Picture) -> Result<Self> {
+        let mut session = Self::open(context, Sequence::Av1(p), p.extent(), p.ten_bit(), false)?;
+        let r = session.resources.as_mut().context("Video session closed")?;
+        r.parameters = p.with_sequence(|seq| {
+            let mut codec = vk::VideoDecodeAV1SessionParametersCreateInfoKHR::default()
+                .std_sequence_header(seq);
+            // SAFETY: sequence fields and color/timing records live through creation.
+            unsafe {
+                r.context.video.create_video_session_parameters(
+                    &vk::VideoSessionParametersCreateInfoKHR::default()
+                        .video_session(r.session)
+                        .push_next(&mut codec),
+                    None,
+                )
+            }
+        })?;
+        Ok(session)
+    }
+
+    fn open(
+        context: Arc<Context>,
+        sequence: Sequence<'_>,
+        size: (u32, u32),
+        ten_bit: bool,
+        full_chroma: bool,
+    ) -> Result<Self> {
         let resources = Box::new(Resources::new(context)?);
         let mut result = Self {
             sync: resources.sync.clone(),
             resources: Some(resources),
             textures: Vec::new(),
             planes: Vec::new(),
-            size: (sps.width, sps.height),
-            ten_bit: sps.bit_depth_luma_minus8 == 2,
-            full_chroma: sps.chroma_format_idc == 3,
+            size,
+            ten_bit,
+            full_chroma,
             alignment: 1,
             initialized: false,
             slot_ids: [None; MAX_FRAMES],
@@ -287,9 +335,8 @@ impl Session {
             graphics_wait: Default::default(),
             decode_wait: Default::default(),
         };
-        unsafe {
-            result.initialize(Sequence::Hevc(sps, header))?;
-        }
+
+        unsafe { result.initialize(sequence)? };
         Ok(result)
     }
     unsafe fn initialize(&mut self, sequence: Sequence<'_>) -> Result<()> {
@@ -321,7 +368,23 @@ impl Session {
             .luma_bit_depth(depth)
             .chroma_bit_depth(depth)
             .push_next(&mut usage);
+        let av1 = matches!(sequence, Sequence::Av1(_));
+        let mut av1_profile = vk::VideoDecodeAV1ProfileInfoKHR::default().std_profile(0);
         let (references, level, hevc) = match sequence {
+            Sequence::Av1(p) => {
+                ensure!(
+                    context.av1
+                        && (!self.ten_bit
+                            || context
+                                .device
+                                .features()
+                                .contains(wgpu::Features::TEXTURE_FORMAT_P010)),
+                    "AV1 Vulkan Video profile unavailable"
+                );
+                profile.video_codec_operation = vk::VideoCodecOperationFlagsKHR::DECODE_AV1;
+                profile = profile.push_next(&mut av1_profile);
+                (7, p.level(), false)
+            }
             Sequence::H264(sps) => {
                 h264.std_profile_idc = sps.profile_idc.into();
                 profile.video_codec_operation = vk::VideoCodecOperationFlagsKHR::DECODE_H264;
@@ -358,7 +421,10 @@ impl Session {
         let mut hevc_caps = vk::VideoDecodeH265CapabilitiesKHR::default();
         let mut decode_caps = vk::VideoDecodeCapabilitiesKHR::default();
         let mut caps = vk::VideoCapabilitiesKHR::default().push_next(&mut decode_caps);
-        caps = if hevc {
+        let mut av1_caps = vk::VideoDecodeAV1CapabilitiesKHR::default();
+        caps = if av1 {
+            caps.push_next(&mut av1_caps)
+        } else if hevc {
             caps.push_next(&mut hevc_caps)
         } else {
             caps.push_next(&mut codec_caps)
@@ -371,7 +437,7 @@ impl Session {
             )
             .result()?
         };
-        if hevc {
+        if hevc || av1 {
             let granularity = caps.picture_access_granularity;
             self.size = (
                 self.size.0.div_ceil(granularity.width.max(1)) * granularity.width.max(1),
@@ -395,11 +461,14 @@ impl Session {
             "Stream exceeds Vulkan decoder dimensions"
         );
         ensure!(
-            max_dpb_slots >= references + 1 && max_active_reference_pictures >= references,
+            max_dpb_slots >= (if av1 { 9 } else { references + 1 })
+                && max_active_reference_pictures >= references,
             "Insufficient Vulkan DPB capacity"
         );
         ensure!(
-            (if hevc {
+            (if av1 {
+                av1_caps.max_level
+            } else if hevc {
                 hevc_caps.max_level_idc
             } else {
                 codec_caps.max_level_idc
@@ -407,6 +476,7 @@ impl Session {
             "Stream level exceeds the Vulkan decoder limit"
         );
         self.slot_count = max_dpb_slots.min(MAX_FRAMES as u32);
+        ensure!(!av1 || self.slot_count >= 9, "AV1 requires nine DPB slots");
         self.alignment = min_bitstream_buffer_size_alignment.max(1);
         let extent = vk::Extent2D {
             width: self.size.0,
@@ -703,7 +773,7 @@ impl Session {
             "INFO",
             "vulkan_video_initialized",
             serde_json::json!({
-                "codec": if hevc { "HEVC" } else { "H.264" },
+                "codec": if av1 {"AV1"} else if hevc { "HEVC" } else { "H.264" },
                 "decoded_bit_depth": format.depth(), "decoded_chroma": format.chroma(),
                 "max_encoded_bytes": MAX_INPUT,
                 "gpu_timeline_sync": self.sync.is_some(),
@@ -999,6 +1069,39 @@ impl Session {
         self.last_hevc = Some(Box::new((job.sps, job.pps, headers.revision)));
         Ok(())
     }
+    fn prepare_unit(&mut self, len: usize) -> Result<(&Resources, u64)> {
+        let resources = self.resources.as_mut().context("Video session closed")?;
+        if self.sync.is_none() {
+            resources.wait()?;
+            let started = std::time::Instant::now();
+            let result = resources.context.wait_graphics();
+            self.graphics_wait.record(started.elapsed());
+            result?;
+        }
+        resources.select()?;
+        let size = (len as u64).div_ceil(self.alignment) * self.alignment;
+        ensure!(
+            size > 0 && size <= MAX_INPUT,
+            "Video access unit exceeds the bounded input buffer"
+        );
+
+        Ok((resources, size))
+    }
+
+    pub fn decode_av1(&mut self, p: &super::av1::Picture, bytes: &[u8]) -> Result<()> {
+        let (r, size) = self.prepare_unit(bytes.len())?;
+        let bindings = p.bindings(
+            r.surfaces.layered,
+            |slot| r.images[slot].view,
+            r.surfaces.distinct.then(|| r.outputs[p.target.slot].view),
+            r.jobs[r.active].buffer,
+            size,
+        );
+        p.with_decode(&bindings, |target, slots, decode, used| {
+            self.execute(bytes, size, target, slots, decode, used)
+        })
+    }
+
     pub fn decode_hevc(
         &mut self,
         job: &lowlat_decode::hevc::Job,
@@ -1025,20 +1128,8 @@ impl Session {
             .find(|id| !self.slot_ids.contains(&Some(*id)))
             .context("No free HEVC DPB slot")?;
         self.slot_ids[job.current.slot] = Some(free);
-        let resources = self.resources.as_mut().context("Video session closed")?;
-        if self.sync.is_none() {
-            resources.wait()?;
-            let started = std::time::Instant::now();
-            let result = resources.context.wait_graphics();
-            self.graphics_wait.record(started.elapsed());
-            result?;
-        }
-        resources.select()?;
-        let size = (bytes.len() as u64).div_ceil(self.alignment) * self.alignment;
-        ensure!(
-            size > 0 && size <= MAX_INPUT,
-            "HEVC access unit exceeds the bounded input buffer"
-        );
+        let slot_ids = self.slot_ids;
+        let (resources, size) = self.prepare_unit(bytes.len())?;
         let offsets: Vec<_> = job
             .slices
             .as_slice()
@@ -1092,7 +1183,7 @@ impl Session {
             .zip(&mut codecs)
             .map(|((r, p), c)| {
                 vk::VideoReferenceSlotInfoKHR::default()
-                    .slot_index(self.slot_ids[r.slot].unwrap() as i32)
+                    .slot_index(slot_ids[r.slot].unwrap() as i32)
                     .picture_resource(p)
                     .push_next(c)
             })
@@ -1108,7 +1199,7 @@ impl Session {
             .slot_index(free as i32)
             .picture_resource(&target)
             .push_next(&mut target_codec);
-        let picture_info = super::hevc_parameters::decode_picture(job, &self.slot_ids)?;
+        let picture_info = super::hevc_parameters::decode_picture(job, &slot_ids)?;
         let mut codec = vk::VideoDecodeH265PictureInfoKHR::default()
             .std_picture_info(&picture_info)
             .slice_segment_offsets(&offsets);
@@ -1371,6 +1462,7 @@ impl Session {
 }
 
 enum Sequence<'a> {
+    Av1(&'a super::av1::Picture),
     H264(&'a Sps),
     Hevc(
         &'a lowlat_decode::hevc::sps::Sps,

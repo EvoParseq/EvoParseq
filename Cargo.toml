@@ -13,7 +13,7 @@ exclude = [
     "client", "host", "src-native", "linux", "android-tv/native",
     "crates/native-encode-sys",
     "src-native/crates/lowlat", "src-native/crates/host-interop",
-    "src-native/tests/turn-integration", "ci-tests/wayland-input",
+    "src-native/tests/turn-integration",
     "tools/qos-latency", "tools/pq-probe",
     "vendor/webrtc-util-0.12.0", "vendor/webrtc-ice-0.14.0",
     "vendor/turn-0.11.0", "vendor/dtls-0.13.0", "vendor/lowlat-drivers",

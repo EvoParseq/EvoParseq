@@ -35,20 +35,6 @@ impl Sync {
             state: Mutex::new(super::surface_usage::Usage::default()),
         }))
     }
-    pub fn defer_backlog(self: &Arc<Self>, playback: &impl super::Backlog) {
-        if !playback.has_queued_video() {
-            return;
-        }
-        let value = self.decoded.load(Ordering::Acquire);
-        let sync = self.clone();
-        let started = std::time::Instant::now();
-        playback.defer_gpu(move || {
-            // A driver error/timeout also wakes the UI to report it via reap().
-            unsafe { sync.context.raw.get_semaphore_counter_value(sync.decode) }
-                .map_or(true, |done| done >= value)
-                || started.elapsed() >= std::time::Duration::from_millis(100)
-        });
-    }
     pub fn next_decode(&self) -> u64 {
         self.decoded
             .load(Ordering::Acquire)

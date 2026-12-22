@@ -5,12 +5,19 @@ mod aac;
 mod amf;
 pub mod audio;
 pub mod candidate_exchange;
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", feature = "linux-client")))]
 mod clipboard;
+#[cfg(all(target_os = "linux", feature = "linux-client"))]
+pub use clipboard::Desktop as ClipboardDesktop;
 #[cfg(windows)]
 mod clipboard_windows;
 #[cfg(windows)]
 pub mod clock;
+#[cfg(all(test, target_os = "linux", feature = "linux-client"))]
+#[path = "../../../ci-tests/linux_session_backends.rs"]
+mod test_backends;
+#[cfg(all(test, target_os = "linux", feature = "linux-client"))]
+use test_backends::{clock, sound};
 pub mod config;
 pub mod congestion;
 #[path = "../../../shared/src/connection_settings.rs"]
@@ -61,9 +68,9 @@ mod relay_policy;
 pub mod repair;
 pub mod route;
 pub mod secure;
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", feature = "linux-client")))]
 mod services;
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", feature = "linux-client")))]
 pub mod session;
 pub mod signaling;
 #[cfg(windows)]

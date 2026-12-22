@@ -1,6 +1,5 @@
 //! Explicit paste barrier and bounded reliable text on the authenticated session.
 use crate::{
-    clipboard_windows as os,
     control::{Panel, QueuedState},
     protocol::{newer, Channel},
 };
@@ -191,20 +190,54 @@ pub async fn run(
     if !allowed || (!host && panel.is_none()) {
         return std::future::pending().await;
     }
-    exchange(conn, panel, incoming, host, os::Windows).await;
+    #[cfg(windows)]
+    exchange(
+        conn,
+        panel,
+        incoming,
+        host,
+        crate::clipboard_windows::Windows,
+    )
+    .await;
+    #[cfg(target_os = "linux")]
+    {
+        let Some(desktop) = panel
+            .as_ref()
+            .and_then(|panel| panel.desktop.get())
+            .cloned()
+        else {
+            return std::future::pending().await;
+        };
+        exchange(conn, panel, incoming, host, desktop).await;
+    }
 }
-pub(crate) trait Desktop: Clone + Send + 'static {
+pub trait Desktop: Send + 'static {
     fn active(&self, owner: usize) -> bool;
     fn sequence(&self) -> u32;
     fn read(&self, owner: usize) -> Option<String>;
     fn write(&self, owner: usize, text: &str, expected: u32) -> Option<u32>;
+}
+#[cfg(target_os = "linux")]
+impl Desktop for Arc<dyn Desktop + Sync> {
+    fn active(&self, owner: usize) -> bool {
+        self.as_ref().active(owner)
+    }
+    fn sequence(&self) -> u32 {
+        self.as_ref().sequence()
+    }
+    fn read(&self, owner: usize) -> Option<String> {
+        self.as_ref().read(owner)
+    }
+    fn write(&self, owner: usize, text: &str, expected: u32) -> Option<u32> {
+        self.as_ref().write(owner, text, expected)
+    }
 }
 pub(crate) async fn exchange(
     conn: &dtls::conn::DTLSConn,
     panel: Option<Arc<Panel>>,
     mut incoming: mpsc::Receiver<Packet>,
     host: bool,
-    desktop: impl Desktop,
+    desktop: impl Desktop + Clone,
 ) {
     let fallback = Commands::default();
     let cmd = panel.as_ref().map_or(&fallback, |p| &p.clipboard);

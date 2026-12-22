@@ -549,8 +549,10 @@ pub struct Panel {
     pub av1_major_damage: std::sync::atomic::AtomicBool,
     pub split_picture: std::sync::atomic::AtomicBool,
     pub split_after_encode: std::sync::atomic::AtomicBool,
-    #[cfg(windows)]
+    #[cfg(any(windows, all(target_os = "linux", feature = "linux-client")))]
     pub(crate) clipboard: crate::clipboard::Commands,
+    #[cfg(all(target_os = "linux", feature = "linux-client"))]
+    pub desktop: std::sync::OnceLock<std::sync::Arc<dyn crate::clipboard::Desktop + Sync>>,
     pub synchronizing: std::sync::atomic::AtomicBool,
     pub playout: Mutex<crate::audio::Playout>,
     pub video: Mutex<Option<LiveVideo>>,
@@ -565,6 +567,8 @@ pub struct Panel {
     pub route: Mutex<String>,
     pub ice: Mutex<Option<IcePath>>,
     pub recovered: std::sync::atomic::AtomicU64,
+    #[cfg(all(target_os = "linux", feature = "linux-client"))]
+    pub audio_sink: std::sync::OnceLock<Box<dyn Fn(crate::audio::Packet) + Send + Sync>>,
     pub playback: std::sync::atomic::AtomicBool,
     pub audio_received_bytes: std::sync::atomic::AtomicU64,
     pub audio_rate: Mutex<crate::audio::ReceivedRate>,
@@ -622,7 +626,7 @@ impl Panel {
         }
     }
     pub fn release(&self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, all(target_os = "linux", feature = "linux-client")))]
         self.clipboard.cancel();
         *self.wheel_remainder.lock().unwrap() = 0;
         let mut guard = self.inner.lock().unwrap();

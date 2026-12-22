@@ -1,414 +1,225 @@
-//! Headless desktop contracts: real widgets and models, synthetic channel replies.
+//! Run the actual desktop views and controller without a GPU, account or profile.
 use super::*;
-use std::sync::{Arc, mpsc};
-
-fn fixture(run: impl FnOnce(&mut Desktop, &egui::Context)) {
-    let ctx = egui::Context::default();
-    let (commands, _receive) = mpsc::channel();
-    let (_send, replies) = mpsc::channel();
-    let path = std::env::temp_dir().join(format!(
-        "evoparseq-ui-contract-{}-{}.json",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    let settings = crate::connection_settings::Manager::open(path.clone());
-    let mut app = Desktop {
-        commands,
-        replies,
-        settings,
-        remember_login: false,
-        service: crate::account::Service::Parsec,
-        email: String::new(),
-        password: Default::default(),
-        tfa: Default::default(),
-        picker: Default::default(),
-        peer: String::new(),
-        transport: crate::connection::Mode::WebRtc,
-        logo: ctx.load_texture(
-            "synthetic-logo",
-            egui::ColorImage::filled([1, 1], egui::Color32::WHITE),
-            Default::default(),
-        ),
-        desktop_input: crate::desktop_linux::DesktopInput::new(Arc::new(Default::default())),
-        shortcuts: None,
-        drag: None,
-        signed_in: false,
-        busy: false,
-        status_text: crate::app_style::LOGIN_NOTICE,
-        error: None,
-        show_video: true,
-        ui_state: Default::default(),
-        badge: Default::default(),
-        fitted_stream: None,
-        video_context: None,
-        video_gpus: Vec::new(),
-        video_error: None,
-        output_format: wgpu::TextureFormat::Bgra8Unorm,
-        decoder: None,
-        playback: None,
-        telemetry: None,
-        metrics: Default::default(),
-        screens: Default::default(),
-    };
-    run(&mut app, &ctx);
-    assert!(
-        !path.exists(),
-        "drawing or consuming a synthetic reply must not persist settings"
-    );
-}
-fn render(app: &mut Desktop, ctx: &egui::Context) -> Vec<String> {
-    fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
-        match shape {
-            egui::Shape::Text(text) => out.push(text.galley.text().into()),
-            egui::Shape::Vec(children) => {
-                for child in children {
-                    collect(child, out)
-                }
-            }
-            _ => {}
-        }
-    }
-    let output = ctx.run(
-        egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(1200., 2100.),
-            )),
-            ..Default::default()
-        },
-        |ctx| {
-            app.menu_bar(ctx);
-            egui::CentralPanel::default().show(ctx, |ui| {
-                if app.ui_state.stats {
-                    app.statistics_contents(ui);
-                } else {
-                    app.settings(ui);
-                }
-            });
-        },
-    );
-    let mut text = Vec::new();
-    for shape in output.shapes {
-        collect(&shape.shape, &mut text);
-    }
-    text
-}
 
 #[test]
-fn linux_settings_all_service_tabs_use_canonical_text_without_mutating_saved_options() {
-    fixture(|app, ctx| {
-        let saved = serde_json::to_value(app.settings.view().0).unwrap();
-        for service in [
-            crate::account::Service::Parsec,
-            crate::account::Service::Phaze,
-        ] {
-            app.service = service;
-            for provider in ["custom", "cloudflare"] {
-                for tab in 0..4 {
-                    app.ui_state.tab = tab;
-                    let mut values = app.settings.view().0;
-                    values.provider = provider.into();
-                    app.ui_state.network = Some(crate::network_settings::Draft::new(values));
-                    let _ = render(app, ctx);
-                    let text = render(app, ctx);
-                    assert!(
-                        text.iter().any(|text| text.contains(s::TITLE)),
-                        "missing canonical Settings title, tab={tab}"
-                    );
-                    for caption in crate::app_style::SETTINGS_TABS {
-                        assert!(
-                            text.iter().any(|text| text.contains(caption)),
-                            "missing canonical tab {caption}"
-                        );
-                    }
-                    assert_eq!(
-                        serde_json::to_value(app.settings.view().0).unwrap(),
-                        saved,
-                        "rendering must not commit a draft"
-                    );
-                    assert!(
-                        app.ui_state.saving.is_none(),
-                        "rendering must not start a keyring worker"
-                    );
-                    assert!(app.ui_state.network.as_ref().unwrap().password.is_empty());
-                    assert!(app.ui_state.network.as_ref().unwrap().token.is_empty());
-                }
-            }
-        }
-    });
-}
-
-#[test]
-fn linux_settings_pending_success_error_and_disconnected_workers_have_truthful_feedback() {
-    fixture(|app, ctx| {
-        let (send, recv) = mpsc::channel();
-        app.ui_state.saving = Some(recv);
-        let _ = render(app, ctx);
-        assert!(app.ui_state.saving.is_some());
-        send.send((
-            crate::network_settings::Draft::new(app.settings.view().0),
-            Ok(()),
-        ))
-        .unwrap();
-        let _ = render(app, ctx);
-        assert!(app.ui_state.saving.is_none());
-        assert_eq!(app.ui_state.feedback, crate::network_settings::SAVED);
-        let (send, recv) = mpsc::channel();
-        app.ui_state.saving = Some(recv);
-        app.ui_state.gpu_changed = true;
-        send.send((
-            crate::network_settings::Draft::new(app.settings.view().0),
-            Ok(()),
-        ))
-        .unwrap();
-        let _ = render(app, ctx);
-        assert!(app.ui_state.feedback.contains("Restart EvoParseq"));
-        let (send, recv) = mpsc::channel();
-        app.ui_state.saving = Some(recv);
-        send.send((
-            crate::network_settings::Draft::new(app.settings.view().0),
-            Err("Synthetic storage failure".into()),
-        ))
-        .unwrap();
-        let _ = render(app, ctx);
-        assert_eq!(app.ui_state.feedback, "Synthetic storage failure");
-        let (send, recv) = mpsc::channel();
-        app.ui_state.saving = Some(recv);
-        drop(send);
-        let _ = render(app, ctx);
-        assert!(app.ui_state.saving.is_none());
-        assert_eq!(app.ui_state.feedback, "Settings worker is unavailable.");
-    });
-}
-
-#[test]
-fn linux_open_settings_releases_active_stream_input_and_closes_session_panel() {
-    fixture(|app, ctx| {
-        let playback = crate::playback::Playback::new(ctx.clone());
-        playback.set_input_ready(true);
-        app.desktop_input.video = Some(egui::Rect::from_min_size(
-            egui::Pos2::ZERO,
-            egui::vec2(640., 360.),
-        ));
-        app.desktop_input.enable(&playback);
-        assert!(app.desktop_input.enabled);
-        assert!(playback.input_active());
-        app.playback = Some(playback.clone());
-        app.badge.open = true;
-        app.show_video = false;
-        app.open_settings(ctx);
-        assert!(app.show_video);
-        assert!(!app.badge.open);
-        assert!(!app.desktop_input.enabled);
-        assert!(!playback.input_active());
-        let _ = render(app, ctx);
-    });
-}
-
-#[test]
-fn linux_stats_and_session_overlay_keep_missing_telemetry_unknown() {
-    fixture(|app, ctx| {
-        let playback = crate::playback::Playback::new(ctx.clone());
-        let session = crate::telemetry::Session::new(crate::connection::Mode::Phaze);
-        session
-            .bus
-            .visible
-            .store(true, std::sync::atomic::Ordering::Release);
-        session.bus.publish(
-            session.generation,
-            crate::stats::Sample {
-                phaze: true,
-                state: "connecting".into(),
-                route: "Unknown",
-                ..Default::default()
-            },
-        );
-        app.metrics
-            .refresh(&session, &playback, None, false, Some(60.));
-        app.playback = Some(playback.clone());
-        app.telemetry = Some(session.clone());
-        app.ui_state.stats = true;
-        for tab in 0..5 {
-            app.ui_state.stats_tab = tab;
-            let _ = render(app, ctx);
-            let text = render(app, ctx);
-            assert!(
-                text.iter().any(|text| text.contains(f::MENU_STATS)),
-                "missing canonical stats title tab={tab}"
-            );
-            assert!(app.metrics.presentation(tab).is_some());
-        }
-        assert_eq!(app.metrics.sample.as_ref().unwrap().route, "Unknown");
-        assert_eq!(app.metrics.sample.as_ref().unwrap().received, None);
-        let saved = serde_json::to_value(app.settings.view().0).unwrap();
-        for service in [
-            crate::account::Service::Parsec,
-            crate::account::Service::Phaze,
-        ] {
-            app.service = service;
-            app.badge.open = true;
-            let _ = ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(1200., 1200.),
-                    )),
-                    ..Default::default()
-                },
-                |ctx| app.session_overlay(ctx, &playback),
-            );
-            assert!(app.badge.open);
-            assert!(app.desktop_input.controls.is_some());
-            assert_eq!(serde_json::to_value(app.settings.view().0).unwrap(), saved);
-        }
-        app.badge.set_hidden(true);
-        let _ = ctx.run(Default::default(), |ctx| {
-            app.session_overlay(ctx, &playback)
-        });
-        assert!(app.desktop_input.controls.is_none());
-        assert!(app.desktop_input.badge.is_none());
-        // Missing Vulkan context must leave secondary decoder ownership untouched.
-        app.additional_displays(ctx);
-        assert!(app.screens.iter().all(Option::is_none));
-    });
-}
-#[test]
-fn linux_stream_window_fit_respects_native_window_state_and_is_idempotent() {
-    for (fullscreen, maximized, monitor, source, cached, expected) in [
-        (
-            false,
-            false,
-            Some(egui::vec2(1920., 1080.)),
-            (640, 360),
-            None,
-            true,
-        ),
-        (
-            true,
-            false,
-            Some(egui::vec2(1920., 1080.)),
-            (640, 360),
-            None,
-            false,
-        ),
-        (
-            false,
-            true,
-            Some(egui::vec2(1920., 1080.)),
-            (640, 360),
-            None,
-            false,
-        ),
-        (false, false, None, (640, 360), None, false),
-        (
-            false,
-            false,
-            Some(egui::vec2(1920., 1080.)),
-            (0, 0),
-            None,
-            false,
-        ),
-        (
-            false,
-            false,
-            Some(egui::vec2(1920., 1080.)),
-            (640, 360),
-            Some((640, 360)),
-            false,
-        ),
+fn desktop_pages_use_the_same_model_without_saving_drafts() {
+    let mut app = App::fixture(PathBuf::new(), Book::default(), window::Id::unique());
+    let saved = serde_json::to_value(&app.book).unwrap();
+    for page in [
+        Page::Hosts,
+        Page::Settings,
+        Page::Identity,
+        Page::Add,
+        Page::Details,
     ] {
-        let ctx = egui::Context::default();
-        let mut input = egui::RawInput::default();
-        let native = input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap();
-        native.monitor_size = monitor;
-        native.fullscreen = Some(fullscreen);
-        native.maximized = Some(maximized);
-        let mut fitted = cached;
-        let output = ctx.run(input, |ctx| {
-            crate::multi_display::fit(ctx, source, &mut fitted)
-        });
-        let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
-        let sizes = commands
-            .iter()
-            .filter_map(|command| match command {
-                egui::ViewportCommand::InnerSize(size) => Some(*size),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        if expected {
-            assert_eq!(fitted, Some(source));
-            assert_eq!(sizes, [egui::vec2(640., 360.)]);
-            assert!(commands.iter().any(|command| matches!(command,
-                egui::ViewportCommand::MinInnerSize(size) if *size == egui::vec2(160., 90.))));
-        } else {
-            assert_eq!(fitted, cached);
-            assert!(sizes.is_empty());
-        }
+        app.edit.page = page;
+        let _view = view::view(&app, app.main);
     }
+    assert_eq!(saved, serde_json::to_value(&app.book).unwrap());
+    assert!(app.panel().is_none());
+    assert!(app.throughput.is_none());
+}
+#[test]
+fn stream_has_one_resizable_transparent_window() {
+    let settings = stream_settings();
+    assert!(settings.transparent && settings.visible && settings.resizable);
+    assert!(!settings.exit_on_close_request && !settings.decorations);
+    assert_eq!(settings.size, crate::stream_layout::Layout::default().size);
+}
+#[test]
+fn updates_are_scoped_to_the_linux_package() {
+    use evoparseq_core::updates::*;
+    let tag = format!("v{}", version());
+    let link = format!("{REPOSITORY}/releases/download/{tag}/EvoParseq-Linux-{tag}-x86_64.flatpak");
+    assert!(allowed_url(&link));
+    assert!(!allowed_url(&link.replace("x86_64", "untrusted")));
 }
 
 #[test]
-fn linux_secondary_display_poll_releases_owner_once_and_retires_stopped_channels() {
-    use std::sync::atomic::Ordering;
-    let ctx = egui::Context::default();
-    let displays = Arc::new(crate::display_routes::Displays::default());
-    let primary = crate::playback::Playback::new(ctx.clone());
-    primary.attach_displays(&displays, 0);
-    displays.open_phaze(1, 41, &ctx, false).unwrap();
-    let first = displays.get(1).unwrap();
-    assert!(displays.has_phaze_output(41));
-    let mut sent = vec![];
-    displays
-        .poll(&primary, |bytes| {
-            sent.push(bytes.to_vec());
-            Ok(())
-        })
-        .unwrap();
-    assert!(!first.playback.stopped());
-    displays.owner.store(2, Ordering::Release);
-    displays.close(1);
-    assert_eq!(displays.owner.load(Ordering::Acquire), 0);
-    assert!(first.playback.stopped());
-    sent.clear();
-    displays
-        .poll(&primary, |bytes| {
-            sent.push(bytes.to_vec());
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(sent, [crate::control::header(24, 0, 0, 0).to_vec()]);
-    sent.clear();
-    displays
-        .poll(&primary, |bytes| {
-            sent.push(bytes.to_vec());
-            Ok(())
-        })
-        .unwrap();
-    assert!(sent.is_empty());
-    assert!(!displays.has_phaze_output(41));
-    displays.open_phaze(2, 73, &ctx, true).unwrap();
-    let second = displays.get(2).unwrap();
-    assert!(second.playback.hevc());
-    primary.stop();
-    assert!(
-        displays
-            .poll(&primary, |_| anyhow::bail!("synthetic send failure"))
-            .is_err()
-    );
-    assert!(displays.get(2).is_some());
-    displays
-        .poll(&primary, |bytes| {
-            sent.push(bytes.to_vec());
-            Ok(())
-        })
-        .unwrap();
+fn camera_transitions_respect_permissions_and_explicit_input() {
+    use evoparseq_core::control::{Stats, ABSOLUTE, RELATIVE};
+    let window = platform::Window::new(Default::default());
+    let panel = &window.panel;
+    let follow = || crate::session_controls::follow_host_input(panel, &window.automatic_input);
+    panel.change(|s| {
+        s.input = ABSOLUTE;
+        s.x = 100;
+        s.y = 500;
+    });
+    assert!(!follow());
+    *panel.stats.lock().unwrap() = Some(Stats {
+        cursor: Some(0),
+        ..Default::default()
+    });
+    assert!(!follow());
+    panel.stats.lock().unwrap().as_mut().unwrap().permissions[0] = true;
+    assert!(follow());
+    let state = panel.state();
+    assert_eq!((state.input, state.x, state.y), (RELATIVE, 0, 0));
+    panel.stats.lock().unwrap().as_mut().unwrap().cursor = Some(1);
+    panel.change(|s| s.buttons = 1);
+    assert!(!follow());
+    panel.release();
+    window.manual_input(RELATIVE);
+    assert!(!follow());
+    window.manual_input(ABSOLUTE);
+    panel.change(|s| s.input = ABSOLUTE);
+    panel.stats.lock().unwrap().as_mut().unwrap().cursor = Some(0);
+    assert!(!follow());
+    assert_eq!(panel.state().input, ABSOLUTE);
+    let mut controls = window.controls();
+    controls.overlay_hidden = true;
+    window.set_controls(controls);
+    window.toggle_overlay();
+    assert!(window.controls().overlay_hidden);
+    window.request_stop();
+    assert!(!window.controller_active());
+}
+
+#[test]
+fn av1_hdr_preferences_survive_loading_without_enabling_evohevc() {
+    use evoparseq_core::config::{Video, VideoCodec};
+    let mut video = Video {
+        codec: VideoCodec::Av1,
+        hdr: true,
+        ten_bit: true,
+        ..Default::default()
+    };
+    let size = (video.width, video.height);
+    platform::normalize_video(&mut video);
+    assert_eq!(video.codec, VideoCodec::Av1);
+    assert!(video.ten_bit && video.hdr);
+    assert_eq!((video.width, video.height), size);
+    video.evohevc = true;
+    platform::normalize_video(&mut video);
+    assert!(!video.evohevc);
+}
+
+#[test]
+fn input_shortcut_restores_capture_only_when_authorized() {
+    use crate::session_controls::Capture;
+    use evoparseq_core::control::{Stats, ABSOLUTE, RELATIVE};
+    let window = platform::Window::new(Default::default());
+    let panel = &window.panel;
+    window
+        .focused
+        .store(true, std::sync::atomic::Ordering::Release);
+    let mut controls = window.controls();
+    controls.capture = Capture::Both;
+    window.set_controls(controls);
+    panel.change(|s| s.input = ABSOLUTE);
+    window.toggle_input();
+    assert_eq!(panel.state().input, ABSOLUTE);
+    *panel.stats.lock().unwrap() = Some(Stats {
+        permissions: [true, false, false],
+        ..Default::default()
+    });
+    for _ in 0..2 {
+        panel.change(|s| {
+            s.key(29, true);
+            s.buttons = 1;
+        });
+        window.toggle_input();
+        assert_eq!(panel.state().input, RELATIVE);
+        assert!(window.controller_active());
+        assert_eq!(window.controls().capture, Capture::Both);
+        assert!(!panel.state().pressed(29));
+        assert_eq!(panel.state().buttons, 0);
+        window.toggle_input();
+        assert_eq!(panel.state().input, ABSOLUTE);
+        assert_eq!(window.controls().capture, Capture::None);
+        panel.stats.lock().unwrap().as_mut().unwrap().cursor = Some(0);
+        assert!(!crate::session_controls::follow_host_input(
+            panel,
+            &window.automatic_input
+        ));
+        assert!(!window.controller_active());
+    }
+    window.manual_input(ABSOLUTE);
+    assert!(window.controller_active());
+    window.request_stop();
+    assert!(!window.controller_active());
+}
+
+#[test]
+fn active_stream_uses_the_desktop_bar_flyouts_and_compact_dimensions() {
+    let mut app = App::fixture(PathBuf::new(), Book::default(), window::Id::unique());
+    let session = platform::Session::fixture();
+    let stream = session.window.clone();
+    let result = Arc::new(std::sync::Mutex::new(Some(Ok(session))));
+    let _ = app.update(Message::Started(result));
+    let bar = app.overlay.unwrap();
+    assert!(!app.compact);
+    let _ = view::view(&app, bar);
+    for action in [Message::Expand, Message::Stats] {
+        let _ = app.update(action);
+        assert!(app.flyout.is_none());
+        let rect = app.layout.flyout.unwrap();
+        assert_eq!(
+            rect.x + rect.width,
+            app.layout.bar.unwrap().x + desktop::OVERLAY_WIDTH
+        );
+        assert!(app.layout.local(rect.center()));
+        let _ = view::view(&app, bar);
+        let _ = app.update(Message::ToggleOverlay);
+        let _ = app.tick();
+        assert!(app.compact);
+        assert!(app.flyout.is_none());
+        assert_eq!(desktop::overlay_dimensions(false, app.compact), (156., 44.));
+        let _ = view::view(&app, bar);
+        let _ = app.update(Message::ToggleOverlay);
+        let _ = app.tick();
+        assert_eq!(desktop::overlay_dimensions(false, app.compact), (744., 44.));
+    }
+    let mut controls = stream.controls();
+    controls.overlay_hidden = true;
+    stream.set_controls(controls);
+    let _ = app.tick();
+    assert_eq!(app.overlay, Some(bar));
+    assert!(app.layout.bar.is_none());
+    controls.overlay_hidden = false;
+    stream.set_controls(controls);
+    let _ = app.tick();
+    assert_eq!(app.overlay, Some(bar));
+    use iced::{Point, Size};
+    let _ = app.update(Message::Resized(bar, Size::new(1024., 600.)));
+    assert_eq!(app.layout.video_size(), (1024, 565));
+    let _ = app.update(Message::StreamScale(bar, 1.5));
+    assert_eq!(app.layout.buffer_size(), (1536, 848));
+    let _ = app.update(Message::StreamScale(bar, f32::NAN));
+    assert_eq!(app.layout.scale, 1.5);
+    assert_eq!(app.layout.video_size(), (1024, 565));
+    assert!(app.layout.local(Point::new(30., 10.)));
+    assert!(!app.layout.local(Point::new(500., 300.)));
+    let _ = app.update(Message::Drag(bar));
+    let _ = app.subscription();
+    for p in [Point::new(180., 60.), Point::new(-200., 900.)] {
+        let _ = app.update(Message::OverlayMotion(bar, Some(p)));
+    }
+    let _ = app.update(Message::OverlayMotion(bar, None));
+    let rect = app.layout.bar.unwrap();
+    assert_eq!((rect.x, rect.y + rect.height), (0., 600.));
+    assert_eq!(*stream.layout.lock().unwrap(), app.layout);
+    stream.fullscreen();
+    let _ = app.tick();
+    assert_eq!(app.layout.video_size(), (1024, 600));
+    let _ = view::view(&app, bar);
+    *stream.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
+        permissions: [true, false, false],
+        cursor: Some(0),
+        ..Default::default()
+    });
+    let _ = app.update(Message::Input(desktop::INPUTS[1].into()));
+    assert!(!crate::session_controls::follow_host_input(
+        &stream.panel,
+        &stream.automatic_input
+    ));
     assert_eq!(
-        sent,
-        [crate::display_stream::enable(2, false).unwrap().to_vec()]
+        stream.panel.state().input,
+        evoparseq_core::control::ABSOLUTE
     );
-    assert!(second.playback.stopped());
-    assert!(displays.get(2).is_none());
+    let _ = app.update(Message::Close(bar));
+    assert!(stream.closing.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!app.quitting);
+    assert!(stream.take_parent().is_err());
 }

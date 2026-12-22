@@ -403,6 +403,18 @@ fn stats_groups_at(
             process: Some(ProcessMetrics::new(Side::Client, &panel.client_load, now)),
             values: vec![
                 metric(
+                    "Transport subframe",
+                    client.filter(|c| c.decoder_initialized).map(|_| {
+                        if panel.split_picture.load(Ordering::Relaxed) {
+                            "On · split picture"
+                        } else {
+                            "Off · full frame"
+                        }
+                        .into()
+                    }),
+                    "",
+                ),
+                metric(
                     "Decode subframe",
                     client
                         .filter(|c| c.decoder_initialized)
@@ -543,6 +555,24 @@ fn stats_groups_at(
             values: vec![
                 metric("Requested input", Some(input(panel.state().input)), ""),
                 metric("Active input", host.map(|h| input(h.input)), ""),
+                metric(
+                    "Gamepads",
+                    host.and_then(|h| h.pad_protocol).map(|enabled| {
+                        if enabled {
+                            panel
+                                .pads
+                                .lock()
+                                .unwrap()
+                                .iter()
+                                .flatten()
+                                .count()
+                                .to_string()
+                        } else {
+                            "Disabled".into()
+                        }
+                    }),
+                    "",
+                ),
                 metric(
                     "Device failures",
                     health.map(|h| h.failures.to_string()),
@@ -746,6 +776,34 @@ mod tests {
             .value,
             "No"
         );
+        client.decoder_initialized = true;
+        host.pad_protocol = Some(true);
+        assert_eq!(
+            metric(stats_groups(&panel, Some(&host), Some(&client)), "Gamepads").value,
+            "0"
+        );
+        panel
+            .split_picture
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            metric(
+                stats_groups(&panel, Some(&host), Some(&client)),
+                "Transport subframe"
+            )
+            .value,
+            "On · split picture"
+        );
+        assert_eq!(
+            metric(
+                stats_groups(&panel, Some(&host), Some(&client)),
+                "Decode subframe"
+            )
+            .value,
+            "Off · full frame"
+        );
+        panel
+            .split_picture
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         client.decoder_fallback = Some("driver detail".into());
         assert_eq!(
             metric(

@@ -1,3 +1,4 @@
+mod av1;
 mod commands;
 mod device;
 mod hevc_parameters;
@@ -8,20 +9,16 @@ mod surface_usage;
 mod sync;
 
 use anyhow::{Context as _, Result, ensure};
-pub use device::{Context, adapters, create};
-use eframe::{egui, egui_wgpu};
+pub use device::{Context, adapters, create, create_for};
 use lowlat_decode::h264::{Read, Stream};
 use std::sync::Arc;
-
-/// Existing frontend wakeup registration; implementations retain their bounded queue.
-pub trait Backlog {
-    fn has_queued_video(&self) -> bool;
-    fn defer_gpu(&self, ready: impl Fn() -> bool + Send + Sync + 'static);
-}
 
 pub struct Decoder {
     context: Arc<Context>,
     stream: Option<Stream>,
+    av1: Option<Box<av1::Stream>>,
+    hdr: bool,
+    requested: (u32, u32),
     hevc: Option<Box<(lowlat_decode::hevc::Stream, hevc_parameters::Headers)>>,
     codec: crate::video_stream::Codec,
     session: Option<session::Session>,
@@ -35,8 +32,8 @@ pub struct Decoder {
     srgb: bool,
     pub decoded: u64,
     completed_in_session: u64,
-    presented: std::cell::Cell<u64>,
-    profile: Option<u8>,
+    presented: u64,
+    present_call: crate::video_output::Timing,
     output_depth: Option<u8>,
 }
 
@@ -48,6 +45,27 @@ struct Frame {
     size: (u32, u32),
 }
 
+fn describe_decoder(
+    report: &mut crate::video_output::Snapshot,
+    codec: crate::video_stream::Codec,
+    format: Option<crate::video_format::Format>,
+) {
+    use crate::video_stream::Codec;
+    report.decoder_initialized = format.is_some();
+    report.gpu_surface_output = format.is_some();
+    report.hardware_decode = None;
+    report.codec = format.map(|_| codec);
+    report.decoder = match report.codec {
+        Some(Codec::H264) => Some("Vulkan Video H.264"),
+        Some(Codec::Av1) => Some("Vulkan Video AV1"),
+        Some(Codec::Hevc) => Some("Vulkan Video HEVC"),
+        _ => None,
+    };
+    report.renderer = format.map(|f| f.renderer());
+    report.native_decoder_surface = format.map(|f| f.surface());
+    report.decoded_bit_depth = format.map(|f| if f.ten_bit { 10 } else { 8 });
+    report.decoded_chroma = format.map(|f| f.chroma());
+}
 impl Decoder {
     pub fn new(context: Arc<Context>, format: wgpu::TextureFormat) -> Self {
         let device = &context.device;
@@ -97,6 +115,9 @@ impl Decoder {
         Self {
             context,
             stream: None,
+            av1: None,
+            hdr: false,
+            requested: (0, 0),
             hevc: None,
             codec: crate::video_stream::Codec::H264,
             session: None,
@@ -110,8 +131,8 @@ impl Decoder {
             srgb: format.is_srgb(),
             decoded: 0,
             completed_in_session: 0,
-            presented: std::cell::Cell::new(0),
-            profile: None,
+            presented: 0,
+            present_call: Default::default(),
             output_depth: match format {
                 wgpu::TextureFormat::Rgba8Unorm
                 | wgpu::TextureFormat::Rgba8UnormSrgb
@@ -123,16 +144,25 @@ impl Decoder {
         }
     }
 
-    /// Nonblocking retirement. The two native submission slots bound CPU/GPU
-    /// lead without dropping compressed references or blocking the UI thread.
-    pub fn defer_backlog(&self, playback: &impl Backlog) {
-        if let Some(sync) = self
-            .session
-            .as_ref()
-            .and_then(|session| session.sync.as_ref())
-        {
-            sync.defer_backlog(playback);
+    pub fn for_stream(
+        context: Arc<Context>,
+        format: wgpu::TextureFormat,
+        hdr: bool,
+        requested: (u32, u32),
+    ) -> Self {
+        let mut decoder = Self::new(context, format);
+        decoder.hdr = hdr;
+        decoder.requested = requested;
+        decoder
+    }
+    pub fn frame_size(&self) -> Option<(u32, u32)> {
+        self.frame.as_ref().map(|frame| frame.size)
+    }
+    pub fn wait_for_slot(&mut self) -> Result<()> {
+        if let Some(session) = &mut self.session {
+            session.wait_for_slot()?;
         }
+        Ok(())
     }
     pub fn available(&mut self) -> Result<usize> {
         if let Some(session) = &mut self.session {
@@ -150,7 +180,7 @@ impl Decoder {
         bytes: &[u8],
         codec: crate::video_stream::Codec,
         rotation: u8,
-    ) -> Result<usize> {
+    ) -> Result<bool> {
         ensure!(rotation <= 3, "Invalid video rotation");
         use crate::video_stream::Codec;
         ensure!(
@@ -182,7 +212,7 @@ impl Decoder {
                         .map_err(|e| anyhow::anyhow!("H.264 format change: {e:?}"))?;
                 }
                 if read != Read::Picture {
-                    return self.available();
+                    return Ok(false);
                 }
                 let job = stream.job().context("H.264 picture unavailable")?;
                 ensure!(
@@ -192,7 +222,6 @@ impl Decoder {
                 if self.session.is_none() {
                     self.session = Some(session::Session::new(self.context.clone(), &job.sps)?);
                 }
-                self.profile = Some(job.sps.profile_idc);
                 self.session.as_mut().unwrap().decode(job, bytes)?;
                 let result = (
                     job.sps.visible(),
@@ -209,7 +238,44 @@ impl Decoder {
                     self.selection.latest(&mut stream.dpb),
                 )
             }
-            Codec::Av1 => anyhow::bail!("AV1 is not negotiated on Linux"),
+            Codec::Av1 => {
+                let stream = self.av1.get_or_insert_with(Default::default);
+                let Some(p) = stream.read(bytes)? else {
+                    return Ok(false);
+                };
+                ensure!(!self.hdr || p.ten_bit(), "HDR requires 10-bit AV1");
+                if p.changed
+                    && let Some(old) = &mut self.session
+                {
+                    old.finish()?;
+                    self.decoded += old.completed() - self.completed_in_session;
+                    self.completed_in_session = 0;
+                    self.frame = None;
+                    self.frames.clear();
+                    self.presentation = None;
+                    self.session = None;
+                }
+                if self.session.is_none() {
+                    self.session = Some(session::Session::new_av1(self.context.clone(), &p)?);
+                }
+                let session = self.session.as_mut().unwrap();
+                let mut visible = p.extent();
+                ensure!(
+                    visible.0 <= session.size.0 && visible.1 <= session.size.1,
+                    "AV1 changed extent without a sequence header"
+                );
+                if self.requested == (1920, 1080) && visible == (1920, 1082) {
+                    visible.1 = 1080;
+                }
+                session.decode_av1(&p, bytes)?;
+                stream.finish(&p)?;
+                (
+                    visible,
+                    [0; 4],
+                    p.sequence.color_config.color_range,
+                    Some(p.target.slot),
+                )
+            }
             Codec::Hevc => {
                 let state = self.hevc.get_or_insert_with(|| {
                     Box::new((
@@ -240,10 +306,14 @@ impl Decoder {
                         .map_err(|e| anyhow::anyhow!("HEVC format change: {e:?}"))?;
                 }
                 if read != lowlat_decode::hevc::Read::Picture {
-                    return self.available();
+                    return Ok(false);
                 }
                 let job = stream.job().context("HEVC picture unavailable")?;
                 hevc_parameters::validate(&job.sps)?;
+                ensure!(
+                    !self.hdr || job.sps.bit_depth_luma_minus8 == 2,
+                    "HDR requires 10-bit HEVC"
+                );
                 if self.session.is_none() {
                     let (_, header) = headers.active(&job.sps)?;
                     self.session = Some(session::Session::new_hevc(
@@ -252,7 +322,6 @@ impl Decoder {
                         header,
                     )?);
                 }
-                self.profile = Some(job.sps.profile_idc);
                 self.session
                     .as_mut()
                     .unwrap()
@@ -280,7 +349,7 @@ impl Decoder {
             };
             for surface in 0..count {
                 let [y, uv, v] = session.views(surface);
-                let values = crate::video_layout::presentation(
+                let mut values = crate::video_layout::presentation(
                     session.format(),
                     session.size,
                     visible,
@@ -289,6 +358,9 @@ impl Decoder {
                     self.srgb,
                     rotation,
                 );
+                if self.hdr {
+                    values[7] += 4.;
+                }
                 use wgpu::util::DeviceExt;
                 let constants: Vec<u8> = values
                     .iter()
@@ -334,103 +406,105 @@ impl Decoder {
                     .clone(),
             );
         }
-        self.available()
+        Ok(output.is_some())
     }
 
-    /// CPU wall-clock waits, not GPU execution or scanout measurements.
-    pub fn timing_summary(&self) -> String {
-        self.session.as_ref().map_or_else(
-            || format!("{} decoded pictures; decoder not initialized", self.decoded),
-            |session| format!("{} decoded pictures; graphics wait last/avg/peak {:.1}/{:.1}/{:.1} ms; decode completion wait {:.1}/{:.1}/{:.1} ms",
-                self.decoded, session.graphics_wait.latest_ms, session.graphics_wait.average_ms,
-                session.graphics_wait.peak_ms, session.decode_wait.latest_ms,
-                session.decode_wait.average_ms, session.decode_wait.peak_ms),
-        )
-    }
-
-    pub fn snapshot(&self, report: &mut crate::video_output::Snapshot) -> Option<u8> {
+    pub fn snapshot(&self, report: &mut crate::video_output::Snapshot) {
         report.enabled = true;
-        report.decoder_initialized = self.session.is_some();
         report.frames_decoded = self.decoded;
-        report.frames_presented = self.presented.get();
-        report.decoder = Some(match self.codec {
-            crate::video_stream::Codec::H264 => "Vulkan Video H.264",
-            crate::video_stream::Codec::Av1 => return None,
-            crate::video_stream::Codec::Hevc => "Vulkan Video HEVC",
-        });
-        let format = self
-            .session
-            .as_ref()
-            .map_or(crate::video_format::Format::NV12, |s| s.format());
-        report.renderer = Some(format.renderer());
-        report.native_decoder_surface = Some(format.surface());
-        report.hardware_decode = None;
-        report.gpu_surface_output = self.session.is_some();
-        report.decoded_bit_depth = self
-            .session
-            .as_ref()
-            .map(|s| if s.ten_bit { 10 } else { 8 });
-        report.decoded_chroma = self.session.as_ref().map(|s| s.format().chroma());
-        report.display_rgb_bit_depth = self.output_depth;
-        report.codec = Some(self.codec);
-        report.adapter = Some(self.context.adapter_name.clone());
-        report.presentation_mode = Some(
-            match self
-                .context
-                .frame_latency
-                .load(std::sync::atomic::Ordering::Acquire)
-            {
-                1 => {
-                    "Vulkan / vsync; requested maximum frame latency 1 (driver/compositor controlled)"
-                }
-                3 => {
-                    "Vulkan / adaptive presentation requested (AutoNoVsync); monitor VRR/scanout unverified"
-                }
-                2 => {
-                    "Vulkan / vsync; requested maximum frame latency 2 (driver/compositor controlled)"
-                }
-                _ => "Vulkan / compositor-managed (vsync requested)",
-            },
+        report.frames_presented = self.presented;
+        report.local_timing.present_call = self.present_call.clone();
+        describe_decoder(
+            report,
+            self.codec,
+            self.session.as_ref().map(|session| session.format()),
         );
-        report.vsr_status = Some("Not enabled on Linux");
+        report.display_rgb_bit_depth = self.output_depth;
+        report.adapter = Some(self.context.adapter_name.clone());
+        report.presentation_mode = Some(if self.hdr {
+            "Vulkan HDR10 / BT.2020 PQ"
+        } else {
+            "Vulkan / AutoNoVsync requested, maximum frame latency 1 requested"
+        });
         if let Some(frame) = &self.frame {
             report.width = Some(frame.size.0);
             report.height = Some(frame.size.1);
         }
         if let Some(session) = &self.session {
+            if let Some(t) = session.residence() {
+                report.local_timing.decoder_residence = t.clone();
+            }
             report.native_graphics_wait = Some(session.graphics_wait.clone());
             report.native_decode_wait = Some(session.decode_wait.clone());
         }
-        self.profile
     }
-    pub fn show(&self, ui: &mut egui::Ui) -> Option<(egui::Rect, (u32, u32))> {
-        if let Some(frame) = &self.frame {
-            let available = ui.available_size();
-            let (canvas, _) = ui.allocate_exact_size(available, egui::Sense::hover());
-            let [l, t, r, b] = crate::viewport::Viewport {
-                source: frame.size,
-                client: (
-                    available.x.round().max(1.) as u32,
-                    available.y.round().max(1.) as u32,
-                ),
-            }
-            .rect()?;
-            let rect = egui::Rect::from_min_max(
-                canvas.min + egui::vec2(l as f32, t as f32),
-                canvas.min + egui::vec2(r as f32, b as f32),
-            );
-            self.presented.set(self.presented.get().saturating_add(1));
-            ui.painter().add(egui_wgpu::Callback::new_paint_callback(
-                rect,
-                Present(frame.clone()),
-            ));
-            Some((rect, frame.size))
-        } else {
-            None
+
+    /// Present only a freshly selected decoder output. The draw samples the
+    /// original planes directly into the swapchain, including color conversion.
+    pub fn present(&mut self, surface: &wgpu::Surface<'_>, size: (u32, u32)) -> Result<bool> {
+        let Some(frame) = &self.frame else {
+            return Ok(false);
+        };
+        let Some([l, t, r, b]) = (crate::viewport::Viewport {
+            source: frame.size,
+            client: size,
+        })
+        .rect() else {
+            return Ok(false);
+        };
+        if frame
+            .sync
+            .as_ref()
+            .is_some_and(|sync| !sync.selected(frame.surface))
+        {
+            return Ok(false);
         }
+        let target = match surface.get_current_texture() {
+            Ok(target) => target,
+            Err(wgpu::SurfaceError::Timeout) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        let view = target.texture.create_view(&Default::default());
+        let mut commands = self
+            .context
+            .device
+            .create_command_encoder(&Default::default());
+        {
+            let mut pass = commands.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("Vulkan Video presentation"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_viewport(l as f32, t as f32, (r - l) as f32, (b - t) as f32, 0., 1.);
+            pass.set_pipeline(&frame.pipeline);
+            pass.set_bind_group(0, &frame.bindings, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        let commands = commands.finish();
+        let queue = &self.context.queue;
+        if let Some(sync) = &frame.sync {
+            sync.prepare_submit(frame.surface);
+            sync.before_submit(queue);
+        }
+        queue.submit([commands]);
+        if let Some(sync) = &frame.sync {
+            sync.after_submit();
+        }
+        let start = std::time::Instant::now();
+        target.present();
+        self.present_call.record(start.elapsed());
+        self.presented = self.presented.saturating_add(1);
+        Ok(true)
     }
 }
-
 impl Drop for Decoder {
     fn drop(&mut self) {
         self.frame = None;
@@ -438,42 +512,34 @@ impl Drop for Decoder {
         self.session = None;
     }
 }
-struct Present(Arc<Frame>);
 
-impl egui_wgpu::CallbackTrait for Present {
-    fn prepare_submit(&self) {
-        if let Some(sync) = &self.0.sync {
-            sync.prepare_submit(self.0.surface);
-        }
-    }
-
-    fn before_submit(&self, queue: &wgpu::Queue) {
-        if let Some(sync) = &self.0.sync {
-            sync.before_submit(queue);
-        }
-    }
-    fn after_submit(&self) {
-        if let Some(sync) = &self.0.sync {
-            sync.after_submit();
-        }
-    }
-
-    fn paint(
-        &self,
-        _info: egui::PaintCallbackInfo,
-        pass: &mut wgpu::RenderPass<'static>,
-        _resources: &egui_wgpu::CallbackResources,
-    ) {
-        if self
-            .0
-            .sync
-            .as_ref()
-            .is_some_and(|sync| !sync.selected(self.0.surface))
-        {
-            return;
-        }
-        pass.set_pipeline(&self.0.pipeline);
-        pass.set_bind_group(0, &self.0.bindings, &[]);
-        pass.draw(0..3, 0..1);
+#[test]
+fn startup_and_rebuild_do_not_report_an_assumed_decoder_format() {
+    use crate::{video_format::Format, video_stream::Codec};
+    let mut report = crate::video_output::Snapshot::default();
+    for (codec, format, depth) in [
+        (Codec::H264, Format::NV12, 8),
+        (Codec::Av1, Format::NV12, 8),
+        (
+            Codec::Hevc,
+            Format {
+                full_chroma: true,
+                ten_bit: true,
+            },
+            10,
+        ),
+    ] {
+        describe_decoder(&mut report, codec, Some(format));
+        assert_eq!(report.codec, Some(codec));
+        assert_eq!(report.decoded_bit_depth, Some(depth));
+        assert_eq!(report.native_decoder_surface, Some(format.surface()));
+        assert_eq!(report.decoded_chroma, Some(format.chroma()));
+        assert!(report.decoder_initialized && report.gpu_surface_output);
+        assert!(report.hardware_decode.is_none());
+        describe_decoder(&mut report, codec, None);
+        assert!(report.decoder.is_none() && report.codec.is_none());
+        assert!(report.native_decoder_surface.is_none() && report.renderer.is_none());
+        assert!(report.decoded_bit_depth.is_none() && report.decoded_chroma.is_none());
+        assert!(!report.decoder_initialized && !report.gpu_surface_output);
     }
 }

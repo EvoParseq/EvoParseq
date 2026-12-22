@@ -1023,3 +1023,26 @@ pub fn map_acceleration_structure_usage_to_barrier(
 
     (stages, access)
 }
+
+/// The same 10-bit pixel layout may also be offered as SDR. A PQ surface
+/// must advertise the exact format/color-space pair used at creation.
+pub(super) fn video_surface_format(sf: vk::SurfaceFormatKHR, hdr10: bool) -> Option<wgt::TextureFormat> {
+    if !hdr10 {
+        return map_vk_surface_formats(sf);
+    }
+    (sf.format == vk::Format::A2B10G10R10_UNORM_PACK32
+        && sf.color_space == vk::ColorSpaceKHR::HDR10_ST2084_EXT)
+        .then_some(wgt::TextureFormat::Rgb10a2Unorm)
+}
+
+#[test]
+fn pq_surface_never_accepts_an_sdr_ten_bit_format() {
+    let mut sf = vk::SurfaceFormatKHR::default().format(vk::Format::A2B10G10R10_UNORM_PACK32);
+    assert_eq!(video_surface_format(sf, false), Some(wgt::TextureFormat::Rgb10a2Unorm));
+    assert_eq!(video_surface_format(sf, true), None);
+    sf.color_space = vk::ColorSpaceKHR::HDR10_ST2084_EXT;
+    assert_eq!(video_surface_format(sf, false), None);
+    assert_eq!(video_surface_format(sf, true), Some(wgt::TextureFormat::Rgb10a2Unorm));
+    sf.format = vk::Format::B8G8R8A8_UNORM;
+    assert_eq!(video_surface_format(sf, true), None);
+}

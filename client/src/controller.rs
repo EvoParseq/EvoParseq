@@ -1,10 +1,14 @@
 //! Poll only active XInput slots at game cadence. Discovery is once a second.
+#[cfg(target_os = "linux")]
+use crate::gui::platform::Window;
+#[cfg(windows)]
 use crate::window::Window;
 use evoparseq_core::gamepad::{Motors, Pad, Pads, Updates};
 use std::{
     sync::{mpsc, Arc},
     time::{Duration, Instant},
 };
+#[cfg(windows)]
 use windows_sys::Win32::UI::Input::XboxController::{
     XInputGetState, XInputSetState, XINPUT_STATE, XINPUT_VIBRATION,
 };
@@ -12,7 +16,9 @@ trait Devices {
     fn read(&self, id: u32) -> Option<Pad>;
     fn rumble(&self, id: u32, speeds: u16);
 }
+#[cfg(windows)]
 struct Xbox;
+#[cfg(windows)]
 fn state(s: XINPUT_STATE) -> Pad {
     let p = s.Gamepad;
     Pad {
@@ -21,6 +27,7 @@ fn state(s: XINPUT_STATE) -> Pad {
         axes: [p.sThumbLX, p.sThumbLY, p.sThumbRX, p.sThumbRY],
     }
 }
+#[cfg(windows)]
 impl Devices for Xbox {
     fn read(&self, id: u32) -> Option<Pad> {
         let mut s = XINPUT_STATE::default();
@@ -100,11 +107,43 @@ fn run(
     }
     poll.tick(devices, Instant::now(), None);
 }
+#[cfg(target_os = "linux")]
+impl Devices for std::cell::RefCell<crate::gamepad_linux::Devices> {
+    fn read(&self, id: u32) -> Option<Pad> {
+        let p = self.borrow_mut().read(id)?;
+        Some(Pad {
+            buttons: p.buttons & 0xf3ff,
+            triggers: [p.lt, p.rt],
+            axes: [p.lx, p.ly, p.rx, p.ry],
+        })
+    }
+    fn rumble(&self, id: u32, speeds: u16) {
+        let [low, high] = speeds.to_le_bytes();
+        self.borrow_mut().rumble(id as i32, low, high);
+    }
+}
 pub fn start(window: Arc<Window>) -> Option<mpsc::Sender<()>> {
     let (guard, stop) = mpsc::channel();
     std::thread::Builder::new()
-        .name("xinput".into())
+        .name("controller".into())
         .spawn(move || {
+            #[cfg(target_os = "linux")]
+            match crate::gamepad_linux::Devices::new() {
+                Ok(devices) => {
+                    run(
+                        &std::cell::RefCell::new(devices),
+                        &window.panel,
+                        || window.controller_active(),
+                        stop,
+                    );
+                }
+                Err(_) => crate::event_log::record(
+                    "WARN",
+                    "controller_initialization_failed",
+                    serde_json::json!({"backend":"SDL"}),
+                ),
+            }
+            #[cfg(windows)]
             run(&Xbox, &window.panel, || window.controller_active(), stop);
         })
         .ok()?;
@@ -167,6 +206,7 @@ mod tests {
         assert_eq!(d.motor.get(), 0);
     }
     #[test]
+    #[cfg(windows)]
     fn native_range_and_reserved_bits() {
         let mut s = XINPUT_STATE::default();
         s.Gamepad.wButtons = 0xffff;
