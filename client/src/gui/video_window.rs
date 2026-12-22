@@ -191,36 +191,7 @@ impl Window {
         if unsafe { GetForegroundWindow() } != self.handle() {
             return;
         }
-        let report = self
-            .panel
-            .stats
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|s| (s.cursor, s.permissions[0]));
-        let Some((cursor, allowed)) = report else {
-            return;
-        };
-        let state = self.panel.state();
-        if let Some(mode) = crate::session_controls::host_input_mode(
-            state.input,
-            cursor,
-            allowed,
-            self.automatic_input.load(Ordering::Acquire),
-            state.buttons,
-        ) {
-            self.panel.change(|s| {
-                if s.input != state.input
-                    || s.buttons != state.buttons
-                    || !self.automatic_input.load(Ordering::Acquire)
-                {
-                    return;
-                }
-                log::info!(target:evoparseq_core::diagnostics::TARGET,"input_toggle source=host_cursor mode={mode}");
-                s.x = 0;
-                s.y = 0;
-                s.input = mode;
-            });
+        if crate::session_controls::follow_host_input(&self.panel, &self.automatic_input) {
             self.refresh_capture();
         }
     }

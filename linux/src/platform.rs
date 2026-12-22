@@ -21,6 +21,15 @@ use std::{
     time::Duration,
 };
 
+pub fn normalize_video(video: &mut evoparseq_core::config::Video) {
+    use evoparseq_core::config::VideoCodec;
+    video.hdr = false;
+    video.evohevc = false;
+    if video.codec == VideoCodec::Av1 {
+        video.codec = VideoCodec::Hevc;
+    }
+}
+
 pub fn data_directory() -> Result<PathBuf> {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
@@ -108,6 +117,7 @@ pub struct Window {
     pub fullscreen_requested: AtomicBool,
     pub focused: AtomicBool,
     pub shown: AtomicBool,
+    pub automatic_input: AtomicBool,
     controls: Mutex<Controls>,
 }
 impl Window {
@@ -125,8 +135,16 @@ impl Window {
             fullscreen_requested: Default::default(),
             focused: Default::default(),
             shown: Default::default(),
+            automatic_input: AtomicBool::new(true),
             controls: Default::default(),
         }
+    }
+    pub fn manual_input(&self, mode: u8) {
+        self.automatic_input
+            .store(mode != evoparseq_core::control::RELATIVE, Ordering::Release);
+    }
+    pub fn refresh_capture(&self) {
+        self.wake.notify_one();
     }
     pub fn controller_active(&self) -> bool {
         self.focused.load(Ordering::Acquire)

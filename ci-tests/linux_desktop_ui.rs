@@ -37,3 +37,61 @@ fn updates_are_scoped_to_the_linux_package() {
     assert!(allowed_url(&link));
     assert!(!allowed_url(&link.replace("x86_64", "untrusted")));
 }
+
+#[test]
+fn camera_transitions_respect_permissions_and_explicit_input() {
+    use evoparseq_core::control::{Stats, ABSOLUTE, RELATIVE};
+    let window = platform::Window::new(Default::default());
+    let panel = &window.panel;
+    let follow = || crate::session_controls::follow_host_input(panel, &window.automatic_input);
+    panel.change(|s| {
+        s.input = ABSOLUTE;
+        s.x = 100;
+        s.y = 500;
+    });
+    assert!(!follow());
+    *panel.stats.lock().unwrap() = Some(Stats {
+        cursor: Some(0),
+        ..Default::default()
+    });
+    assert!(!follow());
+    panel.stats.lock().unwrap().as_mut().unwrap().permissions[0] = true;
+    assert!(follow());
+    let state = panel.state();
+    assert_eq!((state.input, state.x, state.y), (RELATIVE, 0, 0));
+    panel.stats.lock().unwrap().as_mut().unwrap().cursor = Some(1);
+    panel.change(|s| s.buttons = 1);
+    assert!(!follow());
+    panel.release();
+    window.manual_input(RELATIVE);
+    assert!(!follow());
+    window.manual_input(ABSOLUTE);
+    assert!(follow());
+    assert_eq!(panel.state().input, ABSOLUTE);
+    let mut controls = window.controls();
+    controls.overlay_hidden = true;
+    window.set_controls(controls);
+    window.toggle_overlay();
+    assert!(window.controls().overlay_hidden);
+    window.request_stop();
+    assert!(!window.controller_active());
+}
+
+#[test]
+fn incompatible_saved_video_keeps_resolution_and_bit_depth() {
+    use evoparseq_core::config::{Video, VideoCodec};
+    let mut video = Video {
+        codec: VideoCodec::Av1,
+        hdr: true,
+        ten_bit: true,
+        ..Default::default()
+    };
+    let size = (video.width, video.height);
+    platform::normalize_video(&mut video);
+    assert_eq!(video.codec, VideoCodec::Hevc);
+    assert!(video.ten_bit && !video.hdr);
+    assert_eq!((video.width, video.height), size);
+    video.evohevc = true;
+    platform::normalize_video(&mut video);
+    assert!(!video.evohevc);
+}

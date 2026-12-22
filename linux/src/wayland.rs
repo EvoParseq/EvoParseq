@@ -150,6 +150,12 @@ impl Native {
             }
             self.fullscreen = fullscreen;
         }
+        if self.state.focused
+            && self.state.constraints.is_some()
+            && self.state.relative_pointer.is_some()
+        {
+            crate::session_controls::follow_host_input(&window.panel, &window.automatic_input);
+        }
         let want = self.state.focused && window.panel.state().input == RELATIVE;
         let confine = self.state.focused
             && window.controls().capture.mouse()
@@ -209,6 +215,8 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     ) {
     }
 }
+// Persistent confinement can reactivate after Unconfined. Release the object
+// only on a policy/focus change or seat loss, never duplicate the constraint.
 delegate_noop!(State:ignore confined::ZwpConfinedPointerV1);
 delegate_noop!(State:ignore wl_compositor::WlCompositor);
 delegate_noop!(State:ignore wl_surface::WlSurface);
@@ -335,6 +343,7 @@ events!(wl_keyboard, WlKeyboard, |s, keyboard, event, _q| {
             {
                 match key {
                     34 if matches!(current.input, ABSOLUTE | RELATIVE) => {
+                        s.window.automatic_input.store(false, Ordering::Release);
                         panel.change(|v| {
                             v.release();
                             v.x = 0;

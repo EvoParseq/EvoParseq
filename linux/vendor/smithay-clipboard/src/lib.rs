@@ -19,7 +19,6 @@ mod worker;
 /// Access to a Wayland clipboard.
 pub struct Clipboard {
     request_sender: Sender<worker::Command>,
-    drag: DragContext,
     request_receiver: Receiver<Result<String>>,
     clipboard_thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -41,29 +40,14 @@ impl Clipboard {
         // Create channel to get data from the clipboard thread.
         let (clipboard_reply_sender, request_receiver) = mpsc::channel();
 
-        let drag = DragContext::default();
         let name = String::from("smithay-clipboard");
-        let clipboard_thread = worker::spawn(
-            name,
-            connection,
-            rx_chan,
-            clipboard_reply_sender,
-            drag.clone(),
-        );
+        let clipboard_thread = worker::spawn(name, connection, rx_chan, clipboard_reply_sender);
 
         Self {
             request_receiver,
             request_sender,
             clipboard_thread,
-            drag,
         }
-    }
-
-    /// Share the existing data device with native drag handling. No additional
-    /// worker or event queue is created. Callbacks run on the clipboard worker;
-    /// they must not block or call synchronous clipboard methods.
-    pub fn drag_context(&self) -> DragContext {
-        self.drag.clone()
     }
 
     /// Load clipboard data.
@@ -120,39 +104,5 @@ impl Drop for Clipboard {
         if let Some(clipboard_thread) = self.clipboard_thread.take() {
             let _ = clipboard_thread.join();
         }
-    }
-}
-
-/// Native drag destination events, independent of clipboard contents.
-pub enum DragEvent {
-    Enter {
-        surface: sctk::reexports::client::protocol::wl_surface::WlSurface,
-        x: f64,
-        y: f64,
-    },
-    Motion {
-        x: f64,
-        y: f64,
-    },
-    Leave,
-    Drop,
-}
-type DragCallback = std::sync::Arc<dyn Fn(DragEvent) -> bool + Send + Sync>;
-#[derive(Default)]
-struct DragState {
-    device: Option<sctk::reexports::client::protocol::wl_data_device::WlDataDevice>,
-    handler: Option<(String, DragCallback)>,
-}
-/// A handle to the clipboard service's data device and optional drag handler.
-#[derive(Clone, Default)]
-pub struct DragContext(std::sync::Arc<std::sync::Mutex<DragState>>);
-impl DragContext {
-    pub fn device(
-        &self,
-    ) -> Option<sctk::reexports::client::protocol::wl_data_device::WlDataDevice> {
-        self.0.lock().unwrap().device.clone()
-    }
-    pub fn set_handler(&self, mime: String, handler: DragCallback) {
-        self.0.lock().unwrap().handler = Some((mime, handler));
     }
 }

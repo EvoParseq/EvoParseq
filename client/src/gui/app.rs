@@ -169,8 +169,7 @@ pub fn run() -> Result<()> {
     #[cfg(target_os = "linux")]
     let book = {
         let mut loaded = book;
-        loaded.video.hdr = false;
-        loaded.video.evohevc = false;
+        platform::normalize_video(&mut loaded.video);
         loaded
     };
     let enable_logging = options.log.is_some() || book.logging;
@@ -1041,7 +1040,6 @@ impl App {
                                 s.y = 0;
                                 s.input = mode;
                             });
-                            #[cfg(windows)]
                             if let Some(active) = &self.active {
                                 active.window.manual_input(mode);
                                 active.window.refresh_capture();

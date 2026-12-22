@@ -159,17 +159,16 @@ pub fn run(
                     decoder.wait_for_slot()?;
                 }
                 decoder.submit_oriented(&frame.bytes, frame.codec, frame.rotation)?;
-                {
+                let current = {
                     let mut queue = window.frames.lock().unwrap();
                     queue.recycle(frame.bytes);
-                    if frame.idr {
+                    let current = generation == queue.reset_generation;
+                    if current && frame.idr {
                         queue.recovered(Instant::now());
                     }
-                    if generation != queue.reset_generation {
-                        continue;
-                    }
-                }
-                if frame.picture && !skip {
+                    current
+                };
+                if current && frame.picture && !skip {
                     if let Some(size) = decoder.frame_size() {
                         native.source = size;
                     }

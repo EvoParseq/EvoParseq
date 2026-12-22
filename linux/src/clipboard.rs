@@ -53,10 +53,27 @@ impl ClipboardDesktop for Portal {
     }
     fn write(&self, owner: usize, text: &str, expected: u32) -> Option<u32> {
         let clipboard = self.clipboard.lock().ok()?;
-        if !self.active(owner) || self.sequence() != expected || text.len() > 32768 {
+        if !self.active(owner) || text.len() > 32768 {
             return None;
         }
+        let revision = reserve(&self.revision, expected)?;
         clipboard.store(text.to_owned());
-        Some(self.revision.fetch_add(1, Ordering::AcqRel).wrapping_add(1))
+        Some(revision)
     }
+}
+
+fn reserve(revision: &AtomicU32, expected: u32) -> Option<u32> {
+    let next = expected.wrapping_add(1);
+    revision
+        .compare_exchange(expected, next, Ordering::AcqRel, Ordering::Acquire)
+        .ok()
+        .map(|_| next)
+}
+
+#[test]
+fn stale_writes_are_rejected_across_wraparound() {
+    let revision = AtomicU32::new(u32::MAX);
+    assert_eq!(reserve(&revision, u32::MAX), Some(0));
+    assert_eq!(reserve(&revision, u32::MAX), None);
+    assert_eq!(reserve(&revision, 0), Some(1));
 }
