@@ -10,7 +10,10 @@ use std::{
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop,
     globals::{GlobalListContents, registry_queue_init},
-    protocol::{wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_surface},
+    protocol::{
+        wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_registry, wl_seat, wl_subcompositor,
+        wl_subsurface, wl_surface,
+    },
 };
 use wayland_protocols::wp::{
     pointer_constraints::zv1::client::{
@@ -48,6 +51,39 @@ impl HasWindowHandle for Handles {
         })
     }
 }
+pub(crate) struct Parent {
+    connection: Connection,
+    surface: wl_surface::WlSurface,
+}
+impl Parent {
+    pub(crate) fn from_window(
+        w: &(impl HasWindowHandle + HasDisplayHandle + ?Sized),
+    ) -> Result<Self> {
+        let (RawDisplayHandle::Wayland(d), RawWindowHandle::Wayland(s)) =
+            (w.display_handle()?.as_raw(), w.window_handle()?.as_raw())
+        else {
+            anyhow::bail!("A Wayland stream window is required")
+        };
+        // SAFETY: Iced owns the display and surface. The UI defers closing the
+        // stream window until Session::finished joins the video owner.
+        let backend = unsafe {
+            wayland_backend::client::Backend::from_foreign_display(d.display.as_ptr().cast())
+        };
+        let connection = Connection::from_backend(backend);
+        // SAFETY: the matched Wayland handle is a live wl_surface on this display.
+        let id = unsafe {
+            wayland_client::backend::ObjectId::from_ptr(
+                wl_surface::WlSurface::interface(),
+                s.surface.as_ptr().cast(),
+            )
+        }?;
+        let surface = wl_surface::WlSurface::from_id(&connection, id)?;
+        Ok(Self {
+            connection,
+            surface,
+        })
+    }
+}
 pub struct Native {
     pub connection: Connection,
     pub handles: Arc<Handles>,
@@ -57,9 +93,14 @@ pub struct Native {
     queue: EventQueue<State>,
     state: State,
     fullscreen: bool,
-    top: xdg_toplevel::XdgToplevel,
+    top: Option<xdg_toplevel::XdgToplevel>,
+    child: Option<wl_subsurface::WlSubsurface>,
 }
 struct State {
+    target: wl_surface::WlSurface,
+    layout: Option<crate::stream_layout::Layout>,
+    pointer_inside: bool,
+    local: bool,
     window: Arc<Window>,
     size: (u32, u32),
     source: (u32, u32),
@@ -76,22 +117,44 @@ struct State {
     remainder: [f64; 2],
 }
 impl Native {
-    pub fn new(window: Arc<Window>, source: (u32, u32)) -> Result<Self> {
-        let connection = Connection::connect_to_env()?;
+    pub fn new(window: Arc<Window>, source: (u32, u32), parent: Option<Parent>) -> Result<Self> {
+        let connection = match &parent {
+            Some(p) => p.connection.clone(),
+            None => Connection::connect_to_env()?,
+        };
         let (globals, mut queue) = registry_queue_init::<State>(&connection)?;
         let q = &queue.handle();
         let compositor: wl_compositor::WlCompositor = globals.bind(q, 1..=4, ())?;
-        let wm: xdg_wm_base::XdgWmBase = globals.bind(q, 1..=3, ())?;
         let surface = compositor.create_surface(q, ());
-        let shell = wm.get_xdg_surface(&surface, q, ());
-        let top = shell.get_toplevel(q, ());
-        top.set_title("EvoParseq".into());
-        top.set_app_id("io.github.vampywiz17.EvoParseq".into());
+        let (target, child, top, layout) = if let Some(parent) = parent {
+            let layout = *window.layout.lock().unwrap();
+            let sub: wl_subcompositor::WlSubcompositor = globals.bind(q, 1..=1, ())?;
+            let role = sub.get_subsurface(&surface, &parent.surface, q, ());
+            sub.destroy();
+            let empty = compositor.create_region(q, ());
+            surface.set_input_region(Some(&empty));
+            empty.destroy();
+            role.set_desync();
+            role.place_below(&parent.surface);
+            role.set_position(0, layout.caption() as i32);
+            parent.surface.commit();
+            (parent.surface, Some(role), None, Some(layout))
+        } else {
+            // The isolated Mutter fixture supplies its own top-level.
+            let wm: xdg_wm_base::XdgWmBase = globals.bind(q, 1..=3, ())?;
+            let shell = wm.get_xdg_surface(&surface, q, ());
+            let top = shell.get_toplevel(q, ());
+            (surface.clone(), None, Some(top), None)
+        };
         let mut state = State {
+            target,
+            layout,
+            pointer_inside: layout.is_none(),
+            local: false,
             window,
-            size: (source.0.min(1280), source.1.min(720)),
+            size: layout.map_or((source.0.min(1280), source.1.min(720)), |l| l.video_size()),
             source,
-            configured: false,
+            configured: layout.is_some(),
             focused: false,
             pointer: None,
             relative_pointer: None,
@@ -115,7 +178,7 @@ impl Native {
             connection: connection.clone(),
         });
         let shortcuts =
-            crate::wayland_keys::Shortcuts::new(connection.clone(), handles.surface.clone()).ok();
+            crate::wayland_keys::Shortcuts::new(connection.clone(), state.target.clone()).ok();
         crate::clipboard::attach(&state.window, &connection);
         Ok(Self {
             shortcuts,
@@ -126,11 +189,22 @@ impl Native {
             queue,
             state,
             top,
-            fullscreen: false,
+            child,
+            fullscreen: layout.is_some_and(|l| l.fullscreen),
         })
     }
     pub fn dispatch(&mut self) -> Result<()> {
         self.state.source = self.source;
+        if let Some(child) = &self.child {
+            let l = *self.state.window.layout.lock().unwrap();
+            self.state.layout = Some(l);
+            self.state.size = l.video_size();
+            if self.fullscreen != l.fullscreen {
+                child.set_position(0, l.caption() as i32);
+                self.state.target.commit();
+                self.fullscreen = l.fullscreen;
+            }
+        }
         self.queue.dispatch_pending(&mut self.state)?;
         self.state
             .window
@@ -142,11 +216,13 @@ impl Native {
             shortcuts.update(self.state.focused && window.controls().capture.keyboard());
         }
         let fullscreen = window.fullscreen_requested.load(Ordering::Acquire);
-        if fullscreen != self.fullscreen {
+        if fullscreen != self.fullscreen
+            && let Some(top) = &self.top
+        {
             if fullscreen {
-                self.top.set_fullscreen(None)
+                top.set_fullscreen(None)
             } else {
-                self.top.unset_fullscreen()
+                top.unset_fullscreen()
             }
             self.fullscreen = fullscreen;
         }
@@ -171,7 +247,7 @@ impl Native {
                 &self.state.relative,
             ) {
                 self.state.lock = Some(manager.lock_pointer(
-                    &self.handles.surface,
+                    &self.state.target,
                     pointer,
                     None,
                     constraints::Lifetime::Persistent,
@@ -193,7 +269,7 @@ impl Native {
             && let (Some(manager), Some(pointer)) = (&self.state.constraints, &self.state.pointer)
         {
             self.state.confinement = Some(manager.confine_pointer(
-                &self.handles.surface,
+                &self.state.target,
                 pointer,
                 None,
                 constraints::Lifetime::Persistent,
@@ -205,6 +281,34 @@ impl Native {
         Ok(())
     }
 }
+impl Drop for Native {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.take() {
+            self.shortcuts.take();
+            if let Some(lock) = self.state.lock.take() {
+                lock.destroy();
+            }
+            if let Some(bound) = self.state.confinement.take() {
+                bound.destroy();
+            }
+            if let Some(relative) = self.state.relative_pointer.take() {
+                relative.destroy();
+            }
+            if let Some(pointer) = self.state.pointer.take() {
+                pointer.release();
+            }
+            if let Some(keyboard) = self.state.keyboard.take() {
+                keyboard.release();
+            }
+            child.destroy();
+            self.handles.surface.destroy();
+            let _ = self.connection.flush();
+        }
+    }
+}
+delegate_noop!(State:ignore wl_subcompositor::WlSubcompositor);
+delegate_noop!(State:ignore wl_subsurface::WlSubsurface);
+delegate_noop!(State:ignore wl_region::WlRegion);
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     fn event(
         _: &mut Self,
@@ -356,11 +460,13 @@ events!(wl_keyboard, WlKeyboard, |s, keyboard, event, _q| {
     }
     let panel = &s.window.panel;
     match event {
-        wl_keyboard::Event::Enter { .. } => {
+        wl_keyboard::Event::Enter { surface, .. }
+            if surface.id().protocol_id() == s.target.id().protocol_id() =>
+        {
             s.focused = true;
             panel.clipboard_window(1);
         }
-        wl_keyboard::Event::Leave { .. } => {
+        wl_keyboard::Event::Leave { .. } if s.focused => {
             s.focused = false;
             panel.clipboard_window(0);
             panel.release();
@@ -423,7 +529,39 @@ events!(wl_pointer, WlPointer, |s, pointer, event, _q| {
         return;
     }
     let panel = &s.window.panel;
-    if !s.focused || panel.state().input == 0 {
+    match &event {
+        wl_pointer::Event::Enter { surface, .. } => {
+            s.pointer_inside = surface.id().protocol_id() == s.target.id().protocol_id()
+        }
+        wl_pointer::Event::Leave { .. } => s.pointer_inside = false,
+        _ => {}
+    }
+    if !s.pointer_inside {
+        return;
+    }
+    if let wl_pointer::Event::Enter {
+        surface_x,
+        surface_y,
+        ..
+    }
+    | wl_pointer::Event::Motion {
+        surface_x,
+        surface_y,
+        ..
+    } = &event
+    {
+        s.local = s
+            .layout
+            .is_some_and(|l| l.local(iced::Point::new(*surface_x as f32, *surface_y as f32)));
+    }
+    let release = matches!(
+        &event,
+        wl_pointer::Event::Button {
+            state: WEnum::Value(wl_pointer::ButtonState::Released),
+            ..
+        }
+    );
+    if !s.focused || panel.state().input == 0 || (s.local && !s.locked && !release) {
         return;
     }
     match event {
@@ -437,7 +575,12 @@ events!(wl_pointer, WlPointer, |s, pointer, event, _q| {
             surface_y,
             ..
         } => {
-            if let Some((x, y)) = absolute(s.source, s.size, surface_x, surface_y) {
+            if let Some((x, y)) = absolute(
+                s.source,
+                s.size,
+                surface_x,
+                surface_y - s.layout.map_or(0., |l| l.caption() as f64),
+            ) {
                 panel.change(|v| {
                     if v.input == ABSOLUTE {
                         v.x = x;
@@ -498,11 +641,62 @@ mod tests {
 #[ignore = "Requires the isolated Mutter compositor in CI"]
 fn isolated_linux_wayland_session() {
     let window = Arc::new(Window::new(Default::default()));
-    let mut native = Native::new(window.clone(), (1920, 1080)).unwrap();
+    let mut native = Native::new(window.clone(), (1920, 1080), None).unwrap();
     native.dispatch().unwrap();
     assert!(native.size.0 > 0 && native.size.1 > 0);
     assert!(native.handles.display_handle().is_ok());
     assert!(native.handles.window_handle().is_ok());
+    {
+        let session = Arc::new(Window::new(Default::default()));
+        session.layout.lock().unwrap().arrange(false, false, false);
+        session.attach(native.handles.as_ref());
+        let mut video = Native::new(
+            session.clone(),
+            (1920, 1080),
+            Some(session.take_parent().unwrap()),
+        )
+        .unwrap();
+        assert!(video.child.is_some() && video.top.is_none());
+        video.dispatch().unwrap();
+        assert_eq!(video.size, (1280, 720));
+        session.layout.lock().unwrap().fullscreen = true;
+        video.dispatch().unwrap();
+        assert_eq!(video.size, (1280, 755));
+        video.queue.roundtrip(&mut video.state).unwrap();
+        video.state.focused = true;
+        session.panel.change(|s| s.input = ABSOLUTE);
+        let pointer = video.state.pointer.clone().unwrap();
+        let q = video.queue.handle();
+        let mut send = |event| {
+            <State as Dispatch<wl_pointer::WlPointer, ()>>::event(
+                &mut video.state,
+                &pointer,
+                event,
+                &(),
+                &video.connection,
+                &q,
+            )
+        };
+        for (surface, y, expected) in [
+            (video.handles.surface.clone(), 300., 0),
+            (native.handles.surface.clone(), 62., 0),
+            (native.handles.surface.clone(), 300., 1),
+        ] {
+            send(wl_pointer::Event::Enter {
+                serial: 0,
+                surface,
+                surface_x: 500.,
+                surface_y: y,
+            });
+            send(wl_pointer::Event::Button {
+                serial: 1,
+                time: 0,
+                button: 272,
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+            });
+            assert_eq!(session.panel.state().buttons, expected);
+        }
+    }
     let desktop = window.panel.desktop.get().unwrap();
     crate::clipboard::attach(&window, &native.connection);
     assert!(Arc::ptr_eq(desktop, window.panel.desktop.get().unwrap()));
@@ -659,6 +853,7 @@ fn isolated_linux_wayland_session() {
             .clone()
             .expect("Mutter virtual pointer");
         native.state.focused = true;
+        native.state.pointer_inside = true;
         window.panel.change(|s| s.input = ABSOLUTE);
         let mut dispatch = |event| {
             <State as Dispatch<wl_pointer::WlPointer, ()>>::event(

@@ -20,14 +20,11 @@ fn desktop_pages_use_the_same_model_without_saving_drafts() {
     assert!(app.throughput.is_none());
 }
 #[test]
-fn overlay_is_translucent_and_closes_without_exiting() {
-    for expanded in [false, true] {
-        let (w, h) = desktop::overlay_size(expanded);
-        let settings = overlay_settings(w, h);
-        assert!(settings.transparent && settings.visible);
-        assert!(!settings.exit_on_close_request && !settings.decorations && !settings.resizable);
-        assert_eq!(settings.size, iced::Size::new(w, h));
-    }
+fn stream_has_one_resizable_transparent_window() {
+    let settings = stream_settings();
+    assert!(settings.transparent && settings.visible && settings.resizable);
+    assert!(!settings.exit_on_close_request && !settings.decorations);
+    assert_eq!(settings.size, crate::stream_layout::Layout::default().size);
 }
 #[test]
 fn updates_are_scoped_to_the_linux_package() {
@@ -66,7 +63,9 @@ fn camera_transitions_respect_permissions_and_explicit_input() {
     window.manual_input(RELATIVE);
     assert!(!follow());
     window.manual_input(ABSOLUTE);
-    assert!(follow());
+    panel.change(|s| s.input = ABSOLUTE);
+    panel.stats.lock().unwrap().as_mut().unwrap().cursor = Some(0);
+    assert!(!follow());
     assert_eq!(panel.state().input, ABSOLUTE);
     let mut controls = window.controls();
     controls.overlay_hidden = true;
@@ -129,6 +128,11 @@ fn input_shortcut_restores_capture_only_when_authorized() {
         window.toggle_input();
         assert_eq!(panel.state().input, ABSOLUTE);
         assert_eq!(window.controls().capture, Capture::None);
+        panel.stats.lock().unwrap().as_mut().unwrap().cursor = Some(0);
+        assert!(!crate::session_controls::follow_host_input(
+            panel,
+            &window.automatic_input
+        ));
         assert!(!window.controller_active());
     }
     window.manual_input(ABSOLUTE);
@@ -149,8 +153,14 @@ fn active_stream_uses_the_desktop_bar_flyouts_and_compact_dimensions() {
     let _ = view::view(&app, bar);
     for action in [Message::Expand, Message::Stats] {
         let _ = app.update(action);
-        let id = app.flyout.unwrap();
-        let _ = view::view(&app, id);
+        assert!(app.flyout.is_none());
+        let rect = app.layout.flyout.unwrap();
+        assert_eq!(
+            rect.x + rect.width,
+            app.layout.bar.unwrap().x + desktop::OVERLAY_WIDTH
+        );
+        assert!(app.layout.local(rect.center()));
+        let _ = view::view(&app, bar);
         let _ = app.update(Message::ToggleOverlay);
         let _ = app.tick();
         assert!(app.compact);
@@ -165,9 +175,46 @@ fn active_stream_uses_the_desktop_bar_flyouts_and_compact_dimensions() {
     controls.overlay_hidden = true;
     stream.set_controls(controls);
     let _ = app.tick();
-    assert!(app.overlay.is_none());
+    assert_eq!(app.overlay, Some(bar));
+    assert!(app.layout.bar.is_none());
     controls.overlay_hidden = false;
     stream.set_controls(controls);
     let _ = app.tick();
-    assert!(app.overlay.is_some());
+    assert_eq!(app.overlay, Some(bar));
+    use iced::{Point, Size};
+    let _ = app.update(Message::Resized(bar, Size::new(1024., 600.)));
+    assert_eq!(app.layout.video_size(), (1024, 565));
+    assert!(app.layout.local(Point::new(30., 10.)));
+    assert!(!app.layout.local(Point::new(500., 300.)));
+    let _ = app.update(Message::Drag(bar));
+    let _ = app.subscription();
+    for p in [Point::new(180., 60.), Point::new(-200., 900.)] {
+        let _ = app.update(Message::OverlayMotion(bar, Some(p)));
+    }
+    let _ = app.update(Message::OverlayMotion(bar, None));
+    let rect = app.layout.bar.unwrap();
+    assert_eq!((rect.x, rect.y + rect.height), (0., 600.));
+    assert_eq!(*stream.layout.lock().unwrap(), app.layout);
+    stream.fullscreen();
+    let _ = app.tick();
+    assert_eq!(app.layout.video_size(), (1024, 600));
+    let _ = view::view(&app, bar);
+    *stream.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
+        permissions: [true, false, false],
+        cursor: Some(0),
+        ..Default::default()
+    });
+    let _ = app.update(Message::Input(desktop::INPUTS[1].into()));
+    assert!(!crate::session_controls::follow_host_input(
+        &stream.panel,
+        &stream.automatic_input
+    ));
+    assert_eq!(
+        stream.panel.state().input,
+        evoparseq_core::control::ABSOLUTE
+    );
+    let _ = app.update(Message::Close(bar));
+    assert!(stream.closing.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!app.quitting);
+    assert!(stream.take_parent().is_err());
 }

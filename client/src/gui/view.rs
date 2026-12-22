@@ -151,15 +151,8 @@ fn status(app: &App) -> &'static str {
         None => "Saved computer",
     }
 }
-pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
-    let p = Palette::new(app.book.appearance);
-    if app.overlay == Some(id) {
-        return overlay(app, p);
-    }
-    if app.flyout == Some(id) {
-        return flyout(app, p);
-    }
-    let dots = row![
+fn window_buttons(id: iced::window::Id) -> Element<'static, Message> {
+    row![
         button(text("●").size(21).color(iced::Color::from_rgb8(
             desktop::WINDOW_BUTTON_COLORS[0][0],
             desktop::WINDOW_BUTTON_COLORS[0][1],
@@ -167,7 +160,7 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
         )))
         .padding(2)
         .style(button::text)
-        .on_press(Message::Close(app.main)),
+        .on_press(Message::Close(id)),
         button(text("●").size(21).color(iced::Color::from_rgb8(
             desktop::WINDOW_BUTTON_COLORS[1][0],
             desktop::WINDOW_BUTTON_COLORS[1][1],
@@ -175,7 +168,7 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
         )))
         .padding(2)
         .style(button::text)
-        .on_press(Message::Minimize),
+        .on_press(Message::Minimize(id)),
         button(text("●").size(21).color(iced::Color::from_rgb8(
             desktop::WINDOW_BUTTON_COLORS[2][0],
             desktop::WINDOW_BUTTON_COLORS[2][1],
@@ -183,9 +176,110 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
         )))
         .padding(2)
         .style(button::text)
-        .on_press(Message::Maximize)
+        .on_press(Message::Maximize(id))
     ]
-    .spacing(7);
+    .spacing(7)
+    .into()
+}
+#[cfg(target_os = "linux")]
+fn resize_edges<'a>(id: iced::window::Id, body: Element<'a, Message>) -> Element<'a, Message> {
+    use crate::stream_layout::EDGE;
+    use iced::{mouse::Interaction::*, widget::stack, window::Direction::*};
+    let edge = |dir, width: Length, height: Length, cursor| {
+        mouse_area(Space::new().width(width).height(height))
+            .interaction(cursor)
+            .on_press(Message::Resize(id, dir))
+    };
+    let px = Length::Fixed(EDGE);
+    let fill = Length::Fill;
+    stack![
+        body,
+        column![
+            row![
+                edge(NorthWest, px, px, ResizingDiagonallyDown),
+                edge(North, fill, px, ResizingVertically),
+                edge(NorthEast, px, px, ResizingDiagonallyUp)
+            ],
+            row![
+                edge(West, px, fill, ResizingHorizontally),
+                Space::new().width(fill),
+                edge(East, px, fill, ResizingHorizontally)
+            ]
+            .height(fill),
+            row![
+                edge(SouthWest, px, px, ResizingDiagonallyUp),
+                edge(South, fill, px, ResizingVertically),
+                edge(SouthEast, px, px, ResizingDiagonallyDown)
+            ]
+        ]
+    ]
+    .into()
+}
+#[cfg(target_os = "linux")]
+fn stream<'a>(app: &'a App, p: Palette, id: iced::window::Id) -> Element<'a, Message> {
+    let layout = app.layout;
+    let mut base = column![].width(Length::Fill).height(Length::Fill);
+    if !layout.fullscreen {
+        let drag = mouse_area(
+            container(title("EvoParseq", 16))
+                .width(Length::Fill)
+                .center_y(desktop::CAPTION_HEIGHT),
+        )
+        .on_press(Message::MoveWindow(id))
+        .on_double_click(Message::Maximize(id));
+        base = base.push(
+            container(
+                row![window_buttons(id), drag]
+                    .spacing(18)
+                    .padding([0, 18])
+                    .align_y(Alignment::Center),
+            )
+            .style(move |_| container::Style {
+                background: Some(p.bg.into()),
+                text_color: Some(p.fg),
+                border: iced::border::rounded(iced::border::top(desktop::WINDOW_RADIUS)),
+                ..Default::default()
+            }),
+        );
+    }
+    let mut content = iced::widget::stack![base];
+    let place = |rect: iced::Rectangle, view: Element<'a, Message>| {
+        container(
+            container(view)
+                .width(rect.width)
+                .height(rect.height)
+                .clip(true),
+        )
+        .padding(iced::Padding {
+            top: rect.y,
+            left: rect.x,
+            ..Default::default()
+        })
+    };
+    if let Some(rect) = layout.bar {
+        content = content.push(place(rect, overlay(app, p)));
+    }
+    if let Some(rect) = layout.flyout {
+        content = content.push(place(rect, flyout(app, p)));
+    }
+    if layout.fullscreen {
+        content.into()
+    } else {
+        resize_edges(id, content.into())
+    }
+}
+pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
+    let p = Palette::new(app.book.appearance);
+    if app.overlay == Some(id) {
+        #[cfg(target_os = "linux")]
+        return stream(app, p, id);
+        #[cfg(windows)]
+        return overlay(app, p);
+    }
+    if app.flyout == Some(id) {
+        return flyout(app, p);
+    }
+    let dots = window_buttons(app.main);
     let drag = mouse_area(
         container(
             row![
@@ -197,8 +291,13 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
             .align_y(Alignment::Center),
         )
         .width(Length::Fill)
+        .center_y(desktop::CAPTION_HEIGHT)
         .padding([0, 18]),
     );
+    #[cfg(target_os = "linux")]
+    let drag = drag
+        .on_press(Message::Drag(app.main))
+        .on_double_click(Message::Maximize(app.main));
     let caption = row![
         dots,
         drag,
@@ -285,7 +384,13 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
     .padding(22)
     .width(desktop::SIDEBAR)
     .height(Length::Fill)
-    .style(move |_| p.sidebar());
+    .style(move |_| {
+        let mut s = p.sidebar();
+        if cfg!(target_os = "linux") {
+            s.border.radius = iced::border::bottom_left(desktop::WINDOW_RADIUS);
+        }
+        s
+    });
     let content = match app.edit.page {
         Page::Hosts => hosts(app, p),
         Page::Add => add_host(app, p),
@@ -341,16 +446,25 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
         .padding(26)
         .width(Length::Fill)
         .style(move |_| container::Style {
+            border: if cfg!(target_os = "linux") {
+                iced::border::rounded(iced::border::bottom_right(desktop::WINDOW_RADIUS))
+            } else {
+                Default::default()
+            },
             background: Some(iced::Color { a: 0.94, ..p.bg }.into()),
             text_color: Some(p.fg),
             ..Default::default()
         })
     ];
-    container(
+    let body: Element<'_, Message> = container(
         column![
             container(caption).style(move |_| {
                 let mut s = p.glass();
-                s.border.radius = 0.into();
+                s.border.radius = if cfg!(target_os = "linux") {
+                    iced::border::top(desktop::WINDOW_RADIUS)
+                } else {
+                    0.into()
+                };
                 s.border.width = 0.;
                 s.shadow = Default::default();
                 s
@@ -364,11 +478,19 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
     .style(move |_| {
         let mut s = p.card();
         s.background = Some(p.bg.into());
-        s.border.radius = 0.into();
+        s.border.radius = if cfg!(target_os = "linux") {
+            s.shadow = Default::default();
+            desktop::WINDOW_RADIUS.into()
+        } else {
+            0.into()
+        };
         s.border.width = 0.;
         s
     })
-    .into()
+    .into();
+    #[cfg(target_os = "linux")]
+    let body = resize_edges(id, body);
+    body
 }
 fn host_menu(index: usize, p: Palette) -> Element<'static, Message> {
     button(text("•••").size(14))

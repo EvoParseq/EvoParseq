@@ -101,6 +101,9 @@ pub fn open_release_url(url: &str) -> Result<()> {
     Ok(())
 }
 pub struct Window {
+    pub layout: Mutex<crate::stream_layout::Layout>,
+    parent: Mutex<Option<Result<crate::stream::wayland::Parent>>>,
+    attached: std::sync::Condvar,
     pub panel: Arc<Panel>,
     pub video_report: Mutex<Option<Snapshot>>,
     pub overlay_collapsed: AtomicBool,
@@ -119,6 +122,9 @@ impl Window {
     pub(crate) fn new(panel: Arc<Panel>) -> Self {
         Window {
             panel,
+            layout: Default::default(),
+            parent: Default::default(),
+            attached: Default::default(),
             video_report: Default::default(),
             overlay_collapsed: AtomicBool::new(false),
             frames: Mutex::new(Queue::with_display_policy(
@@ -157,10 +163,9 @@ impl Window {
             _ => {}
         }
     }
-    pub fn manual_input(&self, mode: u8) {
+    pub fn manual_input(&self, _mode: u8) {
         self.released_input.lock().unwrap().take();
-        self.automatic_input
-            .store(mode != evoparseq_core::control::RELATIVE, Ordering::Release);
+        self.automatic_input.store(false, Ordering::Release);
     }
     pub fn refresh_capture(&self) {
         self.wake.notify_one();
@@ -193,8 +198,32 @@ impl Window {
         self.fullscreen_requested.fetch_xor(true, Ordering::AcqRel);
         self.wake.notify_one();
     }
+    pub fn attach(
+        &self,
+        w: &(impl raw_window_handle::HasWindowHandle + raw_window_handle::HasDisplayHandle + ?Sized),
+    ) {
+        let mut slot = self.parent.lock().unwrap();
+        if !self.closing.load(Ordering::Acquire) {
+            *slot = Some(crate::stream::wayland::Parent::from_window(w));
+            self.attached.notify_one();
+        }
+    }
+    pub(crate) fn take_parent(&self) -> Result<crate::stream::wayland::Parent> {
+        let mut slot = self
+            .attached
+            .wait_while(self.parent.lock().unwrap(), |s| {
+                s.is_none() && !self.closing.load(Ordering::Acquire)
+            })
+            .unwrap();
+        slot.take()
+            .ok_or_else(|| anyhow::anyhow!("Stream window closed before attachment"))?
+    }
     pub fn request_stop(&self) {
+        let mut slot = self.parent.lock().unwrap();
         self.closing.store(true, Ordering::Release);
+        slot.take();
+        drop(slot);
+        self.attached.notify_all();
         self.panel.release();
         self.wake.notify_one();
         self.stop.notify_one();

@@ -14,6 +14,7 @@ mod identity;
 mod secure_storage;
 mod sound;
 mod stream;
+mod stream_layout;
 #[path = "../../shared/src/video_format.rs"]
 pub mod video_format;
 pub mod video_layout;

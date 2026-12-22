@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 #[path = "wayland.rs"]
-mod wayland;
+pub(crate) mod wayland;
 
 fn sink(
     window: &Window,
@@ -239,10 +239,12 @@ pub fn run(
         video.codec == evoparseq_core::config::VideoCodec::Av1,
         video.is_10bit(),
     )?;
-    let mut native = wayland::Native::new(
-        window.clone(),
-        (settings.video.width, settings.video.height),
-    )?;
+    let parent = match window.take_parent() {
+        Ok(p) => p,
+        Err(_) if window.closing.load(Ordering::Acquire) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut native = wayland::Native::new(window.clone(), requested, Some(parent))?;
     let mut surface = video_surface(&instance, &native, video.hdr)?;
     let mut config = configure_surface(
         &surface,

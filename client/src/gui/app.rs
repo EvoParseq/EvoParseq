@@ -27,6 +27,10 @@ pub struct App {
     pub overlay: Option<window::Id>,
     #[cfg(target_os = "linux")]
     compact: bool,
+    #[cfg(target_os = "linux")]
+    pub layout: crate::stream_layout::Layout,
+    #[cfg(target_os = "linux")]
+    dragging: bool,
     pub flyout: Option<window::Id>,
     pub expanded: bool,
     pub stats: bool,
@@ -58,8 +62,15 @@ pub enum Message {
     Close(window::Id),
     Tick,
     Drag(window::Id),
-    Minimize,
-    Maximize,
+    Minimize(window::Id),
+    Maximize(window::Id),
+    #[cfg(target_os = "linux")]
+    Resize(window::Id, window::Direction),
+    #[cfg(target_os = "linux")]
+    MoveWindow(window::Id),
+
+    #[cfg(target_os = "linux")]
+    OverlayMotion(window::Id, Option<iced::Point>),
     Navigate(Page),
     Select(usize),
     Add,
@@ -95,7 +106,7 @@ pub enum Message {
     Bitrate(String),
     OverlayHandle(window::Id, usize),
     Manage(usize),
-    Resized(window::Id),
+    Resized(window::Id, iced::Size),
     RememberSize(Option<desktop::WindowSize>),
     Encoder(desktop::GpuChoice),
     Decoder(desktop::GpuChoice),
@@ -122,6 +133,22 @@ impl std::fmt::Debug for Message {
         f.write_str("EvoParseq UI event")
     }
 }
+#[cfg(target_os = "linux")]
+fn stream_settings() -> window::Settings {
+    window::Settings {
+        size: crate::stream_layout::Layout::default().size,
+        min_size: Some(iced::Size::new(
+            desktop::OVERLAY_WIDTH + 12.,
+            desktop::CAPTION_HEIGHT + desktop::OVERLAY_COLLAPSED + desktop::OVERLAY_EXPANDED + 24.,
+        )),
+        transparent: true,
+        decorations: false,
+        resizable: true,
+        exit_on_close_request: false,
+        ..Default::default()
+    }
+}
+#[cfg(windows)]
 fn overlay_settings(w: f32, h: f32) -> window::Settings {
     let mut settings = window::Settings {
         size: iced::Size::new(w, h),
@@ -135,10 +162,6 @@ fn overlay_settings(w: f32, h: f32) -> window::Settings {
     #[cfg(windows)]
     {
         settings.platform_specific.skip_taskbar = true;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        settings.visible = true;
     }
     settings
 }
@@ -195,7 +218,7 @@ pub fn run() -> Result<()> {
             min_size: Some(iced::Size::new(1000., 460.)),
             resizable: true,
             decorations: false,
-            transparent: false,
+            transparent: cfg!(target_os = "linux"),
             exit_on_close_request: false,
             ..Default::default()
         });
@@ -214,6 +237,10 @@ pub fn run() -> Result<()> {
             overlay: None,
             #[cfg(target_os = "linux")]
             compact: false,
+            #[cfg(target_os = "linux")]
+            layout: Default::default(),
+            #[cfg(target_os = "linux")]
+            dragging: false,
             flyout: None,
             expanded: false,
             stats: false,
@@ -304,6 +331,10 @@ impl App {
             overlay: None,
             #[cfg(target_os = "linux")]
             compact: false,
+            #[cfg(target_os = "linux")]
+            layout: Default::default(),
+            #[cfg(target_os = "linux")]
+            dragging: false,
             flyout: None,
             expanded: false,
             stats: false,
@@ -359,6 +390,46 @@ impl App {
     fn native_material(&self, _: window::Id) -> Task<Message> {
         Task::none()
     }
+    #[cfg(target_os = "linux")]
+    fn resize_overlay(&mut self) -> Task<Message> {
+        use std::sync::atomic::Ordering;
+        let (Some(active), Some(id)) = (&self.active, self.overlay) else {
+            return Task::none();
+        };
+        let w = &active.window;
+        let hidden = w.controls().overlay_hidden;
+        self.compact = w.overlay_collapsed.load(Ordering::Acquire);
+        if hidden || self.compact {
+            self.stats = false;
+            self.expanded = false;
+        }
+        if hidden {
+            self.dragging = false;
+        }
+        let fullscreen = w.fullscreen_requested.load(Ordering::Acquire);
+        let change = fullscreen != self.layout.fullscreen;
+        self.layout.fullscreen = fullscreen;
+        self.layout
+            .arrange(hidden, self.compact, self.expanded || self.stats);
+        let mut current = w.layout.lock().unwrap();
+        if *current != self.layout {
+            *current = self.layout;
+            w.wake.notify_one();
+        }
+        if change {
+            window::set_mode(
+                id,
+                if fullscreen {
+                    window::Mode::Fullscreen
+                } else {
+                    window::Mode::Windowed
+                },
+            )
+        } else {
+            Task::none()
+        }
+    }
+    #[cfg(windows)]
     fn resize_overlay(&mut self) -> Task<Message> {
         if self.expanded || self.stats {
             if self.flyout.is_none() {
@@ -481,6 +552,10 @@ impl App {
             }
             if let Some(result) = active.finished() {
                 self.active = None;
+                #[cfg(target_os = "linux")]
+                {
+                    self.dragging = false;
+                }
                 self.peer = None;
                 self.overlay_handle = None;
                 self.flyout_handle = None;
@@ -505,41 +580,7 @@ impl App {
             return Task::none();
         };
         #[cfg(target_os = "linux")]
-        {
-            if _active.window.controls().overlay_hidden {
-                self.expanded = false;
-                self.stats = false;
-                return Task::batch(
-                    [self.overlay.take(), self.flyout.take()]
-                        .into_iter()
-                        .flatten()
-                        .map(window::close),
-                );
-            }
-            let compact = _active
-                .window
-                .overlay_collapsed
-                .load(std::sync::atomic::Ordering::Acquire);
-            let (w, h) = desktop::overlay_dimensions(false, compact);
-            let Some(id) = self.overlay else {
-                let (id, open) = window::open(overlay_settings(w, h));
-                self.overlay = Some(id);
-                self.compact = compact;
-                return open.map(Message::Opened);
-            };
-            let resize = if self.compact != compact {
-                self.compact = compact;
-                window::resize(id, iced::Size::new(w, h))
-            } else {
-                Task::none()
-            };
-            if compact && self.flyout.is_some() {
-                self.expanded = false;
-                self.stats = false;
-                return Task::batch([resize, self.resize_overlay()]);
-            }
-            return resize;
-        }
+        return self.resize_overlay();
         #[cfg(windows)]
         {
             platform::track(&_active.window, self.overlay_handle, self.flyout_handle);
@@ -741,7 +782,7 @@ impl App {
                     }
                 }
             }
-            Message::Resized(id) if id == self.main => {
+            Message::Resized(id, _size) if id == self.main => {
                 #[cfg(target_os = "linux")]
                 return window::is_maximized(id).then(move |maximized| {
                     if maximized {
@@ -767,7 +808,8 @@ impl App {
                 })
                 .map(Message::RememberSize);
             }
-            Message::Resized(_) => {}
+            #[cfg(windows)]
+            Message::Resized(_, _) => {}
             Message::RememberSize(Some(size)) => {
                 if size.validate().is_ok() && size != self.book.window_size {
                     self.book.window_size = size;
@@ -816,6 +858,16 @@ impl App {
             }
             #[cfg(any(windows, test))]
             Message::Ignore => {}
+            #[cfg(target_os = "linux")]
+            Message::Opened(id) if self.overlay == Some(id) => {
+                if let Some(active) = &self.active {
+                    let stream = active.window.clone();
+                    return Task::batch([
+                        window::run(id, move |w| stream.attach(w)).map(|_| Message::Tick),
+                        window::size(id).map(move |size| Message::Resized(id, size)),
+                    ]);
+                }
+            }
             Message::Opened(id) => {
                 let material = self.native_material(id);
                 if self.overlay == Some(id) || self.flyout == Some(id) {
@@ -852,6 +904,10 @@ impl App {
                 }
                 return tracked;
             }
+            #[cfg(target_os = "linux")]
+            Message::Close(id) if self.overlay == Some(id) => self.disconnect(),
+            Message::Close(id)
+                if id != self.main && self.overlay != Some(id) && self.flyout != Some(id) => {}
             Message::Close(id) => {
                 if self.overlay == Some(id) || self.flyout == Some(id) {
                     self.expanded = false;
@@ -866,9 +922,37 @@ impl App {
                 }
             }
             Message::Tick => return self.tick(),
+            #[cfg(target_os = "linux")]
+            Message::Drag(id) if self.overlay == Some(id) => {
+                self.dragging = true;
+                self.layout.drag = None;
+            }
             Message::Drag(id) => return window::drag(id),
-            Message::Minimize => return window::minimize(self.main, true),
-            Message::Maximize => return window::toggle_maximize(self.main),
+            Message::Minimize(id) => return window::minimize(id, true),
+            Message::Maximize(id) => return window::toggle_maximize(id),
+            #[cfg(target_os = "linux")]
+            Message::Resize(id, direction) => return window::drag_resize(id, direction),
+            #[cfg(target_os = "linux")]
+            Message::MoveWindow(id) => return window::drag(id),
+            #[cfg(target_os = "linux")]
+            Message::Resized(id, size) => {
+                if self.overlay == Some(id) && size.width > 0. && size.height > 0. {
+                    self.layout.size = size;
+                    return self.resize_overlay();
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Message::OverlayMotion(id, position) => {
+                if self.dragging && self.overlay == Some(id) {
+                    if let Some(p) = position {
+                        self.layout.move_to(p);
+                    } else {
+                        self.dragging = false;
+                        self.layout.drag = None;
+                    }
+                    return self.resize_overlay();
+                }
+            }
             Message::Navigate(page) => {
                 if page == Page::Settings {
                     #[cfg(target_os = "linux")]
@@ -1002,7 +1086,17 @@ impl App {
                             self.expanded = false;
                             self.stats = false;
                             #[cfg(target_os = "linux")]
-                            return self.tick();
+                            {
+                                if self.quitting {
+                                    return Task::none();
+                                }
+                                self.layout = Default::default();
+                                self.dragging = false;
+                                let (id, open) = window::open(stream_settings());
+                                self.overlay = Some(id);
+                                let layout = self.resize_overlay();
+                                return Task::batch([open.map(Message::Opened), layout]);
+                            }
                             #[cfg(windows)]
                             {
                                 let (w, h) = desktop::overlay_size(false);
@@ -1052,6 +1146,10 @@ impl App {
                             .position(|s| *s == label)
                             .and_then(crate::presentation::input_mode)
                         {
+                            // Disable host following before publishing the explicit mode.
+                            if let Some(active) = &self.active {
+                                active.window.manual_input(mode);
+                            }
                             p.change(|s| {
                                 s.release();
                                 s.x = 0;
@@ -1059,7 +1157,6 @@ impl App {
                                 s.input = mode;
                             });
                             if let Some(active) = &self.active {
-                                active.window.manual_input(mode);
                                 active.window.refresh_capture();
                             }
                         }
@@ -1178,7 +1275,24 @@ impl App {
         let windows = Subscription::batch([
             presence,
             window::close_requests().map(Message::Close),
-            window::resize_events().map(|(id, _)| Message::Resized(id)),
+            window::resize_events().map(|(id, size)| Message::Resized(id, size)),
+            #[cfg(target_os = "linux")]
+            if self.dragging {
+                iced::event::listen_with(|event, _, id| match event {
+                    iced::Event::Mouse(iced::mouse::Event::CursorMoved { position }) => {
+                        Some(Message::OverlayMotion(id, Some(position)))
+                    }
+                    iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                        iced::mouse::Button::Left,
+                    ))
+                    | iced::Event::Window(window::Event::Unfocused) => {
+                        Some(Message::OverlayMotion(id, None))
+                    }
+                    _ => None,
+                })
+            } else {
+                Subscription::none()
+            },
         ]);
         if self.busy() || self.quitting || self.size_changed.is_some() {
             Subscription::batch([
