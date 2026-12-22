@@ -306,8 +306,10 @@ impl Native {
         } else if self.inhibitor.is_none()
             && let Some(manager) = &self.idle
         {
+            // Inhibit the focused toplevel. The Vulkan subsurface has no
+            // input region and can be recreated independently of focus.
             self.inhibitor =
-                Some(manager.create_inhibitor(&self.handles.surface, &self.queue.handle(), ()));
+                Some(manager.create_inhibitor(&self.state.target, &self.queue.handle(), ()));
         }
     }
     pub fn buffer_size(&self) -> (u32, u32) {
@@ -850,6 +852,13 @@ fn isolated_linux_wayland_session() {
         video.dispatch().unwrap();
         assert_eq!(video.size, (1280, 755));
         video.queue.roundtrip(&mut video.state).unwrap();
+        video.state.focused = true;
+        session.shown.store(true, Ordering::Release);
+        video.dispatch().unwrap();
+        assert_eq!(video.inhibitor.is_some(), video.idle.is_some());
+        video.state.focused = false;
+        video.dispatch().unwrap();
+        assert!(video.inhibitor.is_none());
         video.state.focused = true;
         session.panel.change(|s| s.input = ABSOLUTE);
         let pointer = video.state.pointer.clone().unwrap();

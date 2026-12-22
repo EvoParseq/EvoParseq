@@ -497,14 +497,20 @@ impl Queue {
     /// Read-only at every output/retry point. History advances only in pop().
     pub fn should_skip_display(&self) -> bool {
         let now = Instant::now();
-        let ready = self
-            .frames
-            .iter()
-            .filter(|f| f.picture && f.present_at.is_none_or(|at| at <= now))
-            .take(2)
-            .count();
-        skip_display_for_backlog(ready)
-            || (self.display_catch_up.aggressive && self.compute_display_backlog(now))
+        // Keep the existing two-unit catch-up threshold, but never
+        // suppress the last picture for a run of parameter-only packets.
+        // FIFO order means a future playout target also blocks its tail.
+        let mut picture = false;
+        for (index, frame) in self.frames.iter().enumerate() {
+            if frame.present_at.is_some_and(|at| at > now) {
+                break;
+            }
+            picture |= frame.picture;
+            if picture && skip_display_for_backlog(index + 1) {
+                return true;
+            }
+        }
+        self.display_catch_up.aggressive && self.compute_display_backlog(now)
     }
     // Vulkan fence residence includes the time until the next fence poll.
     // Learn the submission lead only from normal picture API service, excluding
@@ -1066,8 +1072,16 @@ mod tests {
         }
         assert!(queue.should_skip_display());
         queue.set_last_packet(0, false);
+        assert!(queue.should_skip_display());
+        queue.frames.front_mut().unwrap().picture = false;
         assert!(!queue.should_skip_display());
         queue.set_last_packet(0, true);
+        assert!(queue.should_skip_display());
+        queue.frames.front_mut().unwrap().present_at =
+            Some(Instant::now() + Duration::from_secs(10));
+        assert!(!queue.should_skip_display());
+        queue.frames.front_mut().unwrap().present_at = None;
+        queue.frames.front_mut().unwrap().picture = true;
         assert_eq!(queue.pop().unwrap().timestamp_100ns, 1);
         assert_eq!(queue.pop().unwrap().timestamp_100ns, 2);
     }
