@@ -1048,6 +1048,8 @@ async fn authenticated_trickle_drivers_exchange_end_of_candidates_and_preserve_d
     assert_eq!(pending, Some(early));
     a.prepare_remote(&bd).unwrap();
     b.prepare_remote(&answer).unwrap();
+    let mut am = SessionInbox::new(am);
+    let mut bm = SessionInbox::new(bm);
     let left = Driver {
         endpoint: &a,
         mailbox: &mut am,
@@ -2138,4 +2140,35 @@ async fn early_presence_flood_cannot_displace_a_correlated_session_reply() {
         Signal::new(session_id().unwrap(), Body::PresenceQuery).unwrap(),
     ));
     assert!(inbox.pending.is_empty());
+}
+
+#[tokio::test]
+async fn maintenance_returns_the_same_locked_mailbox_after_cancellation() {
+    let f = Fixture::new(3).await;
+    let peer = Keys::generate().public_key();
+    let mut auto = f.inbox(Keys::generate(), peer, "maintenance").await;
+    auto.mailbox.locked_peer = Some(peer);
+    auto.mailbox
+        .seen
+        .push_back(("fixture".into(), unix_seconds().unwrap() + 60));
+    let mut owner = SessionInbox::new(Inbox::Automatic(Box::new(auto)));
+    owner.maintain().await;
+    assert!(owner.local.is_none());
+    assert!(!owner.task.as_ref().unwrap().is_finished());
+    let mut inbox = owner.finish().await.unwrap();
+    assert_eq!(inbox.mailbox_mut().locked_peer, Some(peer));
+    assert!(inbox.mailbox_mut().seen.iter().any(|(s, _)| s == "fixture"));
+    let mut next = SessionInbox::new(inbox);
+    next.maintain().await;
+    assert!(next.task.is_some());
+    assert!(next.finish().await.is_ok());
+
+    let mut manual = SessionInbox::new(Inbox::Manual(Box::new(Mailbox::empty(
+        Keys::generate(),
+        peer,
+        false,
+    ))));
+    manual.maintain().await;
+    assert!(manual.task.is_none());
+    assert!(manual.finish().await.is_ok());
 }

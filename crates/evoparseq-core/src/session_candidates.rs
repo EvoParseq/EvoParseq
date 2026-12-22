@@ -13,7 +13,7 @@ use anyhow::Result;
 
 pub(crate) struct Driver<'a> {
     pub endpoint: &'a Endpoint,
-    pub mailbox: &'a mut Inbox,
+    pub mailbox: &'a mut crate::signaling::automatic::SessionInbox,
     pub gathering: Gathering,
     pub local: Snapshot,
     pub remote: Remote,
@@ -25,7 +25,7 @@ impl Driver<'_> {
             log::warn!(target:crate::diagnostics::TARGET,"candidate_exchange=degraded");
         }
         // A signaling outage after authentication cannot terminate DTLS video.
-        let _ = self.mailbox.maintain().await;
+        self.mailbox.maintain().await;
         std::future::pending::<()>().await;
     }
     async fn exchange(&mut self) -> Result<()> {
@@ -34,6 +34,7 @@ impl Driver<'_> {
             latest.validate()?;
             if latest != self.local {
                 self.mailbox
+                    .local()
                     .send(&Signal::new(
                         self.session.into(),
                         Body::Candidates {
@@ -48,7 +49,7 @@ impl Driver<'_> {
             }
             tokio::select! {
                 result=self.gathering.changed(),if !self.local.complete=>result?,
-                message=self.mailbox.receive(Some(self.session)),if !self.remote.complete()=>{
+                message=self.mailbox.local().receive(Some(self.session)),if !self.remote.complete()=>{
                     if let Body::Candidates{snapshot}=message?.body {
                         let added=self.remote.accept(&snapshot)?;
                         self.endpoint.add_candidates(&snapshot.candidates[added])?;

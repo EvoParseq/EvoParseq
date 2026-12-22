@@ -16,7 +16,7 @@ use crate::{
     reassembly::Window,
     recovery::{Ack, AckCadence},
     route::{Attempt, Failure, Plan},
-    signaling::{session_id, Body, Inbox, Signal},
+    signaling::{automatic::SessionInbox, session_id, Body, Inbox, Signal},
     transport::{Endpoint, Turn, TurnProvider, Unreachable},
 };
 #[cfg(any(feature = "host-capture", test))]
@@ -246,15 +246,16 @@ async fn receive_attempts(
         }
         endpoint.allow_mapping(attempt == Attempt::Direct && provider.port_mapping());
         let mut active = None;
+        let mut signaling = SessionInbox::new(mailbox);
         let result = tokio::select! {result=&mut stop=>result,result=async {
             let mut gathering=match started {Some(g)=>g,None=>endpoint.start_gathering()?};
             let mut local=step("ice_initial_candidates",gathering.initial(&endpoint)).await?;
             gathering.ready(&endpoint,&mut local,Some((&description.candidates,received)));
             let local_candidates=local.candidates.clone();
-            step("nostr_answer_publish",mailbox.send(&Signal::new(id.clone(),Body::Answer {description:local})?)).await?;
+            step("nostr_answer_publish",signaling.local().send(&Signal::new(id.clone(),Body::Answer {description:local})?)).await?;
             let remember=gathering.coordinate(&endpoint,&local_candidates,&description);
             endpoint.prepare_remote(&description)?;
-            let driver=candidates::Driver {endpoint:&endpoint,mailbox:&mut mailbox,gathering,
+            let driver=candidates::Driver {endpoint:&endpoint,mailbox:&mut signaling,gathering,
                 local:crate::candidate_exchange::Snapshot{candidates:local_candidates,complete:false},
                 remote:crate::candidate_exchange::Remote::new(description.candidates.clone())?,session:&id};
             let control=driver.run();tokio::pin!(control);
@@ -281,6 +282,7 @@ async fn receive_attempts(
         endpoint.close().await;
         match result {
             Err(error) if error.is::<Unreachable>() => {
+                mailbox = signaling.finish().await?;
                 plan.failed(Failure::Unreachable);
             }
             other => return other,
@@ -429,11 +431,13 @@ pub(crate) async fn serve_sessions<F: std::future::Future<Output = Result<Inbox>
         // and capture worker before closing DTLS, then the ICE agent.
         inbox.presence(crate::presence::State::Busy).await;
         let mut session = HostSession::default();
+        let mut signaling = SessionInbox::new(inbox);
         let outcome = tokio::select! { biased;
             result=&mut stop=>Control::Stop(result),
-            result=session.run(&mut inbox,request,limit,loopback,&start)=>Control::Session(result),
+            result=session.run(&mut signaling,request,limit,loopback,&start)=>Control::Session(result),
         };
         session.close().await;
+        inbox = signaling.finish().await?;
         if let Control::Session(Err(error)) = &outcome {
             crate::diagnostics::observe_error(error);
         }
@@ -474,12 +478,13 @@ impl HostSession {
     }
     async fn run(
         &mut self,
-        mailbox: &mut Inbox,
+        signaling: &mut SessionInbox,
         request: Signal,
         limit: Video,
         loopback: bool,
         start: &impl Fn(crate::config::Stream) -> Worker,
     ) -> Result<()> {
+        let mailbox = signaling.local();
         let Body::Connect {
             route: requested,
             stream,
@@ -544,7 +549,7 @@ impl HostSession {
         }
         let driver = candidates::Driver {
             endpoint,
-            mailbox,
+            mailbox: signaling,
             gathering,
             local: crate::candidate_exchange::Snapshot {
                 candidates: local_candidates,
