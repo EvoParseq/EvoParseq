@@ -33,6 +33,7 @@ enum Trial {
     #[default]
     Idle,
     Comparing(u64),
+    Restore,
     Done,
 }
 
@@ -53,11 +54,11 @@ impl Trial {
                     Self::Done
                 };
             }
-            Self::Comparing(before) => {
-                if w.frames < 8 || w.mean() * 10 >= before * 9 {
-                    set(0);
-                }
-                *self = Self::Done;
+            Self::Comparing(before) if w.frames >= 8 && w.mean() * 10 < before * 9 => {
+                *self = Self::Done
+            }
+            Self::Comparing(_) | Self::Restore => {
+                *self = if set(0) { Self::Done } else { Self::Restore };
             }
             _ => {}
         }
@@ -66,6 +67,7 @@ impl Trial {
 
 pub(super) struct Monitor {
     start: Instant,
+    last: Instant,
     window: Window,
     trial: Trial,
     virtual_display: bool,
@@ -75,6 +77,7 @@ impl Monitor {
     pub(super) fn new(virtual_display: bool) -> Self {
         Self {
             start: Instant::now(),
+            last: Instant::now(),
             window: Window::default(),
             trial: Trial::Idle,
             virtual_display,
@@ -112,6 +115,15 @@ impl Monitor {
         mode: impl FnOnce() -> Option<(u32, u32, u32)>,
         mut priority: impl FnMut(i32) -> bool,
     ) {
+        let now = Instant::now();
+        if now.duration_since(self.last).as_millis() >= 250 {
+            self.start = now;
+            self.window = Window::default();
+            if matches!(self.trial, Trial::Comparing(_)) {
+                self.trial.adjust(&self.window, &mut priority);
+            }
+        }
+        self.last = now;
         self.window.add(phases, updates, fps);
         if self.start.elapsed().as_secs() == 0 {
             return;
@@ -197,4 +209,10 @@ fn distinguishes_slow_source_from_backlogged_submission() {
     assert_eq!(m.window.frames, 0);
     assert!(matches!(m.trial, Trial::Comparing(40003)));
     assert!(m.virtual_display);
+    m.last -= std::time::Duration::from_secs(1);
+    m.record_with([1; 4], 1, 60, || None, |_| false);
+    assert!(matches!(m.trial, Trial::Restore));
+    assert_eq!(m.window.frames, 1);
+    m.trial.adjust(&m.window, |level| level == 0);
+    assert!(matches!(m.trial, Trial::Done));
 }
