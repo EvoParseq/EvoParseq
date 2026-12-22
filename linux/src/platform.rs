@@ -21,12 +21,7 @@ use std::{
 };
 
 pub fn normalize_video(video: &mut evoparseq_core::config::Video) {
-    use evoparseq_core::config::VideoCodec;
-    video.hdr = false;
     video.evohevc = false;
-    if video.codec == VideoCodec::Av1 {
-        video.codec = VideoCodec::Hevc;
-    }
 }
 
 pub fn data_directory() -> Result<PathBuf> {
@@ -223,12 +218,7 @@ impl Session {
         turn: network::Service,
         decoder: Option<GpuPreference>,
     ) -> Result<Self> {
-        ensure!(
-            !settings.video.evohevc
-                && !settings.video.hdr
-                && settings.video.codec != evoparseq_core::config::VideoCodec::Av1,
-            "Select H.264 or HEVC SDR for this Vulkan decoder."
-        );
+        ensure!(!settings.video.evohevc, "EvoHEVC is unavailable on Linux.");
         let panel = Arc::new(Panel::default());
         panel.change(|state| *state = settings.defaults.state());
         panel.configure(LiveVideo {

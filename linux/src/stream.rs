@@ -158,15 +158,31 @@ async fn wait_for_event(
     Ok(())
 }
 
+fn video_surface(
+    instance: &wgpu::Instance,
+    native: &wayland::Native,
+    hdr: bool,
+) -> Result<wgpu::Surface<'static>> {
+    let surface = instance.create_surface(native.handles.clone())?;
+    if hdr {
+        // SAFETY: the guard only sets this unconfigured surface's color policy.
+        unsafe { surface.as_hal::<wgpu::hal::api::Vulkan>() }
+            .context("HDR requires Vulkan")?
+            .request_hdr10();
+    }
+    Ok(surface)
+}
+
 fn configure_surface(
     surface: &wgpu::Surface<'_>,
     adapter: &wgpu::Adapter,
     device: &wgpu::Device,
     size: (u32, u32),
+    hdr: bool,
 ) -> Result<wgpu::SurfaceConfiguration> {
     let mut config = surface
         .get_default_config(adapter, size.0, size.1)
-        .context("No compatible Wayland swapchain on this GPU")?;
+        .context(if hdr {"HDR10 output unavailable. Enable HDR on your display and compositor or turn off HDR in Settings."}else{"No compatible Wayland swapchain on this GPU"})?;
     config.present_mode = wgpu::PresentMode::AutoNoVsync;
     config.desired_maximum_frame_latency = 1;
     surface.configure(device, &config);
@@ -180,14 +196,15 @@ fn recover_surface(
     mut surface: wgpu::Surface<'static>,
     instance: &wgpu::Instance,
     native: &wayland::Native,
-    adapter: &wgpu::Adapter,
-    device: &wgpu::Device,
+    gpu: (&wgpu::Adapter, &wgpu::Device),
+    hdr: bool,
     config: &wgpu::SurfaceConfiguration,
 ) -> Result<wgpu::Surface<'static>> {
+    let (adapter, device) = gpu;
     match error.downcast_ref::<wgpu::SurfaceError>() {
         Some(wgpu::SurfaceError::Lost) => {
             drop(surface);
-            surface = instance.create_surface(native.handles.clone())?;
+            surface = video_surface(instance, native, hdr)?;
             ensure!(
                 surface
                     .get_capabilities(adapter)
@@ -214,14 +231,27 @@ pub fn run(
         .enable_all()
         .build()?;
     let instance = platform::instance();
-    let context = video_vulkan::create(&instance, gpu.as_ref())?;
+    let video = settings.video;
+    let requested = (video.width, video.height);
+    let context = video_vulkan::create_for(
+        &instance,
+        gpu.as_ref(),
+        video.codec == evoparseq_core::config::VideoCodec::Av1,
+        video.is_10bit(),
+    )?;
     let mut native = wayland::Native::new(
         window.clone(),
         (settings.video.width, settings.video.height),
     )?;
-    let mut surface = instance.create_surface(native.handles.clone())?;
-    let mut config = configure_surface(&surface, &context.adapter, &context.device, native.size)?;
-    let mut decoder = Decoder::new(context.clone(), config.format);
+    let mut surface = video_surface(&instance, &native, video.hdr)?;
+    let mut config = configure_surface(
+        &surface,
+        &context.adapter,
+        &context.device,
+        native.size,
+        video.hdr,
+    )?;
+    let mut decoder = Decoder::for_stream(context.clone(), config.format, video.hdr, requested);
     let _audio = crate::sound::start(&window.panel)?;
     let _controllers = crate::controller::start(window.clone());
     let receiver = std::thread::Builder::new()
@@ -256,7 +286,7 @@ pub fn run(
             let mut deadline = sample;
             let (frame, reset, skip) = dequeue(&window, now, &mut deadline)?;
             if reset != generation {
-                decoder = Decoder::new(context.clone(), config.format);
+                decoder = Decoder::for_stream(context.clone(), config.format, video.hdr, requested);
                 generation = reset;
             }
             let busy = frame.is_some();
@@ -269,7 +299,8 @@ pub fn run(
                         decoder.submit_oriented(&frame.bytes, frame.codec, frame.rotation)
                     })?;
                 if generation != next_generation {
-                    decoder = Decoder::new(context.clone(), config.format);
+                    decoder =
+                        Decoder::for_stream(context.clone(), config.format, video.hdr, requested);
                     generation = next_generation;
                 } else if present {
                     if let Some(size) = decoder.frame_size() {
@@ -283,8 +314,8 @@ pub fn run(
                                 surface,
                                 &instance,
                                 &native,
-                                &context.adapter,
-                                &context.device,
+                                (&context.adapter, &context.device),
+                                video.hdr,
                                 &config,
                             )?;
                             decoder.present(&surface, native.size)?
@@ -386,8 +417,8 @@ fn cancelled_session_stops_before_signaling_and_clears_input() {
 fn incompatible_video_settings_are_refused_before_starting_a_worker() {
     use evoparseq_core::config::VideoCodec;
     for (codec, hdr, evohevc) in [
-        (VideoCodec::Av1, false, false),
-        (VideoCodec::Hevc, true, false),
+        (VideoCodec::H264, true, false),
+        (VideoCodec::Av1, true, true),
         (VideoCodec::Hevc, false, true),
     ] {
         let mut settings = isolated_settings();

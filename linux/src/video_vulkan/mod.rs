@@ -1,3 +1,4 @@
+mod av1;
 mod commands;
 mod device;
 mod hevc_parameters;
@@ -8,13 +9,16 @@ mod surface_usage;
 mod sync;
 
 use anyhow::{Context as _, Result, ensure};
-pub use device::{Context, adapters, create};
+pub use device::{Context, adapters, create, create_for};
 use lowlat_decode::h264::{Read, Stream};
 use std::sync::Arc;
 
 pub struct Decoder {
     context: Arc<Context>,
     stream: Option<Stream>,
+    av1: Option<Box<av1::Stream>>,
+    hdr: bool,
+    requested: (u32, u32),
     hevc: Option<Box<(lowlat_decode::hevc::Stream, hevc_parameters::Headers)>>,
     codec: crate::video_stream::Codec,
     session: Option<session::Session>,
@@ -52,6 +56,7 @@ fn describe_decoder(
     report.codec = format.map(|_| codec);
     report.decoder = match report.codec {
         Some(Codec::H264) => Some("Vulkan Video H.264"),
+        Some(Codec::Av1) => Some("Vulkan Video AV1"),
         Some(Codec::Hevc) => Some("Vulkan Video HEVC"),
         _ => None,
     };
@@ -109,6 +114,9 @@ impl Decoder {
         Self {
             context,
             stream: None,
+            av1: None,
+            hdr: false,
+            requested: (0, 0),
             hevc: None,
             codec: crate::video_stream::Codec::H264,
             session: None,
@@ -134,6 +142,17 @@ impl Decoder {
         }
     }
 
+    pub fn for_stream(
+        context: Arc<Context>,
+        format: wgpu::TextureFormat,
+        hdr: bool,
+        requested: (u32, u32),
+    ) -> Self {
+        let mut decoder = Self::new(context, format);
+        decoder.hdr = hdr;
+        decoder.requested = requested;
+        decoder
+    }
     pub fn frame_size(&self) -> Option<(u32, u32)> {
         self.frame.as_ref().map(|frame| frame.size)
     }
@@ -217,7 +236,44 @@ impl Decoder {
                     self.selection.latest(&mut stream.dpb),
                 )
             }
-            Codec::Av1 => anyhow::bail!("AV1 is not negotiated on Linux"),
+            Codec::Av1 => {
+                let stream = self.av1.get_or_insert_with(Default::default);
+                let Some(p) = stream.read(bytes)? else {
+                    return Ok(false);
+                };
+                ensure!(!self.hdr || p.ten_bit(), "HDR requires 10-bit AV1");
+                if p.changed
+                    && let Some(old) = &mut self.session
+                {
+                    old.finish()?;
+                    self.decoded += old.completed() - self.completed_in_session;
+                    self.completed_in_session = 0;
+                    self.frame = None;
+                    self.frames.clear();
+                    self.presentation = None;
+                    self.session = None;
+                }
+                if self.session.is_none() {
+                    self.session = Some(session::Session::new_av1(self.context.clone(), &p)?);
+                }
+                let session = self.session.as_mut().unwrap();
+                let mut visible = p.extent();
+                ensure!(
+                    visible.0 <= session.size.0 && visible.1 <= session.size.1,
+                    "AV1 changed extent without a sequence header"
+                );
+                if self.requested == (1920, 1080) && visible == (1920, 1082) {
+                    visible.1 = 1080;
+                }
+                session.decode_av1(&p, bytes)?;
+                stream.finish(&p)?;
+                (
+                    visible,
+                    [0; 4],
+                    p.sequence.color_config.color_range,
+                    Some(p.target.slot),
+                )
+            }
             Codec::Hevc => {
                 let state = self.hevc.get_or_insert_with(|| {
                     Box::new((
@@ -252,6 +308,10 @@ impl Decoder {
                 }
                 let job = stream.job().context("HEVC picture unavailable")?;
                 hevc_parameters::validate(&job.sps)?;
+                ensure!(
+                    !self.hdr || job.sps.bit_depth_luma_minus8 == 2,
+                    "HDR requires 10-bit HEVC"
+                );
                 if self.session.is_none() {
                     let (_, header) = headers.active(&job.sps)?;
                     self.session = Some(session::Session::new_hevc(
@@ -287,7 +347,7 @@ impl Decoder {
             };
             for surface in 0..count {
                 let [y, uv, v] = session.views(surface);
-                let values = crate::video_layout::presentation(
+                let mut values = crate::video_layout::presentation(
                     session.format(),
                     session.size,
                     visible,
@@ -296,6 +356,9 @@ impl Decoder {
                     self.srgb,
                     rotation,
                 );
+                if self.hdr {
+                    values[7] += 4.;
+                }
                 use wgpu::util::DeviceExt;
                 let constants: Vec<u8> = values
                     .iter()
@@ -355,8 +418,11 @@ impl Decoder {
         );
         report.display_rgb_bit_depth = self.output_depth;
         report.adapter = Some(self.context.adapter_name.clone());
-        report.presentation_mode =
-            Some("Vulkan / AutoNoVsync requested, maximum frame latency 1 requested");
+        report.presentation_mode = Some(if self.hdr {
+            "Vulkan HDR10 / BT.2020 PQ"
+        } else {
+            "Vulkan / AutoNoVsync requested, maximum frame latency 1 requested"
+        });
         if let Some(frame) = &self.frame {
             report.width = Some(frame.size.0);
             report.height = Some(frame.size.1);
@@ -445,6 +511,7 @@ fn startup_and_rebuild_do_not_report_an_assumed_decoder_format() {
     let mut report = crate::video_output::Snapshot::default();
     for (codec, format, depth) in [
         (Codec::H264, Format::NV12, 8),
+        (Codec::Av1, Format::NV12, 8),
         (
             Codec::Hevc,
             Format {

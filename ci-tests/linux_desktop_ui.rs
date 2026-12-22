@@ -78,7 +78,7 @@ fn camera_transitions_respect_permissions_and_explicit_input() {
 }
 
 #[test]
-fn incompatible_saved_video_keeps_resolution_and_bit_depth() {
+fn av1_hdr_preferences_survive_loading_without_enabling_evohevc() {
     use evoparseq_core::config::{Video, VideoCodec};
     let mut video = Video {
         codec: VideoCodec::Av1,
@@ -88,8 +88,8 @@ fn incompatible_saved_video_keeps_resolution_and_bit_depth() {
     };
     let size = (video.width, video.height);
     platform::normalize_video(&mut video);
-    assert_eq!(video.codec, VideoCodec::Hevc);
-    assert!(video.ten_bit && !video.hdr);
+    assert_eq!(video.codec, VideoCodec::Av1);
+    assert!(video.ten_bit && video.hdr);
     assert_eq!((video.width, video.height), size);
     video.evohevc = true;
     platform::normalize_video(&mut video);

@@ -800,7 +800,6 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                     },
                     evoparseq_core::config::VideoCodec::ALL
                         .iter()
-                        .filter(|c|cfg!(windows) || **c != evoparseq_core::config::VideoCodec::Av1)
                         .map(|c| c.label().to_string())
                         .chain(cfg!(windows).then(|| desktop::EVOHEVC.to_string()))
                         .collect(),
@@ -829,7 +828,7 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                 toggler(app.edit.video.hdr)
                     .label("HDR · requires an active HDR display")
                     .on_toggle_maybe(
-                        (cfg!(windows) && enabled
+                        (enabled
                             && !app.edit.video.evohevc
                             && app.edit.video.codec != evoparseq_core::config::VideoCodec::H264)
                             .then_some(Message::Hdr)

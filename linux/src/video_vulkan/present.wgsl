@@ -34,6 +34,15 @@ struct Settings { crop: vec4<f32>, range: vec4<f32> }
         y = (y - select(16.0, 64.0, p010) / maximum) * (maximum / select(219.0, 876.0, p010));
         uv *= maximum / select(224.0, 896.0, p010);
     }
+    // HDR10 carries PQ-coded components. Convert BT.2020 non-constant
+    // luminance directly to nonlinear RGB for the ST2084 swapchain.
+    if (flags & 4u) != 0u {
+        let pq = vec3<f32>(
+            y + 1.4746 * uv.y,
+            y - 0.164553 * uv.x - 0.571353 * uv.y,
+            y + 1.8814 * uv.x);
+        return vec4<f32>(clamp(pq, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+    }
     var rgb = clamp(vec3<f32>(
         y + 1.5748 * uv.y,
         y - 0.187324 * uv.x - 0.468124 * uv.y,

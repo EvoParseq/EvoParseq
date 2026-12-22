@@ -48,6 +48,7 @@ modules:
       - install -Dm644 linux/vendor/smithay-clipboard/LICENSE /app/share/licenses/evoparseq/smithay-clipboard-MIT
       - install -Dm644 linux/vendor/wgpu-hal/LICENSE.MIT /app/share/licenses/evoparseq/wgpu-hal-MIT
       - install -Dm644 linux/vendor/wgpu-hal/LICENSE.APACHE /app/share/licenses/evoparseq/wgpu-hal-APACHE
+      - install -Dm644 linux/flatpak/CROS-CODECS-LICENSE /app/share/licenses/evoparseq/CROS-CODECS-LICENSE
       - install -Dm644 linux/tests/data/LOWLAT-LICENSE /app/share/licenses/evoparseq/LOWLAT-LICENSE
       # https://github.com/pdeljanov/Symphonia/blob/v0.5.5/LICENSE (absent from the core crate)
       - install -Dm644 linux/flatpak/SYMPHONIA-MPL-2.0.txt /app/share/licenses/evoparseq/SYMPHONIA-MPL-2.0.txt

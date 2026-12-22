@@ -24,6 +24,7 @@ ashpd = { version = "=0.13.13", default-features = false, features = ["tokio", "
 ring = "=0.17.14"
 sha2 = "0.10"
 ash = "0.38"
+cros-codecs = { version = "=0.0.6", default-features = false }
 lowlat-decode = { git = "https://github.com/nomi-san/lowlat", rev = "5f8db5689e55de0d396b0520824caa9fc053dd86" }
 pipewire = { version = "=0.8.0", features = ["v0_3_49"] }
 symphonia = { version = "=0.5.5", default-features = false, features = ["aac"] }

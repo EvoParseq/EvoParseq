@@ -556,7 +556,7 @@ fn isolated_linux_wayland_session() {
     let (device, queue) = runtime
         .block_on(adapter.request_device(&Default::default()))
         .unwrap();
-    let config = super::configure_surface(&surface, &adapter, &device, (640, 360)).unwrap();
+    let config = super::configure_surface(&surface, &adapter, &device, (640, 360), false).unwrap();
     assert_eq!(config.present_mode, wgpu::PresentMode::AutoNoVsync);
     assert_eq!(config.desired_maximum_frame_latency, 1);
     // Inject presentation errors, then acquire and present on the real recovered surface.
@@ -567,8 +567,8 @@ fn isolated_linux_wayland_session() {
             surface,
             &gpu,
             &native,
-            &adapter,
-            &device,
+            (&adapter, &device),
+            false,
             &config,
         )
         .unwrap();
