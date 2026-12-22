@@ -246,7 +246,6 @@ impl Controller {
         }
     }
     // Ease back from half an ACK bitmap to a full one over one second.
-    #[cfg(any(all(windows, feature = "host-capture"), test))]
     pub(crate) fn burst_threshold(&self, now: u64) -> Option<usize> {
         let age = now.checked_sub(self.last_cluster?)?;
         (age < 1_000_000).then(|| 32 + (age / 31_250) as usize)
@@ -259,17 +258,29 @@ impl Controller {
         if parts < 2 {
             return 0;
         }
+
         if self.parity_rows < 2 || reference || self.burst_threshold(now).is_some() {
             return self.parity_rows;
         }
         // Two rows on two to four packets cost at least half the data.
         // On a short path, also shed the extra row when a full second
         // has passed without a cluster and a retry can still fit.
-        if parts <= 4 || self.rtt_us().is_some_and(|rtt| rtt < 25_000) {
+        if parts <= 4
+            || self
+                .rtt_us()
+                .is_some_and(|rtt| rtt.saturating_add(self.variation.saturating_mul(2)) < 25_000)
+        {
             1
         } else {
             2
         }
+    }
+    // Both planning and actual dequeue must include the same path margin.
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub(crate) fn repair_rtt(&self) -> u64 {
+        self.rtt_us()
+            .unwrap_or(50_000)
+            .saturating_add(self.jitter_us().unwrap_or(0).min(10_000) * 2)
     }
     pub fn parity_rows(&self) -> u8 {
         self.parity_rows
@@ -484,7 +495,9 @@ impl Controller {
         }
         let old_rows = self.parity_rows;
         if !report.nacks().is_empty() || pressure || report.request_idr {
-            self.parity_rows = if report.nacks().len() >= 2 {
+            self.parity_rows = if report.nacks().len() >= 2
+                || (report.request_idr && self.burst_threshold(now).is_some())
+            {
                 2
             } else {
                 self.parity_rows.max(1)
@@ -629,10 +642,24 @@ impl Controller {
                 self.last_loss_cut = Some(now);
                 let bitmap_only =
                     !constrained && self.evidence.holes > 0 && self.evidence.expired_nacks == 0;
-                let percent = match (bitmap_only, repeated) {
-                    (true, true) => 90,
-                    (true, false) | (false, true) => 85,
-                    (false, false) => 70,
+                // A single aged selective hole in an application-limited,
+                // low-delay flight warrants a small cut. Preserve the stronger
+                // response to clusters, queueing and exhausted links.
+                let isolated = !constrained
+                    && !saturated
+                    && !smoothed_queue
+                    && self.evidence.expired_nacks == 1
+                    && self.evidence.holes == 0
+                    && self.burst_threshold(now).is_none()
+                    && sample.is_some();
+                let percent = if isolated {
+                    90
+                } else {
+                    match (bitmap_only, repeated) {
+                        (true, true) => 90,
+                        (true, false) | (false, true) => 85,
+                        (false, false) => 70,
+                    }
                 };
                 (u64::from(self.rate) * percent / 100) as u32
             } else if constrained {
@@ -965,6 +992,38 @@ mod tests {
         assert!(!c.pressure);
     }
 
+    #[test]
+    fn variable_paths_keep_fec_and_discount_late_repairs() {
+        let mut c = Controller::new(100_000_000, 0).unwrap();
+        assert_eq!(c.repair_rtt(), 50000);
+        c.min_rtt = Some(5000);
+        c.rtt = 15000;
+        c.variation = 6000;
+        c.parity_rows = 2;
+        assert_eq!(c.repair_rtt(), 27000);
+        assert_eq!(c.unit_rows(0, 40, false), 2);
+        c.variation = 20000;
+        assert_eq!(c.repair_rtt(), 35000);
+        c.variation = 100;
+        assert_eq!(c.unit_rows(0, 40, false), 1);
+        c.last_cluster = Some(100);
+        c.parity_rows = 1;
+        c.sent(1, 1000, 100).unwrap();
+        let mut f = report(1);
+        f.request_idr = true;
+        c.feedback(f, 5000).unwrap();
+        assert_eq!(c.parity_rows(), 2);
+    }
+    #[test]
+    fn isolated_expired_nack_reduces_rate_without_full_burst_cut() {
+        let mut c = Controller::new(40_000_000, 0).unwrap();
+        c.rate = c.cap;
+        c.sent(1, 1000, 195000).unwrap();
+        c.evidence.expired_nacks = 1;
+        c.pressure = true;
+        c.feedback(report(1), 200000).unwrap();
+        assert_eq!(c.rate, 36_000_000);
+    }
     #[test]
     fn protection_tracks_unit_cost_clusters_and_retry_latency() {
         let mut c = Controller::new(100_000_000, 0).unwrap();

@@ -1213,6 +1213,10 @@ async fn send_worker(
                     let extra=pressure.spacing(wire_us,video.fps,!keyframe && chunk.is_none() && threshold.is_some());
                     worker.meters.suggest_spacing(extra);
                 }
+                if keyframe && chunk.is_none() && parts>=32 && (rows>0 || threshold.is_some())
+                    && pacer.shape_recovery(queued_at_us,unit_wire,budget_10ms,controller.repair_rtt().div_ceil(2)) {
+                    trimmed_bursts+=1;
+                }
                 if !keyframe && chunk.is_none() && threshold.is_some()
                     && pacer.serialization_us(queued_at_us,unit_wire)==0 {
                     gate=BurstGate::plan(queued_at_us,parts,threshold,wire_us,budget_10ms);
@@ -1225,7 +1229,7 @@ async fn send_worker(
                 let now=woke.saturating_duration_since(start).as_micros() as u64;
                 let wake_late_us=woke.saturating_duration_since(wake).as_micros() as u64;
                 if pending.is_some(){send_wake_peak_us=send_wake_peak_us.max(wake_late_us);}
-                if let Some((index,queued))=outbox.ready(now,controller.rtt_us().unwrap_or(50_000),&pacer,pending.as_ref()){
+                if let Some((index,queued))=outbox.ready(now,controller.repair_rtt(),&pacer,pending.as_ref()){
                     let queued_wire=queued.bytes().len()+64;
                     let at=pacer.schedule(now,queued_wire)?;
                     if at>now{wake=start+Duration::from_micros(at.min(queued.expires));continue;}
@@ -1318,7 +1322,7 @@ async fn send_worker(
                 let report=Feedback::decode(payload)?;let old=controller.bitrate();let now=start.elapsed().as_micros() as u64;
                 controller.feedback(report,now).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=feedback_window"))?;repair.level(controller.parity_rows(),now);
                 outbox.acknowledge(report.ack);
-                if !report.request_idr {for _ in 0..4{if !outbox.can_plan(datagram) || !repair.retry_requested(pending.as_mut(),Request{ack:report.ack,missing:report.nacks(),now,rtt:controller.rtt_us().unwrap_or(50_000)},payload_limit,&mut extra)?{break;}outbox.push(&extra,repair.deadline(),Kind::Retry)?;wake=Instant::now();}}
+                if !report.request_idr {for _ in 0..4{if !outbox.can_plan(datagram) || !repair.retry_requested(pending.as_mut(),Request{ack:report.ack,missing:report.nacks(),now,rtt:controller.repair_rtt()},payload_limit,&mut extra)?{break;}outbox.push(&extra,repair.deadline(),Kind::Retry)?;wake=Instant::now();}}
                 if report.request_idr {
                     let admitted=if video.codec==crate::config::VideoCodec::Av1 {key_requests.av1_request(now,report.ack,controller.rtt_us(),false)}else{
                         key_requests.fixed_feedback(now,controller.rtt_us(),need_idr || pending.as_ref().is_some_and(|s|s.header.keyframe),report.ack)
@@ -1495,6 +1499,58 @@ impl Av1Recovery {
         }
     }
 }
+// Application-side intervals only. Neither socket wakeups nor packet
+// completion timestamps establish physical packet loss.
+#[derive(Default)]
+struct ReceiveTiming {
+    last_video: Option<(u32, u32, u64)>,
+    handling_since: Option<u64>,
+    gap: u64,
+    handling: u64,
+    report_at: u64,
+}
+impl ReceiveTiming {
+    fn video(&mut self, generation: u32, frame: u32, now: u64) {
+        if let Some((g, f, at)) = self.last_video.replace((generation, frame, now)) {
+            if g == generation && f == frame {
+                self.gap = self.gap.max(now.saturating_sub(at));
+            }
+        }
+        self.handling_since = Some(now);
+    }
+    fn finish(&mut self, clock: impl FnOnce() -> u64) {
+        let Some(at) = self.handling_since.take() else {
+            return;
+        };
+        let now = clock();
+        self.handling = self.handling.max(now.saturating_sub(at));
+        if now >= self.report_at {
+            if self.report_at != 0 {
+                log::info!(target:crate::diagnostics::TARGET,"video_receive_window intra_unit_read_gap_peak_us={} handler_peak_us={}",self.gap,self.handling);
+                self.gap = 0;
+                self.handling = 0;
+            }
+            self.report_at = now.saturating_add(1_000_000);
+        }
+    }
+}
+#[test]
+fn read_gaps_exclude_idle_between_frames_and_track_handler_separately() {
+    let mut t = ReceiveTiming::default();
+    t.finish(|| panic!());
+    t.video(1, 1, 1);
+    t.finish(|| 4);
+    t.video(1, 1, 40);
+    t.finish(|| 50);
+    t.video(1, 2, 1000);
+    t.finish(|| 1005);
+    t.video(2, 2, 2000);
+    t.finish(|| 2001);
+    assert_eq!((t.gap, t.handling), (39, 10));
+    t.video(2, 3, 2000000);
+    t.finish(|| 2000010);
+    assert_eq!((t.gap, t.handling), (0, 0));
+}
 async fn receive_frames(
     connection: &DTLSConn,
     sink: &mut impl VideoSink,
@@ -1523,10 +1579,12 @@ async fn receive_frames(
     let mut want_idr = false;
     let mut last_request = 0u64;
     let mut last_repair_check = 0u64;
+    let mut timing = ReceiveTiming::default();
     let mut first_packet = true;
     let mut first_frame = true;
     let mut generation = None;
     loop {
+        timing.finish(|| start.elapsed().as_micros() as u64);
         let repair_due = ack.newest.and(assembly.next_repair_us(last_repair_check));
         let assembly_due = assembly.next_deadline_us();
         let next = cadence
@@ -1610,6 +1668,7 @@ async fn receive_frames(
             log::info!(target:crate::diagnostics::TARGET,"first_video_datagram parts={} keyframe={} budget_ms={}",header.parts,header.keyframe,u64::from(header.budget_10ms)*10);first_packet=false;
         }
         if header.channel==Channel::Video && ack.observe(header.sequence){
+            timing.video(header.generation,header.frame,now);
             if ack.newest==Some(header.sequence){newest_at=now;}
             cadence.packet(now);
             if ack.previous&3==1 && header.part>=2{cadence.force(now);}

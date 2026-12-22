@@ -216,6 +216,30 @@ impl Pacer {
         self.last_us = now;
         full > target
     }
+    // Cap accumulated tokens on large recovery pictures only. Leave
+    // enough credit to fit the existing TTL including one-way transit.
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub(crate) fn shape_recovery(&mut self, now: u64, bytes: usize, ttl: u8, transit: u64) -> bool {
+        let rate = u128::from(self.bitrate);
+        let slack = (u64::from(ttl) * 10_000).saturating_sub(transit.saturating_add(3_000));
+        let cost = bytes as u128 * 8_000_000;
+        if cost < rate * 6_000 || slack == 0 {
+            return false;
+        }
+        let available = self
+            .credit
+            .saturating_add(u128::from(now.saturating_sub(self.last_us)) * rate)
+            .min(self.capacity());
+        let target = (rate * 3_000)
+            .max(1500 * 8_000_000)
+            .max(cost.saturating_sub(rate * u128::from(slack)));
+        if target >= available {
+            return false;
+        }
+        self.credit = target;
+        self.last_us = self.last_us.max(now);
+        true
+    }
     // Estimate without spending the tokens the packet loop will reserve.
     pub fn serialization_us(&self, now: u64, bytes: usize) -> u64 {
         let rate = u128::from(self.bitrate);
@@ -254,6 +278,19 @@ impl Pacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_shaping_never_creates_tokens_or_extends_deadlines() {
+        let mut p = Pacer::new(8_000_000).unwrap();
+        assert!(!p.shape_recovery(0, 2000, 5, 5000));
+        assert!(!p.shape_recovery(0, 19000, 1, 7000));
+        assert!(p.shape_recovery(0, 19000, 2, 5000));
+        assert_eq!(p.serialization_us(0, 19000), 12000);
+        assert!(!p.shape_recovery(0, 20000, 2, 5000));
+        assert!(p.shape_recovery(20000, 19000, 5, 5000));
+        assert_eq!(p.serialization_us(20000, 19000), 16000);
+        assert_eq!(p.schedule(20000, 1200).unwrap(), 20000);
+    }
+
     #[test]
     fn wan_trim_only_limits_idle_refills_during_protection() {
         let mut p = Pacer::new(8_000_000).unwrap();

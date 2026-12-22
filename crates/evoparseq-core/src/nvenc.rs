@@ -268,6 +268,29 @@ fn initialization(video: Video, config: &mut NV_ENC_CONFIG) -> NV_ENC_INITIALIZE
         ..pod()
     }
 }
+#[derive(Default)]
+struct RecoveryQuality {
+    rate: u32,
+    last: Option<(std::time::Instant, u64)>,
+    unsupported: bool,
+}
+impl RecoveryQuality {
+    // Limit only repeated recovery IDRs. The decoder's Main profile
+    // accepts QP through 29. Byte size remains content-dependent.
+    fn target(&self, fps: u32, current: u32) -> u32 {
+        let Some((at, bytes)) = self.last else {
+            return 19;
+        };
+        if at.elapsed().as_secs() >= 2 || self.rate == 0 {
+            return 19;
+        }
+        let budget = u64::from(self.rate) / 8 / u64::from(fps);
+        if bytes <= budget {
+            return current;
+        }
+        (current + if bytes > budget * 2 { 5 } else { 3 }).min(29)
+    }
+}
 struct Resource {
     handle: NV_ENC_REGISTERED_PTR,
     texture: ID3D11Texture2D,
@@ -285,6 +308,7 @@ pub(crate) struct Encoder {
     rows: u32,
     initialized: bool,
     force: Cell<bool>,
+    recovery: RecoveryQuality,
     // NVENC binds the original D3D11 device; retain it until encoder destruction.
     _device: ID3D11Device,
 }
@@ -312,6 +336,10 @@ impl Encoder {
             rows,
             initialized: false,
             force: Cell::new(true),
+            recovery: RecoveryQuality {
+                rate: video.bitrate,
+                ..Default::default()
+            },
             _device: device.clone(),
         };
         // SAFETY: table entries were checked, parameter versions match one API
@@ -496,7 +524,11 @@ impl Encoder {
         self.force.set(true);
     }
     pub(crate) fn set_bitrate(&mut self, bitrate: u32) -> Result<()> {
-        if self.video.evohevc || bitrate == self.video.bitrate {
+        if self.video.evohevc {
+            self.recovery.rate = bitrate;
+            return Ok(());
+        }
+        if bitrate == self.video.bitrate {
             return Ok(());
         }
         let video = Video {
@@ -524,11 +556,40 @@ impl Encoder {
         self.video = video;
         Ok(())
     }
+    fn recovery_quality(&mut self) {
+        if !self.video.evohevc || self.recovery.unsupported || !self.force.get() {
+            return;
+        }
+        let mut config = *self.config;
+        let qp = self
+            .recovery
+            .target(self.video.fps, config.rcParams.constQP.qpIntra);
+        if qp == config.rcParams.constQP.qpIntra {
+            return;
+        }
+        config.rcParams.constQP.qpIntra = qp;
+        let mut params = NV_ENC_RECONFIGURE_PARAMS {
+            version: VERSION.reconfigure_params_ver(),
+            reInitEncodeParams: initialization(self.video, &mut config),
+            ..pod()
+        };
+        // SAFETY: the previous bitstream has been unlocked and its input
+        // unmapped. The configuration remains live throughout this call.
+        let rc =
+            unsafe { (self.api.table.nvEncReconfigureEncoder.unwrap())(self.session, &mut params) };
+        if rc == NVENCSTATUS::SUCCESS {
+            *self.config = config;
+        } else {
+            self.recovery.unsupported = true;
+        }
+        log::info!(target:crate::diagnostics::TARGET,"nvenc_recovery requested_intra_qp={qp} status={} rate={}",rc.0,self.recovery.rate);
+    }
     pub(crate) fn encode(
         &mut self,
         texture: &ID3D11Texture2D,
         timestamp: u64,
     ) -> Result<(Vec<u8>, u64)> {
+        self.recovery_quality();
         // SAFETY: GPU samples belong to the same device as this session. They
         // are held by the caller until blocking bitstream completion and unmap.
         unsafe {
@@ -656,6 +717,12 @@ impl Encoder {
                     && locked.pictureType != NV_ENC_PIC_TYPE::BI,
                 "NVENC returned a reordered B-frame"
             );
+            if self.video.evohevc && locked.pictureType == NV_ENC_PIC_TYPE::IDR {
+                self.recovery.last = Some((
+                    std::time::Instant::now(),
+                    u64::from(locked.bitstreamSizeInBytes),
+                ));
+            }
             let data = std::slice::from_raw_parts(
                 locked.bitstreamBufferPtr.cast::<u8>(),
                 locked.bitstreamSizeInBytes as usize,
@@ -865,6 +932,7 @@ mod tests {
         timestamp: u64,
         flags: Vec<u32>,
         malformed: u8,
+        compute: bool,
     }
     thread_local! { static TRACE: RefCell<Trace> = RefCell::new(Trace::default()); }
     fn call(name: &'static str) -> NVENCSTATUS {
@@ -897,7 +965,7 @@ mod tests {
     ) -> NVENCSTATUS {
         assert_eq!(
             codec,
-            if TRACE.with(|t| t.borrow().malformed == 5) {
+            if TRACE.with(|t| t.borrow().malformed == 5 || t.borrow().compute) {
                 NV_ENC_CODEC_HEVC_GUID
             } else {
                 NV_ENC_CODEC_H264_GUID
@@ -918,7 +986,10 @@ mod tests {
         assert_eq!(config.frameIntervalP, 1);
         if (*params).encodeGUID == NV_ENC_CODEC_HEVC_GUID {
             assert_eq!(config.profileGUID, NV_ENC_HEVC_PROFILE_MAIN_GUID);
-            assert_eq!((*params).reportSliceOffsets(), 1);
+            assert_eq!(
+                (*params).reportSliceOffsets(),
+                u32::from(!TRACE.with(|t| t.borrow().compute))
+            );
         } else {
             assert_eq!(config.profileGUID, NV_ENC_H264_PROFILE_HIGH_GUID);
         }
@@ -1263,6 +1334,45 @@ mod tests {
         let (whole, _) = encoder.encode(&texture, 12340).unwrap();
         assert_eq!(whole, BYTES);
         assert!(encoder.drain_picture().is_none());
+    }
+    #[test]
+    fn repeated_recovery_limits_intra_only_and_handles_driver_rejection() {
+        use std::time::{Duration, Instant};
+        for fail in [None, Some("reconfigure")] {
+            reset(fail);
+            TRACE.with(|t| t.borrow_mut().compute = true);
+            let d = device();
+            let video = Video {
+                codec: VideoCodec::Hevc,
+                evohevc: true,
+                ..Video::default()
+            };
+            let mut enc = Encoder::with_api(api(), &d, video, 0).unwrap();
+            enc.set_bitrate(48_000_000).unwrap();
+            let tex = texture(&d);
+            enc.encode(&tex, 1000).unwrap();
+            assert!(enc.recovery.last.is_some());
+            enc.recovery.last = Some((Instant::now(), 300000));
+            enc.request_keyframe();
+            enc.encode(&tex, 2000).unwrap();
+            assert_eq!(enc.config.rcParams.constQP.qpInterP, 24);
+            assert_eq!(
+                enc.config.rcParams.constQP.qpIntra,
+                if fail.is_some() { 19 } else { 24 }
+            );
+            assert_eq!(enc.recovery.unsupported, fail.is_some());
+            enc.recovery.last = Some((Instant::now(), 150000));
+            assert_eq!(enc.recovery.target(60, 28), 29);
+            assert_eq!(enc.recovery.target(60, 19), 22);
+            enc.recovery.last = Some((Instant::now() - Duration::from_secs(3), 300000));
+            enc.request_keyframe();
+            enc.encode(&tex, 3000).unwrap();
+            assert_eq!(enc.config.rcParams.constQP.qpIntra, 19);
+            assert_eq!(
+                calls().iter().filter(|v| **v == "reconfigure").count(),
+                if fail.is_some() { 1 } else { 2 }
+            );
+        }
     }
     #[test]
     fn nvenc_d3d11_registration_timestamps_keyframes_bitrate_and_cleanup() {
