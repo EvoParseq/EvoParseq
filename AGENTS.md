@@ -15,6 +15,14 @@ The user's standing requirement is to keep current and future development standa
 - The WebRTC-default/lowlat-alternative requirement below applies to the legacy client. It does not require either streaming protocol in this branch's new EvoParseq-only client. Continue to implement ICE/STUN/TURN using documented, standards-compliant behavior.
 - Use one connection flow for LAN, VPN and Internet access, with direct connectivity preferred and Cloudflare TURN fallback. Target 3–4 seconds to the first image; report measurements and remaining limitations rather than promising this timing on every network.
 
+## Shared Rust core and native hardware paths
+
+These rules apply to current and future changes.
+
+- Implement networking once in the shared Rust core used by the Windows client, Linux Flatpak client and Windows host. Each endpoint must automatically receive all changes applicable to its role through that implementation. Keep protocol state, packet handling, pacing, recovery, congestion policy and timing decisions there. Keep sender and receiver responsibilities distinct. Verify the affected paths in all three builds and test the shared behavior in GitHub CI.
+- Share all platform-independent logic in Rust. Separate only the code that must call a specific operating system, driver or hardware API. Keep adapters thin and reuse the same state, validation and policy across them. Avoid parallel platform implementations and extra queues, conversions or buffering between the core and adapters.
+- On both Windows and Linux, prefer the shortest supported hardware path for capture, encoding, decoding and presentation. Never read live video pixels back to the CPU. Use the original GPU surfaces directly wherever possible. Allow a GPU image copy only when a required operation cannot use the original surface. Document the specific API or format constraint, where the copy occurs and its cost. Keep necessary conversion in the output pass where supported. Verify hardware paths and copy claims with evidence.
+
 ## Shared development requirements
 
 - Use W3C/IETF standards for WebRTC, ICE, STUN and TURN behavior. Preserve native WebIDL validation and the client's connection policy.
