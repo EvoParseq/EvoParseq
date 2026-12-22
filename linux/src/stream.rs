@@ -229,6 +229,110 @@ fn recover_surface(
     Ok(surface)
 }
 
+#[derive(Default)]
+struct PlaybackStats {
+    rates: crate::video_rates::RateSampler,
+    last_present: Option<Instant>,
+    display: crate::video_output::Snapshot,
+}
+impl PlaybackStats {
+    fn presented(&mut self, at: Instant) {
+        if let Some(last) = self.last_present.replace(at) {
+            let interval = at.duration_since(last);
+            self.display.record_present_gap(
+                interval,
+                interval >= Duration::from_millis(25)
+                    && evoparseq_core::diagnostics::active_relay_refreshes() > 0,
+            );
+        }
+    }
+    fn publish(
+        &mut self,
+        window: &Window,
+        now: Instant,
+        mut snapshot: crate::video_output::Snapshot,
+    ) {
+        snapshot.local_timing.present_interval = self.display.local_timing.present_interval.clone();
+        snapshot.present_gaps_25ms = self.display.present_gaps_25ms;
+        snapshot.gaps_during_refresh = self.display.gaps_during_refresh;
+        snapshot.throughput = self.rates.sample(now, &snapshot);
+        crate::decoder_diagnostics::record(&snapshot, &window.panel.client_load);
+        *window.video_report.lock().unwrap() = Some(snapshot);
+    }
+}
+fn session_sample(
+    window: &Window,
+    extent: (u32, u32),
+    size: (u32, u32),
+    source: (u32, u32),
+) -> serde_json::Value {
+    let state = window.panel.state();
+    let negotiated = window
+        .panel
+        .stats
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|s| s.pad_protocol.map(|enabled| enabled && s.permissions[0]));
+    let connected = window.panel.pads.lock().unwrap().iter().flatten().count();
+    serde_json::json!({
+        "buffer_extent":extent,"video_extent":size,"source":source,
+        "split_transport":window.panel.split_picture.load(Ordering::Relaxed),
+        "split_after_encode":window.panel.split_after_encode.load(Ordering::Relaxed),
+        "input":state.input,"focus":window.focused.load(Ordering::Acquire),
+        "pad_negotiated":negotiated,"pad_active":negotiated.map(|ok|ok&&window.controller_active()),"connected_pads":connected,
+    })
+}
+#[test]
+fn measured_session_reports_keep_input_permission_and_local_video_timing_separate() {
+    let window = Window::new(Default::default());
+    let mut stats = PlaybackStats::default();
+    let t = Instant::now();
+    let sample = || session_sample(&window, (1600, 900), (1280, 720), (1920, 1080));
+    assert!(sample()["pad_negotiated"].is_null());
+    window.focused.store(true, Ordering::Release);
+    window
+        .panel
+        .change(|s| s.input = evoparseq_core::control::ABSOLUTE);
+    *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
+        pad_protocol: Some(true),
+        permissions: [true, false, false],
+        ..Default::default()
+    });
+    window.panel.split_picture.store(true, Ordering::Relaxed);
+    assert_eq!(sample()["pad_active"], true);
+    assert_eq!(sample()["split_transport"], true);
+    assert_eq!(sample()["connected_pads"], 0);
+    window.focused.store(false, Ordering::Release);
+    assert_eq!(sample()["pad_active"], false);
+    assert_eq!(sample()["pad_negotiated"], true);
+    let mut report = crate::video_output::Snapshot::default();
+    report.record_decoder_input(30);
+    stats.publish(&window, t, report.clone());
+    assert!(
+        window
+            .video_report
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .throughput
+            .is_none()
+    );
+    stats.presented(t);
+    stats.presented(t + Duration::from_millis(30));
+    report.record_decoder_input(125_000);
+    report.frames_decoded = 60;
+    report.frames_presented = 59;
+    stats.publish(&window, t + Duration::from_secs(1), report);
+    let report = window.video_report.lock().unwrap().take().unwrap();
+    let rates = report.throughput.unwrap();
+    assert_eq!(rates.decoded_fps, 60.);
+    assert_eq!(rates.presentation_fps, 59.);
+    assert_eq!(rates.decoder_input_mbps, Some(1.));
+    assert_eq!(report.present_gaps_25ms, 1);
+    assert_eq!(report.local_timing.present_interval.count, 1);
+}
 pub fn run(
     window: Arc<Window>,
     settings: Settings,
@@ -282,9 +386,7 @@ pub fn run(
         let socket = register_display(&native)?;
         let mut generation = 0;
         let mut sample = Instant::now();
-        let mut rates = crate::video_rates::RateSampler::default();
-        let mut last_present = None;
-        let mut display = crate::video_output::Snapshot::default();
+        let mut stats = PlaybackStats::default();
         while !window.closing.load(Ordering::Acquire) {
             native.dispatch()?;
             let extent = native.buffer_size();
@@ -297,30 +399,14 @@ pub fn run(
                 let mut snapshot = window.frames.lock().unwrap().report.clone();
                 decoder.available()?;
                 decoder.snapshot(&mut snapshot);
-                snapshot.local_timing.present_interval =
-                    display.local_timing.present_interval.clone();
-                snapshot.present_gaps_25ms = display.present_gaps_25ms;
-                snapshot.gaps_during_refresh = display.gaps_during_refresh;
-                snapshot.throughput = rates.sample(now, &snapshot);
-
-                crate::decoder_diagnostics::record(&snapshot, &window.panel.client_load);
+                stats.publish(&window, now, snapshot);
                 if crate::event_log::enabled() {
-                    let state = window.panel.state();
-                    let pad_allowed = window.panel.pad_status.lock().unwrap().is_some();
-                    let connected = window.panel.pads.lock().unwrap().iter().flatten().count();
                     crate::event_log::record(
                         "INFO",
                         "linux_session_sample",
-                        serde_json::json!({
-                            "buffer_extent":extent,"video_extent":native.size,"source":native.source,
-                            "split_transport":window.panel.split_picture.load(Ordering::Relaxed),
-                            "split_after_encode":window.panel.split_after_encode.load(Ordering::Relaxed),
-                            "input":state.input,"focus":window.focused.load(Ordering::Acquire),
-                            "pad_negotiated":pad_allowed,"pad_active":window.controller_active(),"connected_pads":connected,
-                        }),
+                        session_sample(&window, extent, native.size, native.source),
                     );
                 }
-                *window.video_report.lock().unwrap() = Some(snapshot);
                 sample = now + Duration::from_secs(1);
             }
             let mut deadline = sample;
@@ -362,13 +448,7 @@ pub fn run(
                         }
                     };
                     if shown {
-                        let at = Instant::now();
-                        if let Some(last) = last_present.replace(at) {
-                            display.record_present_gap(
-                                at.duration_since(last),
-                                evoparseq_core::diagnostics::active_relay_refreshes() > 0,
-                            );
-                        }
+                        stats.presented(Instant::now());
                         window.shown.store(true, Ordering::Release);
                     }
                 }

@@ -67,8 +67,61 @@ pub struct Devices {
     updated: Instant,
     observed: Option<(i32, usize, usize)>,
 }
+// Only allow-listed capability fields leave the sandbox metadata parser.
+fn sandbox_info(text: &str) -> serde_json::Value {
+    let mut group = "";
+    let mut version = None;
+    let mut access = None;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            group = line;
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match (group, key) {
+            ("[Instance]", "flatpak-version")
+                if !value.is_empty()
+                    && value.len() <= 32
+                    && value.bytes().all(|b| b.is_ascii_digit() || b == b'.') =>
+            {
+                version = Some(value)
+            }
+            ("[Context]", "devices") => {
+                access = Some(value.split(';').any(|v| matches!(v, "input" | "all")))
+            }
+            _ => {}
+        }
+    }
+    serde_json::json!({"flatpak_version":version,"input_permission":access})
+}
+#[test]
+fn controller_metadata_distinguishes_denied_and_unknown_without_private_fields() {
+    for (devices, expected) in [
+        ("dri;", false),
+        ("input;dri;", true),
+        ("all;", true),
+        ("notinput;", false),
+    ] {
+        let text = format!(
+            "[Application]\nname=PrivateName\n[Context]\ndevices={devices}\n[Instance]\nflatpak-version=1.14.6\napp-path=/PrivateName"
+        );
+        let value = sandbox_info(&text);
+        assert_eq!(value["input_permission"], expected);
+        assert_eq!(value["flatpak_version"], "1.14.6");
+        assert!(!value.to_string().contains("PrivateName"));
+    }
+    assert!(sandbox_info("")["input_permission"].is_null());
+    assert!(sandbox_info("[Instance]\nflatpak-version=PrivateName")["flatpak_version"].is_null());
+}
 impl Devices {
     pub fn new() -> anyhow::Result<Self> {
+        if crate::event_log::enabled()
+            && let Ok(text) = std::fs::read_to_string("/.flatpak-info")
+        {
+            crate::event_log::record("INFO", "controller_sandbox", sandbox_info(&text));
+        }
         // SDL owns no video window here. The controller poller gates every
         // read on the Wayland stream focus and the host input permission.
         // SAFETY: both NUL-terminated strings are static.
