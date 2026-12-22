@@ -1,6 +1,8 @@
 //! Windows capture/encode bring-up. GPU BGRA -> NV12 conversion is intentional;
 //! this is GPU-resident processing, not the application's Zero copy mode.
 //! Only compressed H.264 bytes are copied into CPU memory.
+#[cfg(feature = "nvenc")]
+mod cadence;
 mod p010;
 use crate::config::Video;
 use anyhow::{anyhow, bail, ensure, Context, Result};
@@ -866,6 +868,8 @@ fn recovery_ready(retained: bool, pending: usize, requested: bool) -> bool {
 }
 /// All COM and GPU ownership stays on the creating thread; no unsafe Send impl.
 pub struct Capture {
+    #[cfg(feature = "nvenc")]
+    cadence: cadence::Monitor,
     gap: CaptureGap,
     cursorless: Option<crate::cursorless_capture::Capture>,
     cursorless_attempted: bool,
@@ -1499,6 +1503,8 @@ impl Capture {
                 frames: 0,
                 refresh: std::cell::Cell::new(true),
                 timestamp_us: None,
+                #[cfg(feature = "nvenc")]
+                cadence: cadence::Monitor::new(session_vdd),
                 gap: CaptureGap::new(),
                 next_frame: Instant::now(),
                 input_ready: false,
@@ -1785,6 +1791,16 @@ impl Capture {
                                     submitted.elapsed().as_micros().max(1) as u32,
                                     std::sync::atomic::Ordering::Relaxed,
                                 );
+                                #[cfg(feature = "nvenc")]
+                                if let Backend::Nvidia(enc) = &self.encoder {
+                                    self.cadence.record(
+                                        enc.phases_us,
+                                        info.AccumulatedFrames,
+                                        self.video.fps,
+                                        &self.output,
+                                        &self._device,
+                                    );
+                                }
                             }
                             return Ok(Some(bytes));
                         }
