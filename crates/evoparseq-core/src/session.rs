@@ -523,9 +523,12 @@ impl HostSession {
                 }
                 Err(error) => return Err(error),
             };
-        description.gpus = crate::gpu_windows::enumerate()
-            .ok()
-            .map(|gpus| gpus.into_iter().map(|g| g.preference).collect());
+        #[cfg(windows)]
+        {
+            description.gpus = crate::gpu_windows::enumerate()
+                .ok()
+                .map(|gpus| gpus.into_iter().map(|g| g.preference).collect());
+        }
         gathering.ready(endpoint, &mut description, None);
         let local_candidates = description.candidates.clone();
         let offer = Signal::new(request.session.clone(), Body::Offer { description })?;

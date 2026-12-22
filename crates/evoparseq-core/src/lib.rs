@@ -13,6 +13,11 @@ pub use clipboard::Desktop as ClipboardDesktop;
 mod clipboard_windows;
 #[cfg(windows)]
 pub mod clock;
+#[cfg(all(test, target_os = "linux", feature = "linux-client"))]
+#[path = "../../../ci-tests/linux_session_backends.rs"]
+mod test_backends;
+#[cfg(all(test, target_os = "linux", feature = "linux-client"))]
+use test_backends::{clock, sound};
 pub mod config;
 pub mod congestion;
 #[path = "../../../shared/src/connection_settings.rs"]

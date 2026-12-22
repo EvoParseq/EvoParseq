@@ -1,5 +1,5 @@
 //! Side channels share only the authenticated DTLS session with video.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use crate::sound;
 #[cfg(any(feature = "host-capture", test))]
 use crate::{congestion::Controller, control::State, media::Worker, repair::Repair};
