@@ -540,6 +540,50 @@ fn isolated_linux_wayland_session() {
         assert_eq!(native.fullscreen, fullscreen);
         native.queue.roundtrip(&mut native.state).unwrap();
     }
+    // A real session gets keyboard focus only after its first buffer is committed.
+    // Present a synthetic clear on Mesa before requesting seat constraints.
+    let gpu = crate::gui::platform::instance();
+    let surface = gpu.create_surface(native.handles.clone()).unwrap();
+    let adapter = runtime
+        .block_on(gpu.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: true,
+            compatible_surface: Some(&surface),
+            ..Default::default()
+        }))
+        .unwrap();
+    let (device, queue) = runtime
+        .block_on(adapter.request_device(&Default::default()))
+        .unwrap();
+    let config = surface.get_default_config(&adapter, 640, 360).unwrap();
+    surface.configure(&device, &config);
+    let frame = surface.get_current_texture().unwrap();
+    let view = frame.texture.create_view(&Default::default());
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+    }
+    queue.submit([encoder.finish()]);
+    frame.present();
+    let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !native.state.focused {
+        native.queue.roundtrip(&mut native.state).unwrap();
+        assert!(
+            std::time::Instant::now() < limit,
+            "Test window did not receive Wayland keyboard focus"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     let q = native.queue.handle();
     {
         let keyboard = native
@@ -612,15 +656,16 @@ fn isolated_linux_wayland_session() {
                 assert_eq!(window.panel.state().buttons, expected);
             }
         }
-        // Test the production constraint lifecycle with the compositor. An
-        // unmapped surface need not actually receive the requested lock.
+        // Reconcile each constraint with the live compositor before switching.
         let mut controls = window.controls();
         controls.capture = crate::session_controls::Capture::Both;
         window.set_controls(controls);
         native.dispatch().unwrap();
+        native.queue.roundtrip(&mut native.state).unwrap();
         assert!(native.state.confinement.is_some());
         window.panel.change(|s| s.input = RELATIVE);
         native.dispatch().unwrap();
+        native.queue.roundtrip(&mut native.state).unwrap();
         assert!(native.state.lock.is_some() && native.state.confinement.is_none());
         let proxy = native.state.relative_pointer.as_ref().unwrap().clone();
         native.state.locked = true;
