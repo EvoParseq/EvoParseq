@@ -1,0 +1,420 @@
+//! Native Wayland video window. Iced owns the desktop and all controls.
+use crate::gui::platform::Window;
+use anyhow::{Result, ensure};
+use evoparseq_core::control::{ABSOLUTE, RELATIVE};
+use raw_window_handle::*;
+use std::{
+    ptr::NonNull,
+    sync::{Arc, atomic::Ordering},
+};
+use wayland_client::{
+    Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop,
+    globals::{GlobalListContents, registry_queue_init},
+    protocol::{wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_surface},
+};
+use wayland_protocols::wp::{
+    pointer_constraints::zv1::client::{
+        zwp_locked_pointer_v1 as locked, zwp_pointer_constraints_v1 as constraints,
+    },
+    relative_pointer::zv1::client::{
+        zwp_relative_pointer_manager_v1 as relative_manager, zwp_relative_pointer_v1 as relative,
+    },
+};
+use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+pub struct Handles {
+    surface: wl_surface::WlSurface,
+    connection: Connection,
+}
+impl HasDisplayHandle for Handles {
+    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        let display = NonNull::new(self.connection.backend().display_ptr().cast())
+            .ok_or(HandleError::Unavailable)?;
+        // SAFETY: the handle borrows our owned Wayland connection.
+        Ok(unsafe {
+            DisplayHandle::borrow_raw(RawDisplayHandle::Wayland(WaylandDisplayHandle::new(
+                display,
+            )))
+        })
+    }
+}
+impl HasWindowHandle for Handles {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        let surface =
+            NonNull::new(self.surface.id().as_ptr().cast()).ok_or(HandleError::Unavailable)?;
+        // SAFETY: wgpu retains Handles and its live connection until surface teardown.
+        Ok(unsafe {
+            WindowHandle::borrow_raw(RawWindowHandle::Wayland(WaylandWindowHandle::new(surface)))
+        })
+    }
+}
+pub struct Native {
+    pub connection: Connection,
+    pub handles: Arc<Handles>,
+    pub source: (u32, u32),
+    pub size: (u32, u32),
+    queue: EventQueue<State>,
+    state: State,
+    fullscreen: bool,
+    top: xdg_toplevel::XdgToplevel,
+}
+struct State {
+    window: Arc<Window>,
+    size: (u32, u32),
+    source: (u32, u32),
+    configured: bool,
+    focused: bool,
+    pointer: Option<wl_pointer::WlPointer>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    relative: Option<relative_manager::ZwpRelativePointerManagerV1>,
+    constraints: Option<constraints::ZwpPointerConstraintsV1>,
+    lock: Option<locked::ZwpLockedPointerV1>,
+    locked: bool,
+    remainder: [f64; 2],
+}
+impl Native {
+    pub fn new(window: Arc<Window>, source: (u32, u32)) -> Result<Self> {
+        let connection = Connection::connect_to_env()?;
+        let (globals, mut queue) = registry_queue_init::<State>(&connection)?;
+        let q = &queue.handle();
+        let compositor: wl_compositor::WlCompositor = globals.bind(q, 1..=4, ())?;
+        let wm: xdg_wm_base::XdgWmBase = globals.bind(q, 1..=3, ())?;
+        let surface = compositor.create_surface(q, ());
+        let shell = wm.get_xdg_surface(&surface, q, ());
+        let top = shell.get_toplevel(q, ());
+        top.set_title("EvoParseq".into());
+        top.set_app_id("io.github.vampywiz17.EvoParseq".into());
+        let mut state = State {
+            window,
+            size: (source.0.min(1280), source.1.min(720)),
+            source,
+            configured: false,
+            focused: false,
+            pointer: None,
+            keyboard: None,
+            relative: globals.bind(q, 1..=1, ()).ok(),
+            constraints: globals.bind(q, 1..=1, ()).ok(),
+            lock: None,
+            locked: false,
+            remainder: [0.; 2],
+        };
+        let _: wl_seat::WlSeat = globals.bind(q, 5..=7, ())?;
+        surface.commit();
+        queue.roundtrip(&mut state)?;
+        ensure!(
+            state.configured,
+            "Wayland did not configure the video window"
+        );
+        let handles = Arc::new(Handles {
+            surface,
+            connection: connection.clone(),
+        });
+        Ok(Self {
+            connection,
+            handles,
+            source,
+            size: state.size,
+            queue,
+            state,
+            top,
+            fullscreen: false,
+        })
+    }
+    pub fn dispatch(&mut self) -> Result<()> {
+        self.state.source = self.source;
+        self.queue.dispatch_pending(&mut self.state)?;
+        self.size = self.state.size;
+        let window = &self.state.window;
+        let fullscreen = window.fullscreen_requested.load(Ordering::Acquire);
+        if fullscreen != self.fullscreen {
+            if fullscreen {
+                self.top.set_fullscreen(None)
+            } else {
+                self.top.unset_fullscreen()
+            }
+            self.fullscreen = fullscreen;
+        }
+        let want = self.state.focused && window.panel.state().input == RELATIVE;
+        if want && self.state.lock.is_none() {
+            if let (Some(manager), Some(pointer), Some(_)) = (
+                &self.state.constraints,
+                &self.state.pointer,
+                &self.state.relative,
+            ) {
+                self.state.lock = Some(manager.lock_pointer(
+                    &self.handles.surface,
+                    pointer,
+                    None,
+                    constraints::Lifetime::Persistent,
+                    &self.queue.handle(),
+                    (),
+                ));
+            } else if self.state.pointer.is_some() {
+                anyhow::bail!(
+                    "Relative mouse mode requires Wayland pointer constraints and relative pointer support."
+                );
+            }
+        } else if !want && let Some(lock) = self.state.lock.take() {
+            lock.destroy();
+            self.state.locked = false;
+            self.state.remainder = [0.; 2];
+        }
+        self.connection.flush()?;
+        Ok(())
+    }
+}
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+delegate_noop!(State:ignore wl_compositor::WlCompositor);
+delegate_noop!(State:ignore wl_surface::WlSurface);
+delegate_noop!(State:ignore relative_manager::ZwpRelativePointerManagerV1);
+delegate_noop!(State:ignore constraints::ZwpPointerConstraintsV1);
+macro_rules! events {
+    ($module:ident,$object:ident, |$s:ident,$obj:ident,$event:ident,$q:ident| $body:block)=>{
+        impl Dispatch<$module::$object,()> for State{
+            fn event($s:&mut Self,$obj:&$module::$object,$event:$module::Event,_:&(),_:&Connection,$q:&QueueHandle<Self>) $body
+        }
+    };
+}
+events!(xdg_wm_base, XdgWmBase, |_s, wm, event, _q| {
+    if let xdg_wm_base::Event::Ping { serial } = event {
+        wm.pong(serial);
+    }
+});
+events!(xdg_surface, XdgSurface, |s, surface, event, _q| {
+    if let xdg_surface::Event::Configure { serial } = event {
+        surface.ack_configure(serial);
+        s.configured = true;
+    }
+});
+events!(xdg_toplevel, XdgToplevel, |s, _top, event, _q| {
+    match event {
+        xdg_toplevel::Event::Close => s.window.request_stop(),
+        xdg_toplevel::Event::Configure { width, height, .. } if width > 0 && height > 0 => {
+            s.size = (width as u32, height as u32)
+        }
+        _ => {}
+    }
+});
+events!(wl_seat, WlSeat, |s, seat, event, q| {
+    if let wl_seat::Event::Capabilities {
+        capabilities: WEnum::Value(caps),
+    } = event
+    {
+        if caps.contains(wl_seat::Capability::Keyboard) {
+            s.keyboard.get_or_insert_with(|| seat.get_keyboard(q, ()));
+        } else if let Some(keyboard) = s.keyboard.take() {
+            keyboard.release();
+            s.focused = false;
+            s.window.panel.release();
+        }
+        if caps.contains(wl_seat::Capability::Pointer) {
+            if s.pointer.is_none() {
+                let pointer = seat.get_pointer(q, ());
+                if let Some(manager) = &s.relative {
+                    manager.get_relative_pointer(&pointer, q, ());
+                }
+                s.pointer = Some(pointer);
+            }
+        } else if let Some(pointer) = s.pointer.take() {
+            if let Some(lock) = s.lock.take() {
+                lock.destroy();
+            }
+            s.locked = false;
+            pointer.release();
+            s.window.panel.release();
+        }
+    }
+});
+fn scan(code: u32) -> Option<usize> {
+    Some(match code {
+        1..=83 | 86..=88 => code as usize,
+        96 => 156,
+        97 => 157,
+        98 => 181,
+        99 => 183,
+        100 => 184,
+        102 => 199,
+        103 => 200,
+        104 => 201,
+        105 => 203,
+        106 => 205,
+        107 => 207,
+        108 => 208,
+        109 => 209,
+        110 => 210,
+        111 => 211,
+        125 => 219,
+        126 => 220,
+        127 => 221,
+        _ => return None,
+    })
+}
+events!(wl_keyboard, WlKeyboard, |s, _keyboard, event, _q| {
+    let panel = &s.window.panel;
+    match event {
+        wl_keyboard::Event::Enter { .. } => s.focused = true,
+        wl_keyboard::Event::Leave { .. } => {
+            s.focused = false;
+            panel.release();
+        }
+        wl_keyboard::Event::Key {
+            key,
+            state: WEnum::Value(state),
+            ..
+        } if s.focused => {
+            let Some(key) = scan(key) else { return };
+            let down = state == wl_keyboard::KeyState::Pressed;
+            let current = panel.state();
+            if down
+                && (current.pressed(29) || current.pressed(157))
+                && (current.pressed(42) || current.pressed(54))
+            {
+                match key {
+                    34 if matches!(current.input, ABSOLUTE | RELATIVE) => {
+                        panel.change(|v| {
+                            v.release();
+                            v.x = 0;
+                            v.y = 0;
+                            v.input = if v.input == RELATIVE {
+                                ABSOLUTE
+                            } else {
+                                RELATIVE
+                            };
+                        });
+                        return;
+                    }
+                    35 => {
+                        s.window.toggle_overlay();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            if current.input != 0 {
+                panel.change(|v| v.key(key, down));
+            }
+        }
+        _ => {}
+    }
+});
+events!(locked, ZwpLockedPointerV1, |s, lock, event, _q| {
+    if s.lock.as_ref() == Some(lock) {
+        s.locked = matches!(event, locked::Event::Locked);
+        if !s.locked {
+            s.window.panel.release();
+        }
+    }
+});
+fn delta(value: f64, remainder: &mut f64) -> u16 {
+    let total = value + *remainder;
+    let whole = total.trunc();
+    *remainder = total - whole;
+    whole as i32 as u16
+}
+events!(relative, ZwpRelativePointerV1, |s, _rel, event, _q| {
+    if let relative::Event::RelativeMotion {
+        dx_unaccel,
+        dy_unaccel,
+        ..
+    } = event
+        && s.locked
+        && s.focused
+    {
+        let dx = delta(dx_unaccel, &mut s.remainder[0]);
+        let dy = delta(dy_unaccel, &mut s.remainder[1]);
+        s.window.panel.change(|v| {
+            if v.input == RELATIVE {
+                v.x = v.x.wrapping_add(dx);
+                v.y = v.y.wrapping_add(dy);
+            }
+        });
+    }
+});
+fn absolute(source: (u32, u32), client: (u32, u32), x: f64, y: f64) -> Option<(u16, u16)> {
+    let [l, t, r, b] = (crate::viewport::Viewport { source, client }).rect()?;
+    let scale = |v: f64, lo: i32, hi: i32| {
+        (((v - lo as f64) / (hi - lo - 1).max(1) as f64).clamp(0., 1.) * 65535.).round() as u16
+    };
+    Some((scale(x, l, r), scale(y, t, b)))
+}
+events!(wl_pointer, WlPointer, |s, _pointer, event, _q| {
+    let panel = &s.window.panel;
+    if !s.focused || panel.state().input == 0 {
+        return;
+    }
+    match event {
+        wl_pointer::Event::Motion {
+            surface_x,
+            surface_y,
+            ..
+        }
+        | wl_pointer::Event::Enter {
+            surface_x,
+            surface_y,
+            ..
+        } => {
+            if let Some((x, y)) = absolute(s.source, s.size, surface_x, surface_y) {
+                panel.change(|v| {
+                    if v.input == ABSOLUTE {
+                        v.x = x;
+                        v.y = y;
+                    }
+                });
+            }
+        }
+        wl_pointer::Event::Button {
+            button,
+            state: WEnum::Value(state),
+            ..
+        } => {
+            let bit = match button {
+                272 => 1,
+                273 => 2,
+                274 => 4,
+                _ => return,
+            };
+            panel.change(|v| {
+                if state == wl_pointer::ButtonState::Pressed {
+                    v.buttons |= bit
+                } else {
+                    v.buttons &= !bit
+                }
+            });
+        }
+        wl_pointer::Event::Axis {
+            axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+            value,
+            ..
+        } => panel.wheel((-value * 12.).round() as i16),
+        _ => {}
+    }
+});
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn native_input_respects_letterboxing_and_relative_fractions() {
+        assert_eq!(absolute((100, 100), (200, 100), 50., 0.), Some((0, 0)));
+        assert_eq!(
+            absolute((100, 100), (200, 100), 149., 99.),
+            Some((65535, 65535))
+        );
+        assert_eq!(absolute((0, 100), (200, 100), 0., 0.), None);
+        let mut rem = 0.;
+        assert_eq!(delta(-0.75, &mut rem), 0);
+        assert_eq!(delta(-0.5, &mut rem), u16::MAX);
+        assert_eq!(delta(0.25, &mut rem), 0);
+        assert_eq!(scan(97), Some(157));
+        assert_eq!(scan(103), Some(200));
+        assert_eq!(scan(255), None);
+    }
+}

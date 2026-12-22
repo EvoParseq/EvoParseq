@@ -17,7 +17,7 @@ ui-preview = []
 [dependencies]
 evoparseq-client = { path = "../../client" }
 evoparseq-core = { path = "../../crates/evoparseq-core", default-features = false, features = ["linux-client"] }
-iced = { version = "=0.14.0", default-features = false, features = ["wgpu", "tiny-skia", "tokio", "advanced", "canvas", "wayland"] }
+iced = { version = "=0.14.0", default-features = false, features = ["wgpu-bare", "tiny-skia", "tokio", "advanced", "canvas", "wayland"] }
 raw-window-handle = "0.6"
 getrandom = "0.3"
 libc = "0.2"
@@ -29,12 +29,13 @@ sha2 = "0.10"
 ash = "0.38"
 lowlat-decode = { git = "https://github.com/nomi-san/lowlat", rev = "5f8db5689e55de0d396b0520824caa9fc053dd86" }
 pipewire = { version = "=0.8.0", features = ["v0_3_49"] }
+symphonia = { version = "=0.5.5", default-features = false, features = ["aac"] }
 rtrb = "=0.4.1"
 serde = { version = "1.0.230", features = ["derive"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "net"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 serde_json = "1.0.157"
-wgpu = { version = "27.0.1", default-features = false, features = ["vulkan"] }
+wgpu = { version = "27.0.1", default-features = false, features = ["vulkan","wgsl"] }
 zeroize = "1"
 smithay-clipboard = "=0.7.3"
 wayland-client = "=0.31.15"

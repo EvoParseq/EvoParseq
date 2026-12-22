@@ -136,6 +136,15 @@ impl Decoder {
             sync.defer_backlog(playback);
         }
     }
+    pub fn frame_size(&self) -> Option<(u32, u32)> {
+        self.frame.as_ref().map(|frame| frame.size)
+    }
+    pub fn finish_pending(&mut self) -> Result<()> {
+        if let Some(session) = &mut self.session {
+            session.finish()?;
+        }
+        Ok(())
+    }
     pub fn available(&mut self) -> Result<usize> {
         if let Some(session) = &mut self.session {
             let count = session.available()?;
