@@ -113,8 +113,8 @@ pub fn run(
                 result.map_err(|_| anyhow::anyhow!("Session worker failed"))?
             }
         })?;
-    let result:Result<()>=runtime.block_on(async{
-        let socket=tokio::io::unix::AsyncFd::new(native.connection.as_fd().try_clone_to_owned()?)?;
+    let result:Result<()>=runtime.block_on(async {
+        let socket=tokio::io::unix::AsyncFd::register(native.connection.as_fd().try_clone_to_owned()?)?;
         let mut generation=0;
         let mut last=None;
         while !window.closing.load(Ordering::Acquire){

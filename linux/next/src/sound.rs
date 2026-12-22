@@ -106,7 +106,7 @@ pub fn start(panel: &Arc<Panel>) -> Result<Output> {
         .audio_sink
         .set(Box::new(move |packet| {
             if count
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                     (n < 4).then_some(n + 1)
                 })
                 .is_ok()
@@ -139,8 +139,8 @@ fn play(
             *pw::keys::MEDIA_TYPE=>"Audio",*pw::keys::MEDIA_CATEGORY=>"Playback",*pw::keys::MEDIA_ROLE=>"Game"
         },
     )?;
-    let (mut output, mut input) = rtrb::RingBuffer::<[i16; 2]>::new(3072);
-    let mut decoder = Decode::default();
+    let (output, mut input) = rtrb::RingBuffer::<[i16; 2]>::new(3072);
+    let playback = std::cell::RefCell::new((Decode::default(), output));
     let quit = main.clone();
     let state = panel.clone();
     let _commands = rx.attach(main.loop_(), move |command| {
@@ -159,6 +159,7 @@ fn play(
         if !desired.audio || desired.codec != packet.codec {
             return;
         }
+        let (decoder, output) = &mut *playback.borrow_mut();
         if let Ok(samples) = decoder.packet(packet) {
             let space = output.slots();
             if space < samples.len() / 2 {
@@ -170,7 +171,7 @@ fn play(
             }
             panel.playout.lock().unwrap().observe(timestamp, at, now);
         } else {
-            decoder = Decode::default();
+            *decoder = Decode::default();
         }
     });
     let _listener = stream

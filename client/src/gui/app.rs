@@ -176,7 +176,7 @@ pub fn run() -> Result<()> {
             "Diagnostic log must not overwrite the identity"
         );
     }
-    crate::experimental_log::install()?;
+    crate::logging::install()?;
     let mut logging_initialized = false;
     crate::logging::configure(&log_path, enable_logging, &mut logging_initialized)?;
     let _guard = crate::event_log::Guard;
@@ -245,7 +245,9 @@ pub fn run() -> Result<()> {
         .run()
         .map_err(Into::into)
 }
-fn presence_stream(data: &(PathBuf, Vec<String>)) -> impl iced::futures::Stream<Item = Message> {
+fn presence_stream(
+    data: &(PathBuf, Vec<String>),
+) -> impl iced::futures::Stream<Item = Message> + use<> {
     let (path, keys) = data.clone();
     iced::stream::channel(1, async move |mut output| {
         let peers = keys
@@ -989,10 +991,9 @@ impl App {
                                 s.y = 0;
                                 s.input = mode;
                             });
+                            #[cfg(windows)]
                             if let Some(active) = &self.active {
-                                #[cfg(windows)]
                                 active.window.manual_input(mode);
-                                #[cfg(windows)]
                                 active.window.refresh_capture();
                             }
                         }

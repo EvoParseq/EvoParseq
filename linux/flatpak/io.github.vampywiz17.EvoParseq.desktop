@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=EvoParseq
-Comment=Parsec client preview for Wayland
+Comment=Connect to your paired EvoParseq host on Wayland
 Exec=evoparseq-linux
 Icon=io.github.vampywiz17.EvoParseq
 Categories=Network;RemoteAccess;

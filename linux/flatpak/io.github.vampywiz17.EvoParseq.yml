@@ -51,22 +51,20 @@ modules:
       - >-
         cargo test --manifest-path linux/Cargo.toml --test video_contract --target $(rustc -vV | sed -n 's/^host: //p') --target-dir target --locked --offline --release -- --nocapture
       - >-
-        cargo build --manifest-path linux/Cargo.toml --target $(rustc -vV | sed -n 's/^host: //p') --target-dir target --locked --offline --release
+        cargo test --manifest-path linux/next/Cargo.toml --target $(rustc -vV | sed -n 's/^host: //p') --target-dir target --locked --offline --release
       - >-
-        install -Dm755 target/$(rustc -vV | sed -n 's/^host: //p')/release/evoparseq-linux /app/bin/evoparseq-linux
+        cargo build --manifest-path linux/next/Cargo.toml --target $(rustc -vV | sed -n 's/^host: //p') --target-dir target --locked --offline --release
+      - >-
+        install -Dm755 target/$(rustc -vV | sed -n 's/^host: //p')/release/evoparseq-desktop-linux /app/bin/evoparseq-linux
       - install -Dm644 linux/flatpak/io.github.vampywiz17.EvoParseq.desktop -t /app/share/applications
       - install -Dm644 assets/evoparseq.svg /app/share/icons/hicolor/scalable/apps/io.github.vampywiz17.EvoParseq.svg
       - install -Dm644 LICENSE /app/share/licenses/evoparseq/LICENSE
       - install -Dm644 linux/vendor/smithay-clipboard/LICENSE /app/share/licenses/evoparseq/smithay-clipboard-MIT
-      - install -Dm644 linux/vendor/egui-winit/LICENSE-MIT /app/share/licenses/evoparseq/egui-winit-MIT
-      - install -Dm644 linux/vendor/egui-winit/LICENSE-APACHE /app/share/licenses/evoparseq/egui-winit-APACHE
-      - install -Dm644 linux/vendor/egui-wgpu/LICENSE-MIT /app/share/licenses/evoparseq/egui-wgpu-MIT
-      - install -Dm644 linux/vendor/egui-wgpu/LICENSE-APACHE /app/share/licenses/evoparseq/egui-wgpu-APACHE
       - install -Dm644 linux/vendor/wgpu-hal/LICENSE.MIT /app/share/licenses/evoparseq/wgpu-hal-MIT
       - install -Dm644 linux/vendor/wgpu-hal/LICENSE.APACHE /app/share/licenses/evoparseq/wgpu-hal-APACHE
       - install -Dm644 src-native/crates/lowlat/vendor/lowlat-client/LICENSE /app/share/licenses/evoparseq/LOWLAT-LICENSE
-      - install -Dm644 .cargo-vendor/symphonia-core-0.6.1/LICENSE /app/share/licenses/evoparseq/SYMPHONIA-MPL-2.0.txt
-      - install -Dm644 src-native/crates/host-interop/SYMPHONIA-NOTICE.txt /app/share/licenses/evoparseq/SYMPHONIA-NOTICE.txt
+      - install -Dm644 .cargo-vendor/symphonia-core-0.5.5/LICENSE /app/share/licenses/evoparseq/SYMPHONIA-MPL-2.0.txt
+      - /app/bin/evoparseq-linux --version
     sources:
       - type: dir
         path: ../..
