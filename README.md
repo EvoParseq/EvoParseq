@@ -48,7 +48,7 @@ settings, confirmed applied state and unavailable measurements.
 
 ## Try the Windows client and host
 
-Download the matching client ZIP and host MSI from the [public preview](https://github.com/EvoParseq/EvoParseq/releases/tag/v1.0.0-pre-alpha.1). For development builds, download matching artifacts from successful [GitHub Actions runs](https://github.com/EvoParseq/EvoParseq/actions)
+Download the matching client ZIP and host MSI from the [public preview](https://github.com/EvoParseq/EvoParseq/releases/tag/v1.0.0-pre-alpha.2). For development builds, download matching artifacts from successful [GitHub Actions runs](https://github.com/EvoParseq/EvoParseq/actions)
 for this branch/PR:
 
 | Artifact | Executable | Guide |
@@ -228,7 +228,7 @@ The Windows client and host share the independent product version in [VERSION_NE
 
 A background, metadata-only GitHub check runs once when the client or ordinary-user tray starts; Check for updates retries manually. Checks never install, execute or replace files, and do not run in the service/media path. Downloads and release notes open in the browser. Close the client before replacing its ZIP installation. Run the new host MSI to upgrade while preserving identities, pairing, settings and logs; uninstall remains destructive as documented.
 
-Native previews use `v1.0.0-pre-alpha.1`-style tags and GitHub prerelease status. The first release-body line must be `<!-- evoparseq-native-release:1 -->`. Use **EvoParseq-Client-v<version>-win64.zip** and **EvoParseq-Host-v<version>-win64.msi**. Users of next.38 need a one-time manual upgrade.
+Native previews use `v1.0.0-pre-alpha.2`-style tags and GitHub prerelease status. The first release-body line must be `<!-- evoparseq-native-release:1 -->`. Use **EvoParseq-Client-v<version>-win64.zip** and **EvoParseq-Host-v<version>-win64.msi**. Users of next.38 need a one-time manual upgrade.
 
 For the same numeric version the updater orders Next, pre-alpha, alpha, beta, rc and stable in that sequence. Preview numbers are compared numerically. Stable installations ignore previews. Legacy releases remain separate. Failed requests, rate limits and truncated catalogs remain an unknown check result. HTTPS uses Windows WinHTTP with certificate validation, bounded metadata and no redirects. GitHub API calls are unauthenticated public requests.
 

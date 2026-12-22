@@ -1,3 +1,37 @@
+EvoParseq 1.0.0-pre-alpha.2
+
+Second public pre-alpha of the native Windows client and host
+
+What changed since v1.0.0-pre-alpha.1
+
+This preview focuses on playing games over a remote connection. It adds controller support, improves video recovery on uneven links and fixes a virtual display refresh-rate issue that could slow down fullscreen games on NVIDIA hosts.
+
+Connectivity and recovery
+
+• Paired devices coordinate direct connection attempts through Nostr and can reuse information from recent successful checks. Automatic mode still prefers a working direct path and keeps optional TURN fallback available.
+• Video delivery now adjusts packet pacing, error correction and retransmissions to changing network conditions. Repeated recovery requests can use smaller keyframes on the EvoHEVC path. Relay refresh work runs separately from media delivery to reduce interruptions.
+
+Video and displays
+
+• NVIDIA virtual displays now start with the requested refresh rate as their preferred mode. This helps prevent fullscreen games from switching back to a higher refresh rate than the stream requested.
+• Automatic display selection can switch to a virtual display when no compatible physical output is available or capture repeatedly times out before the first frame. Explicit Physical mode stays on the physical display.
+• EvoHEVC improves GPU reconstruction and frame presentation on Intel systems. The bandwidth setting also controls the EvoHEVC transport budget. This experimental decoder still requires an NVIDIA host and HEVC 8-bit SDR 4:2:0 at 720p or 1080p.
+
+Interaction and diagnostics
+
+• Connect an XInput controller to the client to play through the Rubylight virtual input driver on the host. Supported games can send vibration feedback to the controller.
+• Press Ctrl+Shift+G to switch between Absolute desktop control and Relative camera control. After you release the mouse with the shortcut, clicking the desktop keeps it free. Press the shortcut again to return to Relative mode.
+• A theme-aware animated logo shows connection progress. The Stats overlay reports client and host process CPU and GPU usage, with an expandable breakdown by GPU engine where available.
+
+Installing and updating
+
+1. If you already use pre-alpha.1, open Settings on both machines to check for updates. Downloads and installation remain manual. Keep the client and host on matching versions.
+2. Run the Windows x64 host MSI over the existing installation to preserve keys, pairing, settings and logs. Uninstalling first deletes host data. Select the optional display and input drivers you need. Windows may require driver approval.
+3. Close the client before replacing its files. Extract the client ZIP and run EvoParseq.exe, or download the separate portable EXE.
+4. For a new installation, exchange public keys through Add host on the client and Settings in the host tray.
+
+This is a testing release. Keep a second way to access the host while evaluating drivers, HDR and unattended sign-in. The previous stable release remains available.
+
 EvoParseq 1.0.0-pre-alpha.1
 
 First public pre-alpha of the native Windows client and host
