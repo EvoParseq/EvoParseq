@@ -1,23 +1,22 @@
 use crate::{
     network,
-    session_controls::Controls,
+    session_controls::{Capture, Controls},
     video_output::{Queue, Snapshot},
     video_vulkan,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::ensure;
+use anyhow::{Context, Result};
 use evoparseq_core::{
     config::Settings,
     connection_settings::GpuPreference,
     control::{LiveVideo, Panel},
     updates,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     io::Read,
     path::PathBuf,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
-    },
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -119,6 +118,7 @@ pub struct Window {
     pub shown: AtomicBool,
     pub automatic_input: AtomicBool,
     controls: Mutex<Controls>,
+    released_input: Mutex<Option<Capture>>,
 }
 impl Window {
     pub(crate) fn new(panel: Arc<Panel>) -> Self {
@@ -137,9 +137,33 @@ impl Window {
             shown: Default::default(),
             automatic_input: AtomicBool::new(true),
             controls: Default::default(),
+            released_input: Default::default(),
+        }
+    }
+    pub fn toggle_input(&self) {
+        use evoparseq_core::control::{ABSOLUTE, RELATIVE};
+        match self.panel.state().input {
+            ABSOLUTE => {
+                if crate::session_controls::enter_relative(&self.panel, &self.automatic_input) {
+                    if let Some(saved) = self.released_input.lock().unwrap().take() {
+                        self.controls.lock().unwrap().capture = saved;
+                    }
+                    self.refresh_capture();
+                }
+            }
+            RELATIVE => {
+                self.automatic_input.store(false, Ordering::Release);
+                let mut controls = self.controls();
+                *self.released_input.lock().unwrap() = Some(controls.capture);
+                self.panel
+                    .change(|s| crate::session_controls::release_capture(&mut controls, s));
+                self.set_controls(controls);
+            }
+            _ => {}
         }
     }
     pub fn manual_input(&self, mode: u8) {
+        self.released_input.lock().unwrap().take();
         self.automatic_input
             .store(mode != evoparseq_core::control::RELATIVE, Ordering::Release);
     }
@@ -149,6 +173,7 @@ impl Window {
     pub fn controller_active(&self) -> bool {
         self.focused.load(Ordering::Acquire)
             && !self.closing.load(Ordering::Acquire)
+            && self.released_input.lock().unwrap().is_none()
             && self.panel.state().input != 0
     }
     pub fn ready(&self) -> bool {
@@ -158,6 +183,10 @@ impl Window {
         *self.controls.lock().unwrap()
     }
     pub fn set_controls(&self, value: Controls) {
+        if value.capture != Capture::None {
+            self.released_input.lock().unwrap().take();
+        }
+        self.panel.release();
         *self.controls.lock().unwrap() = value;
         self.wake.notify_one();
     }

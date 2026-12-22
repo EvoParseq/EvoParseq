@@ -52,7 +52,7 @@ jobs:
         run: |
           stage="$RUNNER_TEMP/linux-flatpak-src"
           mkdir -p "$stage"
-          git archive HEAD Cargo.toml Cargo.lock client VERSION_NEXT CHANGELOG_NEXT.md linux .cargo assets/evoparseq.svg assets/evoparseq.png LICENSE src-native/crates/lowlat/vendor/lowlat-client/LICENSE shared crates vendor ci-tests | tar -x -C "$stage"
+          git archive HEAD Cargo.toml Cargo.lock client VERSION_NEXT CHANGELOG_NEXT.md linux .cargo assets/evoparseq.svg assets/evoparseq.png LICENSE shared crates vendor ci-tests | tar -x -C "$stage"
           cd "$stage"
           rustfmt --edition 2024 --config skip_children=true --check linux/src/*.rs linux/src/video_vulkan/*.rs linux/tests/*.rs
           cargo vendor --manifest-path linux/Cargo.toml --locked --versioned-dirs .cargo-vendor > .cargo/config.toml

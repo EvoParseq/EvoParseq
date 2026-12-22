@@ -26,10 +26,10 @@ pub fn spawn(
 }
 
 /// Clipboard worker thread command.
-#[derive(Eq, PartialEq)]
 pub enum Command {
     /// Store data to a clipboard.
     Store(String),
+    StoreChecked(String, Sender<bool>),
     /// Store data to a primary selection.
     StorePrimary(String),
     /// Load data from a clipboard.
@@ -70,6 +70,12 @@ fn worker_impl(
                 match event {
                     Command::StorePrimary(contents) => {
                         state.store_selection(SelectionTarget::Primary, contents);
+                    }
+                    Command::StoreChecked(contents, reply) => {
+                        let accepted = state
+                            .store_selection(SelectionTarget::Clipboard, contents)
+                            .is_some();
+                        let _ = reply.send(accepted);
                     }
                     Command::Store(contents) => {
                         state.store_selection(SelectionTarget::Clipboard, contents);

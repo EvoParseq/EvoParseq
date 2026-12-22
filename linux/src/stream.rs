@@ -158,17 +158,24 @@ pub fn run(
                 if decoder.available()? == 0 {
                     decoder.wait_for_slot()?;
                 }
-                decoder.submit_oriented(&frame.bytes, frame.codec, frame.rotation)?;
-                let current = {
+                // A fence wait can overlap a stream restart. Never hold the
+                // receiver's queue mutex across Vulkan submission.
+                let selected = generation == window.frames.lock().unwrap().reset_generation;
+                let selected = selected
+                    && decoder.submit_oriented(&frame.bytes, frame.codec, frame.rotation)?;
+                let next_generation = {
                     let mut queue = window.frames.lock().unwrap();
                     queue.recycle(frame.bytes);
                     let current = generation == queue.reset_generation;
                     if current && frame.idr {
                         queue.recovered(Instant::now());
                     }
-                    current
+                    queue.reset_generation
                 };
-                if current && frame.picture && !skip {
+                if generation != next_generation {
+                    decoder = Decoder::new(context.clone(), config.format);
+                    generation = next_generation;
+                } else if selected && frame.picture && !skip {
                     if let Some(size) = decoder.frame_size() {
                         native.source = size;
                     }

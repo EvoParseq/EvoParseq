@@ -158,7 +158,7 @@ impl Decoder {
         bytes: &[u8],
         codec: crate::video_stream::Codec,
         rotation: u8,
-    ) -> Result<usize> {
+    ) -> Result<bool> {
         ensure!(rotation <= 3, "Invalid video rotation");
         use crate::video_stream::Codec;
         ensure!(
@@ -190,7 +190,7 @@ impl Decoder {
                         .map_err(|e| anyhow::anyhow!("H.264 format change: {e:?}"))?;
                 }
                 if read != Read::Picture {
-                    return self.available();
+                    return Ok(false);
                 }
                 let job = stream.job().context("H.264 picture unavailable")?;
                 ensure!(
@@ -248,7 +248,7 @@ impl Decoder {
                         .map_err(|e| anyhow::anyhow!("HEVC format change: {e:?}"))?;
                 }
                 if read != lowlat_decode::hevc::Read::Picture {
-                    return self.available();
+                    return Ok(false);
                 }
                 let job = stream.job().context("HEVC picture unavailable")?;
                 hevc_parameters::validate(&job.sps)?;
@@ -342,7 +342,7 @@ impl Decoder {
                     .clone(),
             );
         }
-        self.available()
+        Ok(output.is_some())
     }
 
     /// CPU wall-clock waits, not GPU execution or scanout measurements.

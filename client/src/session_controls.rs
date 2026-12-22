@@ -124,6 +124,35 @@ pub fn release_capture(controls: &mut Controls, state: &mut evoparseq_core::cont
     }
 }
 #[cfg(any(windows, target_os = "linux"))]
+pub fn enter_relative(
+    panel: &evoparseq_core::control::Panel,
+    automatic: &std::sync::atomic::AtomicBool,
+) -> bool {
+    use evoparseq_core::control::{ABSOLUTE, RELATIVE};
+    if !panel
+        .stats
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|s| s.permissions[0])
+    {
+        return false;
+    }
+    let mut switched = false;
+    panel.change(|s| {
+        if s.input == ABSOLUTE {
+            automatic.store(false, std::sync::atomic::Ordering::Release);
+            s.release();
+            s.input = RELATIVE;
+            s.x = 0;
+            s.y = 0;
+            switched = true;
+        }
+    });
+    switched
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 pub fn follow_host_input(
     panel: &evoparseq_core::control::Panel,
     automatic_input: &std::sync::atomic::AtomicBool,

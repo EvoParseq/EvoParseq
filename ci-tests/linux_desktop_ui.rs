@@ -95,3 +95,44 @@ fn incompatible_saved_video_keeps_resolution_and_bit_depth() {
     platform::normalize_video(&mut video);
     assert!(!video.evohevc);
 }
+
+#[test]
+fn input_shortcut_restores_capture_only_when_authorized() {
+    use crate::session_controls::Capture;
+    use evoparseq_core::control::{Stats, ABSOLUTE, RELATIVE};
+    let window = platform::Window::new(Default::default());
+    let panel = &window.panel;
+    window
+        .focused
+        .store(true, std::sync::atomic::Ordering::Release);
+    let mut controls = window.controls();
+    controls.capture = Capture::Both;
+    window.set_controls(controls);
+    panel.change(|s| s.input = ABSOLUTE);
+    window.toggle_input();
+    assert_eq!(panel.state().input, ABSOLUTE);
+    *panel.stats.lock().unwrap() = Some(Stats {
+        permissions: [true, false, false],
+        ..Default::default()
+    });
+    for _ in 0..2 {
+        panel.change(|s| {
+            s.key(29, true);
+            s.buttons = 1;
+        });
+        window.toggle_input();
+        assert_eq!(panel.state().input, RELATIVE);
+        assert!(window.controller_active());
+        assert_eq!(window.controls().capture, Capture::Both);
+        assert!(!panel.state().pressed(29));
+        assert_eq!(panel.state().buttons, 0);
+        window.toggle_input();
+        assert_eq!(panel.state().input, ABSOLUTE);
+        assert_eq!(window.controls().capture, Capture::None);
+        assert!(!window.controller_active());
+    }
+    window.manual_input(ABSOLUTE);
+    assert!(window.controller_active());
+    window.request_stop();
+    assert!(!window.controller_active());
+}

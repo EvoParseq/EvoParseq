@@ -56,13 +56,18 @@ impl ClipboardDesktop for Portal {
         if !self.active(owner) || text.len() > 32768 {
             return None;
         }
-        let revision = reserve(&self.revision, expected)?;
-        clipboard.store(text.to_owned());
-        Some(revision)
+        // The worker acknowledges creation of the selection source, not compositor ownership.
+        commit(&self.revision, expected, || {
+            clipboard.store_checked(text.to_owned())
+        })
     }
 }
 
-fn reserve(revision: &AtomicU32, expected: u32) -> Option<u32> {
+// All writers hold the clipboard mutex across validation and worker acknowledgement.
+fn commit(revision: &AtomicU32, expected: u32, store: impl FnOnce() -> bool) -> Option<u32> {
+    if revision.load(Ordering::Acquire) != expected || !store() {
+        return None;
+    }
     let next = expected.wrapping_add(1);
     revision
         .compare_exchange(expected, next, Ordering::AcqRel, Ordering::Acquire)
@@ -73,7 +78,8 @@ fn reserve(revision: &AtomicU32, expected: u32) -> Option<u32> {
 #[test]
 fn stale_writes_are_rejected_across_wraparound() {
     let revision = AtomicU32::new(u32::MAX);
-    assert_eq!(reserve(&revision, u32::MAX), Some(0));
-    assert_eq!(reserve(&revision, u32::MAX), None);
-    assert_eq!(reserve(&revision, 0), Some(1));
+    assert_eq!(commit(&revision, u32::MAX, || false), None);
+    assert_eq!(commit(&revision, u32::MAX, || true), Some(0));
+    assert_eq!(commit(&revision, u32::MAX, || panic!("stale write")), None);
+    assert_eq!(commit(&revision, 0, || true), Some(1));
 }

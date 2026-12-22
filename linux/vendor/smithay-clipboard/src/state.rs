@@ -128,7 +128,7 @@ impl State {
                 self.data_selection_content = contents;
                 let source =
                     mgr.create_copy_paste_source(&self.queue_handle, ALLOWED_MIME_TYPES.iter());
-                source.set_selection(seat.data_device.as_ref().unwrap(), seat.latest_serial);
+                source.set_selection(seat.data_device.as_ref()?, seat.latest_serial);
                 self.data_sources.push(source);
             }
             SelectionTarget::Primary => {
@@ -136,7 +136,7 @@ impl State {
                 self.primary_selection_content = contents;
                 let source =
                     mgr.create_selection_source(&self.queue_handle, ALLOWED_MIME_TYPES.iter());
-                source.set_selection(seat.primary_device.as_ref().unwrap(), seat.latest_serial);
+                source.set_selection(seat.primary_device.as_ref()?, seat.latest_serial);
                 self.primary_sources.push(source);
             }
         }

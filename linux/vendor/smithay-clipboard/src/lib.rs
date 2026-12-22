@@ -68,6 +68,17 @@ impl Clipboard {
     /// Store to a clipboard.
     ///
     /// Stores to a clipboard on a last observed seat.
+    pub fn store_checked(&self, text: String) -> bool {
+        let (reply, result) = mpsc::channel();
+        self.request_sender
+            .send(worker::Command::StoreChecked(text, reply))
+            .is_ok()
+            && result
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .unwrap_or(false)
+    }
+
+    /// Enqueue a selection without awaiting the worker.
     pub fn store<T: Into<String>>(&self, text: T) {
         let request = worker::Command::Store(text.into());
         let _ = self.request_sender.send(request);

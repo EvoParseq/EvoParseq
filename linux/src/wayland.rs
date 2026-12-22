@@ -154,6 +154,7 @@ impl Native {
             && self.state.constraints.is_some()
             && self.state.relative_pointer.is_some()
         {
+            // Capture is reconciled just below on every dispatch, including mode changes.
             crate::session_controls::follow_host_input(&window.panel, &window.automatic_input);
         }
         let want = self.state.focused && window.panel.state().input == RELATIVE;
@@ -340,23 +341,16 @@ events!(wl_keyboard, WlKeyboard, |s, keyboard, event, _q| {
             if down
                 && (current.pressed(29) || current.pressed(157))
                 && (current.pressed(42) || current.pressed(54))
+                && !current.pressed(56)
+                && !current.pressed(184)
             {
                 match key {
-                    34 if matches!(current.input, ABSOLUTE | RELATIVE) => {
-                        s.window.automatic_input.store(false, Ordering::Release);
-                        panel.change(|v| {
-                            v.release();
-                            v.x = 0;
-                            v.y = 0;
-                            v.input = if v.input == RELATIVE {
-                                ABSOLUTE
-                            } else {
-                                RELATIVE
-                            };
-                        });
+                    34 => {
+                        s.window.toggle_input();
                         return;
                     }
                     24 => {
+                        panel.release();
                         s.window.toggle_overlay();
                         return;
                     }

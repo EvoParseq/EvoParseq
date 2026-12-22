@@ -15,6 +15,15 @@ mod parameters;
 #[path = "../src/video_vulkan/surface_usage.rs"]
 mod surface_usage;
 
+fn drain_output(dpb: &mut lowlat_decode::h264::dpb::Dpb) -> Option<lowlat_decode::h264::dpb::Slot> {
+    let mut latest = None;
+    while let Some(output) = dpb.next_output() {
+        dpb.taken(output.slot);
+        latest = Some(output.slot);
+    }
+    latest
+}
+
 #[test]
 fn presentation_releases_output_leases_beyond_the_dpb_capacity() {
     use lowlat_decode::h264::{Read, Stream, dpb::MAX_FRAMES};
@@ -29,8 +38,8 @@ fn presentation_releases_output_leases_beyond_the_dpb_capacity() {
         bytes = &bytes[4 + size..];
         assert_eq!(healthy.read(unit).unwrap(), Read::Picture);
         healthy.finish().unwrap();
-        assert!(output::latest(&mut healthy.dpb).is_some());
-        assert!(output::latest(&mut healthy.dpb).is_none());
+        assert!(drain_output(&mut healthy.dpb).is_some());
+        assert!(drain_output(&mut healthy.dpb).is_none());
         count += 1;
 
         // The old consumer popped outputs without acknowledging ownership.
