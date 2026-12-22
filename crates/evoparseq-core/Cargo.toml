@@ -7,6 +7,7 @@ license = "MIT"
 publish = false
 
 [features]
+linux-client = []
 default = []
 host-capture = ["windows/Win32_System_StationsAndDesktops", "windows/Win32_System_Threading", "windows/Win32_System_Power"]
 devices = ["host-capture","windows-sys/Win32_Devices_DeviceAndDriverInstallation","windows-sys/Win32_Storage_FileSystem","windows-sys/Win32_System_IO","windows-sys/Win32_System_Threading","dep:rubylight-vdisplay-proto","dep:rubylight-vgamepad-proto"]
