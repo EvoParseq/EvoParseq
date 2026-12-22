@@ -91,24 +91,27 @@ fn decoder_sample(s: &crate::video_output::Snapshot) -> serde_json::Value {
     let sample = |t: &crate::video_output::SampleTime| (t.count > 0).then_some(t.latest_ms);
     let timing = |t: &crate::video_output::Timing| (t.count > 0).then_some(t.latest_ms);
     let t = &s.local_timing;
-    serde_json::json!({
-    "decode_submission":s.decoder_initialized.then_some("complete_picture"),"codec":s.codec,"initialized":s.decoder_initialized,"hardware":s.hardware_decode,
-    "d3d11_surface":s.d3d11_decoder_surface,"low_latency_accepted":s.low_latency_request_accepted,
-    "fallback":s.decoder_fallback.is_some(),"width":s.width,"height":s.height,
-    "bit_depth":s.decoded_bit_depth,"matrix":s.color_matrix,"range":s.nominal_range,
-    "throughput":s.throughput,"submitted":s.frames_submitted,"decoded":s.frames_decoded,
-    "presented":s.frames_presented,"display_updates_skipped":s.display_updates_skipped,"compute_skips":s.compute_skips,"dropped":s.frames_dropped,"queue_depth":s.queue_depth,
-    "queue_peak":s.queue_peak_depth,"queue_bytes":s.queue_bytes,"waiting_for_idr":s.waiting_for_idr,
-    "recovering":s.recovering,"busy":s.presentations_busy,"not_visible":s.presentations_not_visible,
-    "timing_ms":{"setup":timing(&t.decoder_setup),"queue":timing(&t.compressed_wait),
+    let timings = serde_json::json!({"setup":timing(&t.decoder_setup),"queue":timing(&t.compressed_wait),
     "vpl_submit":sample(&t.vpl_submit),"vpl_sync":sample(&t.vpl_sync),
     "audio_wait":sample(&t.audio_wait),"audio_wait_count":t.audio_wait.count,
     "service_count":t.decoder_service.count,
     "service_total_ns":t.decoder_service.total_ns,
     "service":timing(&t.decoder_service),"residence":timing(&t.decoder_residence),
     "handoff":timing(&t.surface_dispatch),"prepare":timing(&t.presentation_prepare),
-    "present_interval":timing(&t.present_interval),"present":timing(&t.present_call)}
-    })
+    "present_interval":timing(&t.present_interval),"present":timing(&t.present_call)});
+    let mut sample = serde_json::json!({
+    "decode_submission":s.decoder_initialized.then_some("complete_picture"),"codec":s.codec,"initialized":s.decoder_initialized,"hardware":s.hardware_decode,
+    "d3d11_surface":s.d3d11_decoder_surface,"low_latency_accepted":s.low_latency_request_accepted,
+    "fallback":s.decoder_fallback.is_some(),"width":s.width,"height":s.height,
+    "bit_depth":s.decoded_bit_depth,"matrix":s.color_matrix,"range":s.nominal_range,
+    "throughput":s.throughput,"submitted":s.frames_submitted,"decoded":s.frames_decoded,
+    "post_cabac_presents":s.post_cabac_presents,"present_gaps_25ms":s.present_gaps_25ms,"refresh_active_at_gap_end":s.gaps_during_refresh,
+    "presented":s.frames_presented,"display_updates_skipped":s.display_updates_skipped,"compute_skips":s.compute_skips,"dropped":s.frames_dropped,"queue_depth":s.queue_depth,
+    "queue_peak":s.queue_peak_depth,"queue_bytes":s.queue_bytes,"waiting_for_idr":s.waiting_for_idr,
+    "recovering":s.recovering,"busy":s.presentations_busy,"not_visible":s.presentations_not_visible,
+    });
+    sample["timing_ms"] = timings;
+    sample
 }
 fn decoder_diagnostics(s: &crate::video_output::Snapshot, load: &evoparseq_core::load::Latest) {
     if crate::event_log::enabled() {
@@ -199,6 +202,8 @@ mod tests {
             .record(Duration::from_millis(3));
         let sample = decoder_sample(&s);
         assert_eq!(sample["compute_skips"]["backlog"], 0);
+        assert_eq!(sample["post_cabac_presents"], 0);
+        assert_eq!(sample["refresh_active_at_gap_end"], 0);
         assert!(!sample.to_string().contains("PrivateUser"));
         assert_eq!(sample["fallback"], true);
         assert!(sample["hardware"].is_null());

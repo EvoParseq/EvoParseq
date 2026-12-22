@@ -1610,6 +1610,14 @@ impl Capture {
                     event if event == METransformNeedInput.0 as u32 => {
                         self.input_ready = true;
                         let now = Instant::now();
+                        // Apply a one-shot sender hint before acquiring the desktop.
+                        // Never hold a texture or defer an explicit recovery for it.
+                        if self.video.evohevc {
+                            let extra = self.meters.take_spacing();
+                            if !self.refresh.get() {
+                                self.next_frame += Duration::from_micros(u64::from(extra));
+                            }
+                        }
                         if self.next_frame > now {
                             std::thread::sleep(self.next_frame - now);
                         }

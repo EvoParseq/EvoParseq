@@ -2,6 +2,7 @@
 use anyhow::Result;
 use dtls::conn::DTLSConn;
 use std::time::{Duration, Instant};
+
 /// Anchor small wakeup errors to the scheduled capture, but never issue a
 /// catch-up burst after idle capture, reconfiguration or a slow encoder.
 #[cfg(any(all(windows, feature = "host-capture"), test))]

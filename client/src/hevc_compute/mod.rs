@@ -2,7 +2,7 @@
 mod cpu_probe;
 mod live;
 mod metadata;
-pub(crate) use live::Decoder;
+pub(crate) use live::{Decoder, Prepared};
 mod kernel;
 mod movie;
 mod movie_kernel;

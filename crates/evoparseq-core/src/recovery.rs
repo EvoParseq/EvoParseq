@@ -196,6 +196,50 @@ impl Pacer {
     fn capacity(&self) -> u128 {
         (u128::from(self.bitrate) * 20_000).max(1500 * 8_000_000)
     }
+    // On a delayed path under active protection, trim only credit earned
+    // between pictures. Preserve previously funded bytes (including a coarse
+    // timer wake) and leave in-flight pacing and the wire rate unchanged.
+    pub fn shape_idle(&mut self, now: u64, rtt: Option<u64>, rows: u8) -> bool {
+        if rows == 0
+            || rtt.is_none_or(|us| us < 25_000)
+            || now.saturating_sub(self.last_us) <= 8_000
+        {
+            return false;
+        }
+        let rate = u128::from(self.bitrate);
+        let full = self
+            .credit
+            .saturating_add(u128::from(now - self.last_us) * rate)
+            .min(self.capacity());
+        let target = (rate * 8_000).max(1500 * 8_000_000).max(self.credit);
+        self.credit = full.min(target);
+        self.last_us = now;
+        full > target
+    }
+    // Cap accumulated tokens on large recovery pictures only. Leave
+    // enough credit to fit the existing TTL including one-way transit.
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub(crate) fn shape_recovery(&mut self, now: u64, bytes: usize, ttl: u8, transit: u64) -> bool {
+        let rate = u128::from(self.bitrate);
+        let slack = (u64::from(ttl) * 10_000).saturating_sub(transit.saturating_add(3_000));
+        let cost = bytes as u128 * 8_000_000;
+        if cost < rate * 6_000 || slack == 0 {
+            return false;
+        }
+        let available = self
+            .credit
+            .saturating_add(u128::from(now.saturating_sub(self.last_us)) * rate)
+            .min(self.capacity());
+        let target = (rate * 3_000)
+            .max(1500 * 8_000_000)
+            .max(cost.saturating_sub(rate * u128::from(slack)));
+        if target >= available {
+            return false;
+        }
+        self.credit = target;
+        self.last_us = self.last_us.max(now);
+        true
+    }
     // Estimate without spending the tokens the packet loop will reserve.
     pub fn serialization_us(&self, now: u64, bytes: usize) -> u64 {
         let rate = u128::from(self.bitrate);
@@ -234,6 +278,41 @@ impl Pacer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recovery_shaping_never_creates_tokens_or_extends_deadlines() {
+        let mut p = Pacer::new(8_000_000).unwrap();
+        assert!(!p.shape_recovery(0, 2000, 5, 5000));
+        assert!(!p.shape_recovery(0, 19000, 1, 7000));
+        assert!(p.shape_recovery(0, 19000, 2, 5000));
+        assert_eq!(p.serialization_us(0, 19000), 12000);
+        assert!(!p.shape_recovery(0, 20000, 2, 5000));
+        assert!(p.shape_recovery(20000, 19000, 5, 5000));
+        assert_eq!(p.serialization_us(20000, 19000), 16000);
+        assert_eq!(p.schedule(20000, 1200).unwrap(), 20000);
+    }
+
+    #[test]
+    fn wan_trim_only_limits_idle_refills_during_protection() {
+        let mut p = Pacer::new(8_000_000).unwrap();
+        for _ in 0..20 {
+            assert_eq!(p.schedule(0, 1000).unwrap(), 0);
+        }
+        assert!(!p.shape_idle(20_000, None, 2));
+        assert!(!p.shape_idle(20_000, Some(12_000), 1));
+        assert!(!p.shape_idle(20_000, Some(60_000), 0));
+        assert_eq!(p.serialization_us(20_000, 20_000), 0);
+        assert!(p.shape_idle(20_000, Some(60_000), 1));
+        assert_eq!(p.serialization_us(20_000, 20_000), 12_000);
+        assert!(!p.shape_idle(21_000, Some(60_000), 2));
+        assert_eq!(p.schedule(35_625, 1000).unwrap(), 35_625);
+        assert!(p.shape_idle(50_000, Some(60_000), 2));
+        assert_eq!(p.serialization_us(50_000, 20_000), 1000);
+        let mut low = Pacer::new(100_000).unwrap();
+        low.schedule(0, 1500).unwrap();
+        assert!(!low.shape_idle(120_000, Some(80_000), 1));
+        assert_eq!(low.schedule(120_000, 1500).unwrap(), 120_000);
+    }
+
     #[test]
     fn prediction_preserves_tokens_and_caps_idle_credit() {
         let mut p = Pacer::new(8_000_000).unwrap();

@@ -560,7 +560,13 @@ impl Mailbox {
         query: Option<&str>,
     ) -> Result<Received> {
         loop {
-            for _ in 0..128 {
+            // A newly attached public inbox may replay many valid duplicates.
+            // Bound synchronous parsing/decryption between media polls, including
+            // successful replays. Never yield in the middle of replay validation.
+            let maintenance =
+                self.public_only && session.is_none() && ack.is_none() && query.is_none();
+            let batch = if maintenance { 1 } else { 128 };
+            for _ in 0..batch {
                 self.report_health();
                 let Some((index, message)) = self.streams.next().await else {
                     bail!("all Nostr relays closed");
@@ -635,6 +641,13 @@ impl Mailbox {
                 let now = unix_seconds()?;
                 let Ok(signal) = self.unseal_signal(&event, now) else {
                     log::warn!(target:crate::diagnostics::TARGET,"relay={} envelope_not_accepted reason_class=unclassified",self.relay_indices[index]);
+                    // A refresh can replay a whole inbox on each relay. The
+                    // active host shares a single-thread runtime with media.
+                    // Yield at the batch boundary after rejecting the event,
+                    // before consuming any part of the next message.
+                    if self.locked_peer.is_some() {
+                        break;
+                    }
                     continue;
                 };
                 if session.is_some_and(|s| s != signal.session)
@@ -680,6 +693,37 @@ impl Mailbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn active_host_yields_between_ready_rejected_envelopes() {
+        let host = Keys::generate();
+        let peer = Keys::generate();
+        let signal = Signal::new(session_id().unwrap(), Body::Reject).unwrap();
+        let message = |keys: &Keys| {
+            let event = seal(keys, host.public_key(), &signal).unwrap();
+            let text = serde_json::json!(["EVENT", "evoparseq", event]).to_string();
+            (0usize, Ok(Message::Text(text.into())))
+        };
+        let mut inbox = Mailbox::empty(host.clone(), peer.public_key(), false);
+        inbox.relay_indices.push(0);
+        inbox.locked_peer = Some(peer.public_key());
+        inbox.streams.push(
+            futures_util::stream::iter([
+                message(&Keys::generate()),
+                message(&Keys::generate()),
+                message(&peer),
+            ])
+            .boxed(),
+        );
+        // All three events are ready from the first poll. Each rejection
+        // must return control to the runtime before reading the next one.
+        let mut receive = std::pin::pin!(inbox.receive(None));
+        for _ in 0..2 {
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(std::future::Future::poll(receive.as_mut(), &mut cx).is_pending());
+        }
+        assert_eq!(receive.await.unwrap().session, signal.session);
+    }
+
     #[tokio::test]
     async fn tls_relays_deliver_only_paired_fresh_messages_and_suppress_duplicates() {
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};

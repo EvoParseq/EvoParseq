@@ -389,6 +389,13 @@ impl Inbox {
         }
     }
     pub(crate) async fn maintain(&mut self) -> Result<()> {
+        // Candidate exchange is finished. Cold discovery/ICE never waits for a worker.
+        if let Self::Automatic(inbox) = self {
+            if inbox.executor.is_none() {
+                inbox.executor = RefreshExecutor::start().await;
+                log::info!(target:crate::diagnostics::TARGET,"relay_refresh_isolated={}",inbox.executor.is_some());
+            }
+        }
         if matches!(self, Self::Manual(_)) && self.mailbox_mut().presence.is_none() {
             return std::future::pending().await;
         }
@@ -789,8 +796,40 @@ impl Cache {
     }
 }
 
+// Keep the reactor alive after handoff: the replacement sockets stay
+// registered on it. Dropping the owner closes the stop sender without
+// joining a thread or shutting down a runtime on the media executor.
+struct RefreshExecutor {
+    handle: tokio::runtime::Handle,
+    _stop: tokio::sync::oneshot::Sender<()>,
+}
+impl RefreshExecutor {
+    async fn start() -> Option<Self> {
+        let (ready, handle) = tokio::sync::oneshot::channel();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
+            .name("nostr-refresh".into())
+            .spawn(move || {
+                if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    if ready.send(runtime.handle().clone()).is_ok() {
+                        let _ = runtime.block_on(stopped);
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            handle: handle.await.ok()?,
+            _stop: stop,
+        })
+    }
+}
+
 pub(crate) struct AutoMailbox {
     mailbox: Mailbox,
+    socket_owner: tokio::runtime::Handle,
     urls: Vec<String>,
     anchors: Vec<String>,
     feeds: Vec<String>,
@@ -810,6 +849,10 @@ pub(crate) struct AutoMailbox {
     outbound: Option<(String, Socket, Instant)>,
     pending: VecDeque<Box<Signal>>,
     refreshes: JoinSet<Result<Option<Box<AutoMailbox>>>>,
+    // Owned by the live inbox, never by its snapshots. Declared after both
+    // mailbox and refreshes so replacement sockets and the join set drop
+    // before shutdown is signalled. Never reset on handoff or peer changes.
+    executor: Option<RefreshExecutor>,
     persist: bool,
     // Discovery policy only: sockets remain owned by the live receiver.
     retained_urls: Vec<String>,
@@ -864,6 +907,7 @@ impl AutoMailbox {
         let now = Instant::now();
         let mut this = Self {
             mailbox,
+            socket_owner: tokio::runtime::Handle::current(),
             urls: Vec::new(),
             anchors,
             feeds,
@@ -881,6 +925,7 @@ impl AutoMailbox {
             outbound: None,
             pending: VecDeque::new(),
             refreshes: JoinSet::new(),
+            executor: None,
             persist: true,
             retained_urls: Vec::new(),
             peer_observed: false,
@@ -1159,13 +1204,27 @@ impl AutoMailbox {
                 (url, eligible)
             })
             .collect();
-        self.publish_event(destinations, event)
-            .await
-            .context("no public bootstrap accepted the signed inbox list")?;
+        let start = Instant::now();
+        let published = self.publish_event(destinations, event).await;
+        log::info!(target:crate::diagnostics::TARGET,"relay_list_publish elapsed_us={} accepted={}",start.elapsed().as_micros(),published.is_ok());
+        published.context("no public bootstrap accepted the signed inbox list")?;
         self.cache.published_at = stamp;
         self.advertised = urls.to_vec();
         self.save().await;
         Ok(())
+    }
+    // Never rebuild the same set of healthy subscriptions during play
+    // just because two probe RTTs traded places. Actual membership changes
+    // and hourly signed announcements still use make-before-break.
+    fn keep_pool(&self, selected: &[String], now: u64) -> bool {
+        !self.persist
+            && self.mailbox.sinks.is_empty()
+            && now.saturating_sub(self.cache.published_at) < 3600
+            && self.retained_urls == self.advertised
+            && (selected == self.retained_urls
+                || (self.mailbox.locked_peer.is_some()
+                    && selected.len() == self.retained_urls.len()
+                    && selected.iter().all(|url| self.retained_urls.contains(url))))
     }
     async fn replace(&mut self) -> Result<()> {
         self.replace_with(BTreeMap::new()).await
@@ -1183,12 +1242,7 @@ impl AutoMailbox {
         );
         // A policy-only worker must not pretend to own the live sockets. Keep
         // those sockets when membership and the signed advertisement are current.
-        if !self.persist
-            && self.mailbox.sinks.is_empty()
-            && selected == self.retained_urls
-            && selected == self.advertised
-            && unix_seconds()?.saturating_sub(self.cache.published_at) < 3600
-        {
+        if self.keep_pool(&selected, unix_seconds()?) {
             return Ok(());
         }
         if selected == self.active_urls() {
@@ -1212,6 +1266,9 @@ impl AutoMailbox {
             .enumerate()
             .map(|(index, url)| (index, url.clone(), ready.remove(url)))
             .collect();
+        let active_refresh =
+            !self.persist && self.mailbox.locked_peer.is_some() && !self.retained_urls.is_empty();
+        let opening = Instant::now();
         let sockets: Vec<_> =
             stream::iter(inputs.into_iter().map(|(index, url, socket)| async move {
                 (
@@ -1222,12 +1279,16 @@ impl AutoMailbox {
                     },
                 )
             }))
-            .buffer_unordered(4)
+            .buffer_unordered(if active_refresh { 2 } else { 4 })
             .collect()
             .await;
+        let subscribing = Instant::now();
         let mut sockets = sockets;
         sockets.sort_by_key(|(index, _)| *index);
         for (index, result) in sockets {
+            if active_refresh {
+                tokio::task::yield_now().await;
+            }
             let attached = match result {
                 Ok(socket) => next.attach(index, socket).await,
                 Err(_) => false,
@@ -1240,6 +1301,7 @@ impl AutoMailbox {
                 );
             }
         }
+        log::info!(target:crate::diagnostics::TARGET,"relay_subscriptions open_us={} subscribe_us={} attached={}",subscribing.duration_since(opening).as_micros(),subscribing.elapsed().as_micros(),next.sinks.len());
         ensure!(
             !next.sinks.is_empty(),
             "no public inbox subscription could be opened"
@@ -1286,9 +1348,11 @@ impl AutoMailbox {
         self.collect_publications();
         let now = Instant::now();
         self.expire_relays(now);
-        if now >= self.next_catalogue {
+        let catalogue = now >= self.next_catalogue;
+        if catalogue {
             self.discover().await;
         }
+        let measuring = Instant::now();
         let mut candidates = self.anchors.clone();
         candidates.extend(self.cache.candidates.iter().cloned());
         candidates.retain(|url| {
@@ -1300,7 +1364,9 @@ impl AutoMailbox {
         });
         // Bounded work per maintenance round, including after a long pause.
         self.measure(candidates.into_iter().take(4).collect()).await;
+        let replacing = Instant::now();
         let replacement = self.replace().await;
+        log::info!(target:crate::diagnostics::TARGET,"relay_refresh_stages catalogue={catalogue} catalogue_us={} probes_us={} replacement_us={}",measuring.duration_since(now).as_micros(),replacing.duration_since(measuring).as_micros(),replacing.elapsed().as_micros());
         // Ping after slow discovery work; the receive loop drains Pong replies
         // before the next deadline, rather than charging probe time to peers.
         self.ping_live().await?;
@@ -1804,7 +1870,10 @@ impl AutoMailbox {
             tokio::select! {
                 result=self.mailbox.receive_item(session,None,None),if has_streams=>match result {
                     Ok(Received::Signal(signal))=>return Ok(*signal),
-                    Ok(Received::RelayControl(_,parts))=>self.observe_control(&parts),
+                    Ok(Received::RelayControl(_,parts))=>{
+                        self.observe_control(&parts);
+                        if session.is_none() || self.mailbox.locked_peer.is_some(){tokio::task::yield_now().await;}
+                    },
                     Ok(Received::Acknowledged(..))=>{},
                     Err(_)=>{self.mailbox.live.fill(false);self.next_tick=Instant::now();}
                 },
@@ -1838,8 +1907,10 @@ impl AutoMailbox {
         mailbox.presence = self.mailbox.presence.clone();
         mailbox.observer = self.mailbox.observer.clone();
         mailbox.instance = self.mailbox.instance.clone();
+        let handle = self.refresh_handle();
         let mut work = Box::new(Self {
             mailbox,
+            socket_owner: handle.clone(),
             urls: Vec::new(),
             anchors: self.anchors.clone(),
             feeds: self.feeds.clone(),
@@ -1857,18 +1928,32 @@ impl AutoMailbox {
             outbound: None,
             pending: VecDeque::new(),
             refreshes: JoinSet::new(),
+            executor: None,
             persist: false,
             retained_urls: self.active_urls(),
             peer_observed: self.peer_observed,
         });
         // Owned work opens replacement subscriptions before advertising them.
         // It never owns/blocks the currently active receiver or writes its cache.
-        self.refreshes.spawn(async move {
-            work.tick().await?;
-            Ok(Some(work))
-        });
+        self.refreshes.spawn_on(
+            async move {
+                let span = crate::diagnostics::RelayRefresh::begin();
+                let result = work.tick().await;
+                span.finish(result.is_ok());
+                result?;
+                Ok(Some(work))
+            },
+            &handle,
+        );
+    }
+    fn refresh_handle(&self) -> tokio::runtime::Handle {
+        self.executor
+            .as_ref()
+            .map(|e| e.handle.clone())
+            .unwrap_or_else(tokio::runtime::Handle::current)
     }
     async fn apply_refresh(&mut self, mut work: Box<Self>) {
+        let started = Instant::now();
         // Keep all fresh replay guards and early messages through make-before-
         // break. Old messages already seen by the live receiver are not replayed.
         let mut seen = std::mem::take(&mut self.mailbox.seen);
@@ -1889,11 +1974,15 @@ impl AutoMailbox {
                 work.cache.peer = Some(peer);
             }
         }
+        let mut retired = None;
         if !work.mailbox.sinks.is_empty() {
             work.mailbox.protection = self.mailbox.protection.clone();
             work.mailbox.peer = self.mailbox.peer;
             work.mailbox.locked_peer = self.mailbox.locked_peer;
-            self.mailbox = work.mailbox;
+            retired = Some((
+                std::mem::replace(&mut self.socket_owner, work.socket_owner),
+                std::mem::replace(&mut self.mailbox, work.mailbox),
+            ));
             self.urls = work.urls;
             self.advertised = work.advertised;
         } else {
@@ -1905,16 +1994,38 @@ impl AutoMailbox {
         self.healthy = work.healthy;
         self.cooldown = work.cooldown;
         self.next_catalogue = work.next_catalogue;
+        // Commit replay state and the socket set atomically before yielding.
+        let replaced = retired.is_some();
+        if let Some((owner, old)) = retired {
+            // The first set belongs to the startup reactor. Later sets can
+            // belong to the isolated worker. Retire on the registering runtime
+            // outside the commit, independently of slow advertisement ACKs.
+            self.refreshes.spawn_on(
+                async move {
+                    drop(old);
+                    Ok(None)
+                },
+                &owner,
+            );
+        }
         if !work.publications.is_empty() {
             // Preserve owned fanout until it completes; no fabricated ACK/result
             // is injected into the live publication demultiplexer.
             let mut publications = work.publications;
-            self.refreshes.spawn(async move {
-                while publications.join_next().await.is_some() {}
-                Ok(None)
-            });
+            let handle = self.refresh_handle();
+            self.refreshes.spawn_on(
+                async move {
+                    while publications.join_next().await.is_some() {}
+                    Ok(None)
+                },
+                &handle,
+            );
         }
+        let commit_us = started.elapsed().as_micros();
+        tokio::task::yield_now().await;
+        let saving = Instant::now();
         self.save().await;
+        log::info!(target:crate::diagnostics::TARGET,"relay_handoff replaced={replaced} commit_us={commit_us} cache_us={}",saving.elapsed().as_micros());
     }
     fn buffer_signal(&mut self, signal: Box<Signal>) {
         // Presence has its own monitor/receiver. Historical heartbeats and

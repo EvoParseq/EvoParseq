@@ -48,6 +48,8 @@ pub struct Repair {
     until: u64,
     rows: u8,
     planned_deadline: u64,
+    awaiting_key: bool,
+    pub retired: u64,
     pub parity: u64,
     pub retries: u64,
 }
@@ -73,8 +75,35 @@ impl Repair {
     }
     pub fn clear(&mut self) {
         self.history.clear();
+        self.awaiting_key = false;
     }
+
+    // Only retire on an abandoned picture or an accepted receiver reset.
+    // Delta packets already in the worker pipeline cannot repair this chain.
+    pub fn retire(&mut self, outbox: &mut Outbox) {
+        self.retired += self.history.len() as u64;
+        self.history.clear();
+        outbox.clear();
+        self.awaiting_key = true;
+    }
+
+    pub fn begin_picture(&mut self, key: bool) {
+        if key {
+            self.awaiting_key = false;
+        }
+    }
+    // Each slice has a distinct transport frame number, including at wrap.
+    // Keep repair history and parity for every slice of the completed IDR.
+    pub fn retain_picture(&mut self, outbox: &mut Outbox, last: u32, index: u8) {
+        let current = |frame| last.wrapping_sub(frame) <= u32::from(index);
+        self.history.retain(|p| current(p.header.frame));
+        outbox.queue.retain(|p| current(p.frame));
+    }
+
     pub fn finish(&mut self, frame: Sending) {
+        if self.awaiting_key {
+            return;
+        }
         let now = frame.queued_at_us;
         self.history.retain(|f| f.expires() > now);
         while self.history.len() >= crate::reassembly::FRAMES
@@ -110,7 +139,8 @@ impl Repair {
         out: &mut Vec<u8>,
     ) -> Result<bool> {
         let end = s.header.part;
-        if row >= self.rows(now).min(s.parity_rows)
+        if self.awaiting_key
+            || row >= self.rows(now).min(s.parity_rows)
             || now >= s.expires()
             || end == 0
             || (!end.is_multiple_of(GROUP) && end != s.header.parts)
@@ -181,11 +211,16 @@ impl Repair {
             missing.len() <= 8,
             "too many selective retransmission requests"
         );
+        if self.awaiting_key {
+            return Ok(false);
+        }
         self.history.retain(|s| s.expires() > now);
         let Some(latest) = ack.newest else {
             return Ok(false);
         };
-        for s in current.into_iter().chain(self.history.iter_mut().rev()) {
+        // Repair the earliest missing dependency before spending the bounded
+        // burst on newer pictures which cannot yet be decoded.
+        for s in self.history.iter_mut().chain(current) {
             if s.header.part == 0
                 || now.saturating_add(rtt.div_ceil(2)).saturating_add(3_000) >= s.expires()
             {
@@ -207,7 +242,9 @@ impl Repair {
                 let seq = base.wrapping_add(u32::from(*i));
                 (2..=64).contains(&latest.wrapping_sub(seq)) && !ack.contains(seq)
             });
-            for i in explicit.chain(bitmap) {
+            // Explicit assembly requests take precedence across all frames.
+            // Avoid spending their budget on inferred gaps of a newer frame.
+            for i in explicit.chain(bitmap.take(if missing.is_empty() { 65 } else { 0 })) {
                 let seq = s.sequence(i);
                 let index = usize::from(i) / 64;
                 let bit = 1u64 << (i % 64);
@@ -247,6 +284,7 @@ pub struct Queued {
     pub expires: u64,
     pub kind: Kind,
     pub sequence: u32,
+    frame: u32,
 }
 impl Queued {
     pub fn update_budget(&mut self, now: u64) {
@@ -259,15 +297,46 @@ impl Queued {
 /// Four inline datagrams, no per-packet heap allocation, shared sender pacing.
 pub struct Outbox {
     queue: VecDeque<Queued>,
+    retry_credit: usize,
+    allowance: usize,
+    pub limited: u64,
+    pub retry_wire: u64,
+    pub acknowledged: u64,
+    pub stale: u64,
+    pub yielded: u64,
+    pub late_parity: u64,
 }
 impl Default for Outbox {
     fn default() -> Self {
         Self {
             queue: VecDeque::with_capacity(4),
+            retry_credit: MAX_DATAGRAM + 64,
+            allowance: Self::BURST,
+            limited: 0,
+            retry_wire: 0,
+            acknowledged: 0,
+            stale: 0,
+            yielded: 0,
+            late_parity: 0,
         }
     }
 }
 impl Outbox {
+    const BURST: usize = 4 * (MAX_DATAGRAM + 64);
+
+    // Check before retry_requested marks a sequence as attempted. Reserve
+    // enough for a whole negotiated datagram, even between original frames.
+    pub fn can_plan(&mut self, datagram: u16) -> bool {
+        if self.is_full() {
+            return false;
+        }
+        if self.allowance < usize::from(datagram) + 64 {
+            self.limited += 1;
+            return false;
+        }
+        true
+    }
+
     pub fn is_full(&self) -> bool {
         self.queue.len() == 4
     }
@@ -282,12 +351,22 @@ impl Outbox {
         if self.queue.len() == 4 {
             return Ok(false);
         }
+        if kind == Kind::Retry {
+            let Some(left) = self.allowance.checked_sub(bytes.len() + 64) else {
+                self.limited += 1;
+                return Ok(false);
+            };
+            self.allowance = left;
+        }
         let mut data = [0; MAX_DATAGRAM];
         data[..bytes.len()].copy_from_slice(bytes);
         let at = self
             .queue
             .iter()
-            .position(|p| p.expires > expires)
+            .position(|p| {
+                p.expires > expires
+                    || (p.expires == expires && kind == Kind::Retry && p.kind == Kind::Parity)
+            })
             .unwrap_or(self.queue.len());
         self.queue.insert(
             at,
@@ -297,16 +376,85 @@ impl Outbox {
                 expires,
                 kind,
                 sequence: header.sequence,
+                frame: header.frame,
             },
         );
         Ok(true)
     }
+    // The existing pacer charges all wire bytes. While primary data is
+    // pending, allow one initial retry and earn one retry byte per four
+    // original bytes. Don't delay the last repair of an idle desktop.
+    pub fn original_sent(&mut self, wire: usize) {
+        // Across both busy and idle periods, at most one retry byte per
+        // eight original wire bytes plus the bounded initial burst. A stale
+        // reservation is not refunded, so churn cannot create new credit.
+        self.allowance = self.allowance.saturating_add(wire / 8).min(Self::BURST);
+        self.retry_credit = self
+            .retry_credit
+            .saturating_add(wire / 4)
+            .min(MAX_DATAGRAM + 64);
+    }
+
+    pub fn acknowledge(&mut self, ack: Ack) {
+        let before = self.queue.len();
+        self.queue
+            .retain(|p| p.kind != Kind::Retry || !ack.contains(p.sequence));
+        self.acknowledged += (before - self.queue.len()) as u64;
+    }
+
+    pub fn ready(
+        &mut self,
+        now: u64,
+        rtt: u64,
+        pacer: &crate::recovery::Pacer,
+        pending: Option<&Sending>,
+    ) -> Option<(usize, &mut Queued)> {
+        let mut index = 0;
+        while let Some(p) = self.queue.get(index) {
+            let wire = p.len + 64;
+            let arrival = now
+                .saturating_add(pacer.serialization_us(now, wire))
+                .saturating_add(rtt.div_ceil(2))
+                .saturating_add(3_000);
+            // A parity packet arriving after its dependency expires is
+            // just as unusable as a late retry. Leave its credit for video.
+            if arrival >= p.expires {
+                self.late_parity += u64::from(p.kind == Kind::Parity);
+                self.stale += 1;
+                self.queue.remove(index);
+                continue;
+            }
+            if let Some(frame) = pending {
+                let parts = usize::from(frame.header.parts.saturating_sub(frame.header.part));
+                let remaining = frame.bytes.len().saturating_sub(frame.offset)
+                    + parts * (crate::protocol::HEADER + 64);
+                if (p.kind == Kind::Retry && self.retry_credit < wire)
+                    || now.saturating_add(pacer.serialization_us(now, remaining + wire))
+                        >= frame.expires()
+                {
+                    self.yielded += 1;
+                    index += 1;
+                    continue;
+                }
+            }
+            return self.queue.get_mut(index).map(|p| (index, p));
+        }
+        None
+    }
+
     pub fn next(&mut self, now: u64) -> Option<&mut Queued> {
         self.queue.retain(|p| now < p.expires);
         self.queue.front_mut()
     }
     pub fn pop(&mut self) {
-        self.queue.pop_front();
+        self.pop_at(0);
+    }
+    pub fn pop_at(&mut self, index: usize) {
+        if let Some(p) = self.queue.remove(index) {
+            if p.kind == Kind::Retry {
+                self.retry_credit = self.retry_credit.saturating_sub(p.len + 64);
+            }
+        }
     }
 }
 #[cfg(test)]
@@ -450,6 +598,290 @@ mod tests {
         r.clear();
         assert!(r.history.is_empty());
     }
+    #[test]
+    fn completed_idr_keeps_earlier_slices_and_parity_across_wrap() {
+        let mut repair = Repair::default();
+        let mut q = Outbox::default();
+        for number in [u32::MAX - 1, u32::MAX, 0] {
+            let mut frame = sending(0, 2);
+            frame.header.frame = number;
+            let mut packet = Vec::new();
+            Header {
+                part: 0,
+                ..frame.header
+            }
+            .encode(b"fec", &mut packet)
+            .unwrap();
+            q.push(&packet, 100_000, Kind::Parity).unwrap();
+            repair.finish(frame);
+        }
+        repair.retain_picture(&mut q, 0, 1);
+        assert_eq!(repair.history.len(), 2);
+        assert_eq!(repair.history[0].header.frame, u32::MAX);
+        assert_eq!(q.queue.len(), 2);
+        assert_eq!(q.queue[0].frame, u32::MAX);
+        assert_eq!(q.queue[1].frame, 0);
+    }
+
+    #[test]
+    fn explicit_retry_wins_a_deadline_tie_and_late_parity_costs_no_credit() {
+        let mut q = Outbox::default();
+        let mut packet = Vec::new();
+        let mut header = sending(0, 3).header;
+        header.part = 0;
+        header.encode(b"fec", &mut packet).unwrap();
+        let pacer = crate::recovery::Pacer::new(8_000_000).unwrap();
+        q.push(&packet, 20_000, Kind::Parity).unwrap();
+        q.push(&packet, 20_000, Kind::Retry).unwrap();
+        assert!(q.ready(0, 10_000, &pacer, None).unwrap().1.kind == Kind::Retry);
+        q.pop();
+        assert!(q.ready(12_000, 10_000, &pacer, None).is_none());
+        assert_eq!((q.stale, q.late_parity), (1, 1));
+        assert!(q.is_empty());
+    }
+    #[test]
+    fn recovery_shares_wire_credit_and_rechecks_delivery() {
+        let mut q = Outbox::default();
+        let mut frame = sending(0, 3);
+        frame.header.part = 0;
+        frame.offset = 0;
+        let mut packet = Vec::new();
+        frame.header.encode(&[1; 900], &mut packet).unwrap();
+        let pacer = crate::recovery::Pacer::new(8_000_000).unwrap();
+        let mut ack = Ack::default();
+        ack.observe(frame.header.sequence);
+        for kind in [Kind::Retry, Kind::Parity] {
+            q.push(&packet, 100_000, kind).unwrap();
+        }
+        q.acknowledge(ack);
+        assert_eq!(q.acknowledged, 1);
+        assert!(q.ready(0, 5000, &pacer, Some(&frame)).unwrap().1.kind == Kind::Parity);
+        q.pop();
+        // Fund a new burst after the acknowledged reservation. This test
+        // exercises the separate send-time pacing and deadline checks.
+        for _ in 0..8 {
+            q.original_sent(packet.len() + 64);
+        }
+        for expiry in [1, 5500, 100_000, 100_000] {
+            assert!(q.push(&packet, expiry, Kind::Retry).unwrap());
+        }
+        assert!(q.ready(2, 5000, &pacer, Some(&frame)).is_some());
+        assert_eq!(q.stale, 2);
+        q.pop();
+        assert!(q.ready(3, 5000, &pacer, Some(&frame)).is_none());
+        assert_eq!(q.yielded, 1);
+        let mut parity = Vec::new();
+        Header {
+            frame: 1,
+            ..frame.header
+        }
+        .encode(b"fec", &mut parity)
+        .unwrap();
+        q.push(&parity, 110_000, Kind::Parity).unwrap();
+        let (index, packet) = q.ready(3, 5000, &pacer, Some(&frame)).unwrap();
+        assert_eq!(index, 1);
+        assert!(packet.kind == Kind::Parity);
+        q.pop_at(index);
+        assert!(q.ready(3, 5000, &pacer, Some(&frame)).is_none());
+        q.push(&parity, 110_000, Kind::Parity).unwrap();
+        Repair::default().retain_picture(&mut q, 0, 0);
+        assert_eq!(q.queue.len(), 1);
+        assert!(q.queue[0].kind == Kind::Retry);
+        assert!(q.ready(3, 5000, &pacer, None).is_some());
+        for _ in 0..4 {
+            q.original_sent(1164);
+        }
+        assert!(q.ready(4, 5000, &pacer, Some(&frame)).is_some());
+        frame.queued_at_us = 0;
+        frame.header.budget_10ms = 1;
+        assert!(q.ready(10_000, 5000, &pacer, Some(&frame)).is_none());
+        q.pop();
+        assert!(q.ready(10_000, 5000, &pacer, None).is_none());
+    }
+
+    #[test]
+    fn idle_feedback_cannot_bypass_the_wire_allowance() {
+        let mut q = Outbox::default();
+        let mut packet = Vec::new();
+        let h = sending(0, 3).header;
+        Header { part: 0, ..h }
+            .encode(&[7; 900], &mut packet)
+            .unwrap();
+        let cost = packet.len() + 64;
+        for _ in 0..4 {
+            assert!(q.can_plan(1100));
+            assert!(q.push(&packet, 200_000, Kind::Retry).unwrap());
+        }
+        assert!(!q.can_plan(1100));
+        q.clear();
+        assert_eq!(q.allowance, Outbox::BURST - 4 * cost);
+        assert!(!q.can_plan(1100));
+        assert!(!q.push(&packet, 200_000, Kind::Retry).unwrap());
+        assert_eq!(q.limited, 2);
+        assert!(q.push(&packet, 200_000, Kind::Parity).unwrap());
+        for _ in 0..8 {
+            q.original_sent(cost);
+        }
+        assert!(q.can_plan(1100));
+        assert!(q.push(&packet, 200_000, Kind::Retry).unwrap());
+        assert!(!q.can_plan(1100));
+    }
+
+    #[test]
+    fn receiver_reset_drops_dead_chain_but_keeps_new_key_repairable() {
+        let mut repair = Repair::default();
+        let mut q = Outbox::default();
+        let mut packet = Vec::new();
+        let mut delta = sending(1, 3);
+        delta.header.keyframe = false;
+        repair.protect(0);
+        assert!(repair.parity_packet(&delta, 3, 1, &mut packet).unwrap());
+        q.push(&packet, 200_000, Kind::Parity).unwrap();
+        repair.finish(sending(0, 3));
+        repair.retire(&mut q);
+        assert!(q.is_empty());
+        assert_eq!(repair.retired, 1);
+        repair.begin_picture(false);
+        assert!(!repair.parity_packet(&delta, 3, 2, &mut packet).unwrap());
+        let ack = Ack {
+            newest: Some(102),
+            previous: 0,
+        };
+        assert!(!repair
+            .retry(Some(&mut delta), ack, 3, 3, 5000, &mut packet)
+            .unwrap());
+        repair.finish(delta);
+        assert!(repair.history.is_empty());
+        repair.begin_picture(true);
+        repair.finish(sending(2, 3));
+        assert!(repair
+            .retry(
+                None,
+                Ack {
+                    newest: Some(202),
+                    previous: 0
+                },
+                3,
+                4,
+                5000,
+                &mut packet
+            )
+            .unwrap());
+        repair.retire(&mut q);
+        repair.clear();
+        assert!(!repair.awaiting_key);
+    }
+
+    #[test]
+    fn explicit_requests_precede_inferred_gaps_in_newer_frames() {
+        let mut repair = Repair::default();
+        repair.finish(sending(0, 3));
+        let mut latest = sending(1, 3);
+        let mut packet = Vec::new();
+        assert!(repair
+            .retry_requested(
+                Some(&mut latest),
+                Request {
+                    ack: Ack {
+                        newest: Some(102),
+                        previous: 0
+                    },
+                    missing: &[0],
+                    now: 1000,
+                    rtt: 1000,
+                },
+                3,
+                &mut packet
+            )
+            .unwrap());
+        assert_eq!(Header::decode(&packet).unwrap().0.sequence, 0);
+        assert!(latest.retry_bits.is_empty());
+    }
+
+    #[test]
+    fn wan_lost_tail_outside_ack_bitmap_drains_without_idr() {
+        let mut rx = crate::reassembly::Window::new(100_000).unwrap();
+        let mut tx = Repair::default();
+        let mut ack = Ack::default();
+        let first = sending(0, 100);
+        let mut next = sending(1, 80);
+        next.header.keyframe = false;
+        for frame in [&first, &next] {
+            for part in 0..frame.header.parts {
+                let seq = frame.sequence(part);
+                if seq == 99 {
+                    continue;
+                }
+                let h = Header {
+                    sequence: seq,
+                    part,
+                    ..frame.header
+                };
+                ack.observe(seq);
+                rx.push(
+                    h,
+                    frame.part(part, 3),
+                    if seq < 100 { 30_000 } else { 47_000 },
+                )
+                .unwrap();
+            }
+        }
+        tx.finish(first);
+        tx.finish(next);
+        assert!(rx.ready().is_none());
+        assert_eq!(ack.previous, u64::MAX);
+        let (missing, count) = rx.missing(49_000);
+        assert_eq!((missing[0], count), (99, 1));
+        let mut packet = Vec::new();
+        assert!(tx
+            .retry_requested(
+                None,
+                Request {
+                    ack,
+                    missing: &missing[..1],
+                    now: 79_000,
+                    rtt: 60_000
+                },
+                3,
+                &mut packet
+            )
+            .unwrap());
+        let (header, payload) = Header::decode(&packet).unwrap();
+        rx.push(header, payload, 109_000).unwrap();
+        assert_eq!(rx.ready().unwrap().bytes, vec![7; 300]);
+        assert_eq!(rx.ready().unwrap().bytes, vec![7; 240]);
+        assert!(!rx.needs_keyframe());
+        assert_eq!(rx.storage(), 0);
+    }
+
+    #[test]
+    fn wan_repair_prioritizes_dependency_then_skips_expired_work() {
+        let mut repair = Repair::default();
+        repair.finish(sending(0, 3));
+        let mut latest = sending(1, 3);
+        latest.queued_at_us = 50_000;
+        let mut packet = Vec::new();
+        for (now, expected) in [(90_000, 0), (170_000, 100)] {
+            assert!(repair
+                .retry_requested(
+                    Some(&mut latest),
+                    Request {
+                        ack: Ack {
+                            newest: Some(102),
+                            previous: 0
+                        },
+                        missing: &[100, 0, 1],
+                        now,
+                        rtt: 60_000
+                    },
+                    3,
+                    &mut packet
+                )
+                .unwrap());
+            assert_eq!(Header::decode(&packet).unwrap().0.sequence, expected);
+        }
+    }
+
     #[test]
     fn inline_outbox_is_bounded_and_expired_repairs_do_not_hold_up_fresh_packets() {
         let mut q = Outbox::default();

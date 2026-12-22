@@ -817,6 +817,28 @@ fn retry_does_not_displace_due_pictures() {
         assert_eq!(wants_retry(low, true, false, false), low);
     }
 }
+#[cfg(evoparseq_product)]
+fn can_finish_previous(frame: &Frame, now: Instant) -> bool {
+    !frame.idr
+        && frame
+            .present_at
+            .is_some_and(|at| at.saturating_duration_since(now) >= Duration::from_millis(5))
+}
+#[cfg(all(test, evoparseq_product))]
+#[test]
+fn post_cabac_retry_respects_latency_and_random_access() {
+    let now = Instant::now();
+    let mut q = Queue::default();
+    assert!(q.submit(&[1], true, false, 0));
+    let mut frame = q.pop().unwrap();
+    frame.present_at = Some(now + Duration::from_millis(6));
+    assert!(!can_finish_previous(&frame, now));
+    frame.idr = false;
+    assert!(can_finish_previous(&frame, now));
+    assert!(!can_finish_previous(&frame, now + Duration::from_millis(2)));
+    frame.present_at = None;
+    assert!(!can_finish_previous(&frame, now));
+}
 fn worker_stopped(shared: &Shared) -> bool {
     shared.0.lock().unwrap_or_else(|e| e.into_inner()).stopped
 }
@@ -1026,7 +1048,7 @@ fn run(
                     .unwrap_or_else(|e| e.into_inner())
                     .begin_native_call(NativeOperation::Present, Instant::now());
                 unsafe {
-                    if session.retry_display(shared, window)? {
+                    if session.retry_display(shared, window, false)? {
                         publish_report(shared, window);
                     }
                 }
@@ -1518,7 +1540,10 @@ fn run(
                 .unwrap_or_else(|e| e.into_inner())
                 .begin_native_call(NativeOperation::Present, Instant::now());
             unsafe {
-                session.as_mut().unwrap().retry_display(shared, window)?;
+                session
+                    .as_mut()
+                    .unwrap()
+                    .retry_display(shared, window, false)?;
             }
             let mut q = shared.0.lock().unwrap_or_else(|e| e.into_inner());
             q.finish_native_call(Instant::now());
@@ -1887,6 +1912,7 @@ impl Session {
         &mut self,
         shared: &Shared,
         window: &crate::window::Window,
+        after_cabac: bool,
     ) -> Result<bool> {
         let Some(renderer) = &mut self.renderer else {
             return Ok(false);
@@ -1928,14 +1954,15 @@ impl Session {
                 crate::event_log::record(
                     "INFO",
                     "evohevc_deferred_display",
-                    serde_json::json!({"defer_to_submit_us":start.elapsed().as_micros(),"output_width":size.0,"output_height":size.1,"fullscreen":window.is_fullscreen()}),
+                    serde_json::json!({"defer_to_submit_us":start.elapsed().as_micros(),"relay_refreshes":evoparseq_core::diagnostics::active_relay_refreshes(),"output_width":size.0,"output_height":size.1,"fullscreen":window.is_fullscreen()}),
                 );
             }
         }
         let refreshed = match renderer.try_present(shared)? {
             Some(Presentation::Presented) => {
                 update(shared, |s| {
-                    s.frames_presented = s.frames_presented.saturating_add(1)
+                    s.frames_presented = s.frames_presented.saturating_add(1);
+                    s.post_cabac_presents += u64::from(after_cabac);
                 });
                 window.set_video_ready_for(self.surface_generation, true);
                 true
@@ -2510,6 +2537,30 @@ impl Session {
         window: &crate::window::Window,
     ) -> Result<()> {
         #[cfg(evoparseq_product)]
+        let prepared = if let Some(Hardware::Evo(decoder, _)) = &mut self.hardware {
+            if !frame.picture {
+                return Ok(());
+            }
+            let picture = decoder
+                .prepare_picture(&frame.bytes, frame.idr)
+                .map_err(|_| unavailable("video-evohevc-input"))?;
+            // A slot can open during CABAC. Consume it before changing GPU metadata,
+            // only while the successor still has time and no catch-up is needed.
+            if self.has_pending_display()
+                && can_finish_previous(frame, Instant::now())
+                && !shared
+                    .0
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .compute_display_backlog(Instant::now())
+            {
+                self.retry_display(shared, window, true)?;
+            }
+            Some(picture)
+        } else {
+            None
+        };
+        #[cfg(evoparseq_product)]
         if let Some(vendor) = &mut self.hardware {
             if !frame.picture {
                 return Ok(());
@@ -2521,8 +2572,12 @@ impl Session {
                 let h = self
                     .hevc
                     .ok_or_else(|| unavailable("video-evohevc-format"))?;
-                let presented =
-                    renderer.compute_frame(decoder, frame, shared, window.is_fullscreen())?;
+                let presented = renderer.compute_frame(
+                    decoder,
+                    prepared.ok_or_else(|| unavailable("video-evohevc-input"))?,
+                    shared,
+                    window.is_fullscreen(),
+                )?;
                 update(shared, |s| {
                     s.record_decoder_input(frame.bytes.len());
                     s.frames_decoded += 1;
@@ -3802,7 +3857,7 @@ impl Renderer {
     unsafe fn compute_frame(
         &mut self,
         decoder: &mut crate::hevc_compute::Decoder,
-        frame: &Frame,
+        prepared: crate::hevc_compute::Prepared,
         shared: &Shared,
         fullscreen: bool,
     ) -> Result<Presentation> {
@@ -3826,7 +3881,7 @@ impl Renderer {
         // the same immediate context. Check readiness after CABAC, not before.
         let size = self.compute_size()?;
         decoder
-            .reconstruct(&frame.bytes, frame.idr, fullscreen, size)
+            .submit_prepared(prepared, None, Some((fullscreen, size)))
             .map_err(|_| unavailable("video-evohevc-input"))?;
         let (backlog, due) = {
             let queue = shared.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -3989,9 +4044,13 @@ impl Renderer {
             let now = Instant::now();
             if let Some(previous) = self.last_present.replace(now) {
                 update(shared, |s| {
-                    s.local_timing
-                        .present_interval
-                        .record(now.duration_since(previous))
+                    let interval = now.duration_since(previous);
+                    #[cfg(evoparseq_product)]
+                    let refreshing = interval >= Duration::from_millis(25)
+                        && evoparseq_core::diagnostics::active_relay_refreshes() > 0;
+                    #[cfg(not(evoparseq_product))]
+                    let refreshing = false;
+                    s.record_present_gap(interval, refreshing)
                 });
             }
         }

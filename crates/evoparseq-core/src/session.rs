@@ -5,7 +5,7 @@ pub(crate) mod candidates;
 mod standby;
 #[cfg(test)]
 #[path = "session_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 #[cfg(test)]
 use crate::protocol::Assembly;
 use crate::{
@@ -257,7 +257,7 @@ async fn receive_attempts(
             let path=endpoint.report_selection(attempt);
             if let Some(p)=sink.panel(){*p.ice.lock().unwrap()=path;*p.route.lock().unwrap()=format!("{} ({attempt:?})",endpoint.selected_route().unwrap_or("Unknown"));}
 
-            tokio::select! { result=step("video_receive",receive_frames(active.as_ref().unwrap(),sink,datagram,settings.video.codec))=>result,_=&mut control=>bail!("candidate driver stopped") }
+            tokio::select! { biased; result=step("video_receive",receive_frames(active.as_ref().unwrap(),sink,datagram,settings.video.codec))=>result,_=&mut control=>bail!("candidate driver stopped") }
         }=>result};
         if let Some(connection) = active {
             let _ = connection.close().await;
@@ -557,9 +557,10 @@ impl HostSession {
         let mut worker = start(stream);
         worker.host_probe = path.map(|p| p.predicted);
         tokio::select! {
+            biased;
+            _=failed.notified()=>bail!("ICE connection failed"),
             result=send_worker(connection,video,datagram,worker)=>result,
             _=&mut control=>bail!("candidate driver stopped"),
-            _=failed.notified()=>bail!("ICE connection failed"),
         }
     }
 }
@@ -606,25 +607,63 @@ fn feedback_during_recovery_does_not_consume_the_next_request() {
 #[derive(Default)]
 struct KeyRequests {
     last: Option<u64>,
-    next_tile: Option<u8>,
+    next_chunk: Option<u8>,
+    partial_at: u64,
     sent_key: Option<u32>,
+    last_complete: Option<u64>,
+    burst_guard: u64,
+    coalesced: u64,
 }
 #[cfg(any(feature = "host-capture", test))]
 impl KeyRequests {
-    // Only the final datagram of the final unit completes a response.
-    // AV1 continuations do not carry the key flag.
-    fn sent_av1(&mut self, chunk: Option<(u8, bool, bool)>, key: bool, sequence: u32) {
-        let (index, last, _) = chunk.unwrap_or((0, true, key));
-        let follows = index != 0 && self.next_tile == Some(index);
-        self.next_tile = None;
-        if key || follows {
-            if last {
-                self.sent_key = Some(sequence);
-            } else {
-                self.next_tile = Some(index + 1);
-            }
+    // Only chunk zero carries KEY. Advance only after a successful final
+    // datagram and require every continuation in order before recording its ACK.
+    fn sent_unit(
+        &mut self,
+        chunk: Option<(u8, bool, bool)>,
+        key: bool,
+        sequence: u32,
+    ) -> Option<u8> {
+        let (index, last, key) = chunk.unwrap_or((0, true, key));
+        let follows = self.next_chunk.take() == Some(index);
+        if !(key || follows) {
+            return None;
         }
+        if !last {
+            self.next_chunk = Some(index + 1);
+            return None;
+        }
+        self.sent_key = Some(sequence);
+        Some(index)
     }
+
+    fn sent_video(
+        &mut self,
+        bytes: &[u8],
+        key: bool,
+        sequence: u32,
+        now: u64,
+        codec: crate::config::VideoCodec,
+    ) -> Result<Option<u8>> {
+        let last = self.sent_unit(crate::subframe::flags(bytes)?, key, sequence);
+        if codec == crate::config::VideoCodec::Av1 {
+            return Ok(None);
+        }
+        if self.next_chunk.is_some() {
+            self.partial_at = now;
+        }
+        if last.is_some() {
+            self.completed(now, sequence);
+        }
+        Ok(last)
+    }
+
+    fn abandon(&mut self, repair: &mut crate::repair::Repair, outbox: &mut crate::repair::Outbox) {
+        self.next_chunk = None;
+        self.partial_at = 0;
+        repair.retire(outbox);
+    }
+
     fn av1_request(
         &mut self,
         now: u64,
@@ -641,8 +680,27 @@ impl KeyRequests {
     // Receiver retries after 100 ms. Allow a round trip for the first
     // response, but never block local recovery after a missed send deadline.
     fn admit_video(&mut self, now: u64, rtt: Option<u64>, recovering: bool) -> bool {
-        !recovering && self.admit(now, rtt, false)
+        self.fixed_feedback(now, rtt, recovering, Default::default())
     }
+    // A transmitted HEVC/H.264 IDR supersedes the old reference chain.
+    // Time the guard from the last successful send, never a partial frame.
+    fn completed(&mut self, now: u64, sequence: u32) {
+        // Back off only across a run of completed responses. A quiet
+        // interval resets the guard and no suppressed request extends it.
+        self.burst_guard = match self.last_complete {
+            Some(last) if now.saturating_sub(last) < 750_000 => {
+                if self.burst_guard == 0 {
+                    200_000
+                } else {
+                    (self.burst_guard + 100_000).min(450_000)
+                }
+            }
+            _ => 0,
+        };
+        self.last_complete = Some(now);
+        self.sent_key = Some(sequence);
+    }
+
     fn fixed_feedback(
         &mut self,
         now: u64,
@@ -650,7 +708,22 @@ impl KeyRequests {
         recovering: bool,
         ack: crate::recovery::Ack,
     ) -> bool {
-        if recovering {
+        // Never block recovery indefinitely if the encoder loses a tail.
+        if recovering
+            || (self.next_chunk.is_some() && now.saturating_sub(self.partial_at) < 100_000)
+        {
+            return false;
+        }
+        // Keep the first fresh rejection responsive. During a burst give
+        // the decoder time to consume a complete replacement before retrying.
+        let guard = self.burst_guard;
+        if self.last_complete.is_some_and(|last| {
+            let age = now.saturating_sub(last);
+            age < guard
+                || (ack.newest.is_some()
+                    && age < rtt.unwrap_or(0).min(100_000)
+                    && self.sent_key.is_some_and(|seq| !ack.contains(seq)))
+        }) {
             return false;
         }
         // Feedback covering the last packet is actionable immediately.
@@ -669,26 +742,122 @@ impl KeyRequests {
     }
 }
 #[test]
+fn repeated_completed_responses_back_off_but_silence_resets_the_guard() {
+    let mut keys = KeyRequests::default();
+    let mut now = 1;
+    keys.completed(now, 0);
+    for (i, gap) in [200_000, 300_000, 400_000, 450_000, 450_000]
+        .into_iter()
+        .enumerate()
+    {
+        now += 10_000;
+        keys.completed(now, i as u32 + 1);
+        assert!(!keys.admit_video(now + gap - 1, None, false));
+        now += gap;
+        assert!(keys.admit_video(now, None, false));
+    }
+    keys.completed(now + 800_000, 99);
+    assert!(keys.admit_video(now + 800_001, None, false));
+}
+
+#[test]
+fn completed_idrs_coalesce_bursts_without_suppressing_later_recovery() {
+    let mut keys = KeyRequests::default();
+    let mut ack = crate::recovery::Ack::default();
+    let rtt = Some(50_000);
+    keys.completed(500_000, u32::MAX);
+    ack.observe(u32::MAX - 1);
+    assert!(!keys.fixed_feedback(510_000, rtt, false, ack));
+    let mut untagged = KeyRequests::default();
+    untagged.completed(500_000, 30);
+    assert!(untagged.admit_video(510_000, rtt, false));
+    untagged.completed(520_000, 31);
+    assert!(!untagged.admit_video(680_000, rtt, false));
+    ack.observe(u32::MAX);
+    assert!(keys.fixed_feedback(515_000, rtt, false, ack));
+    keys.completed(610_000, 0);
+    ack.observe(0);
+    assert!(!keys.fixed_feedback(720_000, rtt, false, ack));
+    assert!(keys.fixed_feedback(810_000, rtt, false, ack));
+    keys.completed(1_500_000, 1);
+    ack.observe(1);
+    assert!(keys.fixed_feedback(1_510_000, rtt, false, ack));
+}
+
+#[test]
+fn hevc_subframe_idr_completes_only_after_the_final_slice() {
+    use crate::config::VideoCodec::Hevc;
+    let mut keys = KeyRequests::default();
+    let data = [0, 0, 1, 38, 1, 128, 0, 0, 1, 38, 1, 64];
+    let (first, last) = crate::subframe::split_completed(&data, 6, true).unwrap();
+    let last = last.unwrap();
+    let mut ack = crate::recovery::Ack::default();
+    ack.observe(u32::MAX);
+    assert_eq!(
+        keys.sent_video(&first, true, u32::MAX, 10, Hevc).unwrap(),
+        None
+    );
+    assert_eq!((keys.last_complete, keys.sent_key), (None, None));
+    assert!(!keys.fixed_feedback(11, Some(5000), false, ack));
+    assert_eq!(keys.sent_video(&last, false, 0, 20, Hevc).unwrap(), Some(1));
+    assert_eq!((keys.last_complete, keys.sent_key), (Some(20), Some(0)));
+    assert!(!keys.fixed_feedback(21, Some(5000), false, ack));
+    ack.observe(0);
+    assert!(keys.fixed_feedback(22, Some(5000), false, ack));
+    assert_eq!(keys.sent_video(&data, true, 1, 30, Hevc).unwrap(), Some(0));
+    assert_eq!(keys.sent_key, Some(1));
+    assert_eq!(keys.sent_video(&data, false, 2, 40, Hevc).unwrap(), None);
+    assert_eq!(keys.last_complete, Some(30));
+    let mut missing = KeyRequests::default();
+    assert_eq!(missing.sent_video(&first, true, 0, 40, Hevc).unwrap(), None);
+    assert!(!missing.admit_video(100_039, None, false));
+    assert!(missing.admit_video(100_040, None, false));
+    assert!(missing.last_complete.is_none());
+    missing.abandon(&mut Default::default(), &mut Default::default());
+    assert!(missing.next_chunk.is_none());
+    assert_eq!(missing.partial_at, 0);
+    assert_eq!(
+        missing.sent_video(&last, false, 1, 100_041, Hevc).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn missing_h264_chunk_never_retires_the_reference_chain() {
+    use crate::config::VideoCodec::H264;
+    let mut keys = KeyRequests::default();
+    for index in [0, 2, 1] {
+        let bytes = crate::subframe::pack(&[1], index, index != 0, index == 0).unwrap();
+        assert_eq!(
+            keys.sent_video(&bytes, index == 0, 1, 100, H264).unwrap(),
+            None
+        );
+    }
+    assert!(keys.sent_key.is_none());
+    assert!(keys.admit_video(101, None, false));
+}
+
+#[test]
 fn av1_request_tracks_complete_response_not_first_tile() {
     let mut requests = KeyRequests::default();
     let mut ack = crate::recovery::Ack::default();
     assert!(requests.av1_request(0, ack, Some(120_000), false));
-    requests.sent_av1(Some((0, false, true)), true, u32::MAX);
+    let _ = requests.sent_unit(Some((0, false, true)), true, u32::MAX);
     ack.observe(u32::MAX);
     assert!(!requests.av1_request(10, ack, Some(120_000), false));
-    requests.sent_av1(Some((1, true, false)), false, 0);
+    let _ = requests.sent_unit(Some((1, true, false)), false, 0);
     assert!(!requests.av1_request(11, ack, Some(120_000), false));
     ack.observe(0);
     assert!(requests.av1_request(12, ack, Some(120_000), false));
     assert!(!requests.av1_request(13, ack, Some(120_000), false));
-    requests.sent_av1(None, false, 1);
+    let _ = requests.sent_unit(None, false, 1);
     ack.observe(1);
     assert!(!requests.av1_request(14, ack, Some(120_000), false));
-    requests.sent_av1(None, true, 2);
+    let _ = requests.sent_unit(None, true, 2);
     ack.observe(2);
     assert!(requests.av1_request(15, ack, Some(120_000), false));
-    requests.sent_av1(Some((0, false, true)), true, 3);
-    requests.sent_av1(Some((2, true, false)), false, 4);
+    let _ = requests.sent_unit(Some((0, false, true)), true, 3);
+    let _ = requests.sent_unit(Some((2, true, false)), false, 4);
     ack.observe(4);
     assert!(!requests.av1_request(16, ack, Some(120_000), false));
     assert!(!requests.av1_request(100_015, ack, Some(120_000), false));
@@ -705,7 +874,142 @@ fn repeated_key_requests_do_not_restart_recovery() {
     assert!(!requests.admit(116_001, None, false));
     assert!(requests.admit(366_000, Some(u64::MAX), false));
 }
-#[cfg(any(feature = "host-capture", test))]
+// Full fixed-QP pictures have variable size even after a target change.
+// Use only compressed byte accounting and recent receiver feedback.
+#[cfg(any(all(windows, feature = "host-capture"), test))]
+#[derive(Default)]
+struct CapturePressure {
+    streak: u8,
+    peak: u32,
+    hints: u32,
+}
+#[cfg(any(all(windows, feature = "host-capture"), test))]
+impl CapturePressure {
+    fn spacing(&mut self, wire_us: u64, fps: u32, clustered: bool) -> u32 {
+        let period = 1_000_000 / u64::from(fps);
+        if !clustered || wire_us <= period {
+            self.streak = 0;
+            return 0;
+        }
+        self.streak = self.streak.saturating_add(1);
+        if self.streak < 3 {
+            return 0;
+        }
+        let extra = (wire_us - period).min(period / 2).min(8_000) as u32;
+        self.peak = self.peak.max(extra);
+        self.hints = self.hints.saturating_add(1);
+        extra
+    }
+}
+#[test]
+fn sender_pressure_ignores_isolated_spikes_and_clears_on_recovery() {
+    let mut p = CapturePressure::default();
+    for _ in 0..4 {
+        assert_eq!(p.spacing(50_000, 60, false), 0);
+    }
+    assert_eq!(p.spacing(60_000, 60, true), 0);
+    assert_eq!(p.spacing(12_000, 60, true), 0);
+    for _ in 0..2 {
+        assert_eq!(p.spacing(20_000, 60, true), 0);
+    }
+    assert_eq!(p.spacing(20_000, 60, true), 3334);
+    assert_eq!(p.spacing(60_000, 60, true), 8000);
+    assert_eq!(p.spacing(60_000, 120, true), 4166);
+    assert_eq!(p.spacing(60_000, 60, false), 0);
+    assert_eq!((p.streak, p.peak, p.hints), (0, 8000, 3));
+}
+
+// A single release point for large, fully funded P pictures after a
+// cluster of holes. Never debit the shared audio/repair bucket in advance.
+#[cfg(any(all(windows, feature = "host-capture"), test))]
+#[derive(Default)]
+struct BurstGate {
+    waited: bool,
+    halfway: u16,
+    release: u64,
+}
+
+#[cfg(any(all(windows, feature = "host-capture"), test))]
+impl BurstGate {
+    fn plan(now: u64, parts: usize, threshold: Option<usize>, wire_us: u64, budget: u8) -> Self {
+        if budget < 2 || threshold.is_none_or(|limit| parts < limit) || wire_us < 2000 {
+            return Self::default();
+        }
+        Self {
+            waited: false,
+            halfway: parts.div_ceil(2) as u16,
+            release: now.saturating_add((wire_us / 2).min(2000)),
+        }
+    }
+
+    fn wait_until(&mut self, part: u16, now: u64, expires: u64) -> Option<u64> {
+        if self.release == 0 || part < self.halfway {
+            return None;
+        }
+        if now < self.release && self.release < expires {
+            self.waited = true;
+            return Some(self.release);
+        }
+        self.release = 0;
+        None
+    }
+}
+
+#[test]
+fn burst_gate_respects_deadlines_and_time_already_spent_sending() {
+    for (parts, limit, cost, ttl) in [
+        (40, None, 3000, 3),
+        (31, Some(32), 3000, 3),
+        (40, Some(32), 1999, 3),
+        (40, Some(32), 3000, 1),
+    ] {
+        assert_eq!(
+            BurstGate::plan(10, parts, limit, cost, ttl).wait_until(30, 11, 20_000),
+            None
+        );
+    }
+    let mut gate = BurstGate::plan(100, 41, Some(32), 3000, 2);
+    assert_eq!(gate.wait_until(20, 200, 20_000), None);
+    assert!(!gate.waited);
+    assert_eq!(gate.wait_until(21, 500, 20_000), Some(1600));
+    assert!(gate.waited);
+    // Feedback or a retry can wake the sender early.
+    assert_eq!(gate.wait_until(21, 900, 20_000), Some(1600));
+    assert_eq!(gate.wait_until(21, 1600, 20_000), None);
+    assert_eq!(gate.wait_until(22, 1601, 20_000), None);
+    let mut short = BurstGate::plan(0, 40, Some(32), 4000, 2);
+    assert_eq!(short.wait_until(20, 200, 1500), None);
+    assert!(!short.waited);
+    let mut large = BurstGate::plan(0, 120, Some(48), 11000, 4);
+    assert_eq!(large.wait_until(60, 10, 20_000), Some(2000));
+    assert_eq!(large.wait_until(60, 2400, 20_000), None);
+}
+
+/// Recheck the monotonic deadline on every media wake, even when a busy
+/// socket wakes the task before the timer driver processes its expired slot.
+async fn media_wake(deadline: Instant) -> Instant {
+    media_wake_with(deadline, Instant::now).await
+}
+async fn media_wake_with(deadline: Instant, clock: impl Fn() -> Instant) -> Instant {
+    use std::future::{poll_fn, Future};
+    let now = clock();
+    if now >= deadline {
+        return now;
+    }
+    let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
+    tokio::pin!(sleep);
+    poll_fn(|cx| {
+        let now = clock();
+        if now >= deadline {
+            std::task::Poll::Ready(now)
+        } else {
+            sleep.as_mut().poll(cx).map(|_| clock())
+        }
+    })
+    .await
+}
+
+#[cfg(any(all(windows, feature = "host-capture"), test))]
 async fn send_worker(
     connection: &DTLSConn,
     mut video: Video,
@@ -755,6 +1059,14 @@ async fn send_worker(
     log::info!(target:crate::diagnostics::TARGET,"encoder_start codec={:?} hdr={} ten_bit={} full_chroma={} width={} height={} fps={} cap_bps={} datagram={datagram}",video.codec,video.hdr,video.is_10bit(),video.full_chroma,video.width,video.height,video.fps,video.bitrate);
     let mut first_sent = true;
     let mut expiry_log_at = 0u64;
+    let mut trimmed_bursts = 0u64;
+    let mut gate = BurstGate::default();
+    let mut gated_pictures = 0u64;
+    let mut peak_wire_us = 0u64;
+    let mut peak_send_us = 0u64;
+    let mut send_wake_peak_us = 0u64;
+    let mut pressure = CapturePressure::default();
+    let mut fec_saved_rows = 0u64;
     let mut handoff_peak_us = None;
     let mut source_peak_us = None;
     let mut feedback = [0u8; 1100];
@@ -798,7 +1110,7 @@ async fn send_worker(
                     video=configuration.video;
                 }
                 let changed=generation!=Some(encoded.generation);
-                if changed{repair.clear();outbox.clear();key_requests=KeyRequests::default();generation=Some(encoded.generation);}
+                if changed{pressure.streak=0;worker.meters.take_spacing();repair.clear();outbox.clear();key_requests=KeyRequests::default();generation=Some(encoded.generation);}
                 let source_now=if encoded.timestamp_us.is_some(){crate::clock::now_100ns().ok().map(|now|now/10)}else{None};
                 let age_us=source_now.zip(encoded.timestamp_us).and_then(|(now,ts)|now.checked_sub(ts));
                 source_peak_us=source_peak_us.max(age_us);
@@ -809,6 +1121,7 @@ async fn send_worker(
                 let (keyframe,ends)=if let Some((_,_,key))=chunk{(key,Vec::new())}else{crate::h264::video_layout(&bytes,payload_limit,video.codec)?};
                 if first_encoded{log::info!(target:crate::diagnostics::TARGET,"video_output chunked={} codec={:?}",chunk.is_some(),video.codec);log::info!(target:crate::diagnostics::TARGET,"first_encoded_frame bytes={} keyframe={keyframe} slice_aligned={}",bytes.len(),!ends.is_empty());first_encoded=false;}
                 if changed && video.codec==crate::config::VideoCodec::Av1 && !keyframe {
+                    key_requests.abandon(&mut repair,&mut outbox);
                     need_idr=true;
                     worker.force.store(true,Ordering::Relaxed);
                     log::warn!(target:crate::diagnostics::TARGET,"av1_startup=awaiting_key");
@@ -831,19 +1144,46 @@ async fn send_worker(
                             handoff_peak_us=None;source_peak_us=None;
                         }
                         encoder_window=(queued_at_us,0,0,0);
+                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={idr_coalesced} redundant_retries={redundant_retries} stale_repairs={stale_repairs} primary_priority={primary_priority} retries_total={retries_total} retry_wire_bytes={retry_wire_bytes} limited_plans={limited_plans} retired_units={retired_units} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us} send_wake_peak_us={send_wake_peak_us} capture_hints={capture_hints} spacing_peak_us={spacing_peak_us} fec_rows_saved={fec_saved_rows} late_parity={late_parity} idr_guard_us={idr_guard_us} relay_refreshes={relay_refreshes}",
+                            relay_refreshes=crate::diagnostics::active_relay_refreshes(),
+                            idr_coalesced=key_requests.coalesced,
+                            redundant_retries=outbox.acknowledged,
+                            stale_repairs=outbox.stale,
+                            primary_priority=outbox.yielded,
+                            retries_total=repair.retries,
+                            retry_wire_bytes=outbox.retry_wire,
+                            limited_plans=outbox.limited,
+                            retired_units=repair.retired,
+                            capture_hints=pressure.hints,
+                            spacing_peak_us=pressure.peak,
+                            late_parity=outbox.late_parity,
+                            idr_guard_us=key_requests.burst_guard);
+                        pressure.peak=0;pressure.hints=0;fec_saved_rows=0;outbox.late_parity=0;trimmed_bursts=0;gated_pictures=0;peak_wire_us=0;peak_send_us=0;send_wake_peak_us=0;
+                        outbox.retry_wire=0;
+                        outbox.limited=0;
+                        repair.retired=0;
+                        key_requests.coalesced=0;
+                        outbox.acknowledged=0;
+                        outbox.stale=0;
+                        outbox.yielded=0;
                         (feedback_requests,budget_requests,capture_requests,send_requests)=(0,0,0,0);
                     }
                 }else{encoder_window=(queued_at_us,0,0,0);(feedback_requests,budget_requests,capture_requests,send_requests)=(0,0,0,0);}
                 let timestamp_us=encoded.timestamp_us.unwrap_or(queued_at_us);
                 let base=bytes.len()+(parts-bytes.len().div_ceil(payload_limit))*96;
-                let repair_wire=crate::fec::wire_cost(parts as u16,controller.parity_rows(),|part|{let i=usize::from(part);if ends.is_empty(){(bytes.len()-i*payload_limit).min(payload_limit)}else{ends[i]-if i==0{0}else{ends[i-1]}}});
+                let rows=controller.unit_rows(queued_at_us,parts,keyframe || chunk.is_some());
+                let repair_wire=crate::fec::wire_cost(parts as u16,rows,|part|{let i=usize::from(part);if ends.is_empty(){(bytes.len()-i*payload_limit).min(payload_limit)}else{ends[i]-if i==0{0}else{ends[i-1]}}});
                 let old=controller.bitrate();controller.protection_cost(bytes.len()+parts*(crate::protocol::HEADER+64),repair_wire,queued_at_us);
                 if old!=controller.bitrate(){worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);}
+                if chunk.is_none_or(|(index,_,_)|index==0) && pacer.shape_idle(queued_at_us,controller.rtt_us(),controller.parity_rows()) {
+                    trimmed_bursts+=1;
+                }
                 let charged=base+repair_wire;
                 let transport_budget=adaptive_frame_budget(base,payload_limit,controller.wire_budget(),u64::from(video.bitrate)*12/10,controller.rtt_us().unwrap_or(50_000))?.and_then(|_|crate::congestion::frame_budget_10ms(charged,payload_limit,controller.wire_budget(),controller.rtt_us().unwrap_or(50_000)).ok());
                 let remaining=transport_budget.and_then(|ttl|crate::deadline::after_capture(ttl,encoded.timestamp_us,source_now));
+                let unit_wire=bytes.len()+parts*(crate::protocol::HEADER+64)+repair_wire;
                 let serialized=if video.evohevc {
-                    pacer.serialization_us(queued_at_us,bytes.len()+parts*(crate::protocol::HEADER+64)+repair_wire)
+                    pacer.serialization_us(queued_at_us,unit_wire)
                 }else{0};
                 let Some(budget_10ms)=remaining.filter(|ttl|serialized<u64::from(*ttl)*10_000) else{
                     if queued_at_us>=expiry_log_at{
@@ -854,32 +1194,52 @@ async fn send_worker(
                         worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);
                     }
                     if transport_budget.is_some() && remaining.is_none(){capture_requests+=1;}else{budget_requests+=1;}
+                    key_requests.abandon(&mut repair,&mut outbox);
                     need_idr=true;worker.force.store(true,Ordering::Release);continue;};
                 // Local budget rejection ends at admission, even if a later
                 // socket write fails or the sender misses its pacing wake.
                 if keyframe{
                     controller.key_admitted();
-                    if video.evohevc {
-                        // A complete independent HEVC picture replaces the
-                        // old reference chain. Don't pace stale parity ahead of it.
-                        repair.clear();outbox.clear();
-                    }
                 }
-                pending=Some(Sending{queued_at_us,bytes,ends,retry_bits:Vec::new(),parity_rows:controller.parity_rows(),header:Header{channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:encoded.generation,budget_10ms},offset:0});
+                let wire_us=(unit_wire as u64 * 8_000_000).div_ceil(controller.wire_budget());
+                peak_wire_us=peak_wire_us.max(wire_us);
+                if rows<controller.parity_rows() && parts>1 {
+                    let group=usize::from(crate::fec::GROUP);let groups=parts/group+usize::from(parts%group>=2);
+                    fec_saved_rows+=groups as u64*u64::from(controller.parity_rows()-rows);
+                }
+                gate=BurstGate::default();
+                let threshold=controller.burst_threshold(queued_at_us);
+                if video.evohevc {
+                    let extra=pressure.spacing(wire_us,video.fps,!keyframe && chunk.is_none() && threshold.is_some());
+                    worker.meters.suggest_spacing(extra);
+                }
+                if keyframe && chunk.is_none() && parts>=32 && (rows>0 || threshold.is_some())
+                    && pacer.shape_recovery(queued_at_us,unit_wire,budget_10ms,controller.repair_rtt().div_ceil(2)) {
+                    trimmed_bursts+=1;
+                }
+                if !keyframe && chunk.is_none() && threshold.is_some()
+                    && pacer.serialization_us(queued_at_us,unit_wire)==0 {
+                    gate=BurstGate::plan(queued_at_us,parts,threshold,wire_us,budget_10ms);
+                }
+                repair.begin_picture(keyframe);
+                pending=Some(Sending{queued_at_us,bytes,ends,retry_bits:Vec::new(),parity_rows:rows,header:Header{channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:encoded.generation,budget_10ms},offset:0});
                 wake=Instant::now();frame=frame.wrapping_add(1);
             }
-            _=async{if wake>Instant::now(){tokio::time::sleep_until(tokio::time::Instant::from_std(wake)).await;}},if pending.is_some()||!outbox.is_empty()||services.cursor_pending()=>{
-                let now=start.elapsed().as_micros() as u64;
-                if let Some(queued)=outbox.next(now){
-                    let at=pacer.schedule(now,queued.bytes().len()+64)?;
+            woke=media_wake(wake),if pending.is_some()||!outbox.is_empty()||services.cursor_pending()=>{
+                let now=woke.saturating_duration_since(start).as_micros() as u64;
+                let wake_late_us=woke.saturating_duration_since(wake).as_micros() as u64;
+                if pending.is_some(){send_wake_peak_us=send_wake_peak_us.max(wake_late_us);}
+                if let Some((index,queued))=outbox.ready(now,controller.repair_rtt(),&pacer,pending.as_ref()){
+                    let queued_wire=queued.bytes().len()+64;
+                    let at=pacer.schedule(now,queued_wire)?;
                     if at>now{wake=start+Duration::from_micros(at.min(queued.expires));continue;}
                     queued.update_budget(now);
                     if queued.kind==Kind::Retry{controller.retransmitted(queued.sequence);}
                     let began=Instant::now();
                     let sent=crate::deadline::host_send(connection,queued.bytes(),start+Duration::from_micros(queued.expires)).await?;
                     controller.queued(began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,start.elapsed().as_micros() as u64);
-                    if sent{match queued.kind{Kind::Parity=>repair.parity+=1,Kind::Retry=>repair.retries+=1}}
-                    outbox.pop();wake=Instant::now();continue;
+                    if sent{match queued.kind{Kind::Parity=>repair.parity+=1,Kind::Retry=>{repair.retries+=1;outbox.retry_wire+=queued_wire as u64;}}}
+                    outbox.pop_at(index);wake=Instant::now();continue;
                 }
                 if pending.is_none() && services.cursor_pending() {
                     let offset=services.cursor_packet(datagram,&mut packet)?;
@@ -894,8 +1254,15 @@ async fn send_worker(
                         log::warn!(target:crate::diagnostics::TARGET,"video_deadline stage=pacing key={} bytes={} sent_bytes={} budget_ms={} late_us={} wire_bps={}",sending.header.keyframe,sending.bytes.len(),sending.offset,u64::from(sending.header.budget_10ms)*10,now.saturating_sub(sending.expires()),controller.wire_budget());
                         expiry_log_at=now+1_000_000;
                     }
-                    send_requests+=1;pending=None;need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;
+                    send_requests+=1;pending=None;key_requests.abandon(&mut repair,&mut outbox);
+                    need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;
                 };
+                let waited=gate.waited;
+                if let Some(at)=gate.wait_until(sending.header.part,now,sending.expires()) {
+                    gated_pictures+=u64::from(!waited);
+                    wake=start+Duration::from_micros(at);
+                    continue;
+                }
                 let end=sending.ends.get(usize::from(sending.header.part)).copied().unwrap_or_else(||(sending.offset+payload_limit).min(sending.bytes.len()));
                 let at=pacer.schedule(now,crate::protocol::HEADER+(end-sending.offset)+64)?;
                 if at>now{wake=start+Duration::from_micros(at.min(sending.expires()));continue;}
@@ -907,25 +1274,25 @@ async fn send_worker(
                 let sent_at=start.elapsed().as_micros() as u64;
                 let sent=crate::deadline::host_send(connection,&packet,start+Duration::from_micros(sending.expires())).await?;
                 controller.queued(began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,start.elapsed().as_micros() as u64);
-                if sent{controller.sent(sequence,packet.len()+64,sent_at)?;}else{controller.abandoned(sequence)?;}
+                if sent{controller.sent(sequence,packet.len()+64,sent_at)?;outbox.original_sent(packet.len()+64);}else{controller.abandoned(sequence)?;}
                 sequence=sequence.wrapping_add(1);
                 if !sent{
                     if sent_at>=expiry_log_at{
-                        log::warn!(target:crate::diagnostics::TARGET,"video_deadline stage=socket key={} bytes={} sent_bytes={} wire_bps={}",sending.header.keyframe,sending.bytes.len(),sending.offset,controller.wire_budget());
+                        log::warn!(target:crate::diagnostics::TARGET,"video_deadline stage=socket key={} bytes={} sent_bytes={} wire_bps={} write_us={} before_write_us={} wake_late_us={wake_late_us}",sending.header.keyframe,sending.bytes.len(),sending.offset,controller.wire_budget(),began.elapsed().as_micros(),sent_at.saturating_sub(sending.queued_at_us));
                         expiry_log_at=sent_at+1_000_000;
                     }
-                    send_requests+=1;pending=None;need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;}
+                    send_requests+=1;pending=None;key_requests.abandon(&mut repair,&mut outbox);
+                    need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;}
                 sending.offset=end;sending.header.part+=1;
-                let now=start.elapsed().as_micros() as u64;
-                for row in 0..repair.rows(now).min(sending.parity_rows){
-                    if !outbox.is_full() && repair.parity_row(sending,payload_limit,now,row,&mut extra)?{outbox.push(&extra,sending.expires(),Kind::Parity)?;}
+                let sent_done=start.elapsed().as_micros() as u64;
+                for row in 0..repair.rows(sent_done).min(sending.parity_rows){
+                    if !outbox.is_full() && repair.parity_row(sending,payload_limit,sent_done,row,&mut extra)?{outbox.push(&extra,sending.expires(),Kind::Parity)?;}
                 }
                 if end==sending.bytes.len(){
+                    peak_send_us=peak_send_us.max(sent_done.saturating_sub(sending.queued_at_us));
                     if first_sent{log::info!(target:crate::diagnostics::TARGET,"first_frame_sent bytes={} keyframe={}",sending.bytes.len(),sending.header.keyframe);first_sent=false;}
-                    if video.codec==crate::config::VideoCodec::Av1 {key_requests.sent_av1(crate::subframe::flags(&sending.bytes)?,sending.header.keyframe,sending.header.sequence);}
-                    if video.evohevc && sending.header.keyframe {
-                        // A slow send must not extend the request holdoff.
-                        key_requests.sent_key=Some(sending.header.sequence);
+                    if let Some(last)=key_requests.sent_video(&sending.bytes,sending.header.keyframe,sending.header.sequence,sent_done,video.codec)? {
+                        repair.retain_picture(&mut outbox,sending.header.frame,last);
                     }
                     repair.finish(pending.take().unwrap());
                 }
@@ -943,18 +1310,29 @@ async fn send_worker(
                         log::warn!(target:crate::diagnostics::TARGET,"av1_recovery=full_frame_requested");
                     }
                     let now=start.elapsed().as_micros() as u64;
-                    let admitted=if video.codec==crate::config::VideoCodec::Av1 {key_requests.av1_request(now,Default::default(),controller.rtt_us(),urgent)}else{key_requests.admit_video(now,controller.rtt_us(),video.evohevc && (need_idr || pending.as_ref().is_some_and(|s|s.header.keyframe)))};
-                    if admitted{feedback_requests+=1;worker.force.store(true,Ordering::Release);}
+                    let admitted=if video.codec==crate::config::VideoCodec::Av1 {key_requests.av1_request(now,Default::default(),controller.rtt_us(),urgent)}else{key_requests.admit_video(now,controller.rtt_us(),need_idr || pending.as_ref().is_some_and(|s|s.header.keyframe))};
+                    if admitted{
+                        if video.codec!=crate::config::VideoCodec::Av1 {
+                            key_requests.abandon(&mut repair,&mut outbox);
+                        }
+                        feedback_requests+=1;worker.force.store(true,Ordering::Release);
+                    }else{key_requests.coalesced+=1;}
                     continue;
                 }
                 let report=Feedback::decode(payload)?;let old=controller.bitrate();let now=start.elapsed().as_micros() as u64;
                 controller.feedback(report,now).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=feedback_window"))?;repair.level(controller.parity_rows(),now);
-                if !report.request_idr {for _ in 0..4{if outbox.is_full() || !repair.retry_requested(pending.as_mut(),Request{ack:report.ack,missing:report.nacks(),now,rtt:controller.rtt_us().unwrap_or(50_000)},payload_limit,&mut extra)?{break;}outbox.push(&extra,repair.deadline(),Kind::Retry)?;wake=Instant::now();}}
+                outbox.acknowledge(report.ack);
+                if !report.request_idr {for _ in 0..4{if !outbox.can_plan(datagram) || !repair.retry_requested(pending.as_mut(),Request{ack:report.ack,missing:report.nacks(),now,rtt:controller.repair_rtt()},payload_limit,&mut extra)?{break;}outbox.push(&extra,repair.deadline(),Kind::Retry)?;wake=Instant::now();}}
                 if report.request_idr {
-                    let admitted=if video.codec==crate::config::VideoCodec::Av1 {key_requests.av1_request(now,report.ack,controller.rtt_us(),false)}else if video.evohevc {
+                    let admitted=if video.codec==crate::config::VideoCodec::Av1 {key_requests.av1_request(now,report.ack,controller.rtt_us(),false)}else{
                         key_requests.fixed_feedback(now,controller.rtt_us(),need_idr || pending.as_ref().is_some_and(|s|s.header.keyframe),report.ack)
-                    }else{key_requests.admit(now,controller.rtt_us(),false)};
-                    if admitted{feedback_requests+=1;worker.force.store(true,Ordering::Release);}
+                    };
+                    if admitted{
+                        if video.codec!=crate::config::VideoCodec::Av1 {
+                            key_requests.abandon(&mut repair,&mut outbox);
+                        }
+                        feedback_requests+=1;worker.force.store(true,Ordering::Release);
+                    }else{key_requests.coalesced+=1;}
                 }
                 if old!=controller.bitrate(){worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);pacer.set_bitrate(controller.wire_budget())?;wake=Instant::now();}
             }
@@ -1121,6 +1499,58 @@ impl Av1Recovery {
         }
     }
 }
+// Application-side intervals only. Neither socket wakeups nor packet
+// completion timestamps establish physical packet loss.
+#[derive(Default)]
+struct ReceiveTiming {
+    last_video: Option<(u32, u32, u64)>,
+    handling_since: Option<u64>,
+    gap: u64,
+    handling: u64,
+    report_at: u64,
+}
+impl ReceiveTiming {
+    fn video(&mut self, generation: u32, frame: u32, now: u64) {
+        if let Some((g, f, at)) = self.last_video.replace((generation, frame, now)) {
+            if g == generation && f == frame {
+                self.gap = self.gap.max(now.saturating_sub(at));
+            }
+        }
+        self.handling_since = Some(now);
+    }
+    fn finish(&mut self, clock: impl FnOnce() -> u64) {
+        let Some(at) = self.handling_since.take() else {
+            return;
+        };
+        let now = clock();
+        self.handling = self.handling.max(now.saturating_sub(at));
+        if now >= self.report_at {
+            if self.report_at != 0 {
+                log::info!(target:crate::diagnostics::TARGET,"video_receive_window intra_unit_read_gap_peak_us={} handler_peak_us={}",self.gap,self.handling);
+                self.gap = 0;
+                self.handling = 0;
+            }
+            self.report_at = now.saturating_add(1_000_000);
+        }
+    }
+}
+#[test]
+fn read_gaps_exclude_idle_between_frames_and_track_handler_separately() {
+    let mut t = ReceiveTiming::default();
+    t.finish(|| panic!());
+    t.video(1, 1, 1);
+    t.finish(|| 4);
+    t.video(1, 1, 40);
+    t.finish(|| 50);
+    t.video(1, 2, 1000);
+    t.finish(|| 1005);
+    t.video(2, 2, 2000);
+    t.finish(|| 2001);
+    assert_eq!((t.gap, t.handling), (39, 10));
+    t.video(2, 3, 2000000);
+    t.finish(|| 2000010);
+    assert_eq!((t.gap, t.handling), (0, 0));
+}
 async fn receive_frames(
     connection: &DTLSConn,
     sink: &mut impl VideoSink,
@@ -1148,17 +1578,21 @@ async fn receive_frames(
     let mut recovery = Av1Recovery::default();
     let mut want_idr = false;
     let mut last_request = 0u64;
-    let mut last_feedback = 0u64;
+    let mut last_repair_check = 0u64;
+    let mut timing = ReceiveTiming::default();
     let mut first_packet = true;
     let mut first_frame = true;
     let mut generation = None;
     loop {
+        timing.finish(|| start.elapsed().as_micros() as u64);
+        let repair_due = ack.newest.and(assembly.next_repair_us(last_repair_check));
+        let assembly_due = assembly.next_deadline_us();
         let next = cadence
             .due()
             .into_iter()
-            .chain(assembly.next_deadline_us())
+            .chain(assembly_due)
             .chain(picture.deadline())
-            .chain(ack.newest.and(assembly.next_repair_us(last_feedback)))
+            .chain(repair_due)
             .chain(
                 (want_idr && assembly.needs_keyframe())
                     .then_some(last_request.saturating_add(100_000)),
@@ -1166,11 +1600,22 @@ async fn receive_frames(
             .min();
         tokio::select! {
         biased;
-        _=async {let deadline=start+Duration::from_micros(next.unwrap_or(0));if deadline>Instant::now(){tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)).await;}},if next.is_some()=>{
-            let now=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
-            if assembly.expire(now)||picture.expire(now){picture=Default::default();assembly.require_keyframe();want_idr=true;}
+        woke=media_wake(start+Duration::from_micros(next.unwrap_or(0))),if next.is_some()=>{
+            let now=woke.saturating_duration_since(start).as_micros() as u64;
+            let picture_due=picture.deadline();
+            let expired=assembly.expire(now);
+            if expired || picture.expire(now){
+                let due=if expired{assembly_due}else{picture_due};
+                log::info!(target:crate::diagnostics::TARGET,"video_recovery cause={} deadline_late_us={}",if expired{"reassembly_deadline"}else{"subframe_deadline"},now.saturating_sub(due.unwrap_or(now)));
+                picture=Default::default();assembly.require_keyframe();want_idr=true;
+            }
             let request=want_idr && assembly.needs_keyframe() && (last_request==0 || now.saturating_sub(last_request)>=100_000);
-            let (missing,missing_count)=assembly.missing(now);
+            let (missing,missing_count)=assembly.poll_repair(now,repair_due,&mut last_repair_check);
+            // Later chunks of an IDR do not carry the key flag. Preserve the
+            // original budget throughout a pending subframe picture.
+            if !request && missing_count==8 && picture.deadline().is_none(){
+                assembly.observe_burst(now,services.repair_path());
+            }
             if cadence.due().is_none() && !request && missing_count==0 {continue;}
             let body=if request && recovery.request_full(){vec![AV1_FULL_IDR]}else if ack.newest.is_none(){vec![1]}else{Feedback{ack,delay_us:now.saturating_sub(newest_at).min(100_000) as u32,request_idr:request,missing,missing_count}.encode()?};
             Header {
@@ -1186,7 +1631,6 @@ async fn receive_frames(
             }
             .encode(&body, &mut feedback)?;
             crate::deadline::send(connection,&feedback,Instant::now()+Duration::from_millis(20)).await?;
-            last_feedback=now;
             sequence = sequence.wrapping_add(1);
             cadence.sent();if request {last_request=now;}
         }
@@ -1224,6 +1668,7 @@ async fn receive_frames(
             log::info!(target:crate::diagnostics::TARGET,"first_video_datagram parts={} keyframe={} budget_ms={}",header.parts,header.keyframe,u64::from(header.budget_10ms)*10);first_packet=false;
         }
         if header.channel==Channel::Video && ack.observe(header.sequence){
+            timing.video(header.generation,header.frame,now);
             if ack.newest==Some(header.sequence){newest_at=now;}
             cadence.packet(now);
             if ack.previous&3==1 && header.part>=2{cadence.force(now);}
@@ -1245,9 +1690,12 @@ async fn receive_frames(
             };
             if first_frame{log::info!(target:crate::diagnostics::TARGET,"first_assembled_frame bytes={} keyframe={} sink_accepted={accepted}",complete.bytes.len(),header.keyframe);first_frame=false;}
             if accepted && header.keyframe{want_idr=false;}
-            if !accepted || sink.request_idr(){assembly.require_keyframe();want_idr=true;cadence.force(now);break;}
+            if !accepted || sink.request_idr(){
+                log::info!(target:crate::diagnostics::TARGET,"video_recovery cause={}",if accepted{"decoder_request"}else{"sink_rejected"});
+                assembly.require_keyframe();want_idr=true;cadence.force(now);break;
+            }
         }
-        if assembly.needs_keyframe(){want_idr=true;cadence.force(now);}
+        if assembly.needs_keyframe() && !want_idr {want_idr=true;cadence.force(now);}
 
         }
         }

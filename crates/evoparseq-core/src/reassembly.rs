@@ -6,6 +6,15 @@ use std::collections::VecDeque;
 pub const FRAMES: usize = 16;
 pub const ENCODED_BYTES: usize = 2 * MAX_FRAME;
 const PARITY_GROUPS: usize = 8;
+const BURST_PARTS: u16 = 16;
+
+fn burst_budget(path: Option<(u64, u64)>) -> Option<u64> {
+    let (rtt @ 1..=12_000, jitter @ 0..=4_000) = path? else {
+        return None;
+    };
+    // At least three existing NACK intervals. Never extend sender TTL.
+    Some((3 * rtt + 4 * jitter + 12_000).max(32_000))
+}
 #[derive(Debug)]
 pub(crate) struct StorageFull;
 impl std::fmt::Display for StorageFull {
@@ -23,12 +32,40 @@ struct Slot {
     deadline: u64,
     started: u64,
     seen_end: u16,
+    tail_observed: Option<u64>,
+    burst_due: Option<u64>,
+    burst_seen: bool,
     cursor: u16,
     assembly: Option<Assembly>,
     complete: Option<Vec<u8>>,
     parity: VecDeque<Parity>,
 }
 impl Slot {
+    // Video sequences are contiguous across transport units. A following
+    // unit proves the previous tail was sent only when both counters agree.
+    fn observe_successor(&mut self, next: Header, now: u64) {
+        let h = self.header;
+        if self.assembly.is_some()
+            && self.seen_end < h.parts
+            && next.generation == h.generation
+            && next.frame == h.frame.wrapping_add(1)
+            && next.sequence.wrapping_sub(u32::from(next.part))
+                == h.sequence
+                    .wrapping_sub(u32::from(h.part))
+                    .wrapping_add(u32::from(h.parts))
+        {
+            self.tail_observed = Some(now);
+        }
+    }
+
+    fn repair_at(&self) -> Option<u64> {
+        self.assembly.as_ref()?;
+        if self.cursor < self.seen_end {
+            Some(self.started.saturating_add(2_000))
+        } else {
+            self.tail_observed.map(|at| at.saturating_add(2_000))
+        }
+    }
     fn storage(&self) -> usize {
         self.complete.as_ref().map_or_else(
             || self.assembly.as_ref().map_or(0, Assembly::storage),
@@ -51,6 +88,12 @@ impl Slot {
         let Some(a) = self.assembly.as_mut() else {
             return Ok(());
         };
+        // Any actual progress inside the confirmed run cancels early expiry,
+        // including out-of-order repairs and locally reconstructed fragments.
+        if self.burst_seen && h.part >= self.cursor && h.part - self.cursor < BURST_PARTS {
+            self.burst_due = None;
+            self.burst_seen = false;
+        }
         if let Some(frame) = a.push(h, bytes, now)? {
             self.complete = Some(frame);
             self.assembly = None;
@@ -87,6 +130,8 @@ impl Slot {
                     sequence: h.sequence.wrapping_add(u32::from(i)),
                     ..h
                 };
+                // Use the ordinary insertion path so a parity repair inside
+                // the observed loss run also disarms early expiry.
                 self.append(header, &bytes, now)?;
                 if recovered.len() < 32 {
                     recovered.push(header.sequence);
@@ -130,6 +175,46 @@ impl Window {
         self.waiting_keyframe = true;
         self.slots.clear();
     }
+    // Only inspect a blocked head at an existing full NACK opportunity.
+    // Neither a later slot nor an unobserved suffix proves a missing run.
+    pub(crate) fn observe_burst(&mut self, now: u64, path: Option<(u64, u64)>) {
+        let Some(slot) = self.slots.front_mut() else {
+            return;
+        };
+        if Some(slot.header.frame) != self.next || slot.header.keyframe {
+            return;
+        }
+        let Some(a) = slot.assembly.as_ref() else {
+            return;
+        };
+        let end = if slot
+            .tail_observed
+            .is_some_and(|t| now.saturating_sub(t) >= 2_000)
+        {
+            slot.header.parts
+        } else {
+            slot.seen_end
+        };
+        if end.saturating_sub(slot.cursor) < BURST_PARTS
+            || (slot.cursor..slot.cursor + BURST_PARTS).any(|p| a.fragment(p).is_some())
+        {
+            return;
+        }
+        let budget = burst_budget(path);
+        if !slot.burst_seen {
+            slot.burst_seen = true;
+            log::info!(target:crate::diagnostics::TARGET,"video_burst parts_min={BURST_PARTS} path_us={path:?} budget_us={budget:?} relay_refreshes={}",crate::diagnostics::active_relay_refreshes());
+        }
+        if budget.is_none() {
+            slot.burst_due = None;
+        }
+        if slot.burst_due.is_none() {
+            slot.burst_due = budget
+                .map(|b| now.saturating_add(b))
+                .filter(|&due| due < slot.deadline);
+        }
+    }
+
     pub fn next_deadline_us(&self) -> Option<u64> {
         let frame = self.slots.iter().map(|s| s.deadline).min();
         // If the expected frame was not observed at all, there is no honest
@@ -144,10 +229,45 @@ impl Window {
                     (s.deadline.saturating_sub(s.started) / 4).clamp(10_000, 50_000),
                 )
             });
-        frame.into_iter().chain(gap).min()
+        frame
+            .into_iter()
+            .chain(gap)
+            .chain(self.slots.front().and_then(|s| s.burst_due))
+            .min()
+    }
+    // Inspect only the blocked head on exceptional paths. If an entire
+    // dependency is absent, its packet count and key flag are unknown.
+    fn blocked_head(&self) -> Option<(bool, u16, usize)> {
+        let slot = self.slots.front()?;
+        if self.next != Some(slot.header.frame) {
+            return None;
+        }
+        let missing = slot.assembly.as_ref().map_or(0, |a| {
+            (slot.cursor..slot.header.parts)
+                .filter(|&i| a.fragment(i).is_none())
+                .count()
+        });
+        Some((slot.header.keyframe, slot.header.parts, missing))
+    }
+    fn trace_reset(&self, cause: &str, now: u64) {
+        if log::log_enabled!(target:crate::diagnostics::TARGET,log::Level::Info) {
+            let head = self.blocked_head();
+            let oldest = self
+                .slots
+                .iter()
+                .map(|s| now.saturating_sub(s.started))
+                .max();
+            log::info!(target:crate::diagnostics::TARGET,"video_window_reset cause={cause} units={} oldest_us={oldest:?} head_key={:?} head_parts={:?} absent_parts={:?} relay_refreshes={}",self.slots.len(),head.map(|v|v.0),head.map(|v|v.1),head.map(|v|v.2),crate::diagnostics::active_relay_refreshes());
+        }
     }
     pub fn expire(&mut self, now: u64) -> bool {
         if self.next_deadline_us().is_some_and(|d| now >= d) {
+            let burst = self
+                .slots
+                .front()
+                .and_then(|s| s.burst_due)
+                .is_some_and(|due| due <= now);
+            self.trace_reset(if burst { "burst_deadline" } else { "deadline" }, now);
             self.floor = self.next.or(self.floor);
             self.require_keyframe();
             true
@@ -193,6 +313,14 @@ impl Window {
             return Ok(());
         }
         if h.frame.wrapping_sub(next) >= FRAMES as u32 || (h.keyframe && h.frame != next) {
+            self.trace_reset(
+                if h.keyframe {
+                    "replacement_key"
+                } else {
+                    "window_limit"
+                },
+                now,
+            );
             self.require_keyframe();
             if !h.keyframe {
                 return Ok(());
@@ -221,12 +349,21 @@ impl Window {
                     deadline: now.saturating_add(budget),
                     started: now,
                     seen_end: 0,
+                    tail_observed: None,
+                    burst_due: None,
+                    burst_seen: false,
                     cursor: 0,
                     assembly: Some(Assembly::continuation(self.deadline)?),
                     complete: None,
                     parity: VecDeque::new(),
                 },
             );
+            if i > 0 {
+                self.slots[i - 1].observe_successor(h, now);
+            }
+            if let Some(next) = self.slots.get(i + 1).map(|s| s.header) {
+                self.slots[i].observe_successor(next, now);
+            }
             i
         };
         ensure!(
@@ -249,6 +386,7 @@ impl Window {
             .limit(ENCODED_BYTES.saturating_sub(other));
         let result = self.insert(index, h, payload, now);
         if result.as_ref().is_err_and(|e| e.is::<StorageFull>()) || self.storage() > ENCODED_BYTES {
+            self.trace_reset("storage_limit", now);
             self.require_keyframe();
             return Ok(());
         }
@@ -309,19 +447,34 @@ impl Window {
     }
     /// NACK only observed holes after a short reordering grace. No fabricated
     /// sequence numbers for an entirely unobserved frame or an unsent tail.
-    pub fn next_repair_us(&self, last_feedback: u64) -> Option<u64> {
+    pub fn next_repair_us(&self, last_nack: u64) -> Option<u64> {
         self.slots
             .iter()
-            .filter(|s| s.assembly.is_some() && s.cursor < s.seen_end)
-            .map(|s| {
-                s.started.saturating_add(2_000).max(if last_feedback == 0 {
+            .filter_map(Slot::repair_at)
+            .map(|due| {
+                due.max(if last_nack == 0 {
                     0
                 } else {
-                    last_feedback.saturating_add(10_000)
+                    last_nack.saturating_add(10_000)
                 })
             })
             .min()
     }
+    // A due repair wake must make progress even if expiry or recovery
+    // removed the last hole. An unrelated ACK must not defer a first NACK.
+    pub(crate) fn poll_repair(
+        &self,
+        now: u64,
+        due: Option<u64>,
+        last_check: &mut u64,
+    ) -> ([u32; 8], u8) {
+        let missing = self.missing(now);
+        if missing.1 > 0 || due.is_some_and(|at| at <= now) {
+            *last_check = now;
+        }
+        missing
+    }
+
     pub fn missing(&self, now: u64) -> ([u32; 8], u8) {
         let mut out = [0; 8];
         let mut len = 0;
@@ -336,7 +489,15 @@ impl Window {
                 .header
                 .sequence
                 .wrapping_sub(u32::from(slot.header.part));
-            for part in slot.cursor..slot.seen_end {
+            let end = if slot
+                .tail_observed
+                .is_some_and(|at| now.saturating_sub(at) >= 2_000)
+            {
+                slot.header.parts
+            } else {
+                slot.seen_end
+            };
+            for part in slot.cursor..end {
                 if a.fragment(part).is_none() {
                     out[len] = base.wrapping_add(u32::from(part));
                     len += 1;
@@ -364,6 +525,113 @@ mod tests {
             generation: 1,
             budget_10ms: 0,
         }
+    }
+    #[test]
+    fn burst_expiry_is_bounded_and_cancelled_by_partial_progress() {
+        let mut w = Window::new(100_000).unwrap();
+        let path = Some((5000, 1000));
+        for part in 0..3 {
+            w.push(h(1, part, true), b"x", 0).unwrap();
+        }
+        w.ready().unwrap();
+        let part = |p: u16| Header {
+            parts: 40,
+            ..h(2, p, false)
+        };
+        w.push(part(0), b"x", 10).unwrap();
+        w.observe_burst(2100, path);
+        assert_eq!(w.next_deadline_us(), Some(100010));
+        w.push(part(18), b"x", 2500).unwrap();
+        w.observe_burst(3000, None);
+        assert_eq!(w.next_deadline_us(), Some(100010));
+        w.observe_burst(4000, path);
+        w.observe_burst(14000, path);
+        assert_eq!(w.next_deadline_us(), Some(36000));
+        // A newly reported slow path cancels an outstanding early deadline.
+        w.observe_burst(14500, Some((40000, 1000)));
+        assert_eq!(w.next_deadline_us(), Some(100010));
+        w.observe_burst(14600, path);
+        assert_eq!(w.next_deadline_us(), Some(46600));
+        w.push(part(10), b"x", 15000).unwrap();
+        w.observe_burst(16000, path);
+        assert!(!w.expire(36000));
+        assert_eq!(w.next_deadline_us(), Some(100010));
+        for p in 1..10 {
+            w.push(part(p), b"x", 37000).unwrap();
+        }
+        for p in 11..18 {
+            w.push(part(p), b"x", 38000).unwrap();
+        }
+        w.push(part(39), b"x", 39000).unwrap();
+        w.observe_burst(40000, path);
+        assert!(w.expire(72000));
+        assert!(w.needs_keyframe());
+    }
+    #[test]
+    fn parity_progress_inside_burst_restores_original_deadline() {
+        let mut w = Window::new(100_000).unwrap();
+        for p in 0..3 {
+            w.push(h(1, p, true), b"x", 0).unwrap();
+        }
+        w.ready().unwrap();
+        // Leave the last sixteen fragments before the final packet missing.
+        // Recover just the last hole, without advancing the head cursor.
+        let last_group = crate::fec::GROUP * 2;
+        let part = |p| Header {
+            parts: last_group + 2,
+            ..h(2, p, false)
+        };
+        for p in 0..=last_group - BURST_PARTS {
+            w.push(part(p), b"x", 1).unwrap();
+        }
+        w.push(part(last_group + 1), b"x", 100).unwrap();
+        let path = Some((5000, 1000));
+        w.observe_burst(3000, path);
+        assert_eq!(w.next_deadline_us(), Some(35000));
+        let parity = Header {
+            channel: Channel::Parity,
+            ..part(last_group)
+        };
+        let bytes = crate::fec::encode(2, 0, 1, |_| b"x").unwrap();
+        w.push(parity, &bytes, 4000).unwrap();
+        assert_eq!(w.take_recovered().next(), Some(parity.sequence));
+        w.observe_burst(14000, path);
+        assert_eq!(w.next_deadline_us(), Some(100001));
+        assert!(!w.expire(35000));
+        assert!(!w.needs_keyframe());
+    }
+    #[test]
+    fn burst_requires_fresh_low_delay_and_preserves_keyframes() {
+        assert_eq!(burst_budget(None), None);
+        assert_eq!(burst_budget(Some((0, 0))), None);
+        assert_eq!(burst_budget(Some((12001, 0))), None);
+        assert_eq!(burst_budget(Some((1, 4001))), None);
+        assert_eq!(burst_budget(Some((12000, 4000))), Some(64000));
+        let mut w = Window::new(100_000).unwrap();
+        w.push(
+            Header {
+                parts: 20,
+                ..h(1, 19, true)
+            },
+            b"x",
+            1,
+        )
+        .unwrap();
+        w.observe_burst(3000, Some((1000, 0)));
+        assert_eq!(w.next_deadline_us(), Some(100001));
+    }
+    #[test]
+    fn reset_diagnostics_distinguish_partial_and_unobserved_dependencies() {
+        let mut w = Window::new(10_000).unwrap();
+        assert_eq!(w.blocked_head(), None);
+        w.push(h(1, 0, true), b"a", 0).unwrap();
+        w.push(h(1, 2, true), b"c", 1).unwrap();
+        assert_eq!(w.blocked_head(), Some((true, 3, 1)));
+        w.push(h(1, 1, true), b"b", 2).unwrap();
+        assert_eq!(w.blocked_head(), Some((true, 3, 0)));
+        assert!(w.ready().is_some());
+        w.push(h(3, 0, false), b"d", 3).unwrap();
+        assert_eq!(w.blocked_head(), None);
     }
     #[test]
     fn reordered_next_frames_wait_only_for_their_reference_then_drain_immediately() {
@@ -512,6 +780,71 @@ mod tests {
         assert!(w.needs_keyframe());
         assert_eq!(w.storage(), 0);
     }
+    #[test]
+    fn empty_repair_wake_advances_timer_but_plain_ack_does_not() {
+        let mut w = Window::new(100_000).unwrap();
+        let mut last = 0;
+        w.push(h(1, 1, true), b"b", 100).unwrap();
+        let due = w.next_repair_us(last);
+        assert_eq!(due, Some(2100));
+        assert_eq!(w.poll_repair(1000, due, &mut last).1, 0);
+        assert_eq!(last, 0);
+        w.push(h(1, 0, true), b"a", 2000).unwrap();
+        assert_eq!(w.poll_repair(2100, due, &mut last).1, 0);
+        assert_eq!(last, 2100);
+        w.push(h(2, 0, false), b"d", 3000).unwrap();
+        assert_eq!(w.next_repair_us(last), Some(12_100));
+        assert_eq!(w.poll_repair(6000, None, &mut last).1, 1);
+        assert_eq!(w.next_repair_us(last), Some(16_000));
+    }
+
+    #[test]
+    fn wan_tail_requires_contiguous_successor_and_reorder_grace() {
+        let mut w = Window::new(100_000).unwrap();
+        let first = h(u32::MAX, 0, true);
+        w.push(first, b"a", 0).unwrap();
+        w.push(h(u32::MAX, 1, true), b"b", 500).unwrap();
+        assert_eq!(w.next_repair_us(0), None);
+        w.push(h(0, 0, false), b"d", 16_000).unwrap();
+        assert_eq!(w.next_repair_us(0), Some(18_000));
+        assert_eq!(w.missing(17_999).1, 0);
+        let (seq, len) = w.missing(18_000);
+        assert_eq!((seq[0], len), (u32::MAX, 1));
+        assert_eq!(w.next_repair_us(18_000), Some(28_000));
+        w.push(h(u32::MAX, 2, true), b"c", 62_000).unwrap();
+        assert_eq!(w.next_repair_us(18_000), None);
+        assert_eq!(w.ready().unwrap().bytes, b"abc");
+        assert!(!w.needs_keyframe());
+    }
+
+    #[test]
+    fn wan_tail_never_guesses_across_discontinuities() {
+        for next in [
+            h(3, 0, false),
+            Header {
+                sequence: 42,
+                ..h(2, 0, false)
+            },
+            Header {
+                generation: 2,
+                ..h(2, 0, false)
+            },
+        ] {
+            let mut w = Window::new(100_000).unwrap();
+            w.push(h(1, 0, true), b"a", 0).unwrap();
+            w.push(next, b"b", 10_000).unwrap();
+            assert_eq!(w.next_repair_us(0), None);
+            assert_eq!(w.missing(20_000).1, 0);
+        }
+        let mut w = Window::new(100_000).unwrap();
+        w.push(h(1, 0, true), b"a", 0).unwrap();
+        w.push(h(3, 0, false), b"g", 1_000).unwrap();
+        w.push(h(2, 0, false), b"d", 1_500).unwrap();
+        assert_eq!(&w.missing(3_500).0[..4], &[4, 5, 7, 8]);
+        w.require_keyframe();
+        assert_eq!(w.next_repair_us(0), None);
+    }
+
     #[test]
     fn aggregate_capacity_is_bounded_even_for_large_advertised_frames() {
         let mut w = Window::new(100_000).unwrap();

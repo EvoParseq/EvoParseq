@@ -672,7 +672,11 @@ mod tests {
                 let bytes = unsafe {
                     std::slice::from_raw_parts(buf[5..].as_ptr().cast::<u8>(), buf[0] as usize)
                 };
-                decoder.reconstruct(bytes, index == 0, false, (193, 101))?;
+                let prepared = decoder.prepare_picture(bytes, index == 0)?;
+                if index == 2 {
+                    decoder.display_latest(&target, (193, 101))?;
+                }
+                decoder.submit_prepared(prepared, None, Some((false, (193, 101))))?;
                 if index >= 3 {
                     decoder.display_latest(&large, (271, 139))?;
                 } else if index != 1 {
