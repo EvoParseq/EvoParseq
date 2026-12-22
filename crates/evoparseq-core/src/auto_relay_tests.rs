@@ -2155,14 +2155,17 @@ async fn maintenance_returns_the_same_locked_mailbox_after_cancellation() {
     owner.maintain().await;
     assert!(owner.local.is_none());
     assert!(!owner.task.as_ref().unwrap().is_finished());
-    let mut inbox = owner.finish().await;
+    let mut inbox = owner.finish().await.unwrap();
     assert_eq!(inbox.mailbox_mut().locked_peer, Some(peer));
     assert!(inbox.mailbox_mut().seen.iter().any(|(s, _)| s == "fixture"));
     let mut next = SessionInbox::new(inbox);
     next.maintain().await;
     assert!(next.task.is_some());
     next.task.as_ref().unwrap().abort();
-    assert_eq!(next.finish().await.mailbox_mut().locked_peer, Some(peer));
+    assert_eq!(
+        next.finish().await.unwrap().mailbox_mut().locked_peer,
+        Some(peer)
+    );
 
     let mut manual = SessionInbox::new(Inbox::Manual(Box::new(Mailbox::empty(
         Keys::generate(),
@@ -2171,5 +2174,5 @@ async fn maintenance_returns_the_same_locked_mailbox_after_cancellation() {
     ))));
     manual.maintain().await;
     assert!(manual.task.is_none());
-    assert!(matches!(manual.finish().await, Inbox::Manual(_)));
+    assert!(matches!(manual.finish().await, Ok(Inbox::Manual(_))));
 }

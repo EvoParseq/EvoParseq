@@ -136,7 +136,7 @@ impl SessionInbox {
         }));
     }
 
-    pub(crate) async fn finish(mut self) -> Inbox {
+    pub(crate) async fn finish(mut self) -> Result<Inbox> {
         drop(self.stop.take());
         if let Some(task) = self.task.take() {
             if task.await.is_err() {
@@ -146,7 +146,7 @@ impl SessionInbox {
         if let Some(remote) = self.remote.take() {
             self.local = remote.lock().await.take();
         }
-        self.local.take().expect("mailbox retained for route retry")
+        self.local.take().context("missing signaling mailbox")
     }
 }
 

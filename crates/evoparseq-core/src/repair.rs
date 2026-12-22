@@ -328,6 +328,13 @@ impl Repair {
         };
         // Repair the earliest missing dependency before spending the bounded
         // burst on newer pictures which cannot yet be decoded.
+        // Use the short-LAN interval only when a full repair datagram
+        // still fits. Otherwise preserve credit for first attempts.
+        let retry_interval = rtt.max(if queue.is_some_and(|q| q.allowance >= MAX_DATAGRAM + 64) {
+            4_000
+        } else {
+            10_000
+        });
         let mut repeat = None;
         for (pos, s) in self.history.iter().chain(current).enumerate() {
             if s.header.part == 0 {
@@ -377,7 +384,7 @@ impl Repair {
                 }
                 match self.attempts.iter().flatten().find(|&&(id, _)| id == seq) {
                     None => self.policy.exhausted += 1,
-                    Some(&(_, sent)) if now.saturating_sub(sent) < rtt.max(4_000) => {
+                    Some(&(_, sent)) if now.saturating_sub(sent) < retry_interval => {
                         self.policy.waiting += 1
                     }
                     Some(_) => repeat = Some((pos, i, true)),

@@ -88,6 +88,9 @@ fn submit_current(
     if current && generation == queue.reset_generation && frame.picture {
         queue.report.record_decoder_input(frame.bytes.len());
         queue.report.local_timing.decoder_service.record(elapsed);
+        if selected && !frame.idr {
+            queue.observe_submission(elapsed);
+        }
         if skip && selected {
             queue.report.display_updates_skipped += 1;
         }
@@ -253,6 +256,9 @@ impl PlaybackStats {
         mut snapshot: crate::video_output::Snapshot,
     ) {
         snapshot.local_timing.present_interval = self.display.local_timing.present_interval.clone();
+        snapshot.local_timing.audio_wait = self.display.local_timing.audio_wait.clone();
+        snapshot.local_timing.decoder_slot_wait =
+            self.display.local_timing.decoder_slot_wait.clone();
         snapshot.present_gaps_25ms = self.display.present_gaps_25ms;
         snapshot.gaps_during_refresh = self.display.gaps_during_refresh;
         snapshot.throughput = self.rates.sample(now, &snapshot);
@@ -401,11 +407,9 @@ pub fn run(
                 decoder.snapshot(&mut snapshot);
                 stats.publish(&window, now, snapshot);
                 if crate::event_log::enabled() {
-                    crate::event_log::record(
-                        "INFO",
-                        "linux_session_sample",
-                        session_sample(&window, extent, native.size, native.source),
-                    );
+                    let mut data = session_sample(&window, extent, native.size, native.source);
+                    data["wayland"] = native.sample();
+                    crate::event_log::record("INFO", "linux_session_sample", data);
                 }
                 sample = now + Duration::from_secs(1);
             }
@@ -418,7 +422,13 @@ pub fn run(
             let busy = frame.is_some();
             if let Some(frame) = frame {
                 if decoder.available()? == 0 {
+                    let wait = Instant::now();
                     decoder.wait_for_slot()?;
+                    stats
+                        .display
+                        .local_timing
+                        .decoder_slot_wait
+                        .record(wait.elapsed());
                 }
                 let (next_generation, present) =
                     submit_current(&window, generation, frame, skip, |frame| {
@@ -432,7 +442,9 @@ pub fn run(
                     if let Some(size) = decoder.frame_size() {
                         native.source = size;
                     }
-                    let shown = match decoder.present(&surface, extent) {
+                    let shown = match decoder
+                        .present_with(&surface, extent, || native.before_present())
+                    {
                         Ok(shown) => shown,
                         Err(err) => {
                             surface = recover_surface(
@@ -444,7 +456,7 @@ pub fn run(
                                 video.hdr,
                                 &config,
                             )?;
-                            decoder.present(&surface, extent)?
+                            decoder.present_with(&surface, extent, || native.before_present())?
                         }
                     };
                     if shown {
@@ -453,7 +465,11 @@ pub fn run(
                     }
                 }
             }
+            let scheduled = (!busy && deadline < sample).then(Instant::now);
             wait_for_event(&native, &window, &socket, busy, deadline).await?;
+            if let Some(wait) = scheduled {
+                stats.display.local_timing.audio_wait.record(wait.elapsed());
+            }
         }
         Ok(())
     };

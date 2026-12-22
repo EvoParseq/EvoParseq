@@ -87,6 +87,12 @@ pub struct SampleTime {
     pub count: u64,
     pub latest_ms: f64,
 }
+impl SampleTime {
+    pub fn record(&mut self, elapsed: Duration) {
+        self.count = self.count.saturating_add(1);
+        self.latest_ms = elapsed.as_secs_f64() * 1000.;
+    }
+}
 #[derive(Clone, Default, Serialize)]
 pub struct LocalTiming {
     pub vpl_submit: SampleTime,
@@ -98,6 +104,10 @@ pub struct LocalTiming {
     pub decoder_residence: Timing,
     pub surface_dispatch: Timing,
     pub presentation_prepare: Timing,
+    /// Host-side waits, not GPU execution time. Display wait can overlap audio.
+    pub display_event_wait: Timing,
+    pub decoder_slot_wait: Timing,
+    pub swapchain_acquire: Timing,
     pub present_call: Timing,
     /// Interval between accepted Present calls; not GPU/scanout timing.
     pub present_interval: Timing,
@@ -369,6 +379,7 @@ pub struct Frame {
 pub struct Queue {
     pub mf_420_fallback: bool,
     pub(crate) compute_playout: bool,
+    submission_lead_us: u32,
     native_call: Option<(NativeOperation, Instant)>,
     pub native_stalled: bool,
     display_catch_up: DisplayCatchUp,
@@ -395,6 +406,7 @@ impl Default for Queue {
         Self {
             mf_420_fallback: false,
             compute_playout: false,
+            submission_lead_us: 2000,
             native_call: None,
             native_stalled: false,
             display_catch_up: Default::default(),
@@ -492,7 +504,16 @@ impl Queue {
         skip_display_for_backlog(ready)
             || (self.display_catch_up.aggressive && self.compute_display_backlog(now))
     }
-    /// A due picture can supersede an EvoHEVC display update, never its reference.
+    // Vulkan fence residence includes the time until the next fence poll.
+    // Learn the submission lead only from normal picture API service, excluding
+    // slot waits, random access, setup and compositor backpressure.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn observe_submission(&mut self, elapsed: Duration) {
+        let target = (elapsed.as_micros().min(4000) as u32 + 1000).max(2000);
+        self.submission_lead_us = (self.submission_lead_us * 3 + target).div_ceil(4);
+    }
+    /// Only a due picture can supersede output. A decode deadline can be
+    /// earlier than presentation, and a parameter set has no display output.
     pub(crate) fn compute_display_backlog(&self, now: Instant) -> bool {
         self.frames
             .front()
@@ -541,7 +562,7 @@ impl Queue {
                 10.
             }
         } else {
-            2.
+            f64::from(self.submission_lead_us) / 1000.
         };
         deadline
             .checked_sub(Duration::from_secs_f64(lead / 1000.))?
@@ -923,6 +944,7 @@ impl Queue {
     pub fn clear(&mut self) {
         self.av1_deferred_refresh = false;
         self.display_catch_up.reset();
+        self.submission_lead_us = 2000;
         self.report.frames_dropped = self
             .report
             .frames_dropped
@@ -1044,6 +1066,23 @@ mod tests {
         assert_eq!(queue.pop().unwrap().timestamp_100ns, 2);
     }
     use super::*;
+    #[test]
+    fn early_decode_is_not_a_display_deadline_and_lead_is_bounded() {
+        let mut q = Queue::default();
+        let now = Instant::now();
+        q.submit(&[1], true, false, 0);
+        q.schedule_last(Some(now + Duration::from_millis(6)));
+        assert_eq!(q.decode_wait(now), Some(Duration::from_millis(4)));
+        for _ in 0..40 {
+            q.observe_submission(Duration::from_millis(60));
+        }
+        assert_eq!(q.decode_wait(now), Some(Duration::from_millis(1)));
+        assert!(q.decode_wait(now + Duration::from_millis(2)).is_none());
+        assert!(!q.compute_display_backlog(now + Duration::from_millis(2)));
+        assert!(q.compute_display_backlog(now + Duration::from_millis(6)));
+        q.clear();
+        assert_eq!(q.submission_lead_us, 2000);
+    }
     #[test]
     fn display_backlog_requires_a_due_picture_and_preserves_references() {
         let now = Instant::now();

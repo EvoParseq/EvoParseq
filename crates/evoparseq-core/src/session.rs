@@ -283,7 +283,7 @@ async fn receive_attempts(
         match result {
             Err(error) if error.is::<Unreachable>() => {
                 plan.failed(Failure::Unreachable);
-                mailbox = signaling.finish().await;
+                mailbox = signaling.finish().await?;
             }
             other => return other,
         }
@@ -402,6 +402,21 @@ pub(crate) async fn serve_sessions<F: std::future::Future<Output = Result<Inbox>
     reopen: impl Fn() -> F,
 ) -> Result<()> {
     tokio::pin!(stop);
+    let reopen = &reopen;
+    let reconnect = |observer: Option<std::sync::Arc<crate::host_status::HostStatus>>| async move {
+        if let Some(status) = &observer {
+            status.set_signaling(crate::host_status::Signaling::Unavailable);
+        }
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if let Ok(mut next) = reopen().await {
+                if let Some(status) = observer {
+                    next.observe(status);
+                }
+                break next;
+            }
+        }
+    };
     loop {
         inbox.lock_client(false);
         inbox.presence(crate::presence::State::Online).await;
@@ -413,34 +428,35 @@ pub(crate) async fn serve_sessions<F: std::future::Future<Output = Result<Inbox>
         let Ok(request) = request else {
             eprintln!("Signaling unavailable. Reconnecting...");
             let observer = inbox.observer();
-            if let Some(status) = &observer {
-                status.set_signaling(crate::host_status::Signaling::Unavailable);
-            }
-            inbox = tokio::select! { result=&mut stop=>return result, inbox=async {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    if let Ok(next)=reopen().await {break next;}
-                }
-            }=>inbox };
-            if let Some(status) = observer {
-                inbox.observe(status);
-            }
+            inbox =
+                tokio::select! {result=&mut stop=>return result, next=reconnect(observer)=>next};
             continue;
         };
         // Own both handles outside the cancellable future. Drop the driver
         // and capture worker before closing DTLS, then the ICE agent.
         inbox.presence(crate::presence::State::Busy).await;
         let mut session = HostSession::default();
+        let observer = inbox.observer();
         let mut signaling = SessionInbox::new(inbox);
         let outcome = tokio::select! { biased;
             result=&mut stop=>Control::Stop(result),
             result=session.run(&mut signaling,request,limit,loopback,&start)=>Control::Session(result),
         };
         session.close().await;
-        inbox = signaling.finish().await;
         if let Control::Session(Err(error)) = &outcome {
             crate::diagnostics::observe_error(error);
         }
+        inbox = match signaling.finish().await {
+            Ok(restored) => restored,
+            Err(error) => {
+                crate::diagnostics::observe_error(&error);
+                if let Control::Stop(result) = outcome {
+                    return result;
+                }
+                inbox = tokio::select! {result=&mut stop=>return result, next=reconnect(observer)=>next};
+                continue;
+            }
+        };
         match outcome {
             Control::Stop(result) => {
                 inbox.presence(crate::presence::State::Offline).await;
@@ -1057,7 +1073,11 @@ impl GateTiming {
             // An optional split saves at most 2 ms. Back off proportionally
             // when the scheduler misses even that entire interval.
             if late >= 2_000 {
-                self.resume = now.saturating_add(if late >= 4000 { 250_000 } else { 100_000 });
+                self.resume = self.resume.max(now.saturating_add(if late >= 4000 {
+                    250_000
+                } else {
+                    100_000
+                }));
             }
         }
     }
@@ -1083,6 +1103,12 @@ fn optional_split_cools_down_only_after_a_late_gate() {
     assert_eq!(timing.threshold(104000, Some(32)), Some(32));
     timing.observe(&gate, 6000);
     assert_eq!(timing.peak, 4000);
+    let next = BurstGate {
+        waited: true,
+        release: 10_000,
+        ..Default::default()
+    };
+    timing.observe(&next, 12_000);
     assert_eq!(timing.threshold(255_999, Some(32)), None);
     assert_eq!(timing.threshold(256_000, Some(40)), Some(40));
     assert_eq!(timing.threshold(256_000, None), None);
