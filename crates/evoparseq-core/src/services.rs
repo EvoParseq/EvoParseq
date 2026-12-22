@@ -695,6 +695,10 @@ impl Receiver {
                         panel
                             .audio_received_bytes
                             .fetch_add(packet.bytes.len() as u64, Ordering::Relaxed);
+                        #[cfg(target_os = "linux")]
+                        if let Some(submit) = panel.audio_sink.get() {
+                            submit(packet);
+                        }
                         #[cfg(windows)]
                         self.playback
                             .get_or_insert_with(|| sound::Playback::open(panel.clone()))

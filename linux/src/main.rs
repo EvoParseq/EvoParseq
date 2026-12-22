@@ -88,6 +88,16 @@ pub mod frame_timing;
 #[path = "../../src-native/src/gamepad.rs"]
 pub mod gamepad;
 mod gamepad_linux;
+impl gamepad::polling::Devices for gamepad_linux::Devices {
+    fn read(&mut self, index: u32) -> Option<gamepad::State> {
+        self.read(index)
+    }
+}
+impl gamepad::Motors for gamepad_linux::Devices {
+    fn rumble(&mut self, id: i32, low: u8, high: u8) {
+        self.rumble(id, low, high);
+    }
+}
 #[path = "../../src-native/src/hid_policy.rs"]
 mod hid_policy;
 #[path = "../../src-native/src/input_handoff.rs"]

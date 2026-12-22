@@ -122,6 +122,10 @@ impl Native {
     pub fn dispatch(&mut self) -> Result<()> {
         self.state.source = self.source;
         self.queue.dispatch_pending(&mut self.state)?;
+        self.state
+            .window
+            .focused
+            .store(self.state.focused, Ordering::Release);
         self.size = self.state.size;
         let window = &self.state.window;
         let fullscreen = window.fullscreen_requested.load(Ordering::Acquire);

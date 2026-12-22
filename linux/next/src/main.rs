@@ -1,12 +1,19 @@
 //! Iced desktop and native Vulkan presentation for the paired Linux client.
 pub use evoparseq_client::*;
+#[path = "../../../client/src/controller.rs"]
+mod controller;
 #[path = "../../../client/src/encoded.rs"]
 mod encoded;
+#[path = "../../../shared/src/gamepad_device.rs"]
+pub mod gamepad;
+#[path = "../../src/gamepad_linux.rs"]
+mod gamepad_linux;
 #[path = "../../../client/src/gui/mod.rs"]
 mod gui;
 mod identity;
 #[path = "../../src/secure_storage.rs"]
 mod secure_storage;
+mod sound;
 mod stream;
 #[path = "../../../shared/src/video_format.rs"]
 pub mod video_format;

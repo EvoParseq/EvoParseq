@@ -99,6 +99,8 @@ pub fn run(
     context.frame_latency.store(3, Ordering::Relaxed);
     surface.configure(&render.device, &config);
     let mut decoder = Decoder::new(context.clone(), config.format);
+    let _audio = crate::sound::start(&window.panel)?;
+    let _controllers = crate::controller::start(window.clone());
     let receiver = std::thread::Builder::new()
         .name("evoparseq-session".into())
         .spawn({

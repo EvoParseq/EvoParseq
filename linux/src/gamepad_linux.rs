@@ -1,7 +1,7 @@
 //! Linux device adapter through the runtime's documented SDL2 controller API
 //! (Freedesktop 25.08 supplies SDL2-compat/SDL3). No window/video subsystem,
 //! gamepad mapping policy, transport, polling thread or bundled SDK here.
-use crate::gamepad::{self, Motors, State};
+use crate::gamepad::{self, State};
 use std::{
     ffi::c_void,
     ptr::NonNull,
@@ -124,8 +124,8 @@ impl Devices {
         }
     }
 }
-impl gamepad::polling::Devices for Devices {
-    fn read(&mut self, index: u32) -> Option<State> {
+impl Devices {
+    pub fn read(&mut self, index: u32) -> Option<State> {
         let i = usize::try_from(index).ok().filter(|i| *i < 4)?;
         if self.pads[i]
             .as_ref()
@@ -180,8 +180,8 @@ impl gamepad::polling::Devices for Devices {
         })
     }
 }
-impl Motors for Devices {
-    fn rumble(&mut self, id: i32, low: u8, high: u8) {
+impl Devices {
+    pub fn rumble(&mut self, id: i32, low: u8, high: u8) {
         if let Some(pad) = usize::try_from(id)
             .ok()
             .and_then(|id| self.pads.get_mut(id))

@@ -106,10 +106,16 @@ pub struct Window {
     pub stop: tokio::sync::Notify,
     pub closing: AtomicBool,
     pub fullscreen_requested: AtomicBool,
+    pub focused: AtomicBool,
     pub shown: AtomicBool,
     controls: Mutex<Controls>,
 }
 impl Window {
+    pub fn controller_active(&self) -> bool {
+        self.focused.load(Ordering::Acquire)
+            && !self.closing.load(Ordering::Acquire)
+            && self.panel.state().input != 0
+    }
     pub fn ready(&self) -> bool {
         self.shown.load(Ordering::Acquire)
     }
@@ -170,6 +176,7 @@ impl Session {
             stop: Default::default(),
             closing: Default::default(),
             fullscreen_requested: Default::default(),
+            focused: Default::default(),
             shown: Default::default(),
             controls: Default::default(),
         });
