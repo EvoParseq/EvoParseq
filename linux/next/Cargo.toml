@@ -16,6 +16,7 @@ evoparseq-client = { path = "../../client" }
 evoparseq-core = { path = "../../crates/evoparseq-core", default-features = false, features = ["linux-client"] }
 iced = { version = "=0.14.0", default-features = false, features = ["wgpu", "tiny-skia", "tokio", "advanced", "canvas", "wayland"] }
 raw-window-handle = "0.6"
+getrandom = "0.3"
 libc = "0.2"
 log = "=0.4.35"
 anyhow = "1"
@@ -28,17 +29,16 @@ pipewire = { version = "=0.8.0", features = ["v0_3_49"] }
 rtrb = "=0.4.1"
 serde = { version = "1.0.230", features = ["derive"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "time", "net"] }
-eframe = { version = "=0.33.3", default-features = false, features = ["default_fonts", "wayland", "wgpu"] }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 serde_json = "1.0.157"
 wgpu = { version = "27.0.1", default-features = false, features = ["vulkan"] }
 zeroize = "1"
 smithay-clipboard = "=0.7.3"
 wayland-client = "=0.31.15"
+wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-cursor = "=0.31.14"
 wayland-protocols = { version = "=0.32.13", features = ["client", "unstable"] }
 winit = { version = "=0.30.13", default-features = false, features = ["wayland", "rwh_06", "wayland-csd-adwaita"] }
-smithay-clipboard = { path = "vendor/smithay-clipboard" }
 
 [profile.release]
 strip = true
@@ -49,8 +49,6 @@ faster-hex = { path = "../../crates/faster-hex-compat" }
 smithay-clipboard = { path = "../vendor/smithay-clipboard" }
 wgpu-hal = { path = "../vendor/wgpu-hal" }
 webrtc-util = { path = "../../vendor/webrtc-util-0.12.0" }
-egui-winit = { path = "../vendor/egui-winit" }
-egui-wgpu = { path = "../vendor/egui-wgpu" }
 dtls = { path = "../../vendor/dtls-0.13.0" }
 webrtc-ice = { path = "../../vendor/webrtc-ice-0.14.0" }
 turn = { path = "../../vendor/turn-0.11.0" }
