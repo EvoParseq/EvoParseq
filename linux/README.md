@@ -5,8 +5,25 @@ The Flatpak is a Wayland client for a paired EvoParseq host. The executable uses
 ## Requirements
 
 - A Wayland desktop with a Secret portal and PipeWire.
-- A Vulkan Video device supporting the selected H.264 or HEVC profile and the required presentation formats. Select SDR. This backend does not implement AV1, HDR output or EvoHEVC.
+- A Vulkan Video driver that exposes the selected codec and image formats. Choose H.264 or HEVC on GPUs without AV1 Main decoding. For HDR, enable HDR on the desktop and use a 10-bit HEVC or AV1 stream with an HDR10-capable display and compositor. The client requires an HDR10 swapchain and offers no software decoder or EvoHEVC mode.
 - Pointer constraints and the relative pointer protocol for relative mouse mode. The compositor controls shortcut inhibition and top-level placement.
+
+## Gamepads
+
+Connect the USB receiver before opening a session. For a controller with multiple modes, use its PC gamepad mode. Enable input on the host and focus the stream window. Check **Connection stats → Gamepads** to see how many controllers the client is forwarding.
+
+The Flatpak requests the [input device permission](https://docs.flatpak.org/en/latest/sandbox-permissions.html#device-access). It requires Flatpak 1.15.6 or newer. Use a recent stable release such as 1.16. Check the installed version and permissions with
+
+```sh
+flatpak --version
+flatpak info --show-permissions io.github.vampywiz17.EvoParseq
+```
+
+Look for `input` in the `devices` list. On Flatpak 1.14, `devices=dri;` gives the client graphics access only. Update Flatpak using your distribution's supported packages, reinstall the bundle and check again. The package does not request unrestricted device access.
+
+If the pad still fails, enable logging and reconnect. The `controller_sandbox` event reports the Flatpak version and declared input access. In `controller_discovery`, compare the joystick, mapped controller and opened controller counts. The `linux_session_sample` event reports host negotiation, focus and active pads. These events omit button and axis values.
+
+The fields `input_permission`, `pad_negotiated` and `pad_active` are tri-state. True and false indicate a reported decision. Null indicates missing information, including an unreadable permission record or a host status packet that omits its optional gamepad capability. The client only forwards input with explicit host permission and focus.
 
 ## Checks
 

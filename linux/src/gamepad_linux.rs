@@ -71,7 +71,8 @@ pub struct Devices {
 fn sandbox_info(text: &str) -> serde_json::Value {
     let mut group = "";
     let mut version = None;
-    let mut access = None;
+    let mut input = None;
+    let mut all = None;
     for line in text.lines().map(str::trim) {
         if line.starts_with('[') {
             group = line;
@@ -80,7 +81,8 @@ fn sandbox_info(text: &str) -> serde_json::Value {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        match (group, key) {
+        let value = value.trim();
+        match (group, key.trim()) {
             ("[Instance]", "flatpak-version")
                 if !value.is_empty()
                     && value.len() <= 32
@@ -89,12 +91,30 @@ fn sandbox_info(text: &str) -> serde_json::Value {
                 version = Some(value)
             }
             ("[Context]", "devices") => {
-                access = Some(value.split(';').any(|v| matches!(v, "input" | "all")))
+                all.get_or_insert(false);
+                for token in value.split(';').map(str::trim) {
+                    match token {
+                        "input" => input = Some(true),
+                        "!input" => input = Some(false),
+                        "all" => all = Some(true),
+                        "!all" => all = Some(false),
+                        _ => {}
+                    }
+                }
             }
             _ => {}
         }
     }
-    serde_json::json!({"flatpak_version":version,"input_permission":access})
+    serde_json::json!({"flatpak_version":version,"input_permission":input.or(all)})
+}
+fn sandbox_event(info: std::io::Result<String>) -> Option<serde_json::Value> {
+    match info {
+        Ok(text) => Some(sandbox_info(&text)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => Some(
+            serde_json::json!({"input_permission":null,"flatpak_version":null,"metadata_error":format!("{:?}",error.kind())}),
+        ),
+    }
 }
 #[test]
 fn controller_metadata_distinguishes_denied_and_unknown_without_private_fields() {
@@ -103,6 +123,11 @@ fn controller_metadata_distinguishes_denied_and_unknown_without_private_fields()
         ("input;dri;", true),
         ("all;", true),
         ("notinput;", false),
+        ("dri; input ;", true),
+        ("all;!input;", false),
+        ("!all;input;", true),
+        ("input;\ndevices=dri;", true),
+        ("input;\ndevices=!input;", false),
     ] {
         let text = format!(
             "[Application]\nname=PrivateName\n[Context]\ndevices={devices}\n[Instance]\nflatpak-version=1.14.6\napp-path=/PrivateName"
@@ -112,15 +137,23 @@ fn controller_metadata_distinguishes_denied_and_unknown_without_private_fields()
         assert_eq!(value["flatpak_version"], "1.14.6");
         assert!(!value.to_string().contains("PrivateName"));
     }
+    assert!(sandbox_event(Err(std::io::ErrorKind::NotFound.into())).is_none());
+    let missing = sandbox_event(Err(std::io::ErrorKind::PermissionDenied.into())).unwrap();
+    assert!(missing["input_permission"].is_null());
+    assert_eq!(missing["metadata_error"], "PermissionDenied");
+    assert_eq!(
+        sandbox_event(Ok("[Context]\ndevices=dri;".into())).unwrap()["input_permission"],
+        false
+    );
     assert!(sandbox_info("")["input_permission"].is_null());
     assert!(sandbox_info("[Instance]\nflatpak-version=PrivateName")["flatpak_version"].is_null());
 }
 impl Devices {
     pub fn new() -> anyhow::Result<Self> {
         if crate::event_log::enabled()
-            && let Ok(text) = std::fs::read_to_string("/.flatpak-info")
+            && let Some(info) = sandbox_event(std::fs::read_to_string("/.flatpak-info"))
         {
-            crate::event_log::record("INFO", "controller_sandbox", sandbox_info(&text));
+            crate::event_log::record("INFO", "controller_sandbox", info);
         }
         // SDL owns no video window here. The controller poller gates every
         // read on the Wayland stream focus and the host input permission.
