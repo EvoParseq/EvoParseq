@@ -1400,7 +1400,7 @@ async fn send_worker(
                     let began=Instant::now();
                     let sent=crate::deadline::host_send(connection,queued.bytes(),start+Duration::from_micros(queued.expires)).await?;
                     controller.queued(began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,start.elapsed().as_micros() as u64);
-                    if sent{match queued.kind{Kind::Parity=>repair.parity+=1,Kind::Retry=>{repair.retry_sent(queued.sequence,start.elapsed().as_micros() as u64);repair.retries+=1;outbox.retry_wire+=queued_wire as u64;}}}
+                    if sent{match queued.kind{Kind::Parity=>repair.parity+=1,Kind::Retry=>{repair.retry_sent(pending.as_mut(),queued,start.elapsed().as_micros() as u64);repair.retries+=1;outbox.retry_wire+=queued_wire as u64;}}}
                     outbox.pop_at(index);wake=Instant::now();continue;
                 }
                 if pending.is_none() && services.cursor_pending() {
@@ -1489,8 +1489,8 @@ async fn send_worker(
                     for _ in 0..4 {
                         if outbox.is_full(){break;}
                         let request=Request{ack:report.ack,missing:report.nacks(),now,rtt:controller.repair_rtt()};
-                        if !repair.plan_retry(pending.as_mut(),request,payload_limit,&mut extra,|size|outbox.can_plan(size))?{break;}
-                        outbox.push(&extra,repair.deadline(),Kind::Retry)?;
+                        if !repair.plan_retry(pending.as_mut(),request,payload_limit,&mut extra,Some(&mut outbox))?{break;}
+
                         wake=Instant::now();
                     }
                 }

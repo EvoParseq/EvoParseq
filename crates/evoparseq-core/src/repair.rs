@@ -30,6 +30,17 @@ impl Sending {
         let at = n * limit;
         &self.bytes[at..(at + limit).min(self.bytes.len())]
     }
+    fn mark_retry(&mut self, i: u16) -> bool {
+        if self.retry_bits.is_empty() {
+            self.retry_bits
+                .resize(usize::from(self.header.parts).div_ceil(64), 0);
+        }
+        let bits = &mut self.retry_bits[usize::from(i) / 64];
+        let mask = 1u64 << (i % 64);
+        let first = *bits & mask == 0;
+        *bits |= mask;
+        first
+    }
     fn sequence(&self, i: u16) -> u32 {
         self.header
             .sequence
@@ -207,16 +218,37 @@ impl Repair {
         limit: usize,
         out: &mut Vec<u8>,
     ) -> Result<bool> {
-        self.plan_retry(current, request, limit, out, |_| true)
+        // Immediate callers have no outbox. Preserve their one-shot bitmap.
+        self.plan_retry(current, request, limit, out, None)
     }
 
-    // Only successful socket writes start the RTT guard. A queued retry
-    // must not race a second NACK while the pacer is holding it.
+    // Only successful writes consume an attempt. A dropped reservation
+    // disappears with its outbox entry, even if the frame has since moved
+    // from the active sender into the history.
     #[cfg(any(all(windows, feature = "host-capture"), test))]
-    pub(crate) fn retry_sent(&mut self, sequence: u32, now: u64) {
-        let index = sequence as usize % self.attempts.len();
-        if self.attempts[index] == Some((sequence, u64::MAX)) {
-            self.attempts[index] = Some((sequence, now));
+    pub(crate) fn retry_sent(&mut self, current: Option<&mut Sending>, queued: &Queued, now: u64) {
+        let Some(s) = current
+            .filter(|s| s.header.frame == queued.frame)
+            .or_else(|| {
+                self.history
+                    .iter_mut()
+                    .find(|s| s.header.frame == queued.frame)
+            })
+        else {
+            return;
+        };
+        if s.header.part == 0 {
+            return;
+        }
+        let i = queued.sequence.wrapping_sub(s.sequence(0));
+        if i >= u32::from(s.header.part) {
+            return;
+        }
+        let slot = queued.sequence as usize % self.attempts.len();
+        if s.mark_retry(i as u16) {
+            self.attempts[slot] = Some((queued.sequence, now));
+        } else if self.attempts[slot].is_some_and(|(seq, _)| seq == queued.sequence) {
+            self.attempts[slot] = None;
         }
     }
 
@@ -226,16 +258,21 @@ impl Repair {
         request: Request<'_>,
         limit: usize,
         out: &mut Vec<u8>,
-        allow: impl FnOnce(u16) -> bool,
+        mut queue: Option<&mut Outbox>,
     ) -> Result<bool> {
         self.history.retain(|s| s.expires() > request.now);
-        let Some((pos, i, repeated)) = self.candidate(current.as_deref(), &request)? else {
+        let Some((pos, i, repeated)) =
+            self.candidate(current.as_deref(), &request, queue.as_deref())?
+        else {
             return Ok(false);
         };
         let s = self.history.get_mut(pos).or(current).unwrap();
         let seq = s.sequence(i);
         let data = s.part(i, limit);
-        if !allow((crate::protocol::HEADER + data.len()) as u16) {
+        if queue
+            .as_mut()
+            .is_some_and(|q| !q.can_plan((crate::protocol::HEADER + data.len()) as u16))
+        {
             return Ok(false);
         }
         Header {
@@ -245,17 +282,13 @@ impl Repair {
             ..s.header
         }
         .encode(data, out)?;
-        let slot = seq as usize % self.attempts.len();
-        if repeated {
-            self.attempts[slot] = None;
-            self.repeat_plans += 1;
-        } else {
-            self.attempts[slot] = Some((seq, u64::MAX));
-            if s.retry_bits.is_empty() {
-                s.retry_bits
-                    .resize(usize::from(s.header.parts).div_ceil(64), 0);
+        if let Some(q) = queue {
+            if !q.push(out, s.expires(), Kind::Retry)? {
+                return Ok(false);
             }
-            s.retry_bits[usize::from(i) / 64] |= 1u64 << (i % 64);
+            self.repeat_plans += u64::from(repeated);
+        } else {
+            s.mark_retry(i);
         }
         self.planned_deadline = s.expires();
         self.rows = self.rows.max(1);
@@ -267,6 +300,7 @@ impl Repair {
         &self,
         current: Option<&Sending>,
         request: &Request<'_>,
+        queue: Option<&Outbox>,
     ) -> Result<Option<(usize, u16, bool)>> {
         let Request {
             ack,
@@ -313,7 +347,13 @@ impl Repair {
             // Avoid spending their budget on inferred gaps of a newer frame.
             for i in explicit.chain(bitmap.take(if missing.is_empty() { 65 } else { 0 })) {
                 let seq = s.sequence(i);
-                if ack.contains(seq) {
+                if ack.contains(seq)
+                    || queue.is_some_and(|q| {
+                        q.queue
+                            .iter()
+                            .any(|p| p.kind == Kind::Retry && p.sequence == seq)
+                    })
+                {
                     continue;
                 }
                 let index = usize::from(i) / 64;
@@ -323,7 +363,7 @@ impl Repair {
                 }
                 // Never repeat on bitmap inference alone. Prefer first attempts
                 // for all explicitly requested holes before spending spare credit.
-                if !missing.is_empty() && repeat.is_none() {
+                if queue.is_some() && !missing.is_empty() && repeat.is_none() {
                     let slot = seq as usize % self.attempts.len();
                     if self.attempts[slot].is_some_and(|(id, sent)| {
                         id == seq && now.saturating_sub(sent) >= rtt.max(10_000)
@@ -606,113 +646,81 @@ mod tests {
         let mut repair = Repair::default();
         repair.finish(sending(0, 4));
         let mut packet = Vec::new();
-        let ack = Ack {
-            newest: Some(3),
-            previous: 0,
-        };
-        let request = |now| Request {
-            ack,
-            missing: &[0],
-            now,
-            rtt: 20_000,
-        };
-        assert!(repair
-            .retry_requested(None, request(1000), 3, &mut packet)
-            .unwrap());
-        assert!(!repair
-            .retry_requested(None, request(30_000), 3, &mut packet)
-            .unwrap());
-        repair.retry_sent(0, 30_000);
-        assert!(!repair
-            .retry_requested(None, request(49_999), 3, &mut packet)
-            .unwrap());
-        let mut two = request(50_000);
-        two.missing = &[0, 1];
-        assert!(repair.retry_requested(None, two, 3, &mut packet).unwrap());
-        assert_eq!(Header::decode(&packet).unwrap().0.sequence, 1);
-        assert!(!repair
-            .retry(None, ack, 3, 50_000, 20_000, &mut packet)
-            .unwrap());
-        let mut covered = request(50_000);
-        covered.ack.previous = u64::MAX;
-        assert!(!repair
-            .retry_requested(None, covered, 3, &mut packet)
-            .unwrap());
-        assert!(!repair
-            .plan_retry(None, request(50_000), 3, &mut packet, |_| false)
-            .unwrap());
-        assert!(repair
-            .retry_requested(None, request(50_000), 3, &mut packet)
-            .unwrap());
-        let (header, _) = Header::decode(&packet).unwrap();
-        assert_eq!((header.sequence, header.budget_10ms), (0, 15));
-        repair.retry_sent(0, 51_000);
-        assert!(!repair
-            .retry_requested(None, request(80_000), 3, &mut packet)
-            .unwrap());
-        assert_eq!(repair.repeat_plans, 1);
-    }
-
-    #[test]
-    fn slot_collision_cannot_rearm_or_repeat_the_wrong_packet() {
-        let mut r = Repair::default();
-        r.finish(sending(0, 40));
-        let mut packet = Vec::new();
-        let mut plan = |r: &mut Repair, sequence, now| {
+        let mut q = Outbox::default();
+        let mut plan = |repair: &mut Repair, q: &mut Outbox, now, missing: &[u32], previous| {
             let req = Request {
                 ack: Ack {
-                    newest: Some(39),
-                    previous: 0,
+                    newest: Some(3),
+                    previous,
                 },
-                missing: &[sequence],
+                missing,
                 now,
-                rtt: 5000,
+                rtt: 20_000,
             };
-            r.retry_requested(None, req, 3, &mut packet).unwrap()
+            repair
+                .plan_retry(None, req, 3, &mut packet, Some(q))
+                .unwrap()
         };
-        assert!(plan(&mut r, 0, 1000));
-        assert!(plan(&mut r, 32, 2000));
-        r.retry_sent(0, 3000);
-        assert!(!plan(&mut r, 32, 20_000));
-        r.retry_sent(32, 21_000);
-        assert!(!plan(&mut r, 0, 32_000));
-        assert!(plan(&mut r, 32, 32_000));
-        assert!(!plan(&mut r, 32, 50_000));
+        assert!(plan(&mut repair, &mut q, 1000, &[0], 0));
+        assert!(!plan(&mut repair, &mut q, 30_000, &[0], 0));
+        q.clear();
+        // An unsent reservation must not suppress a new request.
+        assert!(plan(&mut repair, &mut q, 31_000, &[0], 0));
+        repair.retry_sent(None, q.next(32_000).unwrap(), 32_000);
+        q.pop();
+        assert!(!plan(&mut repair, &mut q, 51_999, &[0], 0));
+        assert!(plan(&mut repair, &mut q, 52_000, &[0, 1], 0));
+        assert_eq!(q.next(52_000).unwrap().sequence, 1);
+        assert!(!plan(&mut repair, &mut q, 52_000, &[], 0));
+        assert!(!plan(&mut repair, &mut q, 52_000, &[0], u64::MAX));
+        assert!(plan(&mut repair, &mut q, 52_000, &[0], 0));
+        q.pop();
+        let p = q.next(52_000).unwrap();
+        assert_eq!(p.sequence, 0);
+        repair.retry_sent(None, p, 53_000);
+        q.pop();
+        assert!(!plan(&mut repair, &mut q, 80_000, &[0], 0));
+        assert_eq!(repair.repeat_plans, 1);
     }
 
     #[test]
     fn only_a_viable_repair_can_consume_or_exhaust_credit() {
         let mut repair = Repair::default();
-        let mut current = sending(0, 4);
+        let mut current = sending(0, 40);
         let mut packet = Vec::new();
         let mut q = Outbox {
             allowance: 0,
             ..Default::default()
         };
-        let mut plan = |repair: &mut Repair, q: &mut Outbox, now| {
+        let mut plan = |repair: &mut Repair, q: &mut Outbox, frame: &mut Sending, now, seq| {
             let req = Request {
                 ack: Ack {
-                    newest: Some(3),
+                    newest: Some(39),
                     previous: 0,
                 },
-                missing: &[1],
+                missing: &[seq],
                 now,
                 rtt: 2000,
             };
             repair
-                .plan_retry(Some(&mut current), req, 3, &mut packet, |n| q.can_plan(n))
+                .plan_retry(Some(frame), req, 3, &mut packet, Some(q))
                 .unwrap()
         };
-        assert!(!plan(&mut repair, &mut q, 1000));
+        assert!(!plan(&mut repair, &mut q, &mut current, 1000, 0));
         assert_eq!(q.limited, 1);
         q.allowance = crate::protocol::HEADER + 3 + 64;
-        assert!(plan(&mut repair, &mut q, 2000));
-        repair.retry_sent(1, 2000);
-        q.allowance = 0;
-        assert!(!plan(&mut repair, &mut q, 11_999));
-        assert!(!plan(&mut repair, &mut q, 196_000));
+        assert!(plan(&mut repair, &mut q, &mut current, 2000, 0));
+        repair.retry_sent(Some(&mut current), q.next(2000).unwrap(), 2000);
+        q.pop();
+        assert!(!plan(&mut repair, &mut q, &mut current, 11_999, 0));
         assert_eq!(q.limited, 1);
-        assert!(!plan(&mut repair, &mut q, 197_000));
+        q.original_sent(1000);
+        assert!(plan(&mut repair, &mut q, &mut current, 12_001, 32));
+        repair.retry_sent(Some(&mut current), q.next(12_001).unwrap(), 12_001);
+        q.pop();
+        assert!(!plan(&mut repair, &mut q, &mut current, 12_002, 0));
+        assert!(!plan(&mut repair, &mut q, &mut current, 196_000, 32));
+        assert_eq!(q.limited, 1);
     }
 
     #[test]
