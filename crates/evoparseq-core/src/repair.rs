@@ -355,15 +355,16 @@ impl Repair {
                 }
                 // Never repeat on bitmap inference alone. Prefer first attempts
                 // for all explicitly requested holes before spending spare credit.
-                if queue.is_some() && !missing.is_empty() && repeat.is_none() {
-                    if self
+                if queue.is_some()
+                    && !missing.is_empty()
+                    && repeat.is_none()
+                    && self
                         .attempts
                         .iter()
                         .flatten()
                         .any(|&(id, sent)| id == seq && now.saturating_sub(sent) >= rtt.max(10_000))
-                    {
-                        repeat = Some((pos, i, true));
-                    }
+                {
+                    repeat = Some((pos, i, true));
                 }
             }
         }
