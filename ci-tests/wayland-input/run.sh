@@ -28,4 +28,8 @@ for attempt in {1..80}; do
 done
 test -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY"
 test -S "$PIPEWIRE_RUNTIME_DIR/$PIPEWIRE_REMOTE"
-"$@"
+if [[ " $* " == *" isolated_linux_ "* ]]; then
+    /usr/bin/python3 "$(dirname "$0")/seat.py" "$compositor" "$@"
+else
+    "$@"
+fi

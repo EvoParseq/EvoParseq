@@ -308,3 +308,83 @@ fn paired_sink_keeps_decoder_deadlines_and_retires_old_generations() {
     window.frames.lock().unwrap().fail("synthetic-close", None);
     assert!(dequeue(&window, now, &mut deadline).is_err());
 }
+
+#[cfg(test)]
+fn isolated_settings() -> Settings {
+    serde_json::from_value(serde_json::json!({
+        "identity":std::env::temp_dir().join(format!("evoparseq-cancel-{}",std::process::id())),
+        "peer":"00".repeat(32),
+        "relays":["wss://one.invalid","wss://two.invalid"]
+    }))
+    .unwrap()
+}
+
+#[test]
+fn cancelled_session_stops_before_signaling_and_clears_input() {
+    crate::secure_storage::fixture(|| {
+        let settings = isolated_settings();
+        let path = settings.identity.clone();
+        crate::identity::create(&path).unwrap();
+        let window = Window::new(Default::default());
+        window.panel.change(|s| s.key(30, true));
+        window.request_stop();
+        let result = receive(&window, settings, Default::default(), Default::default());
+        std::fs::remove_file(path).unwrap();
+        result.unwrap();
+        assert!(!window.panel.state().pressed(30));
+        assert!(window.frames.lock().unwrap().pop().is_none());
+    });
+}
+
+#[test]
+fn incompatible_video_settings_are_refused_before_starting_a_worker() {
+    use evoparseq_core::config::VideoCodec;
+    for (codec, hdr, evohevc) in [
+        (VideoCodec::Av1, false, false),
+        (VideoCodec::Hevc, true, false),
+        (VideoCodec::Hevc, false, true),
+    ] {
+        let mut settings = isolated_settings();
+        settings.video.codec = codec;
+        settings.video.hdr = hdr;
+        settings.video.evohevc = evohevc;
+        assert!(
+            platform::Session::start(settings, Default::default(), Default::default(), None)
+                .is_err()
+        );
+    }
+    assert!(platform::open_release_url("https://example.invalid/fixture").is_err());
+}
+
+#[test]
+#[ignore = "CI uses an isolated Wayland desktop with a software Vulkan implementation"]
+fn isolated_linux_missing_adapter_fails_before_network() {
+    use std::time::{Duration, Instant};
+    let missing = GpuPreference {
+        name: "Missing CI GPU".into(),
+        vendor_id: 0xffff,
+        device_id: 0xffff,
+        subsystem_id: 0,
+        revision: 0,
+        luid: 0,
+    };
+    assert!(!platform::gpus().contains(&missing));
+    let mut session = platform::Session::start(
+        isolated_settings(),
+        Default::default(),
+        Default::default(),
+        Some(missing),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let error = loop {
+        if let Some(result) = session.finished() {
+            break result.unwrap_err();
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert!(error.contains("selected Vulkan adapter"), "{error}");
+    assert!(session.finished().is_none());
+    assert!(!session.window.ready());
+}

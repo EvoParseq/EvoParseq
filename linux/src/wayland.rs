@@ -541,7 +541,12 @@ fn isolated_linux_wayland_session() {
         native.queue.roundtrip(&mut native.state).unwrap();
     }
     let q = native.queue.handle();
-    if let Some(keyboard) = native.state.keyboard.clone() {
+    {
+        let keyboard = native
+            .state
+            .keyboard
+            .clone()
+            .expect("Mutter virtual keyboard");
         let surface = native.handles.surface.clone();
         let mut dispatch = |event| {
             <State as Dispatch<wl_keyboard::WlKeyboard, ()>>::event(
@@ -569,7 +574,12 @@ fn isolated_linux_wayland_session() {
         dispatch(wl_keyboard::Event::Leave { serial: 3, surface });
         assert!(!window.panel.state().pressed(30));
     }
-    if let Some(pointer) = native.state.pointer.clone() {
+    {
+        let pointer = native
+            .state
+            .pointer
+            .clone()
+            .expect("Mutter virtual pointer");
         native.state.focused = true;
         window.panel.change(|s| s.input = ABSOLUTE);
         let mut dispatch = |event| {
@@ -602,7 +612,45 @@ fn isolated_linux_wayland_session() {
                 assert_eq!(window.panel.state().buttons, expected);
             }
         }
+        // Test the production constraint lifecycle with the compositor. An
+        // unmapped surface need not actually receive the requested lock.
+        let mut controls = window.controls();
+        controls.capture = crate::session_controls::Capture::Both;
+        window.set_controls(controls);
+        native.dispatch().unwrap();
+        assert!(native.state.confinement.is_some());
+        window.panel.change(|s| s.input = RELATIVE);
+        native.dispatch().unwrap();
+        assert!(native.state.lock.is_some() && native.state.confinement.is_none());
+        let proxy = native.state.relative_pointer.as_ref().unwrap().clone();
+        native.state.locked = true;
+        window.panel.change(|s| {
+            s.x = 0;
+            s.y = 0;
+        });
+        <State as Dispatch<relative::ZwpRelativePointerV1, ()>>::event(
+            &mut native.state,
+            &proxy,
+            relative::Event::RelativeMotion {
+                utime_hi: 0,
+                utime_lo: 0,
+                dx: 8.,
+                dy: 2.,
+                dx_unaccel: 4.,
+                dy_unaccel: -1.,
+            },
+            &(),
+            &native.connection,
+            &q,
+        );
+        assert_eq!(
+            (window.panel.state().x, window.panel.state().y),
+            (4, u16::MAX)
+        );
         native.state.focused = false;
+        native.dispatch().unwrap();
+        assert!(native.state.lock.is_none() && !native.state.locked);
+        native.queue.roundtrip(&mut native.state).unwrap();
     }
     window.toggle_overlay();
     assert!(window.overlay_collapsed.load(Ordering::Acquire));
