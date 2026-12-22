@@ -817,6 +817,42 @@ fn retry_does_not_displace_due_pictures() {
         assert_eq!(wants_retry(low, true, false, false), low);
     }
 }
+fn record_retry(
+    shared: &Shared,
+    result: Option<Presentation>,
+    after_cabac: bool,
+    ready: impl FnOnce(),
+) -> bool {
+    match result {
+        Some(Presentation::Presented) => {
+            update(shared, |s| {
+                s.frames_presented = s.frames_presented.saturating_add(1);
+                s.post_cabac_presents += u64::from(after_cabac);
+            });
+            ready();
+            true
+        }
+        Some(Presentation::NotVisible) => {
+            update(shared, |s| s.presentations_not_visible += 1);
+            true
+        }
+        _ => false,
+    }
+}
+fn display_backlog(shared: &Shared) -> bool {
+    shared
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .compute_display_backlog(Instant::now())
+}
+fn retry_before_feed(shared: &Shared, frame: Option<&Frame>) -> bool {
+    frame.is_none_or(|f| f.picture && !f.idr && !display_backlog(shared))
+}
+#[cfg(evoparseq_product)]
+fn retry_after_work(shared: &Shared, frame: &Frame) -> bool {
+    can_finish_previous(frame, Instant::now()) && !display_backlog(shared)
+}
 #[cfg(evoparseq_product)]
 fn can_finish_previous(frame: &Frame, now: Instant) -> bool {
     !frame.idr
@@ -1027,14 +1063,7 @@ fn run(
         }
         // Poll once before rotating the reference even if input woke us first.
         // Do not wait, replay across IDRs or spend a slot when already behind.
-        let ready_picture = retry_display
-            && frame.as_ref().is_some_and(|f| f.picture && !f.idr)
-            && !shared
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .compute_display_backlog(Instant::now());
-        if retry_display && (frame.is_none() || ready_picture) {
+        if retry_display && retry_before_feed(shared, frame.as_ref()) {
             if let Some(session) = &mut session {
                 shared
                     .0
@@ -2525,14 +2554,7 @@ impl Session {
                 .map_err(|_| unavailable("video-evohevc-input"))?;
             // A slot can open during CABAC. Consume it before changing GPU metadata,
             // only while the successor still has time and no catch-up is needed.
-            if self.has_pending_display()
-                && can_finish_previous(frame, Instant::now())
-                && !shared
-                    .0
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .compute_display_backlog(Instant::now())
-            {
+            if self.has_pending_display() && retry_after_work(shared, frame) {
                 self.retry_display(shared, window, true)?;
             }
             Some(picture)
@@ -2612,14 +2634,7 @@ impl Session {
                     let color = crate::video_color::processor_color(Some(1), Some(2));
                     // AMF/oneVPL may have freed a DXGI slot during decode.
                     // Retry the existing RGB backbuffer only with playout slack.
-                    if renderer.pending_present
-                        && can_finish_previous(frame, Instant::now())
-                        && !shared
-                            .0
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .compute_display_backlog(Instant::now())
-                    {
+                    if renderer.pending_present && retry_after_work(shared, frame) {
                         renderer
                             .retry_output(shared, window, generation, false)
                             .map_err(|e| {
@@ -3952,23 +3967,14 @@ impl Renderer {
         generation: u64,
         after_cabac: bool,
     ) -> Result<bool> {
-        let refreshed = match self.try_present(shared)? {
-            Some(Presentation::Presented) => {
-                update(shared, |s| {
-                    s.frames_presented = s.frames_presented.saturating_add(1);
-                    s.post_cabac_presents += u64::from(after_cabac);
-                });
+        Ok(record_retry(
+            shared,
+            self.try_present(shared)?,
+            after_cabac,
+            || {
                 window.set_video_ready_for(generation, true);
-                true
-            }
-            Some(Presentation::NotVisible) => {
-                update(shared, |s| s.presentations_not_visible += 1);
-                true
-            }
-            _ => false,
-        };
-
-        Ok(refreshed)
+            },
+        ))
     }
     #[allow(clippy::too_many_arguments)] // GPU surface and its observed CPU-ready boundary.
     unsafe fn present_ready(
@@ -4606,6 +4612,53 @@ pub(crate) fn display_extents(width: u32, height: u32, rotation: u8) -> (u32, u3
 mod tests {
     use super::*;
 
+    fn retry_state() -> Shared {
+        Arc::new((Mutex::new(Queue::default()), Condvar::new(), None))
+    }
+    #[test]
+    fn only_a_visible_retry_publishes_video_and_counts_a_present() {
+        let shared = retry_state();
+        let mut notifications = 0;
+        for (result, cabac, consumed) in [
+            (None, false, false),
+            (Some(Presentation::Busy), true, false),
+            (Some(Presentation::NotVisible), true, true),
+            (Some(Presentation::Presented), false, true),
+            (Some(Presentation::Presented), true, true),
+        ] {
+            assert_eq!(
+                record_retry(&shared, result, cabac, || notifications += 1),
+                consumed
+            );
+        }
+        assert_eq!(notifications, 2);
+        let q = shared.0.lock().unwrap();
+        assert_eq!(q.report.frames_presented, 2);
+        assert_eq!(q.report.post_cabac_presents, 1);
+        assert_eq!(q.report.presentations_not_visible, 1);
+        assert_eq!(q.report.display_updates_skipped, 0);
+    }
+    #[test]
+    fn retry_keeps_random_access_and_due_frames_ahead_of_older_output() {
+        let shared = retry_state();
+        let mut q = Queue::default();
+        assert!(q.submit(&[1], true, false, 0));
+        let mut frame = q.pop().unwrap();
+        assert!(retry_before_feed(&shared, None));
+        assert!(!retry_before_feed(&shared, Some(&frame)));
+        frame.idr = false;
+        frame.picture = false;
+        assert!(!retry_before_feed(&shared, Some(&frame)));
+        frame.picture = true;
+        frame.present_at = Some(Instant::now() + Duration::from_secs(60));
+        assert!(retry_before_feed(&shared, Some(&frame)));
+        #[cfg(evoparseq_product)]
+        assert!(retry_after_work(&shared, &frame));
+        assert!(shared.0.lock().unwrap().submit(&[1], true, false, 0));
+        assert!(!retry_before_feed(&shared, Some(&frame)));
+        #[cfg(evoparseq_product)]
+        assert!(!retry_after_work(&shared, &frame));
+    }
     #[test]
     fn experimental_pipeline_reports_decoder_failures_without_changing_native_filter() {
         let window = crate::window::Window::create_native().unwrap();
