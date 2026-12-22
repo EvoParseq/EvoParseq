@@ -1083,65 +1083,15 @@ impl Session {
 
     pub fn decode_av1(&mut self, p: &super::av1::Picture, bytes: &[u8]) -> Result<()> {
         let (r, size) = self.prepare_unit(bytes.len())?;
-        let (width, height) = p.extent();
-        let picture = |slot: usize| {
-            vk::VideoPictureResourceInfoKHR::default()
-                .image_view_binding(r.images[slot].view)
-                .base_array_layer(if r.surfaces.layered { slot as u32 } else { 0 })
-                .coded_extent(vk::Extent2D { width, height })
-        };
-        let refs = &p.references;
-        let mut details: Vec<_> = refs
-            .iter()
-            .map(|reference| {
-                vk::VideoDecodeAV1DpbSlotInfoKHR::default().std_reference_info(&reference.info)
-            })
-            .collect();
-        let images: Vec<_> = refs
-            .iter()
-            .map(|reference| picture(reference.slot))
-            .collect();
-        let slots: Vec<_> = refs
-            .iter()
-            .zip(&images)
-            .zip(&mut details)
-            .map(|((reference, image), info)| {
-                vk::VideoReferenceSlotInfoKHR::default()
-                    .slot_index(reference.slot as i32)
-                    .picture_resource(image)
-                    .push_next(info)
-            })
-            .collect();
-        let dest = p.target.slot;
-        let target = picture(dest);
-        let mut info =
-            vk::VideoDecodeAV1DpbSlotInfoKHR::default().std_reference_info(&p.target.info);
-        let setup = vk::VideoReferenceSlotInfoKHR::default()
-            .slot_index(dest as i32)
-            .picture_resource(&target)
-            .push_next(&mut info);
-        let output = if r.surfaces.distinct {
-            vk::VideoPictureResourceInfoKHR::default()
-                .image_view_binding(r.outputs[dest].view)
-                .coded_extent(target.coded_extent)
-        } else {
-            target
-        };
-        let used: Vec<_> = refs
-            .iter()
-            .map(|r| r.slot)
-            .chain(std::iter::once(dest))
-            .collect();
-        let buffer = r.jobs[r.active].buffer;
-        p.with_picture(|mut codec| {
-            let decode = vk::VideoDecodeInfoKHR::default()
-                .src_buffer(buffer)
-                .src_buffer_range(size)
-                .dst_picture_resource(output)
-                .setup_reference_slot(&setup)
-                .reference_slots(&slots)
-                .push_next(&mut codec);
-            self.execute(bytes, size, target, &slots, &decode, &used)
+        let bindings = p.bindings(
+            r.surfaces.layered,
+            |slot| r.images[slot].view,
+            r.surfaces.distinct.then(|| r.outputs[p.target.slot].view),
+            r.jobs[r.active].buffer,
+            size,
+        );
+        p.with_decode(&bindings, |target, slots, decode, used| {
+            self.execute(bytes, size, target, slots, decode, used)
         })
     }
 

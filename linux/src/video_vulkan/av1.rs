@@ -27,7 +27,8 @@ pub(super) struct Picture {
     offset: u32,
     tiles: Tiles,
     pub target: Reference,
-    pub references: Vec<Reference>,
+    references: [Reference; 7],
+    count: usize,
     names: [i32; 7],
     pub changed: bool,
 }
@@ -148,7 +149,15 @@ impl Stream {
             self.references.fill(None);
         }
         let mut names = [-1; 7];
-        let mut references = Vec::with_capacity(7);
+        let slot = (0..9)
+            .find(|slot| !self.references.iter().flatten().any(|r| r.slot == *slot))
+            .context("AV1 DPB exhausted")?;
+        let target = Reference {
+            slot,
+            info: reference(&header),
+        };
+        let mut references = [target; 7];
+        let mut count = 0;
         if !header.frame_is_intra {
             for (name, &index) in names.iter_mut().zip(&header.ref_frame_idx) {
                 let r = self
@@ -157,19 +166,13 @@ impl Stream {
                     .copied()
                     .flatten()
                     .context("Missing AV1 reference")?;
-                if !names_for_slot(&references, r.slot) {
-                    references.push(r);
+                if !references[..count].iter().any(|entry| entry.slot == r.slot) {
+                    references[count] = r;
+                    count += 1;
                 }
                 *name = r.slot as i32;
             }
         }
-        let slot = (0..9)
-            .find(|slot| !self.references.iter().flatten().any(|r| r.slot == *slot))
-            .context("AV1 DPB exhausted")?;
-        let target = Reference {
-            slot,
-            info: reference(&header),
-        };
         Ok(Some(Picture {
             sequence,
             header,
@@ -177,6 +180,7 @@ impl Stream {
             tiles,
             target,
             references,
+            count,
             names,
             changed,
         }))
@@ -195,8 +199,14 @@ impl Stream {
     }
 }
 
-fn names_for_slot(refs: &[Reference], slot: usize) -> bool {
-    refs.iter().any(|r| r.slot == slot)
+// AV1 names at most seven distinct references. Keep the corresponding
+// Vulkan records on the stack and borrow them only during command recording.
+pub(super) struct Bindings {
+    pictures: [vk::VideoPictureResourceInfoKHR<'static>; 7],
+    target: vk::VideoPictureResourceInfoKHR<'static>,
+    output: vk::VideoPictureResourceInfoKHR<'static>,
+    buffer: vk::Buffer,
+    size: u64,
 }
 
 fn validate_sequence(s: &Sequence) -> Result<()> {
@@ -241,6 +251,75 @@ fn reference(h: &Header) -> n::StdVideoDecodeAV1ReferenceInfo {
 }
 
 impl Picture {
+    pub fn bindings(
+        &self,
+        layered: bool,
+        view: impl Fn(usize) -> vk::ImageView,
+        output: Option<vk::ImageView>,
+        buffer: vk::Buffer,
+        size: u64,
+    ) -> Bindings {
+        let (width, height) = self.extent();
+        let picture = |slot| {
+            vk::VideoPictureResourceInfoKHR::default()
+                .image_view_binding(view(slot))
+                .base_array_layer(if layered { slot as u32 } else { 0 })
+                .coded_extent(vk::Extent2D { width, height })
+        };
+        let target = picture(self.target.slot);
+        let mut pictures = [target; 7];
+        for (image, r) in pictures.iter_mut().zip(&self.references[..self.count]) {
+            *image = picture(r.slot);
+        }
+        let output = output.map_or(target, |v| target.image_view_binding(v).base_array_layer(0));
+        Bindings {
+            pictures,
+            target,
+            output,
+            buffer,
+            size,
+        }
+    }
+    pub fn with_decode<T>(
+        &self,
+        b: &Bindings,
+        submit: impl FnOnce(
+            vk::VideoPictureResourceInfoKHR<'_>,
+            &[vk::VideoReferenceSlotInfoKHR<'_>],
+            &vk::VideoDecodeInfoKHR<'_>,
+            &[usize],
+        ) -> T,
+    ) -> T {
+        let mut details = [vk::VideoDecodeAV1DpbSlotInfoKHR::default(); 7];
+        let mut slots = [vk::VideoReferenceSlotInfoKHR::default(); 7];
+        let mut used = [self.target.slot; 8];
+        for (i, detail) in details.iter_mut().take(self.count).enumerate() {
+            let r = &self.references[i];
+            *detail = vk::VideoDecodeAV1DpbSlotInfoKHR::default().std_reference_info(&r.info);
+            slots[i] = vk::VideoReferenceSlotInfoKHR::default()
+                .slot_index(r.slot as i32)
+                .picture_resource(&b.pictures[i])
+                .push_next(detail);
+            used[i] = r.slot;
+        }
+        let slots = &slots[..self.count];
+        let mut info =
+            vk::VideoDecodeAV1DpbSlotInfoKHR::default().std_reference_info(&self.target.info);
+        let setup = vk::VideoReferenceSlotInfoKHR::default()
+            .slot_index(self.target.slot as i32)
+            .picture_resource(&b.target)
+            .push_next(&mut info);
+        self.with_picture(|mut codec| {
+            let decode = vk::VideoDecodeInfoKHR::default()
+                .src_buffer(b.buffer)
+                .src_buffer_range(b.size)
+                .dst_picture_resource(b.output)
+                .setup_reference_slot(&setup)
+                .reference_slots(slots)
+                .push_next(&mut codec);
+            submit(b.target, slots, &decode, &used[..=self.count])
+        })
+    }
     pub fn ten_bit(&self) -> bool {
         self.sequence.bit_depth == BitDepth::Depth10
     }
@@ -507,8 +586,53 @@ fn isolated_linux_av1_hardware_parameters() {
             assert_eq!(p.extent(), (512, 128));
             assert_eq!(p.ten_bit(), depth == 10);
             assert_eq!(p.changed, index == 0);
-            assert_eq!(p.references.is_empty(), index == 0);
-            assert!(p.references.iter().all(|r| r.slot != p.target.slot));
+            assert_eq!(p.count == 0, index == 0);
+            assert!(
+                p.references[..p.count]
+                    .iter()
+                    .all(|r| r.slot != p.target.slot)
+            );
+            use ash::vk::Handle;
+            for layered in [false, true] {
+                for distinct in [false, true] {
+                    let view = |slot: usize| {
+                        vk::ImageView::from_raw(if layered { 1 } else { slot as u64 + 1 })
+                    };
+                    let output = distinct.then(|| vk::ImageView::from_raw(32));
+                    let buffer = vk::Buffer::from_raw(42);
+                    let bindings = p.bindings(layered, view, output, buffer, count as u64);
+                    p.with_decode(&bindings, |target, slots, decode, used| {
+                        assert_eq!(decode.src_buffer, buffer);
+                        assert_eq!(decode.src_buffer_range, count as u64);
+                        assert_eq!(decode.reference_slot_count as usize, p.count);
+                        assert_eq!(target.image_view_binding, view(p.target.slot));
+                        assert_eq!(
+                            target.base_array_layer,
+                            if layered { p.target.slot as u32 } else { 0 }
+                        );
+                        assert_eq!(
+                            decode.dst_picture_resource.image_view_binding,
+                            output.unwrap_or(target.image_view_binding)
+                        );
+                        assert_eq!(
+                            decode.dst_picture_resource.base_array_layer,
+                            if distinct { 0 } else { target.base_array_layer }
+                        );
+                        assert_eq!(used.len(), slots.len() + 1);
+                        assert_eq!(used.last(), Some(&p.target.slot));
+                        // SAFETY: with_decode retains the setup record throughout the callback.
+                        assert_eq!(
+                            unsafe { (*decode.p_setup_reference_slot).slot_index },
+                            p.target.slot as i32
+                        );
+                        for (slot, &index) in slots.iter().zip(used) {
+                            assert_eq!(slot.slot_index, index as i32);
+                            assert!(!slot.p_next.is_null());
+                            assert!(p.names.contains(&slot.slot_index));
+                        }
+                    });
+                }
+            }
             assert!(p.level() < 32);
             p.with_sequence(|seq| {
                 assert_eq!(seq.seq_profile, 0);

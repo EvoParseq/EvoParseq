@@ -234,6 +234,96 @@ mod tests {
     }
 }
 
+fn sampling_features(available: wgpu::Features, ten_bit: bool) -> Result<wgpu::Features> {
+    let features = wgpu::Features::TEXTURE_FORMAT_NV12
+        | (available
+            & (wgpu::Features::TEXTURE_FORMAT_P010 | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM));
+    ensure!(available.contains(features), "NV12 sampling unavailable");
+    ensure!(
+        !ten_bit
+            || features.contains(
+                wgpu::Features::TEXTURE_FORMAT_P010 | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
+            ),
+        "10-bit Vulkan sampling unavailable"
+    );
+    Ok(features)
+}
+fn decode_queue(
+    families: &[vk::QueueFamilyProperties],
+    operations: &[vk::QueueFamilyVideoPropertiesKHR<'_>],
+    require_av1: bool,
+    hevc_enabled: bool,
+    av1_enabled: bool,
+) -> Result<(u32, bool)> {
+    ensure!(
+        families.len() == operations.len(),
+        "Incomplete video queue properties"
+    );
+    ensure!(!require_av1 || av1_enabled, "Missing AV1 decode extension");
+    let codec_queue = |index: usize| {
+        families[index]
+            .queue_flags
+            .contains(vk::QueueFlags::VIDEO_DECODE_KHR)
+            && operations[index]
+                .video_codec_operations
+                .contains(if require_av1 {
+                    vk::VideoCodecOperationFlagsKHR::DECODE_AV1
+                } else {
+                    vk::VideoCodecOperationFlagsKHR::DECODE_H264
+                })
+    };
+    let decode_family = (0..families.len())
+        .find(|&i| {
+            codec_queue(i)
+                && hevc_enabled
+                && operations[i]
+                    .video_codec_operations
+                    .contains(vk::VideoCodecOperationFlagsKHR::DECODE_H265)
+        })
+        .or_else(|| (0..families.len()).find(|&i| codec_queue(i)))
+        .context("Requested Vulkan Video decode queue unavailable")? as u32;
+    let av1 = av1_enabled
+        && operations[decode_family as usize]
+            .video_codec_operations
+            .contains(vk::VideoCodecOperationFlagsKHR::DECODE_AV1);
+    Ok((decode_family, av1))
+}
+
+#[test]
+fn av1_requires_the_requested_queue_and_usable_pixel_format() {
+    use vk::VideoCodecOperationFlagsKHR as Codec;
+    use wgpu::Features as F;
+    let nv12 = F::TEXTURE_FORMAT_NV12;
+    let p010 = F::TEXTURE_FORMAT_P010 | F::TEXTURE_FORMAT_16BIT_NORM;
+    assert!(sampling_features(p010, false).is_err());
+    assert!(sampling_features(nv12 | F::TEXTURE_FORMAT_P010, true).is_err());
+    assert_eq!(sampling_features(nv12, false).unwrap(), nv12);
+    assert_eq!(sampling_features(nv12 | p010, true).unwrap(), nv12 | p010);
+    let graphics = vk::QueueFamilyProperties::default().queue_flags(vk::QueueFlags::GRAPHICS);
+    let video = vk::QueueFamilyProperties::default().queue_flags(vk::QueueFlags::VIDEO_DECODE_KHR);
+    let families = [graphics, video, video];
+    let ops = |codec| vk::QueueFamilyVideoPropertiesKHR::default().video_codec_operations(codec);
+    let operations = [
+        ops(Codec::DECODE_AV1),
+        ops(Codec::DECODE_H264),
+        ops(Codec::DECODE_AV1 | Codec::DECODE_H265 | Codec::DECODE_H264),
+    ];
+    assert!(decode_queue(&families, &operations, true, true, false).is_err());
+    assert!(decode_queue(&families[..2], &operations[..2], true, true, true).is_err());
+    assert_eq!(
+        decode_queue(&families, &operations, true, false, true).unwrap(),
+        (2, true)
+    );
+    assert_eq!(
+        decode_queue(&families, &operations, false, false, true).unwrap(),
+        (1, false)
+    );
+    assert_eq!(
+        decode_queue(&families, &operations, false, true, false).unwrap(),
+        (2, false)
+    );
+}
+
 unsafe fn create_on(
     instance: &wgpu::Instance,
     adapter: &wgpu::Adapter,
@@ -246,20 +336,7 @@ unsafe fn create_on(
         .context("Vulkan adapter unavailable")?;
     let raw_instance = hal_instance.shared_instance().raw_instance();
     let physical = hal_adapter.raw_physical_device();
-    let features = wgpu::Features::TEXTURE_FORMAT_NV12
-        | (adapter.features()
-            & (wgpu::Features::TEXTURE_FORMAT_P010 | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM));
-    ensure!(
-        adapter.features().contains(features),
-        "NV12 sampling unavailable"
-    );
-    ensure!(
-        !ten_bit
-            || features.contains(
-                wgpu::Features::TEXTURE_FORMAT_P010 | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM
-            ),
-        "10-bit Vulkan sampling unavailable"
-    );
+    let features = sampling_features(adapter.features(), ten_bit)?;
     let extensions = unsafe { raw_instance.enumerate_device_extension_properties(physical)? };
     let available = |name: &CStr| {
         extensions
@@ -307,32 +384,13 @@ unsafe fn create_on(
                 .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
         })
         .context("Graphics/compute queue unavailable")? as u32;
-    let codec_queue = |index: usize| {
-        families[index]
-            .queue_flags
-            .contains(vk::QueueFlags::VIDEO_DECODE_KHR)
-            && operations[index]
-                .video_codec_operations
-                .contains(if require_av1 {
-                    vk::VideoCodecOperationFlagsKHR::DECODE_AV1
-                } else {
-                    vk::VideoCodecOperationFlagsKHR::DECODE_H264
-                })
-    };
-    let decode_family = (0..families.len())
-        .find(|&i| {
-            codec_queue(i)
-                && available(ash::khr::video_decode_h265::NAME)
-                && operations[i]
-                    .video_codec_operations
-                    .contains(vk::VideoCodecOperationFlagsKHR::DECODE_H265)
-        })
-        .or_else(|| (0..families.len()).find(|&i| codec_queue(i)))
-        .context("Requested Vulkan Video decode queue unavailable")? as u32;
-    let av1 = available(ash::khr::video_decode_av1::NAME)
-        && operations[decode_family as usize]
-            .video_codec_operations
-            .contains(vk::VideoCodecOperationFlagsKHR::DECODE_AV1);
+    let (decode_family, av1) = decode_queue(
+        &families,
+        &operations,
+        require_av1,
+        available(ash::khr::video_decode_h265::NAME),
+        available(ash::khr::video_decode_av1::NAME),
+    )?;
     if av1 && !required.contains(&ash::khr::video_decode_av1::NAME) {
         required.push(ash::khr::video_decode_av1::NAME);
     }
