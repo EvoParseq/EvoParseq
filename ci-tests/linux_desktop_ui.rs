@@ -136,3 +136,38 @@ fn input_shortcut_restores_capture_only_when_authorized() {
     window.request_stop();
     assert!(!window.controller_active());
 }
+
+#[test]
+fn active_stream_uses_the_desktop_bar_flyouts_and_compact_dimensions() {
+    let mut app = App::fixture(PathBuf::new(), Book::default(), window::Id::unique());
+    let session = platform::Session::fixture();
+    let stream = session.window.clone();
+    let result = Arc::new(std::sync::Mutex::new(Some(Ok(session))));
+    let _ = app.update(Message::Started(result));
+    let bar = app.overlay.unwrap();
+    assert!(!app.compact);
+    let _ = view::view(&app, bar);
+    for action in [Message::Expand, Message::Stats] {
+        let _ = app.update(action);
+        let id = app.flyout.unwrap();
+        let _ = view::view(&app, id);
+        let _ = app.update(Message::ToggleOverlay);
+        let _ = app.tick();
+        assert!(app.compact);
+        assert!(app.flyout.is_none());
+        assert_eq!(desktop::overlay_dimensions(false, app.compact), (156., 44.));
+        let _ = view::view(&app, bar);
+        let _ = app.update(Message::ToggleOverlay);
+        let _ = app.tick();
+        assert_eq!(desktop::overlay_dimensions(false, app.compact), (744., 44.));
+    }
+    let mut controls = stream.controls();
+    controls.overlay_hidden = true;
+    stream.set_controls(controls);
+    let _ = app.tick();
+    assert!(app.overlay.is_none());
+    controls.overlay_hidden = false;
+    stream.set_controls(controls);
+    let _ = app.tick();
+    assert!(app.overlay.is_some());
+}

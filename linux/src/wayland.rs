@@ -510,7 +510,7 @@ fn isolated_linux_wayland_session() {
         native.queue.roundtrip(&mut native.state).unwrap();
     }
     window.toggle_overlay();
-    assert!(!window.overlay_collapsed.load(Ordering::Acquire));
+    assert!(window.overlay_collapsed.load(Ordering::Acquire));
     window.request_stop();
     native.dispatch().unwrap();
     assert!(window.closing.load(Ordering::Acquire));
@@ -530,12 +530,12 @@ fn keyboard_hid_and_local_shortcuts_are_separate() {
     key(54, true);
     key(100, true);
     key(24, true);
-    assert!(window.overlay_collapsed.load(Ordering::Acquire));
+    assert!(!window.overlay_collapsed.load(Ordering::Acquire));
     assert!(panel.state().pressed(24));
     key(24, false);
     key(100, false);
     key(24, true);
-    assert!(!window.overlay_collapsed.load(Ordering::Acquire));
+    assert!(window.overlay_collapsed.load(Ordering::Acquire));
     assert!(!panel.state().pressed(157));
     key(29, true);
     key(42, true);

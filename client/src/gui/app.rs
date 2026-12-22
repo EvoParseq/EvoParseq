@@ -25,6 +25,8 @@ pub struct App {
     path: PathBuf,
     pub main: window::Id,
     pub overlay: Option<window::Id>,
+    #[cfg(target_os = "linux")]
+    compact: bool,
     pub flyout: Option<window::Id>,
     pub expanded: bool,
     pub stats: bool,
@@ -45,6 +47,7 @@ pub struct App {
 }
 #[derive(Clone)]
 pub enum Message {
+    #[cfg(any(windows, test))]
     Ignore,
     CheckUpdates,
     UpdatesChecked(Result<evoparseq_core::updates::Outcome, String>),
@@ -209,6 +212,8 @@ pub fn run() -> Result<()> {
             path: path.clone(),
             main,
             overlay: None,
+            #[cfg(target_os = "linux")]
+            compact: false,
             flyout: None,
             expanded: false,
             stats: false,
@@ -297,6 +302,8 @@ impl App {
             path: directory.join("isolated-hosts.json"),
             main,
             overlay: None,
+            #[cfg(target_os = "linux")]
+            compact: false,
             flyout: None,
             expanded: false,
             stats: false,
@@ -509,26 +516,35 @@ impl App {
                         .map(window::close),
                 );
             }
-            if self.overlay.is_none() {
-                let (w, h) = desktop::overlay_size(false);
-                let (id, open) = window::open(overlay_settings(w, h));
-                self.overlay = Some(id);
-                return open.map(Message::Opened);
-            }
-            if _active
+            let compact = _active
                 .window
                 .overlay_collapsed
-                .load(std::sync::atomic::Ordering::Acquire)
-                && self.flyout.is_some()
-            {
+                .load(std::sync::atomic::Ordering::Acquire);
+            let (w, h) = desktop::overlay_dimensions(false, compact);
+            let Some(id) = self.overlay else {
+                let (id, open) = window::open(overlay_settings(w, h));
+                self.overlay = Some(id);
+                self.compact = compact;
+                return open.map(Message::Opened);
+            };
+            let resize = if self.compact != compact {
+                self.compact = compact;
+                window::resize(id, iced::Size::new(w, h))
+            } else {
+                Task::none()
+            };
+            if compact && self.flyout.is_some() {
                 self.expanded = false;
                 self.stats = false;
-                return self.resize_overlay();
+                return Task::batch([resize, self.resize_overlay()]);
             }
+            return resize;
         }
         #[cfg(windows)]
-        platform::track(&_active.window, self.overlay_handle, self.flyout_handle);
-        Task::none()
+        {
+            platform::track(&_active.window, self.overlay_handle, self.flyout_handle);
+            Task::none()
+        }
     }
     pub fn update(&mut self, message: Message) -> Task<Message> {
         if matches!(
@@ -798,6 +814,7 @@ impl App {
                     self.error(error);
                 }
             }
+            #[cfg(any(windows, test))]
             Message::Ignore => {}
             Message::Opened(id) => {
                 let material = self.native_material(id);
@@ -985,13 +1002,14 @@ impl App {
                             self.expanded = false;
                             self.stats = false;
                             #[cfg(target_os = "linux")]
-                            if self.book.controls.overlay_hidden {
-                                return Task::none();
+                            return self.tick();
+                            #[cfg(windows)]
+                            {
+                                let (w, h) = desktop::overlay_size(false);
+                                let (id, open) = window::open(overlay_settings(w, h));
+                                self.overlay = Some(id);
+                                return open.map(Message::Opened);
                             }
-                            let (w, h) = desktop::overlay_size(false);
-                            let (id, open) = window::open(overlay_settings(w, h));
-                            self.overlay = Some(id);
-                            return open.map(Message::Opened);
                         }
                         Err(e) => {
                             self.peer = None;

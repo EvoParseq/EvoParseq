@@ -332,6 +332,18 @@ fn stereo_queue_bounds_latency_and_silences_underrun_and_mute() {
             ..packet()
         },
     );
+    assert_eq!(input.slots(), AAC_SAMPLES);
+    assert!(playback.0.aac.is_some());
+    while input.pop().is_ok() {}
+    enqueue(
+        &panel,
+        &mut playback,
+        Packet {
+            codec: Codec::Aac,
+            bytes: Vec::new(),
+            ..packet()
+        },
+    );
     assert_eq!(input.slots(), 0);
     assert!(playback.0.aac.is_none());
 }

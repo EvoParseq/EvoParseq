@@ -65,13 +65,10 @@ fn dequeue(
     let mut queue = window.frames.lock().unwrap();
     ensure!(queue.report.failure_stage.is_none(), "Video queue failed");
     let reset = queue.reset_generation;
-    let frame = match queue.decode_wait(now) {
-        Some(wait) if !wait.is_zero() => {
-            *deadline = (*deadline).min(now + wait);
-            None
-        }
-        _ => queue.pop(),
-    };
+    let (frame, wait) = queue.pop_scheduled(now);
+    if let Some(wait) = wait {
+        *deadline = (*deadline).min(now + wait);
+    }
     Ok((frame, reset, queue.should_skip_display()))
 }
 fn receive(

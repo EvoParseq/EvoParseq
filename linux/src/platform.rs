@@ -125,7 +125,7 @@ impl Window {
         Window {
             panel,
             video_report: Default::default(),
-            overlay_collapsed: AtomicBool::new(true),
+            overlay_collapsed: AtomicBool::new(false),
             frames: Mutex::new(Queue::with_display_policy(
                 crate::video_output::DisplayCatchUpPolicy::Fixed,
             )),
@@ -210,6 +210,13 @@ pub struct Session {
     owner: Option<std::thread::JoinHandle<Result<()>>>,
 }
 impl Session {
+    #[cfg(test)]
+    pub fn fixture() -> Self {
+        Self {
+            window: Arc::new(Window::new(Default::default())),
+            owner: None,
+        }
+    }
     pub fn start(
         settings: Settings,
         network: network::Settings,

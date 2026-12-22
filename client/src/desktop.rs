@@ -466,6 +466,13 @@ pub fn renderer_default(has_override: bool) -> Option<&'static str> {
         Some("dx12")
     }
 }
+pub fn overlay_dimensions(expanded: bool, compact: bool) -> (f32, f32) {
+    if compact && !expanded {
+        (OVERLAY_MINI, OVERLAY_COLLAPSED)
+    } else {
+        overlay_size(expanded)
+    }
+}
 pub fn overlay_size(expanded: bool) -> (f32, f32) {
     (
         if expanded { 404. } else { OVERLAY_WIDTH },

@@ -653,14 +653,7 @@ pub fn anchor(window: &Window, expanded: bool, offset: (i32, i32)) -> Option<Anc
         let compact = window
             .overlay_collapsed
             .load(std::sync::atomic::Ordering::Acquire);
-        let (width, height) = if compact && !expanded {
-            (
-                crate::desktop::OVERLAY_MINI,
-                crate::desktop::OVERLAY_COLLAPSED,
-            )
-        } else {
-            crate::desktop::overlay_size(expanded)
-        };
+        let (width, height) = crate::desktop::overlay_dimensions(expanded, compact);
         let w = (width * dpi).round() as i32;
         let h = (height * dpi).round() as i32;
         // Both forms share a centred anchor; the same user drag offset is

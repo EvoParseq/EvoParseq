@@ -693,6 +693,16 @@ impl Queue {
         self.pop_for_display(false)
     }
 
+    /// Use the same timestamp for the wakeup decision and queue accounting.
+    #[cfg(target_os = "linux")]
+    pub fn pop_scheduled(&mut self, now: Instant) -> (Option<Frame>, Option<Duration>) {
+        if let Some(wait) = self.decode_wait(now).filter(|wait| !wait.is_zero()) {
+            (None, Some(wait))
+        } else {
+            (self.pop_at(now), None)
+        }
+    }
+
     pub(crate) fn pop_for_display(&mut self, pending: bool) -> Option<Frame> {
         if self.frames.is_empty()
             || self
