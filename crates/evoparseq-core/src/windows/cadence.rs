@@ -32,7 +32,6 @@ pub(super) struct Monitor {
     start: Instant,
     last: Instant,
     window: Window,
-
     virtual_display: bool,
 }
 
@@ -42,7 +41,6 @@ impl Monitor {
             start: Instant::now(),
             last: Instant::now(),
             window: Window::default(),
-
             virtual_display,
         }
     }
@@ -53,7 +51,11 @@ impl Monitor {
         fps: u32,
         output: &IDXGIOutput1,
     ) {
-        self.record_with(phases, updates, fps, || current(output));
+        self.record_with(phases, updates, fps, || {
+            // SAFETY: the capture owns the live output throughout this query.
+            let desc = unsafe { output.GetDesc() }.ok()?;
+            current(&desc.DeviceName)
+        });
     }
     fn record_with(
         &mut self,
@@ -78,28 +80,61 @@ impl Monitor {
         log::info!(target:crate::diagnostics::TARGET,"nvenc_window frames={} dxgi_updates={} slow={} peak_us={} mean_us={} map_submit_lock_release_us={avg:?} virtual={} current_mode={:?}",w.frames,w.accumulated,w.slow,w.peak,w.mean(),self.virtual_display,mode());
     }
 }
-fn current(output: &IDXGIOutput1) -> Option<(u32, u32, u32)> {
+fn current(name: &[u16]) -> Option<(u32, u32, u32)> {
+    if name.first().is_none_or(|v| *v == 0) || !name.contains(&0) {
+        return None;
+    }
     let mut mode = DEVMODEW {
         dmSize: std::mem::size_of::<DEVMODEW>() as u16,
         ..Default::default()
     };
-    // SAFETY: GetDesc supplies the active output's GDI name. Keep the
-    // terminated array alive through the read-only current-mode query.
+    // SAFETY: the name is terminated and the output structure is sized.
     unsafe {
-        let desc = output.GetDesc().ok()?;
-        if !desc.DeviceName.contains(&0) {
-            return None;
-        }
-        EnumDisplaySettingsW(
-            windows::core::PCWSTR(desc.DeviceName.as_ptr()),
+        let valid = EnumDisplaySettingsW(
+            windows::core::PCWSTR(name.as_ptr()),
             ENUM_CURRENT_SETTINGS,
             &mut mode,
         )
-        .as_bool()
-        .then_some((mode.dmPelsWidth, mode.dmPelsHeight, mode.dmDisplayFrequency))
+        .as_bool();
+        if valid {
+            timing(&mode)
+        } else {
+            None
+        }
     }
 }
 
+// Windows reports 0 or 1 for an unspecified default refresh rate.
+fn timing(mode: &DEVMODEW) -> Option<(u32, u32, u32)> {
+    let (width, height, hz) = (mode.dmPelsWidth, mode.dmPelsHeight, mode.dmDisplayFrequency);
+    (width != 0 && height != 0 && hz > 1).then_some((width, height, hz))
+}
+
+#[test]
+fn unavailable_display_is_unknown_and_never_uses_the_primary() {
+    assert_eq!(current(&[]), None);
+    assert_eq!(current(&[0]), None);
+    assert_eq!(current(&[65; 32]), None);
+    let name: Vec<_> = "EvoParseq-absent-fixture"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    assert_eq!(current(&name), None);
+    for hz in [0, 1, 24, 30, 60, 120, 240] {
+        let mut mode = DEVMODEW {
+            dmPelsWidth: 1920,
+            dmPelsHeight: 1080,
+            dmDisplayFrequency: hz,
+            ..Default::default()
+        };
+        assert_eq!(
+            timing(&mode),
+            if hz > 1 { Some((1920, 1080, hz)) } else { None }
+        );
+        mode.dmPelsHeight = 0;
+        assert_eq!(timing(&mode), None);
+    }
+}
 #[test]
 fn cadence_groups_stages_and_discards_idle_gaps() {
     let mut m = Monitor::new(true);
