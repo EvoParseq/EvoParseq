@@ -190,7 +190,7 @@ impl InFlight {
 }
 
 /// Baseline fixed policy: only omit obsolete display updates when at least
-/// two later compressed messages already await decoding. Never wait for input
+/// two later pictures are due for display. Never wait for input
 /// or discard references. The adaptive policy can tighten this after a late
 /// backlog episode; both policies use the existing bounded queue and worker.
 pub fn skip_display_for_backlog(queued: usize) -> bool {
@@ -497,17 +497,18 @@ impl Queue {
     /// Read-only at every output/retry point. History advances only in pop().
     pub fn should_skip_display(&self) -> bool {
         let now = Instant::now();
-        // Keep the existing two-unit catch-up threshold, but never
-        // suppress the last picture for a run of parameter-only packets.
-        // FIFO order means a future playout target also blocks its tail.
-        let mut picture = false;
-        for (index, frame) in self.frames.iter().enumerate() {
+        // Only a due picture can supersede visible output. The decoder
+        // still consumes parameter-only packets and respects FIFO order.
+        let mut pictures = 0;
+        for frame in &self.frames {
             if frame.present_at.is_some_and(|at| at > now) {
                 break;
             }
-            picture |= frame.picture;
-            if picture && skip_display_for_backlog(index + 1) {
-                return true;
+            if frame.picture {
+                pictures += 1;
+                if skip_display_for_backlog(pictures) {
+                    return true;
+                }
             }
         }
         self.display_catch_up.aggressive && self.compute_display_backlog(now)
@@ -1072,16 +1073,17 @@ mod tests {
         }
         assert!(queue.should_skip_display());
         queue.set_last_packet(0, false);
-        assert!(queue.should_skip_display());
+        assert!(!queue.should_skip_display());
         queue.frames.front_mut().unwrap().picture = false;
         assert!(!queue.should_skip_display());
         queue.set_last_packet(0, true);
+        assert!(!queue.should_skip_display());
+        queue.frames.front_mut().unwrap().picture = true;
         assert!(queue.should_skip_display());
         queue.frames.front_mut().unwrap().present_at =
             Some(Instant::now() + Duration::from_secs(10));
         assert!(!queue.should_skip_display());
         queue.frames.front_mut().unwrap().present_at = None;
-        queue.frames.front_mut().unwrap().picture = true;
         assert_eq!(queue.pop().unwrap().timestamp_100ns, 1);
         assert_eq!(queue.pop().unwrap().timestamp_100ns, 2);
     }
@@ -1354,7 +1356,10 @@ mod tests {
     fn display_catch_up_drains_bursts_without_losing_the_tail_or_references() {
         let mut queue = Queue::with_display_policy(DisplayCatchUpPolicy::Adaptive);
         let mut identity = 0i64;
-        for burst in [1, 2, 3, 12, 1, 24, 1] {
+        for (burst, header_only) in [1, 2, 3, 12, 1, 24, 1]
+            .into_iter()
+            .flat_map(|len| [(len, false), (len, true)])
+        {
             let first = identity;
             for offset in 0..burst {
                 // Include parameter-set and random-access updates in the
@@ -1362,6 +1367,8 @@ mod tests {
                 let idr = offset == 0;
                 let parameters = offset == 0 || offset == 1;
                 assert!(queue.submit(&[identity as u8], idr, parameters, identity));
+                // Parameter sets may be standalone or prepended to a picture.
+                queue.set_last_packet(0, !(header_only && offset == 1));
                 identity += 1;
             }
             let mut decoded = Vec::new();
@@ -1372,7 +1379,7 @@ mod tests {
             let sample = Instant::now();
             while let Some(frame) = queue.pop_at(sample) {
                 decoded.push((frame.timestamp_100ns, frame.idr, frame.parameters));
-                if !queue.should_skip_display() {
+                if frame.picture && !queue.should_skip_display() {
                     displayed.push(frame.timestamp_100ns);
                 }
                 queue.recycle(frame.bytes);
@@ -1382,8 +1389,14 @@ mod tests {
                 .map(|(offset, id)| (id, offset == 0, offset <= 1))
                 .collect();
             assert_eq!(decoded, expected);
-            assert_eq!(displayed.len(), burst.min(2));
-            assert_eq!(displayed.last(), Some(&(identity - 1)));
+            let pictures: Vec<_> = (first..identity)
+                .filter(|&id| !header_only || id != first + 1)
+                .collect();
+            assert_eq!(displayed, &pictures[pictures.len().saturating_sub(2)..]);
+            if !header_only {
+                assert_eq!(displayed.len(), burst.min(2));
+                assert_eq!(displayed.last(), Some(&(identity - 1)));
+            }
             assert_eq!(queue.report.queue_depth, 0);
             assert_eq!(queue.report.queue_bytes, 0);
             assert_eq!(queue.report.frames_dropped, 0);
@@ -1420,7 +1433,7 @@ mod tests {
             for elapsed in arrivals {
                 let frame = queue.pop_at(now + Duration::from_millis(*elapsed)).unwrap();
                 decoded.push(frame.timestamp_100ns);
-                if !queue.should_skip_display() {
+                if frame.picture && !queue.should_skip_display() {
                     displayed.push(frame.timestamp_100ns);
                 }
                 // Output, retry and original-surface checks must not each add
@@ -1463,7 +1476,12 @@ mod tests {
             &[0, 0, 1, 0x09, 0x80],
         ] {
             let headers = drain(Adaptive, &[0, 50, 100, 150], Some(metadata));
-            assert_eq!(headers.1, fixed.1);
+            assert_eq!(headers.0, fixed.0);
+            assert_eq!(headers.1, [1, 2]);
+            assert_eq!(
+                headers.1,
+                drain(Fixed, &[0, 50, 100, 150], Some(metadata)).1
+            );
             assert_eq!(headers.2, 1);
         }
         let combined = [0, 0, 1, 0x67, 100, 0, 31, 0, 0, 1, 0x41, 0x80];
