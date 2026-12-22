@@ -491,6 +491,35 @@ impl App {
             }
             return Task::none();
         };
+        #[cfg(target_os = "linux")]
+        {
+            if _active.window.controls().overlay_hidden {
+                self.expanded = false;
+                self.stats = false;
+                return Task::batch(
+                    [self.overlay.take(), self.flyout.take()]
+                        .into_iter()
+                        .flatten()
+                        .map(window::close),
+                );
+            }
+            if self.overlay.is_none() {
+                let (w, h) = desktop::overlay_size(false);
+                let (id, open) = window::open(overlay_settings(w, h));
+                self.overlay = Some(id);
+                return open.map(Message::Opened);
+            }
+            if _active
+                .window
+                .overlay_collapsed
+                .load(std::sync::atomic::Ordering::Acquire)
+                && self.flyout.is_some()
+            {
+                self.expanded = false;
+                self.stats = false;
+                return self.resize_overlay();
+            }
+        }
         #[cfg(windows)]
         platform::track(&_active.window, self.overlay_handle, self.flyout_handle);
         Task::none()
@@ -939,6 +968,10 @@ impl App {
                             self.engines = [false; 2];
                             self.expanded = false;
                             self.stats = false;
+                            #[cfg(target_os = "linux")]
+                            if self.book.controls.overlay_hidden {
+                                return Task::none();
+                            }
                             let (w, h) = desktop::overlay_size(false);
                             let (id, open) = window::open(overlay_settings(w, h));
                             self.overlay = Some(id);

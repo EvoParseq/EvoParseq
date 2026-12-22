@@ -1,7 +1,5 @@
-//! Public Wayland keyboard-shortcuts-inhibit protocol on winit's existing
-//! display/surface. One protocol queue, dispatched by the existing UI loop;
-//! no input hook, polling thread, private window access or second display.
-use anyhow::{Context, Result};
+//! Wayland shortcut inhibition scoped to the focused native session.
+use anyhow::Result;
 use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle,
     protocol::{wl_registry, wl_seat, wl_surface},
@@ -10,9 +8,7 @@ use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
     zwp_keyboard_shortcuts_inhibit_manager_v1 as manager,
     zwp_keyboard_shortcuts_inhibitor_v1 as inhibitor,
 };
-use winit::raw_window_handle::{
-    HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle,
-};
+
 #[derive(Default)]
 struct State {
     manager: Option<manager::ZwpKeyboardShortcutsInhibitManagerV1>,
@@ -71,28 +67,8 @@ pub struct Shortcuts {
     _registry: wl_registry::WlRegistry,
 }
 impl Shortcuts {
-    pub fn new(window: &(impl HasDisplayHandle + HasWindowHandle)) -> Result<Self> {
-        let (RawDisplayHandle::Wayland(display), RawWindowHandle::Wayland(surface)) = (
-            window.display_handle()?.as_raw(),
-            window.window_handle()?.as_raw(),
-        ) else {
-            anyhow::bail!("Wayland surface unavailable")
-        };
-        // The Iced app is dropped before its root native window. The foreign
-        // display and surface remain owned exclusively by winit.
-        let backend = unsafe {
-            wayland_client::backend::Backend::from_foreign_display(display.display.as_ptr().cast())
-        };
-        let connection = Connection::from_backend(backend);
-        let id = unsafe {
-            wayland_client::backend::ObjectId::from_ptr(
-                wl_surface::WlSurface::interface(),
-                surface.surface.as_ptr().cast(),
-            )
-        }
-        .context("Wayland surface ID unavailable")?;
-        let surface = wl_surface::WlSurface::from_id(&connection, id)?;
-        let mut queue = connection.new_event_queue();
+    pub fn new(connection:Connection,surface:wl_surface::WlSurface)->Result<Self>{
+        let mut queue=connection.new_event_queue();
         let registry = connection.display().get_registry(&queue.handle(), ());
         let mut state = State::default();
         queue.roundtrip(&mut state)?; // Once at native window creation only.

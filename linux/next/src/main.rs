@@ -1,5 +1,6 @@
 //! Iced desktop and native Vulkan presentation for the paired Linux client.
 pub use evoparseq_client::*;
+mod clipboard;
 #[path = "../../../client/src/controller.rs"]
 mod controller;
 #[path = "../../../client/src/encoded.rs"]
@@ -25,6 +26,8 @@ pub mod video_planes;
 pub mod video_profile;
 #[path = "../../src/video_vulkan/mod.rs"]
 pub mod video_vulkan;
+#[path = "../../src/wayland_keys.rs"]
+mod wayland_keys;
 
 fn main() {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {

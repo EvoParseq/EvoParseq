@@ -4,7 +4,7 @@ use crate::{
     video_output::{Queue, Snapshot},
     video_vulkan,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use evoparseq_core::{
     config::Settings,
     connection_settings::GpuPreference,
@@ -15,8 +15,8 @@ use std::{
     io::Read,
     path::PathBuf,
     sync::{
-        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -127,8 +127,9 @@ impl Window {
         self.wake.notify_one();
     }
     pub fn toggle_overlay(&self) {
+        self.overlay_collapsed.fetch_xor(true, Ordering::AcqRel);
         let mut c = self.controls();
-        c.overlay_hidden = !c.overlay_hidden;
+        c.overlay_hidden = false;
         self.set_controls(c)
     }
     pub fn fullscreen(&self) {

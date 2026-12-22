@@ -14,7 +14,8 @@ use wayland_client::{
 };
 use wayland_protocols::wp::{
     pointer_constraints::zv1::client::{
-        zwp_locked_pointer_v1 as locked, zwp_pointer_constraints_v1 as constraints,
+        zwp_confined_pointer_v1 as confined, zwp_locked_pointer_v1 as locked,
+        zwp_pointer_constraints_v1 as constraints,
     },
     relative_pointer::zv1::client::{
         zwp_relative_pointer_manager_v1 as relative_manager, zwp_relative_pointer_v1 as relative,
@@ -52,6 +53,7 @@ pub struct Native {
     pub handles: Arc<Handles>,
     pub source: (u32, u32),
     pub size: (u32, u32),
+    shortcuts: Option<crate::wayland_keys::Shortcuts>,
     queue: EventQueue<State>,
     state: State,
     fullscreen: bool,
@@ -67,6 +69,7 @@ struct State {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     relative: Option<relative_manager::ZwpRelativePointerManagerV1>,
     constraints: Option<constraints::ZwpPointerConstraintsV1>,
+    confinement: Option<confined::ZwpConfinedPointerV1>,
     lock: Option<locked::ZwpLockedPointerV1>,
     locked: bool,
     remainder: [f64; 2],
@@ -93,6 +96,7 @@ impl Native {
             keyboard: None,
             relative: globals.bind(q, 1..=1, ()).ok(),
             constraints: globals.bind(q, 1..=1, ()).ok(),
+            confinement: None,
             lock: None,
             locked: false,
             remainder: [0.; 2],
@@ -108,7 +112,11 @@ impl Native {
             surface,
             connection: connection.clone(),
         });
+        let shortcuts =
+            crate::wayland_keys::Shortcuts::new(connection.clone(), handles.surface.clone()).ok();
+        crate::clipboard::attach(&state.window, &connection);
         Ok(Self {
+            shortcuts,
             connection,
             handles,
             source,
@@ -128,6 +136,9 @@ impl Native {
             .store(self.state.focused, Ordering::Release);
         self.size = self.state.size;
         let window = &self.state.window;
+        if let Some(shortcuts) = self.shortcuts.as_mut() {
+            shortcuts.update(self.state.focused && window.controls().capture.keyboard());
+        }
         let fullscreen = window.fullscreen_requested.load(Ordering::Acquire);
         if fullscreen != self.fullscreen {
             if fullscreen {
@@ -138,6 +149,12 @@ impl Native {
             self.fullscreen = fullscreen;
         }
         let want = self.state.focused && window.panel.state().input == RELATIVE;
+        let confine = self.state.focused
+            && window.controls().capture.mouse()
+            && window.panel.state().input == ABSOLUTE;
+        if !confine && let Some(bound) = self.state.confinement.take() {
+            bound.destroy();
+        }
         if want && self.state.lock.is_none() {
             if let (Some(manager), Some(pointer), Some(_)) = (
                 &self.state.constraints,
@@ -162,6 +179,19 @@ impl Native {
             self.state.locked = false;
             self.state.remainder = [0.; 2];
         }
+        if confine
+            && self.state.confinement.is_none()
+            && let (Some(manager), Some(pointer)) = (&self.state.constraints, &self.state.pointer)
+        {
+            self.state.confinement = Some(manager.confine_pointer(
+                &self.handles.surface,
+                pointer,
+                None,
+                constraints::Lifetime::Persistent,
+                &self.queue.handle(),
+                (),
+            ));
+        }
         self.connection.flush()?;
         Ok(())
     }
@@ -177,6 +207,7 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     ) {
     }
 }
+delegate_noop!(State:ignore confined::ZwpConfinedPointerV1);
 delegate_noop!(State:ignore wl_compositor::WlCompositor);
 delegate_noop!(State:ignore wl_surface::WlSurface);
 delegate_noop!(State:ignore relative_manager::ZwpRelativePointerManagerV1);
@@ -233,6 +264,9 @@ events!(wl_seat, WlSeat, |s, seat, event, q| {
                 lock.destroy();
             }
             s.locked = false;
+            if let Some(bound) = s.confinement.take() {
+                bound.destroy();
+            }
             pointer.release();
             s.window.panel.release();
         }
@@ -265,9 +299,13 @@ fn scan(code: u32) -> Option<usize> {
 events!(wl_keyboard, WlKeyboard, |s, _keyboard, event, _q| {
     let panel = &s.window.panel;
     match event {
-        wl_keyboard::Event::Enter { .. } => s.focused = true,
+        wl_keyboard::Event::Enter { .. } => {
+            s.focused = true;
+            panel.clipboard_window(1);
+        }
         wl_keyboard::Event::Leave { .. } => {
             s.focused = false;
+            panel.clipboard_window(0);
             panel.release();
         }
         wl_keyboard::Event::Key {
@@ -278,6 +316,9 @@ events!(wl_keyboard, WlKeyboard, |s, _keyboard, event, _q| {
             let Some(key) = scan(key) else { return };
             let down = state == wl_keyboard::KeyState::Pressed;
             let current = panel.state();
+            if panel.clipboard_key(1, key, down, current.pressed(key)) {
+                return;
+            }
             if down
                 && (current.pressed(29) || current.pressed(157))
                 && (current.pressed(42) || current.pressed(54))
@@ -296,8 +337,14 @@ events!(wl_keyboard, WlKeyboard, |s, _keyboard, event, _q| {
                         });
                         return;
                     }
-                    35 => {
+                    24 => {
                         s.window.toggle_overlay();
+                        return;
+                    }
+                    35 => {
+                        let mut controls = s.window.controls();
+                        controls.overlay_hidden = !controls.overlay_hidden;
+                        s.window.set_controls(controls);
                         return;
                     }
                     _ => {}

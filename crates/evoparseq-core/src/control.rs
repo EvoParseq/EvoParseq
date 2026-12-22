@@ -551,6 +551,8 @@ pub struct Panel {
     pub split_after_encode: std::sync::atomic::AtomicBool,
     #[cfg(any(windows, all(target_os = "linux", feature = "linux-client")))]
     pub(crate) clipboard: crate::clipboard::Commands,
+    #[cfg(all(target_os = "linux", feature = "linux-client"))]
+    pub desktop: std::sync::OnceLock<std::sync::Arc<dyn crate::clipboard::Desktop + Sync>>,
     pub synchronizing: std::sync::atomic::AtomicBool,
     pub playout: Mutex<crate::audio::Playout>,
     pub video: Mutex<Option<LiveVideo>>,

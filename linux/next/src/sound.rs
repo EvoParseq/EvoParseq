@@ -242,7 +242,7 @@ mod tests {
     #[test]
     fn pcm_preserves_stereo_and_rejects_bad_packets() {
         let mut decoder = Decode::default();
-        let mut bytes = vec![0; evoparseq_core::audio::PCM_BLOCK * 4];
+        let mut bytes = vec![0; evoparseq_core::audio::PCM_BLOCK];
         bytes[..4].copy_from_slice(&[1, 0, 255, 255]);
         assert_eq!(
             &decoder
