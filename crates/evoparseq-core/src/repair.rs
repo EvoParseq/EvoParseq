@@ -279,11 +279,12 @@ impl Repair {
         mut queue: Option<&mut Outbox>,
     ) -> Result<bool> {
         self.history.retain(|s| s.expires() > request.now);
-        let Some((pos, i, repeated)) =
+        let Some((pos, i, origin)) =
             self.candidate(current.as_deref(), &request, queue.as_deref())?
         else {
             return Ok(false);
         };
+        let repeated = origin == RetryOrigin::Repeat;
         let s = self.history.get_mut(pos).or(current).unwrap();
         let seq = s.sequence(i);
         let data = s.part(i, limit);
@@ -304,13 +305,6 @@ impl Repair {
         }
         .encode(data, out)?;
         if let Some(q) = queue {
-            let origin = if repeated {
-                RetryOrigin::Repeat
-            } else if request.missing.is_empty() {
-                RetryOrigin::Inferred
-            } else {
-                RetryOrigin::Explicit
-            };
             if !q.enqueue(out, s.expires(), Kind::Retry, origin)? {
                 return Ok(false);
             }
@@ -329,7 +323,7 @@ impl Repair {
         current: Option<&Sending>,
         request: &Request<'_>,
         queue: Option<&Outbox>,
-    ) -> Result<Option<(usize, u16, bool)>> {
+    ) -> Result<Option<(usize, u16, RetryOrigin)>> {
         let Request {
             ack,
             missing,
@@ -397,7 +391,11 @@ impl Repair {
             });
             // Explicit assembly requests take precedence across all frames.
             // Avoid spending their budget on inferred gaps of a newer frame.
-            for i in explicit.chain(bitmap.take(if missing.is_empty() { 65 } else { 0 })) {
+            let inferred = bitmap.take(if missing.is_empty() { 65 } else { 0 });
+            for (i, origin) in explicit
+                .map(|i| (i, RetryOrigin::Explicit))
+                .chain(inferred.map(|i| (i, RetryOrigin::Inferred)))
+            {
                 let seq = s.sequence(i);
                 if ack.contains(seq) || queue.is_some_and(|q| q.reserved(seq)) {
                     continue;
@@ -405,11 +403,11 @@ impl Repair {
                 let index = usize::from(i) / 64;
                 let bit = 1u64 << (i % 64);
                 if s.retry_bits.get(index).is_none_or(|bits| bits & bit == 0) {
-                    return Ok(Some((pos, i, false)));
+                    return Ok(Some((pos, i, origin)));
                 }
                 // Bitmap holes can be reordered packets. Repeat only on
                 // explicit feedback and after a successful first write.
-                if queue.is_none() || missing.is_empty() || repeat.is_some() {
+                if queue.is_none() || origin == RetryOrigin::Inferred || repeat.is_some() {
                     continue;
                 }
                 match self.attempts.iter().flatten().find(|&&(id, _)| id == seq) {
@@ -417,7 +415,7 @@ impl Repair {
                     Some(&(_, sent)) if now.saturating_sub(sent) < retry_interval => {
                         self.policy.waiting += 1
                     }
-                    Some(_) => repeat = Some((pos, i, true)),
+                    Some(_) => repeat = Some((pos, i, RetryOrigin::Repeat)),
                 }
             }
             // New holes in this dependency have priority over its repeats.
@@ -956,6 +954,14 @@ mod tests {
                 .unwrap());
         }
         assert_eq!(r.retries, 0);
+        assert!(q
+            .queue
+            .iter()
+            .any(|p| p.sequence == 2 && p.origin == RetryOrigin::Explicit));
+        assert!(q
+            .queue
+            .iter()
+            .any(|p| p.sequence == 1 && p.origin == RetryOrigin::Inferred));
         ack.observe(2);
         q.acknowledge(ack);
         assert_eq!(q.acknowledged, 1);
