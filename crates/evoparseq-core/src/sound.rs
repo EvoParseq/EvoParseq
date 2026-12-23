@@ -68,17 +68,29 @@ pub struct Task {
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
+struct Endpoint<'a> {
+    live: &'a AtomicBool,
+    since: Option<Instant>,
+}
+impl Endpoint<'_> {
+    fn ready(&mut self) -> Instant {
+        let now = Instant::now();
+        self.since = Some(now);
+        self.live.store(true, Ordering::Release);
+        now
+    }
+}
 fn supervise(
     live: &AtomicBool,
     stop: &AtomicBool,
-    mut run: impl FnMut(&AtomicBool, &AtomicBool, bool) -> Result<()>,
+    mut run: impl FnMut(&mut Endpoint<'_>, &AtomicBool, bool) -> Result<()>,
     mut pause: impl FnMut(Duration),
 ) {
     let mut failures = 0u32;
     while !stop.load(Ordering::Acquire) {
-        let began = Instant::now();
-        let result = run(live, stop, failures != 0);
-        let opened = live.swap(false, Ordering::AcqRel);
+        let mut endpoint = Endpoint { live, since: None };
+        let result = run(&mut endpoint, stop, failures != 0);
+        live.store(false, Ordering::Release);
         let Err(error) = result else { break };
         let code = error
             .downcast_ref::<windows::core::Error>()
@@ -102,7 +114,10 @@ fn supervise(
         if stop.load(Ordering::Acquire) {
             break;
         }
-        if opened && began.elapsed() >= Duration::from_secs(5) {
+        if endpoint
+            .since
+            .is_some_and(|at| at.elapsed() >= Duration::from_secs(5))
+        {
             failures = 0;
         }
         let delay = (50u64 << failures.min(6)).min(2000);
@@ -116,7 +131,7 @@ fn supervise(
 
 impl Task {
     fn spawn(
-        run: impl FnMut(&AtomicBool, &AtomicBool, bool) -> Result<()> + Send + 'static,
+        run: impl FnMut(&mut Endpoint<'_>, &AtomicBool, bool) -> Result<()> + Send + 'static,
     ) -> Self {
         let live = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
@@ -142,7 +157,7 @@ impl Task {
                 if reopened {
                     log::info!(target:crate::diagnostics::TARGET,"audio_pipeline=restored direction=capture");
                 }
-                live.store(true, Ordering::Release);
+                live.ready();
                 while !stop.load(Ordering::Relaxed) {
                     if input.GetNextPacketSize()? == 0 {
                         thread::sleep(Duration::from_millis(3));
@@ -269,8 +284,7 @@ impl Playback {
             if reopened {
                 log::info!(target:crate::diagnostics::TARGET,"audio_pipeline=restored direction=render");
             }
-            let opened = Instant::now();
-            live.store(true, Ordering::Release);
+            let opened = live.ready();
             while !stop.load(Ordering::Relaxed) {
                 let Ok((packet, arrived)) = rx.recv_timeout(Duration::from_millis(10)) else {
                     continue;
@@ -399,14 +413,14 @@ mod tests {
                 attempts += 1;
                 match attempts {
                     1 => {
-                        ready.store(true, Ordering::Release);
+                        ready.ready();
                         Err(failure(AUDCLNT_E_DEVICE_INVALIDATED))
                     }
                     2 => Err(failure(windows::core::HRESULT(0x80070490u32 as i32))),
                     3 => Err(failure(AUDCLNT_E_RESOURCES_INVALIDATED)),
                     4..=9 => Err(failure(AUDCLNT_E_SERVICE_NOT_RUNNING)),
                     _ => {
-                        ready.store(true, Ordering::Release);
+                        ready.ready();
                         Ok(())
                     }
                 }
@@ -421,6 +435,31 @@ mod tests {
         assert!(!live.load(Ordering::Acquire));
     }
 
+    #[test]
+    fn backoff_resets_only_after_stable_live_time() {
+        let mut delays = Vec::new();
+        let mut attempts = 0;
+        supervise(
+            &AtomicBool::new(false),
+            &AtomicBool::new(false),
+            |endpoint, _, _| {
+                attempts += 1;
+                match attempts {
+                    1 => {}
+                    2 => {
+                        endpoint.ready();
+                    }
+                    3 => {
+                        endpoint.since = endpoint.ready().checked_sub(Duration::from_secs(6));
+                    }
+                    _ => return Ok(()),
+                }
+                Err(failure(AUDCLNT_E_DEVICE_INVALIDATED))
+            },
+            |d| delays.push(d.as_millis()),
+        );
+        assert_eq!(delays, [50, 100, 50]);
+    }
     #[test]
     fn stop_interrupts_recovery_and_fatal_errors_do_not_loop() {
         let live = AtomicBool::new(false);
