@@ -9,6 +9,7 @@ use std::{
 };
 #[link(name = "SDL2")]
 unsafe extern "C" {
+    fn SDL_ClearError();
     fn SDL_GetError() -> *const std::ffi::c_char;
     fn SDL_SetHint(name: *const std::ffi::c_char, value: *const std::ffi::c_char) -> i32;
     fn SDL_InitSubSystem(flags: u32) -> i32;
@@ -47,6 +48,7 @@ struct Vibration {
     retry: Option<Instant>,
     failures: u8,
     reported: [Option<Outcome>; 2],
+    last_error: Option<&'static str>,
 }
 impl Vibration {
     fn request(&mut self, levels: Levels, now: Instant) -> bool {
@@ -79,6 +81,11 @@ impl Vibration {
             };
         }
         let stop = self.target == (0, 0);
+        // A successful stop or a fallback effect is not proof that the
+        // controller's play operation recovered.
+        if !stop && backend == Ok("controller") {
+            self.last_error = None;
+        }
 
         // A successful stop says nothing about the previous play request.
         // Track the two outcomes independently to avoid logging every pulse.
@@ -103,7 +110,6 @@ struct Pad {
     vibration: Vibration,
     haptic: Option<NonNull<c_void>>,
     haptic_available: bool,
-    last_error: Option<&'static str>,
 }
 // Both paths operate on the same SDL instance. Never probe another pad.
 // If an established haptic handle fails, release it and try the controller
@@ -171,13 +177,17 @@ impl Pad {
                 &mut self.haptic,
                 stop,
                 || {
+                    let diagnose = !stop && crate::event_log::enabled();
+                    if diagnose {
+                        SDL_ClearError();
+                    }
                     let ok = SDL_GameControllerRumble(
                         raw,
                         u16::from(low) * 257,
                         u16::from(high) * 257,
                         if stop { 0 } else { EFFECT_MS },
                     ) == 0;
-                    if !ok && !stop && crate::event_log::enabled() {
+                    if !ok && diagnose {
                         // SDL owns the thread-local string until the next SDL call.
                         let error = SDL_GetError();
                         let reason = if error.is_null() {
@@ -185,7 +195,7 @@ impl Pad {
                         } else {
                             error_kind(std::ffi::CStr::from_ptr(error).to_bytes())
                         };
-                        if self.last_error.replace(reason) != Some(reason) {
+                        if self.vibration.last_error.replace(reason) != Some(reason) {
                             crate::event_log::record(
                                 "WARN",
                                 "controller_rumble_error",
@@ -245,12 +255,19 @@ fn short_pulse_retries_on_poll_and_stop_cancels() {
     let mut v = Vibration::default();
     let t = Instant::now();
     assert!(v.request((255, 0), t));
+    v.last_error = Some("busy");
     v.result(t, Err("haptic_open"));
     assert!(v.due(t + gamepad::POLL));
     assert!(v.request((0, 0), t));
     v.result(t, Ok("controller"));
     assert!(!v.due(t + gamepad::POLL));
     assert_eq!(v.reported[0], Some(Err("haptic_open")));
+    assert_eq!(v.last_error, Some("busy"));
+    assert!(v.request((255, 0), t));
+    v.result(t, Ok("haptic"));
+    assert_eq!(v.last_error, Some("busy"));
+    v.result(t, Ok("controller"));
+    assert_eq!(v.last_error, None);
 }
 #[test]
 fn rumble_errors_only_expose_categories() {
@@ -552,7 +569,6 @@ impl Devices {
                     haptic_available: self.haptic_available,
                     haptic: None,
                     vibration: Default::default(),
-                    last_error: None,
                 });
             }
         }
