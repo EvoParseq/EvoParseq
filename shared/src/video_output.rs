@@ -803,8 +803,29 @@ impl Queue {
 
     /// Use the same timestamp for the wakeup decision and queue accounting.
     #[cfg(target_os = "linux")]
-    pub fn pop_scheduled(&mut self, now: Instant) -> (Option<Frame>, Option<Duration>) {
-        if let Some(wait) = self.decode_wait(now).filter(|wait| !wait.is_zero()) {
+    pub fn pop_scheduled(
+        &mut self,
+        now: Instant,
+        acquire: Duration,
+    ) -> (Option<Frame>, Option<Duration>) {
+        // The surface acquire and compositor still have to run after decode.
+        // Bound only the audio hold, never move the presentation timestamp
+        // used for catch-up. Repeated wakeups cannot renew this budget.
+        let wait = self.decode_wait(now).and_then(|wait| {
+            let frame = self.frames.front()?;
+            if !frame.picture || self.frames.len() > 1 {
+                return None;
+            }
+            let remaining =
+                (frame.queued_at + Duration::from_millis(5)).checked_duration_since(now)?;
+            // Overlap a bounded part of the preceding surface wait with
+            // playout slack. A slow compositor must never add a delay.
+            Some(
+                wait.saturating_sub(acquire.min(Duration::from_millis(4)))
+                    .min(remaining),
+            )
+        });
+        if let Some(wait) = wait.filter(|wait| !wait.is_zero()) {
             (None, Some(wait))
         } else {
             (self.pop_at(now), None)
@@ -1251,6 +1272,40 @@ mod tests {
         assert_eq!(queue.pop().unwrap().timestamp_100ns, 2);
     }
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_audio_hold_expires_once_and_never_stalls_a_burst() {
+        let mut q = Queue::default();
+        assert!(q.submit(&[1], true, false, 0));
+        let at = q.frames[0].queued_at;
+        let due = at + Duration::from_millis(28);
+        q.schedule_last(Some(due));
+        for ms in [0, 3] {
+            assert_eq!(
+                q.pop_scheduled(at + Duration::from_millis(ms), Duration::ZERO)
+                    .1,
+                Some(Duration::from_millis(5 - ms))
+            );
+        }
+        let frame = q
+            .pop_scheduled(at + Duration::from_millis(5), Duration::ZERO)
+            .0
+            .unwrap();
+        assert_eq!(frame.present_at, Some(due));
+        for byte in [2, 3] {
+            assert!(q.submit(&[byte], false, false, 0));
+            q.schedule_last(Some(due));
+        }
+        assert_eq!(q.pop_scheduled(at, Duration::ZERO).0.unwrap().bytes, [2]);
+        q.schedule_last(Some(at + Duration::from_millis(8)));
+        assert_eq!(
+            q.pop_scheduled(at, Duration::from_secs(1)).1,
+            Some(Duration::from_millis(2))
+        );
+        q.schedule_last(None);
+        assert_eq!(q.pop_scheduled(at, Duration::ZERO).0.unwrap().bytes, [3]);
+    }
+
     #[test]
     fn early_decode_is_not_a_display_deadline_and_lead_is_bounded() {
         let mut q = Queue::default();
