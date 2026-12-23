@@ -27,6 +27,33 @@ fn only_negative_completed_status_is_a_picture_rejection() {
     );
 }
 
+// Drain every completed job. A fatal error takes precedence over a
+// recoverable picture rejection regardless of slot order.
+fn accept_status(status: i32, failure: &mut Option<anyhow::Error>) -> bool {
+    let Err(error) = decoded_status(status) else {
+        return true;
+    };
+    if failure.as_ref().is_none_or(|first| {
+        first.is::<super::RejectedPicture>() && !error.is::<super::RejectedPicture>()
+    }) {
+        *failure = Some(error);
+    }
+    false
+}
+#[test]
+fn mixed_completed_slots_preserve_fatal_status() {
+    for sequence in [[-1, 1, 0], [0, -1, 1], [-1, -2, 1]] {
+        let mut failure = None;
+        for status in sequence {
+            assert_eq!(accept_status(status, &mut failure), status == 1)
+        }
+        let error = failure.unwrap();
+        assert_eq!(error.is::<super::RejectedPicture>(), !sequence.contains(&0));
+        if !sequence.contains(&0) {
+            assert_eq!(error.to_string(), "Vulkan rejected picture (status -1)");
+        }
+    }
+}
 const WAIT_NS: u64 = 100_000_000;
 const MAX_INPUT: u64 = crate::video_output::MAX_BYTES as u64;
 
@@ -163,15 +190,7 @@ impl Resources {
                 // The fence has retired this job even when decoding failed.
                 // Drain other completed jobs so Drop never retries this status.
                 job.pending = false;
-                if let Err(error) = decoded_status(status.as_raw()) {
-                    // Drain all fenced statuses. A non-picture failure
-                    // must not be hidden behind a recoverable rejection.
-                    if rejected.as_ref().is_none_or(|first: &anyhow::Error| {
-                        first.is::<super::RejectedPicture>()
-                            && !error.is::<super::RejectedPicture>()
-                    }) {
-                        rejected = Some(error);
-                    }
+                if !accept_status(status.as_raw(), &mut rejected) {
                     continue;
                 }
             }

@@ -571,19 +571,27 @@ struct StallBudget {
 }
 #[cfg(feature = "native-encoders")]
 impl StallBudget {
-    fn take(&mut self, codec: crate::config::VideoCodec, error: &anyhow::Error) -> Option<u8> {
+    fn take(
+        &mut self,
+        meters: &Meters,
+        codec: crate::config::VideoCodec,
+        error: &anyhow::Error,
+    ) -> Option<u8> {
         if !error.is::<crate::amf::OutputStall>() {
             return None;
         }
-        let attempts = match codec {
-            crate::config::VideoCodec::Av1 => &mut self.av1,
-            crate::config::VideoCodec::Hevc => &mut self.hevc,
+        let (attempts, full) = match codec {
+            crate::config::VideoCodec::Av1 => (&mut self.av1, &meters.av1_full),
+            crate::config::VideoCodec::Hevc => (&mut self.hevc, &meters.amf_hevc_full),
             _ => return None,
         };
         if *attempts >= 2 {
             return None;
         }
         *attempts += 1;
+        if *attempts == 2 {
+            full.store(true, Ordering::Release);
+        }
         Some(*attempts)
     }
 }
@@ -592,16 +600,22 @@ impl StallBudget {
 fn stall_budget_is_per_session_and_accepts_only_amf_av1_and_hevc_deadlines() {
     use crate::config::VideoCodec::*;
     let mut budget = StallBudget::default();
+    let meters = Meters::default();
     let timeout = anyhow::Error::new(crate::amf::OutputStall).context("capture");
-    assert_eq!(budget.take(H264, &timeout), None);
+    assert_eq!(budget.take(&meters, H264, &timeout), None);
 
-    assert_eq!(budget.take(Hevc, &timeout), Some(1));
-    assert_eq!(budget.take(Hevc, &timeout), Some(2));
-    assert_eq!(budget.take(Hevc, &timeout), None);
-    assert_eq!(budget.take(Av1, &anyhow::anyhow!("other")), None);
-    assert_eq!(budget.take(Av1, &timeout), Some(1));
-    assert_eq!(budget.take(Av1, &timeout), Some(2));
-    assert_eq!(budget.take(Av1, &timeout), None);
+    assert_eq!(budget.take(&meters, Hevc, &timeout), Some(1));
+    assert!(!meters.amf_hevc_full.load(Ordering::Acquire));
+    assert_eq!(budget.take(&meters, Hevc, &timeout), Some(2));
+    assert!(meters.amf_hevc_full.load(Ordering::Acquire));
+    assert!(!meters.av1_full.load(Ordering::Acquire));
+    assert_eq!(budget.take(&meters, Hevc, &timeout), None);
+    assert_eq!(budget.take(&meters, Av1, &anyhow::anyhow!("other")), None);
+    assert_eq!(budget.take(&meters, Av1, &timeout), Some(1));
+    assert!(!meters.av1_full.load(Ordering::Acquire));
+    assert_eq!(budget.take(&meters, Av1, &timeout), Some(2));
+    assert!(meters.av1_full.load(Ordering::Acquire));
+    assert_eq!(budget.take(&meters, Av1, &timeout), None);
 }
 // One reopen per outage. A lone successful key or first slice is
 // insufficient evidence of sustained progress.
@@ -1158,18 +1172,7 @@ impl Desktop {
     fn output_result(&mut self, result: Result<Option<Vec<u8>>>) -> Result<Option<Vec<u8>>> {
         #[cfg(feature = "native-encoders")]
         if let Err(error) = &result {
-            if let Some(attempt) = self.stalls.take(self.video.codec, error) {
-                if attempt == 2 {
-                    match self.video.codec {
-                        crate::config::VideoCodec::Hevc => {
-                            self.meters.amf_hevc_full.store(true, Ordering::Release)
-                        }
-                        crate::config::VideoCodec::Av1 => {
-                            self.meters.av1_full.store(true, Ordering::Release)
-                        }
-                        _ => {}
-                    }
-                }
+            if let Some(attempt) = self.stalls.take(&self.meters, self.video.codec, error) {
                 log::warn!(target:crate::diagnostics::TARGET,"amf_recovery=started reason=output_deadline attempt={attempt} codec={:?}",self.video.codec);
                 // Reopen on the owning worker. Keep the display, transport and
                 // input session alive. The epoch boundary forces a new key.

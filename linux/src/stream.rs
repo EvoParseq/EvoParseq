@@ -113,6 +113,9 @@ fn render_error(stage: &'static str, error: &anyhow::Error) {
     if !crate::event_log::enabled() {
         return;
     }
+    crate::event_log::record("WARN", "linux_video_error", render_details(stage, error));
+}
+fn render_details(stage: &'static str, error: &anyhow::Error) -> serde_json::Value {
     let surface = error
         .downcast_ref::<wgpu::SurfaceError>()
         .map(|e| format!("{e:?}"));
@@ -120,13 +123,27 @@ fn render_error(stage: &'static str, error: &anyhow::Error) {
         .downcast_ref::<video_vulkan::RejectedPicture>()
         .map(|r| r.0);
     let vk = error.downcast_ref::<ash::vk::Result>().map(|r| r.as_raw());
-    crate::event_log::record(
-        "WARN",
-        "linux_video_error",
-        serde_json::json!({
-            "stage":stage,"surface":surface,"picture_status":status,"vk_result":vk
-        }),
+    serde_json::json!({"stage":stage,"surface":surface,"picture_status":status,"vk_result":vk})
+}
+
+#[test]
+fn render_diagnostics_keep_codes_without_driver_text() {
+    let data = render_details(
+        "poll",
+        &anyhow::Error::new(video_vulkan::RejectedPicture(-3)).context("private"),
     );
+    assert_eq!(data["picture_status"], -3);
+    assert!(!data.to_string().contains("private"));
+    assert_eq!(
+        render_details("present", &wgpu::SurfaceError::Lost.into())["surface"],
+        "Lost"
+    );
+    let lost = ash::vk::Result::ERROR_DEVICE_LOST;
+    assert_eq!(
+        render_details("wait", &lost.into())["vk_result"],
+        lost.as_raw()
+    );
+    assert!(render_details("other", &anyhow::anyhow!("private"))["vk_result"].is_null());
 }
 
 // Do not turn timeouts, device loss or malformed input into an IDR loop.
@@ -150,6 +167,29 @@ fn decode_step<T>(
     Err(error)
 }
 
+#[test]
+fn repeated_rejections_do_not_extend_recovery_forever() {
+    let window = Window::new(Default::default());
+    for attempt in 0..4 {
+        let generation = window.frames.lock().unwrap().reset_generation;
+        let result = decode_step::<()>(
+            &window,
+            generation,
+            "completion",
+            Err(video_vulkan::RejectedPicture(-1).into()),
+        );
+        if attempt < 3 {
+            assert!(result.unwrap().is_none())
+        } else {
+            assert!(result.unwrap_err().is::<video_vulkan::RejectedPicture>())
+        }
+    }
+    assert!(
+        queue_snapshot(&window, 0, Instant::now())
+            .failure_stage
+            .is_some()
+    );
+}
 #[test]
 fn rejected_picture_requests_one_key_and_ignores_stale_status() {
     let window = Window::new(Default::default());
@@ -247,6 +287,137 @@ async fn wait_for_event(
     Ok(())
 }
 
+fn queue_snapshot(window: &Window, decoded: u64, now: Instant) -> crate::video_output::Snapshot {
+    let mut queue = window.frames.lock().unwrap();
+    queue.report.frames_decoded = decoded;
+    queue.check_recovery(now);
+    queue.report.clone()
+}
+impl PlaybackStats {
+    fn vulkan_sample(
+        &self,
+        catch_ups: u64,
+        status: bool,
+        timeline: bool,
+        timeouts: u64,
+    ) -> serde_json::Value {
+        serde_json::json!({
+        "catch_up_activations":catch_ups,
+        "picture_status_supported":status,
+        "timeline_sync":timeline,
+        "acquire_timeouts":timeouts,
+        "surface_recoveries":self.surface_recoveries
+        })
+    }
+}
+
+// Keep slot waits outside the compressed queue lock. Any of the three
+// operations can retire an older submission and report its status.
+trait DecodeSlots {
+    fn poll_slots(&mut self) -> Result<usize>;
+    fn wait_slot(&mut self) -> Result<()>;
+    fn submit_frame(&mut self, frame: &crate::video_output::Frame) -> Result<bool>;
+}
+impl DecodeSlots for Decoder {
+    fn poll_slots(&mut self) -> Result<usize> {
+        self.available()
+    }
+    fn wait_slot(&mut self) -> Result<()> {
+        self.wait_for_slot()
+    }
+    fn submit_frame(&mut self, frame: &crate::video_output::Frame) -> Result<bool> {
+        self.submit_oriented(&frame.bytes, frame.codec, frame.rotation)
+    }
+}
+fn decode_frame(
+    decoder: &mut impl DecodeSlots,
+    window: &Window,
+    generation: u64,
+    frame: crate::video_output::Frame,
+    stats: &mut PlaybackStats,
+) -> Result<Option<(u64, bool)>> {
+    let Some(slots) = decode_step(window, generation, "slot_poll", decoder.poll_slots())? else {
+        return Ok(None);
+    };
+    if slots == 0 {
+        let wait = Instant::now();
+        if decode_step(window, generation, "slot_wait", decoder.wait_slot())?.is_none() {
+            return Ok(None);
+        }
+        stats
+            .display
+            .local_timing
+            .decoder_slot_wait
+            .record(wait.elapsed());
+    }
+    let submitted = submit_current(window, generation, frame, |frame| {
+        decoder.submit_frame(frame)
+    });
+    decode_step(window, generation, "submit", submitted)
+}
+
+#[test]
+fn completed_job_failure_at_any_slot_boundary_stops_presentation() {
+    struct Slots(u8);
+    impl DecodeSlots for Slots {
+        fn poll_slots(&mut self) -> Result<usize> {
+            if self.0 == 0 {
+                return Err(video_vulkan::RejectedPicture(-1).into());
+            }
+            Ok(usize::from(self.0 == 4))
+        }
+        fn wait_slot(&mut self) -> Result<()> {
+            assert_ne!(self.0, 4);
+            if self.0 == 1 {
+                return Err(video_vulkan::RejectedPicture(-1).into());
+            }
+            Ok(())
+        }
+        fn submit_frame(&mut self, frame: &crate::video_output::Frame) -> Result<bool> {
+            assert!(self.0 >= 2 && frame.idr);
+            if self.0 == 2 {
+                return Err(video_vulkan::RejectedPicture(-1).into());
+            }
+            Ok(true)
+        }
+    }
+    for step in 0..=4 {
+        let window = Window::new(Default::default());
+        let mut stats = PlaybackStats::default();
+        assert!(window.frames.lock().unwrap().submit_native_codec(
+            vec![1],
+            true,
+            true,
+            0,
+            crate::video_stream::Codec::Hevc
+        ));
+        let now = Instant::now();
+        let (frame, generation) =
+            dequeue(&window, now, &mut Instant::now(), Duration::ZERO).unwrap();
+        let outcome = decode_frame(
+            &mut Slots(step),
+            &window,
+            generation,
+            frame.unwrap(),
+            &mut stats,
+        )
+        .unwrap();
+        assert_eq!(outcome, (step >= 3).then_some((generation, true)));
+        let report = queue_snapshot(&window, 7, Instant::now());
+        assert_eq!(report.frames_decoded, 7);
+        assert_eq!(report.waiting_for_idr, step < 3);
+        assert_eq!(
+            stats.display.local_timing.decoder_slot_wait.count,
+            u64::from(step == 2 || step == 3)
+        );
+        let sample = stats.vulkan_sample(2, true, false, 3);
+        assert_eq!(sample["acquire_timeouts"], 3);
+        assert_eq!(sample["catch_up_activations"], 2);
+        assert_eq!(sample["picture_status_supported"], true);
+        assert_eq!(sample["timeline_sync"], false);
+    }
+}
+
 async fn reset_after_rejection(
     decoder: &mut Decoder,
     native: &wayland::Native,
@@ -334,6 +505,31 @@ struct PlaybackStats {
     display: crate::video_output::Snapshot,
 }
 impl PlaybackStats {
+    // A timeout skips this update. Retry only after successful surface
+    // repair, without decoding again or retaining an extra picture.
+    fn present_once<S, N>(
+        &mut self,
+        window: &Window,
+        mut surface: S,
+        native: &mut N,
+        mut present: impl FnMut(&S, &mut N) -> Result<bool>,
+        repair: impl FnOnce(anyhow::Error, S, &N) -> Result<S>,
+    ) -> Result<S> {
+        let shown = match present(&surface, native) {
+            Ok(shown) => shown,
+            Err(error) => {
+                render_error("present", &error);
+                surface = repair(error, surface, native)?;
+                self.surface_recoveries += 1;
+                present(&surface, native).inspect_err(|e| render_error("present_retry", e))?
+            }
+        };
+        if shown {
+            self.presented(Instant::now());
+            window.shown.store(true, Ordering::Release);
+        }
+        Ok(surface)
+    }
     fn presented(&mut self, at: Instant) {
         if let Some(last) = self.last_present.replace(at) {
             let interval = at.duration_since(last);
@@ -361,6 +557,63 @@ impl PlaybackStats {
         *window.video_report.lock().unwrap() = Some(snapshot);
     }
 }
+#[test]
+fn presentation_retries_exactly_once_and_counts_only_shown_frames() {
+    for retry in [Some(true), Some(false), None] {
+        let window = Window::new(Default::default());
+        let mut stats = PlaybackStats::default();
+        let mut attempts = 0;
+        let result = stats.present_once(
+            &window,
+            0,
+            &mut attempts,
+            |surface, count| {
+                assert_eq!(*surface, *count);
+                *count += 1;
+                if *surface == 0 {
+                    return Err(wgpu::SurfaceError::Lost.into());
+                }
+                retry.ok_or_else(|| wgpu::SurfaceError::Outdated.into())
+            },
+            |error, surface, _| {
+                assert!(error.is::<wgpu::SurfaceError>());
+                Ok(surface + 1)
+            },
+        );
+        assert_eq!(attempts, 2);
+        assert_eq!(stats.surface_recoveries, 1);
+        assert_eq!(result.is_ok(), retry.is_some());
+        assert_eq!(window.shown.load(Ordering::Acquire), retry == Some(true));
+        assert_eq!(stats.last_present.is_some(), retry == Some(true));
+    }
+}
+#[test]
+fn fatal_surface_error_and_timeout_cannot_trigger_retry() {
+    let window = Window::new(Default::default());
+    let mut stats = PlaybackStats::default();
+    let result = stats.present_once(
+        &window,
+        (),
+        &mut (),
+        |_, _| Err(wgpu::SurfaceError::OutOfMemory.into()),
+        |err, _, _| Err(err),
+    );
+    assert!(result.unwrap_err().is::<wgpu::SurfaceError>());
+    for shown in [false, true] {
+        stats
+            .present_once(
+                &window,
+                (),
+                &mut (),
+                |_, _| Ok(shown),
+                |_, _, _| unreachable!(),
+            )
+            .unwrap();
+        assert_eq!(stats.last_present.is_some(), shown);
+    }
+    assert_eq!(stats.surface_recoveries, 0);
+}
+
 fn session_sample(
     window: &Window,
     extent: (u32, u32),
@@ -504,25 +757,19 @@ pub fn run(
                     reset_after_rejection(&mut decoder, &native, &window, &socket, sample).await?;
                     continue;
                 }
-                let mut snapshot = {
-                    let mut queue = window.frames.lock().unwrap();
-                    queue.report.frames_decoded = decoder.decoded;
-                    queue.check_recovery(now);
-                    queue.report.clone()
-                };
+                let mut snapshot = queue_snapshot(&window, decoder.decoded, now);
                 decoder.snapshot(&mut snapshot);
                 let catch_ups = snapshot.adaptive_display_catch_up_activations;
                 stats.publish(&window, now, snapshot);
                 if crate::event_log::enabled() {
                     let mut data = session_sample(&window, extent, native.size, native.source);
                     data["wayland"] = native.sample();
-                    data["vulkan"] = serde_json::json!({
-                        "catch_up_activations":catch_ups,
-                        "picture_status_supported":context.decode_status,
-                        "timeline_sync":context.timeline_sync,
-                        "acquire_timeouts":decoder.acquire_timeouts,
-                        "surface_recoveries":stats.surface_recoveries
-                    });
+                    data["vulkan"] = stats.vulkan_sample(
+                        catch_ups,
+                        context.decode_status,
+                        context.timeline_sync,
+                        decoder.acquire_timeouts,
+                    );
                     crate::event_log::record("INFO", "linux_session_sample", data);
                 }
             }
@@ -539,32 +786,8 @@ pub fn run(
             }
             let busy = frame.is_some();
             if let Some(frame) = frame {
-                let Some(slots) =
-                    decode_step(&window, generation, "slot_poll", decoder.available())?
-                else {
-                    reset_after_rejection(&mut decoder, &native, &window, &socket, sample).await?;
-                    continue;
-                };
-                if slots == 0 {
-                    let wait = Instant::now();
-                    if decode_step(&window, generation, "slot_wait", decoder.wait_for_slot())?
-                        .is_none()
-                    {
-                        reset_after_rejection(&mut decoder, &native, &window, &socket, sample)
-                            .await?;
-                        continue;
-                    }
-                    stats
-                        .display
-                        .local_timing
-                        .decoder_slot_wait
-                        .record(wait.elapsed());
-                }
-                let submitted = submit_current(&window, generation, frame, |frame| {
-                    decoder.submit_oriented(&frame.bytes, frame.codec, frame.rotation)
-                });
                 let Some((next_generation, present)) =
-                    decode_step(&window, generation, "submit", submitted)?
+                    decode_frame(&mut decoder, &window, generation, frame, &mut stats)?
                 else {
                     reset_after_rejection(&mut decoder, &native, &window, &socket, sample).await?;
                     continue;
@@ -576,33 +799,27 @@ pub fn run(
                     if let Some(size) = decoder.frame_size() {
                         native.source = size;
                     }
-                    let shown = match decoder.present_with(&surface, extent, || {
-                        native.before_present(crate::event_log::enabled())
-                    }) {
-                        Ok(shown) => shown,
-                        Err(err) => {
-                            render_error("present", &err);
-                            surface = recover_surface(
+                    surface = stats.present_once(
+                        &window,
+                        surface,
+                        &mut native,
+                        |surface, native| {
+                            decoder.present_with(surface, extent, || {
+                                native.before_present(crate::event_log::enabled())
+                            })
+                        },
+                        |err, surface, native| {
+                            recover_surface(
                                 err,
                                 surface,
                                 &instance,
-                                &native,
+                                native,
                                 (&context.adapter, &context.device),
                                 video.hdr,
                                 &config,
-                            )?;
-                            stats.surface_recoveries += 1;
-                            decoder
-                                .present_with(&surface, extent, || {
-                                    native.before_present(crate::event_log::enabled())
-                                })
-                                .inspect_err(|e| render_error("present_retry", e))?
-                        }
-                    };
-                    if shown {
-                        stats.presented(Instant::now());
-                        window.shown.store(true, Ordering::Release);
-                    }
+                            )
+                        },
+                    )?;
                 }
             }
             let scheduled = (!busy && deadline < sample).then(Instant::now);

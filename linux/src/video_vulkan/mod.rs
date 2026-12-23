@@ -50,6 +50,40 @@ impl std::fmt::Display for RejectedPicture {
 }
 impl std::error::Error for RejectedPicture {}
 
+fn acquired_texture<T>(
+    texture: std::result::Result<T, wgpu::SurfaceError>,
+    timeouts: &mut u64,
+) -> Result<Option<T>> {
+    match texture {
+        Ok(target) => Ok(Some(target)),
+        Err(wgpu::SurfaceError::Timeout) => {
+            *timeouts += 1;
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+#[test]
+fn only_surface_timeouts_skip_the_current_update() {
+    let mut count = 0;
+    assert_eq!(
+        acquired_texture::<u8>(Err(wgpu::SurfaceError::Timeout), &mut count).unwrap(),
+        None
+    );
+    assert_eq!(acquired_texture(Ok(7), &mut count).unwrap(), Some(7));
+    for err in [
+        wgpu::SurfaceError::Lost,
+        wgpu::SurfaceError::Outdated,
+        wgpu::SurfaceError::OutOfMemory,
+    ] {
+        assert!(
+            acquired_texture::<u8>(Err(err), &mut count)
+                .unwrap_err()
+                .is::<wgpu::SurfaceError>()
+        );
+    }
+    assert_eq!(count, 1);
+}
 struct Frame {
     pipeline: Arc<wgpu::RenderPipeline>,
     bindings: wgpu::BindGroup,
@@ -511,13 +545,8 @@ impl Decoder {
         let acquiring = std::time::Instant::now();
         let texture = surface.get_current_texture();
         self.acquire.record(acquiring.elapsed());
-        let target = match texture {
-            Ok(target) => target,
-            Err(wgpu::SurfaceError::Timeout) => {
-                self.acquire_timeouts += 1;
-                return Ok(false);
-            }
-            Err(error) => return Err(error.into()),
+        let Some(target) = acquired_texture(texture, &mut self.acquire_timeouts)? else {
+            return Ok(false);
         };
         let preparing = std::time::Instant::now();
         let view = target.texture.create_view(&Default::default());
