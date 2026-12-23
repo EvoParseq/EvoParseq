@@ -1739,23 +1739,24 @@ impl SingleNack {
         due: Option<u64>,
         path: impl FnOnce() -> Option<(u64, u64)>,
     ) -> bool {
-        let [seq] = missing else {
-            if !missing.is_empty() {
-                self.last = None;
-            }
+        let Some((id, sent)) = self.last.take() else {
             return false;
         };
-        if let Some((id, sent)) = self.last {
-            if id == *seq && due.is_some_and(|at| at > now) {
-                if let Some((rtt @ 1..=2000, jitter @ 0..=1000)) = path() {
-                    if now.saturating_sub(sent) < (rtt + jitter).min(2000) {
-                        return true;
-                    }
-                }
-            }
+        if missing != [id] || due.is_none_or(|at| at <= now) {
+            return false;
         }
-        self.last = Some((*seq, now));
-        false
+        let Some((rtt @ 1..=2000, jitter @ 0..=1000)) = path() else {
+            return false;
+        };
+        if now.saturating_sub(sent) >= (rtt + jitter).min(2000) {
+            return false;
+        }
+        self.last = Some((id, sent));
+        true
+    }
+
+    fn sent(&mut self, seq: u32, at: u64) {
+        self.last = Some((seq, at));
     }
 }
 #[test]
@@ -1764,17 +1765,24 @@ fn ack_wakes_fold_only_in_flight_single_repairs() {
     let path = || Some((700, 200));
     let due = Some(5000);
     assert!(!n.fold(&[1], 1000, due, path));
+    assert!(!n.fold(&[1], 1000, due, path));
+    n.sent(1, 1000);
     assert!(n.fold(&[1], 1200, due, path));
     assert!(n.fold(&[1], 1899, due, path));
     assert!(!n.fold(&[1], 1900, due, path));
     assert!(!n.fold(&[2], 2000, due, path));
+    n.sent(2, 2000);
     assert!(!n.fold(&[2], 2100, Some(2100), path));
+    n.sent(2, 2100);
     assert!(!n.fold(&[2], 2200, due, || None));
+    n.sent(2, 2200);
     assert!(!n.fold(&[2], 2300, due, || Some((5000, 100))));
+    n.sent(2, 2300);
     assert!(!n.fold(&[2, 3], 2350, due, path));
     assert!(!n.fold(&[2], 2400, due, path));
+    n.sent(2, 2400);
     assert!(!n.fold(&[], 2500, due, path));
-    assert!(n.fold(&[2], 2501, due, path));
+    assert!(!n.fold(&[2], 2501, due, path));
 }
 impl ReceiveTiming {
     fn video(&mut self, generation: u32, frame: u32, now: u64) {
@@ -1910,8 +1918,10 @@ async fn receive_frames(
             let request=want_idr && assembly.needs_keyframe() && (last_request==0 || now.saturating_sub(last_request)>=100_000);
             let previous_check=last_repair_check;
             let (mut missing,mut missing_count)=assembly.poll_repair(now,repair_due,&mut last_repair_check);
-            if cfg!(windows) && av1 && !request && !picture.pending_key()
-                && single_nack.fold(&missing[..usize::from(missing_count)],now,repair_due,||services.repair_path()){
+            let eligible=cfg!(windows) && av1 && !request && ack.newest.is_some() && !picture.pending_key();
+            if !eligible {
+                single_nack.last=None;
+            } else if single_nack.fold(&missing[..usize::from(missing_count)],now,repair_due,||services.repair_path()){
                 missing_count=0;
                 missing=[0;8];
                 last_repair_check=previous_check;
@@ -1935,11 +1945,14 @@ async fn receive_frames(
                 budget_10ms: 0,
             }
             .encode(&body, &mut feedback)?;
-            crate::deadline::send(connection,&feedback,Instant::now()+Duration::from_millis(20)).await?;
+            let sent=crate::deadline::send(connection,&feedback,Instant::now()+Duration::from_millis(20)).await?;
             sequence = sequence.wrapping_add(1);
-            if !request && missing_count>0 {
+            if sent && ack.newest.is_some() && !request && missing_count>0 {
                 timing.nack_reports+=1;
                 timing.full_reports+=u64::from(missing_count==8);
+            }
+            if sent && eligible && missing_count==1 {
+                single_nack.sent(missing[0],start.elapsed().as_micros() as u64);
             }
             cadence.sent();if request {last_request=now;}
         }
