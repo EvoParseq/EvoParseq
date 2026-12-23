@@ -11,3 +11,19 @@ fn portable_client_exports_release_licenses() {
     assert_eq!(output.stdout.len(), expected.len());
     assert!(output.stdout == expected.as_bytes());
 }
+
+#[test]
+fn version_remains_separate_from_license_export() {
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_evoparseq-client"))
+        .arg("--version")
+        .output()
+        .expect("query client version");
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        format!(
+            "EvoParseq {} / EvoParseq protocol",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+}

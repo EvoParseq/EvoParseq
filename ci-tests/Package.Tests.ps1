@@ -41,3 +41,35 @@ Describe 'Native release packaging' {
         { & $packageScript } | Should -Throw '*Native version mismatch*'
     }
 }
+
+Describe 'Shared Windows license payload' {
+    BeforeAll {
+        $script:licenseScript = Join-Path $packageRoot 'scripts/package-licenses.ps1'
+        $script:noticeNames = @('LICENSE', 'GPU-EXCEPTION.md', 'THIRD-PARTY.txt')
+    }
+
+    It 'provides distinct MSI records for the original documents' {
+        $files = @(& $licenseScript)
+        $files.Count | Should -Be $noticeNames.Count
+        @($files.Id | Sort-Object -Unique).Count | Should -Be $noticeNames.Count
+        foreach ($name in $noticeNames) {
+            $matchesForName = @($files | Where-Object { $_.Name.Split('|')[-1] -eq $name })
+            $matchesForName.Count | Should -Be 1
+            $matchesForName[0].Component | Should -Be 'Documentation'
+            $matchesForName[0].Path | Should -Be (Join-Path $packageRoot $name)
+        }
+    }
+
+    It 'rejects an empty license before staging it' {
+        Mock Get-Item { [pscustomobject]@{Length=0} } -ParameterFilter { $LiteralPath -like '*/LICENSE' -or $LiteralPath -like '*\LICENSE' }
+        { & $licenseScript -Destination $TestDrive } | Should -Throw '*Empty license file: LICENSE*'
+    }
+
+    It 'copies the same license bytes into a ZIP staging directory' {
+        & $licenseScript -Destination $TestDrive
+        foreach ($name in $noticeNames) {
+            (Get-FileHash (Join-Path $TestDrive $name)).Hash |
+                Should -Be (Get-FileHash (Join-Path $packageRoot $name)).Hash
+        }
+    }
+}
