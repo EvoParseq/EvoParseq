@@ -37,6 +37,7 @@ struct Slot {
     tail_observed: Option<u64>,
     burst_due: Option<u64>,
     burst_seen: bool,
+    continued: bool,
     cursor: u16,
     assembly: Option<Assembly>,
     complete: Option<Vec<u8>>,
@@ -60,6 +61,21 @@ impl Slot {
         }
     }
 
+    // Only the first full page of the blocked unit can earn an early
+    // continuation. Require another observed hole, never guess a suffix.
+    fn has_continuation(&self, page: Option<(u32, u16)>) -> bool {
+        let Some((frame, next)) = page else {
+            return false;
+        };
+        !self.continued
+            && frame == self.header.frame
+            && next >= self.cursor
+            && next < self.seen_end
+            && self
+                .assembly
+                .as_ref()
+                .is_some_and(|a| a.fragment(next).is_none())
+    }
     fn repair_at(&self) -> Option<u64> {
         self.assembly.as_ref()?;
         let tail = self.tail_observed.map(|at| at.saturating_add(2_000));
@@ -379,6 +395,7 @@ impl Window {
                     tail_observed: None,
                     burst_due: None,
                     burst_seen: false,
+                    continued: false,
                     cursor: 0,
                     assembly: Some(Assembly::continuation(self.deadline)?),
                     complete: None,
@@ -523,7 +540,20 @@ impl Window {
         if last_nack == 0 {
             return Some(due);
         }
-        let interval = path()
+        let measured = path();
+        if let Some((rtt @ 1..=1500, jitter @ 0..=500)) = measured {
+            if let Some(head) = self
+                .slots
+                .front()
+                .filter(|s| s.has_continuation(self.repair_cursor))
+            {
+                let earliest = last_nack.saturating_add((rtt + 2 * jitter).max(1000));
+                if head.repair_at().is_some_and(|at| at <= earliest) {
+                    return Some(due.max(earliest));
+                }
+            }
+        }
+        let interval = measured
             .filter(|(rtt, _)| *rtt > 0)
             .map_or(10_000, |(rtt, jitter)| {
                 rtt.saturating_add(jitter.saturating_mul(2))
@@ -540,6 +570,16 @@ impl Window {
         last_check: &mut u64,
     ) -> ([u32; 8], u8) {
         let (missing, next) = self.page(now, self.repair_cursor);
+        if missing.1 > 0 {
+            if let Some(head) = self.slots.front_mut() {
+                if self
+                    .repair_cursor
+                    .is_some_and(|(frame, _)| frame == head.header.frame)
+                {
+                    head.continued = true;
+                }
+            }
+        }
         self.repair_cursor = next;
         if missing.1 > 0 || due.is_some_and(|at| at <= now) {
             *last_check = now;
@@ -967,6 +1007,31 @@ mod tests {
         );
         w.require_keyframe();
         assert_eq!(w.repair_cursor, None);
+    }
+    #[test]
+    fn fast_continuation_is_once_per_head_and_requires_an_observed_ninth_hole() {
+        let mut w = Window::new(100_000).unwrap();
+        let packet = |part| Header {
+            sequence: 100 + u32::from(part),
+            parts: 30,
+            ..h(1, part, true)
+        };
+        w.push(packet(18), b"x", 10).unwrap();
+        let mut last = 0;
+        assert_eq!(w.poll_repair(2100, None, &mut last).1, 8);
+        let fast = || Some((500, 100));
+        assert_eq!(w.repair_wake(last, fast), Some(3100));
+        assert_eq!(w.repair_wake(last, || Some((1500, 500))), Some(4600));
+        assert_eq!(w.repair_wake(last, || Some((500, 501))), Some(6100));
+        assert_eq!(w.repair_wake(last, || None), Some(12100));
+        let (page, n) = w.poll_repair(3100, Some(3100), &mut last);
+        assert_eq!(n, 8);
+        assert_eq!(page, [100, 108, 109, 110, 111, 112, 113, 114]);
+        assert_eq!(w.repair_wake(last, fast), Some(7100));
+        w.require_keyframe();
+        w.push(packet(8), b"x", 4000).unwrap();
+        assert_eq!(w.poll_repair(6100, None, &mut last).1, 8);
+        assert_eq!(w.repair_wake(last, fast), Some(10100));
     }
     #[test]
     fn empty_repair_wake_advances_timer_but_plain_ack_does_not() {

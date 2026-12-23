@@ -687,6 +687,26 @@ mod tests {
         assert_eq!(produced.load(Ordering::Relaxed), 2);
     }
     #[tokio::test]
+    async fn repeated_start_after_open_failure_resets_capture_and_frame_state() {
+        for _ in 0..4 {
+            let mut failed =
+                Worker::spawn(|| -> Result<Saturating> { anyhow::bail!("test open failure") });
+            assert!(failed.frames.recv().await.unwrap().is_err());
+            drop(failed);
+            let dropped = Arc::new(AtomicBool::new(false));
+            let source = Saturating {
+                produced: Default::default(),
+                dropped: dropped.clone(),
+            };
+            let mut worker = Worker::spawn(move || Ok(source));
+            assert_eq!(worker.frames.recv().await.unwrap().unwrap().generation, 0);
+            assert_eq!(worker.meters.take_spacing(), 0);
+            worker.meters.suggest_spacing(500);
+            drop(worker);
+            assert!(dropped.load(Ordering::Relaxed));
+        }
+    }
+    #[tokio::test]
     async fn initialization_errors_cross_the_same_bounded_handoff() {
         let mut worker = Worker::spawn(|| -> Result<Saturating> {
             anyhow::bail!("synthetic initialization failure")

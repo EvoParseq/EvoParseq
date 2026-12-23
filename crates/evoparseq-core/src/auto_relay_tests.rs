@@ -1759,7 +1759,7 @@ async fn relay_credentials_precede_connect_and_direct_never_requests_them() {
 }
 #[cfg(windows)]
 #[tokio::test]
-async fn host_accepts_two_sessions_after_rejection_and_releases_idle_capture() {
+async fn host_restarts_after_rejections_and_releases_each_idle_capture() {
     use crate::{
         config::Video,
         media::{Source, Worker},
@@ -1828,7 +1828,9 @@ async fn host_accepts_two_sessions_after_rejection_and_releases_idle_capture() {
         || async { panic!("healthy mailbox must be reused") },
     );
     let peer = async {
-        for fps in [60, 30, 30] {
+        // Reuse the same protected inbox across both back-to-back starts
+        // and a rejected configuration between successful sessions.
+        for fps in [60, 30, 30, 60, 30] {
             let id = session_id()?;
             let requested = Video { fps, ..video };
             client.request(&id, 0, requested).await?;

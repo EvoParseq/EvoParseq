@@ -1751,7 +1751,7 @@ struct ReceiveTiming {
     report_at: u64,
 }
 // A regular ACK can wake us before the repair timer. Do not repeat the
-// same short NACK list during its measured flight, or slide the original timer.
+// same or shrinking short NACK list during its measured flight, or slide the original timer.
 #[derive(Default)]
 struct FlightNacks {
     last: Option<([u32; 8], usize, u64)>,
@@ -1777,7 +1777,11 @@ impl FlightNacks {
         let Some((ids, len, sent)) = self.last.take() else {
             return false;
         };
-        if missing != &ids[..len] || due.is_none_or(|at| at <= now) {
+        if missing.is_empty()
+            || missing.len() > len
+            || due.is_none_or(|at| at <= now)
+            || !missing.iter().all(|id| ids[..len].contains(id))
+        {
             return false;
         }
         let Some((rtt @ 1..=2000, jitter @ 0..=1000)) = path() else {
@@ -1855,7 +1859,20 @@ fn shared_feedback_protects_key_slices_and_tiles_until_joined() {
     }
 }
 #[test]
-fn ack_wakes_fold_only_identical_in_flight_short_repairs() {
+fn partial_repair_does_not_postpone_or_repeat_pending_holes() {
+    let mut n = FlightNacks::default();
+    let path = || Some((800, 100));
+    n.sent(&[u32::MAX, 0, 1], 1000);
+    assert!(n.fold(&[1, 0], 1200, Some(5000), path));
+    assert!(n.fold(&[0], 1800, Some(5000), path));
+    assert!(!n.fold(&[0], 1900, Some(5000), path));
+    n.sent(&[u32::MAX, 0], 2000);
+    assert!(!n.fold(&[1], 2100, Some(5000), path));
+    n.sent(&[1, 2], 2200);
+    assert!(!n.fold(&[2], 2300, Some(2300), path));
+}
+#[test]
+fn ack_wakes_fold_only_in_flight_short_repairs() {
     let mut n = FlightNacks::default();
     let path = || Some((700, 200));
     let due = Some(5000);
