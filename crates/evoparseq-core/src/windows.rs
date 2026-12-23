@@ -1026,6 +1026,7 @@ impl crate::media::Source for Capture {
 // Wall time between desktop images, including scheduling gaps. A timeout
 // alone is normal on a static desktop and does not imply a driver failure.
 struct CaptureGap {
+    recent_fast: u8,
     last: Instant,
     timeouts: u64,
     reported: bool,
@@ -1036,6 +1037,7 @@ impl CaptureGap {
     fn new() -> Self {
         log::info!(target:crate::diagnostics::TARGET,"capture_state=waiting");
         Self {
+            recent_fast: 0,
             last: Instant::now(),
             timeouts: 0,
             reported: false,
@@ -1055,8 +1057,13 @@ impl CaptureGap {
             return;
         }
         if long || !self.seen {
-            log::info!(target:crate::diagnostics::TARGET,"capture_state=ready backend={backend} gap_us={} timeouts={} startup={}",elapsed.as_micros(),self.timeouts,!self.seen);
+            log::info!(target:crate::diagnostics::TARGET,"capture_state=ready backend={backend} gap_us={} timeouts={} startup={} recent_fast_images={}",elapsed.as_micros(),self.timeouts,!self.seen,self.recent_fast);
         }
+        self.recent_fast = if self.seen && elapsed < Duration::from_millis(25) {
+            self.recent_fast.saturating_add(1)
+        } else {
+            0
+        };
         self.seen = true;
         self.last = now;
         self.reported = false;
@@ -1086,12 +1093,14 @@ fn desktop_gap_tracks_acquisitions_not_timeout_count() {
     assert!(gap.seen && !gap.reported);
     assert_eq!(gap.timeouts, 0);
     gap.observe(ms(410), "dxgi", true);
+    assert_eq!(gap.recent_fast, 1);
     gap.observe(ms(655), "wgc", false);
     assert!(!gap.reported);
     gap.observe(ms(660), "wgc", false);
     assert!(gap.reported);
     gap.observe(ms(670), "wgc", true);
     assert_eq!(gap.last, ms(670));
+    assert_eq!(gap.recent_fast, 0);
     assert_eq!(gap.timeouts, 0);
 }
 
@@ -1825,7 +1834,18 @@ impl Capture {
                         } else {
                             "dxgi"
                         };
-                        self.gap.observe(Instant::now(), backend, true);
+                        let acquired_at = Instant::now();
+                        // DXGI exposes accumulated updates, not application intent.
+                        // A timeout alone cannot distinguish a still scene from a stall.
+                        if backend == "dxgi"
+                            && self.gap.seen
+                            && self.gap.recent_fast >= 4
+                            && acquired_at.duration_since(self.gap.last)
+                                >= Duration::from_millis(25)
+                        {
+                            log::info!(target:crate::diagnostics::TARGET,"dxgi_cadence_break interval_us={} timeouts={} accumulated_frames={} desktop_update={}",acquired_at.duration_since(self.gap.last).as_micros(),self.gap.timeouts,info.AccumulatedFrames,info.LastPresentTime>0);
+                        }
+                        self.gap.observe(acquired_at, backend, true);
                         if self.video.hdr {
                             let mut d = D3D11_TEXTURE2D_DESC::default();
                             desktop.GetDesc(&mut d);

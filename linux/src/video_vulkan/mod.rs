@@ -413,6 +413,10 @@ impl Decoder {
         Ok(output.is_some())
     }
 
+    pub(crate) fn last_acquire(&self) -> std::time::Duration {
+        std::time::Duration::from_secs_f64(self.acquire.latest_ms / 1000.)
+    }
+
     pub fn snapshot(&self, report: &mut crate::video_output::Snapshot) {
         report.enabled = true;
         report.frames_decoded = self.decoded;
@@ -432,9 +436,9 @@ impl Decoder {
         report.display_rgb_bit_depth = self.output_depth;
         report.adapter = Some(self.context.adapter_name.clone());
         report.presentation_mode = Some(if self.hdr {
-            "Vulkan HDR10 / BT.2020 PQ"
+            "Vulkan HDR10 / BT.2020 PQ / FIFO requested, maximum frame latency 1 requested"
         } else {
-            "Vulkan / AutoNoVsync requested, maximum frame latency 1 requested"
+            "Vulkan / FIFO requested, maximum frame latency 1 requested"
         });
         if let Some(frame) = &self.frame {
             report.width = Some(frame.size.0);

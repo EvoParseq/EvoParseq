@@ -1742,6 +1742,8 @@ struct ReceiveTiming {
     last_picture: Option<(u32, u64, u64)>,
     assembly_peak: u64,
     gap_logs: u8,
+    source_long: u64,
+    assembly_only_long: u64,
     gap: u64,
     handling: u64,
     report_at: u64,
@@ -1886,10 +1888,20 @@ impl ReceiveTiming {
     fn picture(&mut self, generation: u32, source: u64, now: u64) -> Option<(u64, u64)> {
         let (g, ts, at) = self.last_picture.replace((generation, source, now))?;
         let gap = now.saturating_sub(at);
-        if g != generation || gap < 25_000 || self.gap_logs >= 4 {
+        if g != generation || gap < 25_000 {
             return None;
         }
         let interval = source.checked_sub(ts)?;
+        // Count every long interval even after the detailed log budget.
+        // Assembly includes encode, transport and local scheduling.
+        if interval >= 25_000 {
+            self.source_long += 1;
+        } else {
+            self.assembly_only_long += 1;
+        }
+        if self.gap_logs >= 4 {
+            return None;
+        }
         self.gap_logs += 1;
         Some((interval, gap))
     }
@@ -1909,7 +1921,9 @@ impl ReceiveTiming {
         self.handling = self.handling.max(now.saturating_sub(at));
         if now >= self.report_at {
             if self.report_at != 0 {
-                log::info!(target:crate::diagnostics::TARGET,"video_receive_window intra_unit_read_gap_peak_us={} handler_peak_us={} fec_recovered={} nack_reports={} full_nack_reports={} folded_nacks={} short_multi_nacks={} unit_assembly_peak_us={}",self.gap,self.handling,self.repaired_by_fec,self.nack_reports,self.full_reports,self.folded_nacks,self.short_reports,self.assembly_peak);
+                log::info!(target:crate::diagnostics::TARGET,"video_receive_window intra_unit_read_gap_peak_us={} handler_peak_us={} fec_recovered={} nack_reports={} full_nack_reports={} folded_nacks={} short_multi_nacks={} unit_assembly_peak_us={} long_at_source={} long_after_source={}",self.gap,self.handling,self.repaired_by_fec,self.nack_reports,self.full_reports,self.folded_nacks,self.short_reports,self.assembly_peak,self.source_long,self.assembly_only_long);
+                self.source_long = 0;
+                self.assembly_only_long = 0;
                 self.short_reports = 0;
                 self.assembly_peak = 0;
                 self.gap_logs = 0;
@@ -1937,6 +1951,8 @@ fn read_gaps_exclude_idle_between_frames_and_track_handler_separately() {
         assert!(t.picture(2, i, 110000 + i * 30000).is_some());
     }
     assert_eq!(t.picture(2, 4, 230000), None);
+    assert_eq!(t.picture(2, 25004, 260000), None);
+    assert_eq!((t.source_long, t.assembly_only_long), (1, 5));
     t.video(1, 1, 1);
     t.finish(|| 4);
     t.video(1, 1, 40);
@@ -1949,6 +1965,7 @@ fn read_gaps_exclude_idle_between_frames_and_track_handler_separately() {
     t.video(2, 3, 2000000);
     t.finish(|| 2000010);
     assert_eq!((t.gap, t.handling), (0, 0));
+    assert_eq!((t.source_long, t.assembly_only_long), (0, 0));
 }
 // Scope timer resolution to live media. No busy waits or global policy
 // changes, and no matching end call for a failed request.

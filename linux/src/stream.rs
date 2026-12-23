@@ -61,11 +61,12 @@ fn dequeue(
     window: &Window,
     now: Instant,
     deadline: &mut Instant,
+    acquire: Duration,
 ) -> Result<(Option<crate::video_output::Frame>, u64)> {
     let mut queue = window.frames.lock().unwrap();
     ensure!(queue.report.failure_stage.is_none(), "Video queue failed");
     let reset = queue.reset_generation;
-    let (frame, wait) = queue.pop_scheduled(now);
+    let (frame, wait) = queue.pop_scheduled(now, acquire);
     if let Some(wait) = wait {
         *deadline = (*deadline).min(now + wait);
     }
@@ -197,7 +198,9 @@ fn configure_surface(
     let mut config = surface
         .get_default_config(adapter, size.0, size.1)
         .context(if hdr {"HDR10 output unavailable. Enable HDR on your display and compositor or turn off HDR in Settings."}else{"No compatible Wayland swapchain on this GPU"})?;
-    config.present_mode = wgpu::PresentMode::AutoNoVsync;
+    // Keep one frame of requested latency. FIFO avoids replacing a
+    // pending present when two network arrivals straddle a refresh.
+    config.present_mode = wgpu::PresentMode::Fifo;
     config.desired_maximum_frame_latency = 1;
     surface.configure(device, &config);
     Ok(config)
@@ -416,7 +419,12 @@ pub fn run(
                 sample = now + Duration::from_secs(1);
             }
             let mut deadline = sample;
-            let (frame, reset) = dequeue(&window, now, &mut deadline)?;
+            let (frame, reset) = dequeue(
+                &window,
+                Instant::now(),
+                &mut deadline,
+                decoder.last_acquire(),
+            )?;
             if reset != generation {
                 decoder = Decoder::for_stream(context.clone(), config.format, video.hdr, requested);
                 generation = reset;
@@ -500,9 +508,14 @@ fn paired_sink_keeps_decoder_deadlines_and_retires_old_generations() {
     assert!(runtime.block_on(video.frame(&[])).is_err());
     let now = Instant::now();
     let mut deadline = now + Duration::from_secs(1);
-    assert!(dequeue(&window, now, &mut deadline).unwrap().0.is_none());
+    assert!(
+        dequeue(&window, now, &mut deadline, Duration::ZERO)
+            .unwrap()
+            .0
+            .is_none()
+    );
     assert!(runtime.block_on(video.frame(picture)).unwrap());
-    let (frame, generation) = dequeue(&window, now, &mut deadline).unwrap();
+    let (frame, generation) = dequeue(&window, now, &mut deadline, Duration::ZERO).unwrap();
     let frame = frame.unwrap();
     assert_eq!(frame.bytes, picture);
     assert!(frame.idr && frame.picture);
@@ -511,7 +524,7 @@ fn paired_sink_keeps_decoder_deadlines_and_retires_old_generations() {
     assert!(!video.request_idr());
     assert!(runtime.block_on(video.frame(picture)).unwrap());
     video.configuration_changed();
-    let (old, reset) = dequeue(&window, now, &mut deadline).unwrap();
+    let (old, reset) = dequeue(&window, now, &mut deadline, Duration::ZERO).unwrap();
     assert_ne!(generation, reset);
     assert!(old.is_none());
     window.panel.change(|s| s.audio = true);
@@ -522,15 +535,25 @@ fn paired_sink_keeps_decoder_deadlines_and_retires_old_generations() {
         .unwrap()
         .observe(1000, now + Duration::from_millis(28), now);
     assert!(runtime.block_on(video.frame_timed(picture, 1000)).unwrap());
-    assert!(dequeue(&window, now, &mut deadline).unwrap().0.is_none());
+    assert!(
+        dequeue(&window, now, &mut deadline, Duration::ZERO)
+            .unwrap()
+            .0
+            .is_none()
+    );
     assert!(deadline > now && deadline <= now + Duration::from_millis(28));
-    let frame = dequeue(&window, now + Duration::from_millis(50), &mut deadline)
-        .unwrap()
-        .0
-        .unwrap();
+    let frame = dequeue(
+        &window,
+        now + Duration::from_millis(50),
+        &mut deadline,
+        Duration::ZERO,
+    )
+    .unwrap()
+    .0
+    .unwrap();
     assert!(frame.present_at.is_some());
     window.frames.lock().unwrap().fail("synthetic-close", None);
-    assert!(dequeue(&window, now, &mut deadline).is_err());
+    assert!(dequeue(&window, now, &mut deadline, Duration::ZERO).is_err());
 }
 
 #[cfg(test)]
