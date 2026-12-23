@@ -65,8 +65,9 @@ impl Slot {
         if self.cursor >= self.seen_end {
             return tail;
         }
-        let due = self.started.saturating_add(2_000).max(self.gap_due);
-        Some(tail.map_or(due, |at| at.min(due)))
+        // A successor only establishes the suffix. It must not bypass
+        // the grace for a newly exposed interior hole.
+        Some(self.started.saturating_add(2_000).max(self.gap_due))
     }
     fn storage(&self) -> usize {
         self.complete.as_ref().map_or_else(
@@ -823,6 +824,18 @@ mod tests {
         w.push(h(1, 1, true), b"b", 6000).unwrap();
         assert_eq!(w.ready().unwrap().bytes, b"abc");
         assert_eq!(w.next_repair_us(0), None);
+    }
+    #[test]
+    fn observed_tail_cannot_preempt_a_new_interior_gap() {
+        let mut w = Window::new(100_000).unwrap();
+        w.push(h(1, 0, true), b"a", 0).unwrap();
+        w.push(h(2, 0, false), b"d", 1000).unwrap();
+        assert_eq!(w.next_repair_us(0), Some(3000));
+        w.push_with_path(h(1, 2, true), b"c", 2600, || Some((1000, 0)))
+            .unwrap();
+        assert_eq!(w.next_repair_us(0), Some(3600));
+        assert_eq!(w.missing(3000).1, 0);
+        assert_eq!(w.missing(3600).1, 1);
     }
     #[test]
     fn reorder_grace_preserves_deadlines_and_unknown_paths() {
