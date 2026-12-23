@@ -60,9 +60,19 @@ Describe 'Shared Windows license payload' {
         }
     }
 
-    It 'rejects an empty license before staging it' {
-        Mock Get-Item { [pscustomobject]@{Length=0} } -ParameterFilter { $LiteralPath -like '*/LICENSE' -or $LiteralPath -like '*\LICENSE' }
-        { & $licenseScript -Destination $TestDrive } | Should -Throw '*Empty license file: LICENSE*'
+    It 'validates the last notice before copying the first' {
+        Mock Get-Item { [pscustomobject]@{Length=0} } -ParameterFilter { $LiteralPath -like '*THIRD-PARTY.txt' }
+        { & $licenseScript -Destination $TestDrive } | Should -Throw '*Empty license file: THIRD-PARTY.txt*'
+        Test-Path (Join-Path $TestDrive 'LICENSE') | Should -BeFalse
+    }
+
+    It 'rejects missing directories and preserves existing files' {
+        $path = Join-Path $TestDrive 'not-a-folder'
+        { & $licenseScript -Destination $path } | Should -Throw '*existing directory*'
+        Test-Path $path | Should -BeFalse
+        Set-Content -LiteralPath $path -Value 'preserve'
+        { & $licenseScript -Destination $path } | Should -Throw '*existing directory*'
+        Get-Content -LiteralPath $path | Should -Be 'preserve'
     }
 
     It 'copies the same license bytes into a ZIP staging directory' {

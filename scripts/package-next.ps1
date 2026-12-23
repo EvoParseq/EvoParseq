@@ -19,8 +19,8 @@ $asset = "EvoParseq-$Component-v$version-win64"+$(if ($Component -eq 'Client') {
 $target = Join-Path $directory $asset
 if ($Component -eq 'Client') {
   $source = Join-Path $root 'dist/experimental-client'
-  Copy-Item (Join-Path $root 'CHANGELOG_NEXT.md') $source
   & (Join-Path $PSScriptRoot 'package-licenses.ps1') -Destination $source
+  Copy-Item (Join-Path $root 'CHANGELOG_NEXT.md') $source
   Compress-Archive -Path (Join-Path $source '*') -DestinationPath $target
 } else {
   Copy-Item (Join-Path $root 'host/EvoParseqHost-win64.msi') $target

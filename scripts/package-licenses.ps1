@@ -13,11 +13,17 @@ foreach ($notice in $notices) {
     $filename = $notice.Name.Split('|')[-1]
     $file = Get-Item -LiteralPath (Join-Path $root $filename)
     if ($file.Length -eq 0) { throw "Empty license file: $filename" }
-    if ($PSBoundParameters.ContainsKey('Destination')) {
-        Copy-Item -LiteralPath $file.FullName -Destination $Destination
-    } else {
-        $notice.Component = 'Documentation'
-        $notice.Path = $file.FullName
-        $notice
+    $notice.Component = 'Documentation'
+    $notice.Path = $file.FullName
+}
+
+if ($PSBoundParameters.ContainsKey('Destination')) {
+    if (-not (Test-Path -LiteralPath $Destination -PathType Container)) {
+        throw "License destination must be an existing directory: $Destination"
     }
+    foreach ($notice in $notices) {
+        Copy-Item -LiteralPath $notice.Path -Destination $Destination
+    }
+} else {
+    $notices
 }
