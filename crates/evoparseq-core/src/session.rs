@@ -598,9 +598,9 @@ impl HostSession {
         worker.host_probe = path.map(|p| p.predicted);
         tokio::select! {
             biased;
-            _=failed.notified()=>bail!("ICE connection failed"),
-            result=send_worker(connection,video,datagram,worker)=>result,
-            _=&mut control=>bail!("candidate driver stopped"),
+            _=failed.notified()=>Err(anyhow!("ICE connection failed").context(crate::diagnostics::MediaStage("ice_failed"))),
+            result=send_worker(connection,video,datagram,worker)=>result.map_err(|e|if e.is::<crate::diagnostics::MediaStage>(){e}else{e.context(crate::diagnostics::MediaStage("media_send"))}),
+            _=&mut control=>Err(anyhow!("candidate driver stopped").context(crate::diagnostics::MediaStage("candidate_driver"))),
         }
     }
 }
@@ -1222,7 +1222,9 @@ async fn send_worker(
 ) -> Result<()> {
     #[cfg(windows)]
     let _timer = MediaTimer::start();
+    use crate::diagnostics::MediaStage;
     use crate::repair::{Kind, Outbox, Repair, Request, Sending};
+    use anyhow::Context as _;
     ensure!(
         (576..=1100).contains(&datagram),
         "invalid negotiated datagram limit"
@@ -1295,17 +1297,17 @@ async fn send_worker(
         tokio::select! {
             _=&mut clipboard=>unreachable!(),
             _=worker.meters.cursor_changed.notified()=>{
-                if let Some((seq,report))=services.report(start.elapsed().as_micros() as u64,&worker,&controller,&repair){crate::services::send_status(connection,seq,&report).await?;}
+                if let Some((seq,report))=services.report(start.elapsed().as_micros() as u64,&worker,&controller,&repair){crate::services::send_status(connection,seq,&report).await.context(MediaStage("status_send"))?;}
             }
             Some(audio)=audio_rx.recv()=>{
                 let rate=crate::services::audio_wire_rate(&audio,datagram)?;
                 controller.audio_rate(rate,start.elapsed().as_micros() as u64);
                 worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);
-                crate::services::send_audio(connection,&audio,datagram,audio_frame,&mut audio_seq,&mut pacer,start).await?;
+                crate::services::send_audio(connection,&audio,datagram,audio_frame,&mut audio_seq,&mut pacer,start).await.context(MediaStage("audio_send"))?;
                 audio_frame=audio_frame.wrapping_add(1);
             }
             next=worker.frames.recv(),if pending.is_none()=>{
-                let encoded=match next.ok_or_else(||anyhow!("capture worker stopped"))? {
+                let encoded=match next.ok_or_else(||anyhow!("capture worker stopped")).context(MediaStage("capture_channel"))? {
                     Ok(frame)=>frame,
                     Err(error)=>{
                         if let Some(issue)=error.downcast_ref::<crate::config::EncoderIssue>().copied().or_else(||first_encoded.then(||crate::config::EncoderIssue::startup(video,false))){
@@ -1328,8 +1330,8 @@ async fn send_worker(
                 let handoff_us=encoded.ready_at.map(|ready|ready.elapsed().as_micros() as u64);
                 handoff_peak_us=handoff_peak_us.max(handoff_us);
                 let bytes=encoded.bytes;
-                let chunk=crate::subframe::flags(&bytes)?;
-                let (keyframe,ends)=if let Some((_,_,key))=chunk{(key,Vec::new())}else{crate::h264::video_layout(&bytes,payload_limit,video.codec)?};
+                let chunk=crate::subframe::flags(&bytes).context(MediaStage("chunk_header"))?;
+                let (keyframe,ends)=if let Some((_,_,key))=chunk{(key,Vec::new())}else{crate::h264::video_layout(&bytes,payload_limit,video.codec).context(MediaStage("picture_layout"))?};
                 if first_encoded{log::info!(target:crate::diagnostics::TARGET,"video_output chunked={} codec={:?}",chunk.is_some(),video.codec);log::info!(target:crate::diagnostics::TARGET,"first_encoded_frame bytes={} keyframe={keyframe} slice_aligned={}",bytes.len(),!ends.is_empty());first_encoded=false;}
                 if changed && video.codec==crate::config::VideoCodec::Av1 && !keyframe {
                     key_requests.abandon(&mut repair,&mut outbox);
@@ -1459,7 +1461,7 @@ async fn send_worker(
                     outbox.pop_at(index);wake=Instant::now();continue;
                 }
                 if pending.is_none() && services.cursor_pending() {
-                    let offset=services.cursor_packet(datagram,&mut packet)?;
+                    let offset=services.cursor_packet(datagram,&mut packet).context(MediaStage("cursor_packet"))?;
                     let at=pacer.schedule(now,packet.len()+64)?;
                     if at>now {wake=start+Duration::from_micros(at);continue;}
                     let _=crate::deadline::host_send(connection,&packet,Instant::now()+Duration::from_millis(100)).await?;
@@ -1492,7 +1494,7 @@ async fn send_worker(
                 let sent_at=start.elapsed().as_micros() as u64;
                 let sent=crate::deadline::host_send(connection,&packet,start+Duration::from_micros(sending.expires())).await?;
                 controller.queued(began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,start.elapsed().as_micros() as u64);
-                if sent{controller.sent(sequence,packet.len()+64,sent_at)?;outbox.original_sent(packet.len()+64,sent_at);}else{controller.abandoned(sequence)?;}
+                if sent{controller.sent(sequence,packet.len()+64,sent_at).context(MediaStage("send_accounting"))?;outbox.original_sent(packet.len()+64,sent_at);}else{controller.abandoned(sequence)?;}
                 sequence=sequence.wrapping_add(1);
                 if !sent{
                     if sent_at>=expiry_log_at{
@@ -1521,10 +1523,10 @@ async fn send_worker(
             }
             _=tokio::time::sleep_until(tokio::time::Instant::from_std(start+Duration::from_micros(tick.unwrap_or(0)))),if tick.is_some()=>{}
             received=connection.read(&mut feedback,None)=>{
-                let length=received.inspect_err(|e|crate::diagnostics::transport_error("host_read",e))?;let (header,payload)=Header::decode(&feedback[..length])?;
+                let length=received.inspect_err(|e|crate::diagnostics::transport_error("host_read",e))?;let (header,payload)=Header::decode(&feedback[..length]).context(MediaStage("feedback_header"))?;
                 ensure!(length<=usize::from(datagram),"oversized feedback");
                 if header.channel==Channel::Clipboard{let _=clip_tx.try_send((header.sequence,payload.to_vec()));continue;}
-                if header.channel==Channel::Control{services.apply(&worker,header.sequence,payload,&audio_tx)?;if let Some((seq,report))=services.report(start.elapsed().as_micros() as u64,&worker,&controller,&repair){crate::services::send_status(connection,seq,&report).await?;}continue;}
+                if header.channel==Channel::Control{services.apply(&worker,header.sequence,payload,&audio_tx).context(MediaStage("control_apply"))?;if let Some((seq,report))=services.report(start.elapsed().as_micros() as u64,&worker,&controller,&repair){crate::services::send_status(connection,seq,&report).await.context(MediaStage("status_send"))?;}continue;}
                 ensure!(header.channel==Channel::Feedback,"unexpected session feedback channel");
                 if payload==[1] || (payload==[AV1_FULL_IDR] && video.codec==crate::config::VideoCodec::Av1){
                     let urgent=payload==[AV1_FULL_IDR] && !worker.meters.av1_full.swap(true,Ordering::Release);if urgent{
@@ -1540,7 +1542,7 @@ async fn send_worker(
                     }else{key_requests.coalesced+=1;}
                     continue;
                 }
-                let report=Feedback::decode(payload)?;let old=controller.bitrate();let now=start.elapsed().as_micros() as u64;
+                let report=Feedback::decode(payload).context(MediaStage("feedback_decode"))?;let old=controller.bitrate();let now=start.elapsed().as_micros() as u64;
                 controller.feedback(report,now).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=feedback_window"))?;repair.level(controller.parity_rows(),now);
                 outbox.acknowledge(report.ack);
                 repair.observe_delivery(report.ack);

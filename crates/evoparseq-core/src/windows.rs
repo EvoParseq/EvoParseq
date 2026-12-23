@@ -564,6 +564,15 @@ impl<F: FnOnce() -> windows::core::Result<()>> Drop for Acquired<F> {
 }
 
 #[derive(Debug)]
+pub(crate) struct CaptureOutputDeadline;
+impl std::fmt::Display for CaptureOutputDeadline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("capture/encoder produced no output before deadline")
+    }
+}
+impl std::error::Error for CaptureOutputDeadline {}
+
+#[derive(Debug)]
 struct FrameStateLost;
 impl std::fmt::Display for FrameStateLost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1658,10 +1667,7 @@ impl Capture {
         unsafe {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                ensure!(
-                    Instant::now() < deadline,
-                    "capture/encoder produced no output before deadline"
-                );
+                ensure!(Instant::now() < deadline, CaptureOutputDeadline);
                 let event = if self.input_ready {
                     METransformNeedInput.0 as u32
                 } else {

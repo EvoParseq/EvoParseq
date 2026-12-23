@@ -570,7 +570,10 @@ struct StallBudget(u8);
 impl StallBudget {
     fn take(&mut self, codec: crate::config::VideoCodec, error: &anyhow::Error) -> Option<u8> {
         if self.0 >= 2
-            || codec != crate::config::VideoCodec::Av1
+            || !matches!(
+                codec,
+                crate::config::VideoCodec::Av1 | crate::config::VideoCodec::Hevc
+            )
             || !error.is::<crate::amf::OutputStall>()
         {
             return None;
@@ -581,15 +584,33 @@ impl StallBudget {
 }
 #[cfg(all(test, feature = "native-encoders"))]
 #[test]
-fn stall_budget_is_per_session_and_accepts_only_amf_av1_deadlines() {
+fn stall_budget_is_per_session_and_accepts_only_amf_av1_and_hevc_deadlines() {
     use crate::config::VideoCodec::*;
     let mut budget = StallBudget::default();
     let timeout = anyhow::Error::new(crate::amf::OutputStall).context("capture");
-    assert_eq!(budget.take(Hevc, &timeout), None);
+    assert_eq!(budget.take(H264, &timeout), None);
+    let mut hevc = StallBudget::default();
+    assert_eq!(hevc.take(Hevc, &timeout), Some(1));
+    assert_eq!(hevc.take(Hevc, &timeout), Some(2));
+    assert_eq!(hevc.take(Hevc, &timeout), None);
     assert_eq!(budget.take(Av1, &anyhow::anyhow!("other")), None);
     assert_eq!(budget.take(Av1, &timeout), Some(1));
     assert_eq!(budget.take(Av1, &timeout), Some(2));
     assert_eq!(budget.take(Av1, &timeout), None);
+}
+fn take_capture_deadline(used: &mut bool, error: &anyhow::Error) -> bool {
+    error.is::<crate::windows::CaptureOutputDeadline>() && !std::mem::replace(used, true)
+}
+#[test]
+fn capture_deadline_reopens_once_only_for_output_stalls() {
+    let mut used = false;
+    assert!(!take_capture_deadline(
+        &mut used,
+        &anyhow::anyhow!("timeout")
+    ));
+    let stall = anyhow::Error::new(crate::windows::CaptureOutputDeadline);
+    assert!(take_capture_deadline(&mut used, &stall));
+    assert!(!take_capture_deadline(&mut used, &stall));
 }
 pub struct Desktop {
     #[cfg(feature = "native-encoders")]
@@ -602,6 +623,7 @@ pub struct Desktop {
     epoch: u32,
     recoveries: u8,
     frame_reset_used: bool,
+    deadline_reopened: bool,
     first_physical: Option<Instant>,
     // Last: retain display power through capture and owned-monitor cleanup.
     _power: crate::display_power::DisplayPower,
@@ -621,6 +643,7 @@ impl Desktop {
             epoch: 0,
             recoveries: 0,
             frame_reset_used: false,
+            deadline_reopened: false,
             first_physical: None,
             _power: power,
         };
@@ -1114,10 +1137,10 @@ impl Desktop {
         #[cfg(feature = "native-encoders")]
         if let Err(error) = &result {
             if let Some(attempt) = self.stalls.take(self.video.codec, error) {
-                if attempt == 2 {
+                if attempt == 2 && self.video.codec == crate::config::VideoCodec::Av1 {
                     self.meters.av1_full.store(true, Ordering::Release);
                 }
-                log::warn!(target:crate::diagnostics::TARGET,"amf_recovery=started reason=output_deadline attempt={attempt}");
+                log::warn!(target:crate::diagnostics::TARGET,"amf_recovery=started reason=output_deadline attempt={attempt} codec={:?}",self.video.codec);
                 // Reopen on the owning worker. Keep the display, transport and
                 // input session alive. The epoch boundary forces a new key.
                 self.reopen()?;
@@ -1208,6 +1231,14 @@ impl Source for Desktop {
             return Ok(None);
         }
         match result {
+            // The outer capture loop exhausted its output deadline. Normal
+            // static-desktop timeouts return Ok(None) and never reach here.
+            Err(error) if take_capture_deadline(&mut self.deadline_reopened, &error) => {
+                log::warn!(target:crate::diagnostics::TARGET,"capture_recovery=started reason=output_deadline");
+                self.reopen()?;
+                log::info!(target:crate::diagnostics::TARGET,"capture_recovery=completed reason=output_deadline");
+                Ok(None)
+            }
             Err(error) if take_frame_reset(&error, &mut self.frame_reset_used) => {
                 log::warn!(target:crate::diagnostics::TARGET,"capture_recovery=started reason=dxgi_frame_state");
                 self.reopen()?;

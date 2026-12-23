@@ -109,6 +109,80 @@ fn submit_current(
     ))
 }
 
+fn render_error(stage: &'static str, error: &anyhow::Error) {
+    if !crate::event_log::enabled() {
+        return;
+    }
+    let surface = error
+        .downcast_ref::<wgpu::SurfaceError>()
+        .map(|e| format!("{e:?}"));
+    let status = error
+        .downcast_ref::<video_vulkan::RejectedPicture>()
+        .map(|r| r.0);
+    let vk = error.downcast_ref::<ash::vk::Result>().map(|r| r.as_raw());
+    crate::event_log::record(
+        "WARN",
+        "linux_video_error",
+        serde_json::json!({
+            "stage":stage,"surface":surface,"picture_status":status,"vk_result":vk
+        }),
+    );
+}
+
+// Do not turn timeouts, device loss or malformed input into an IDR loop.
+fn decode_step<T>(
+    window: &Window,
+    generation: u64,
+    stage: &'static str,
+    result: Result<T>,
+) -> Result<Option<T>> {
+    let error = match result {
+        Ok(value) => return Ok(Some(value)),
+        Err(error) => error,
+    };
+    render_error(stage, &error);
+    if error.is::<video_vulkan::RejectedPicture>() {
+        let mut queue = window.frames.lock().unwrap();
+        if queue.reset_generation != generation || queue.recover(Instant::now()) {
+            return Ok(None);
+        }
+    }
+    Err(error)
+}
+
+#[test]
+fn rejected_picture_requests_one_key_and_ignores_stale_status() {
+    let window = Window::new(Default::default());
+    let mut queue = window.frames.lock().unwrap();
+    assert!(queue.report.adaptive_display_catch_up);
+    assert!(queue.submit_native_codec(vec![1], true, true, 0, crate::video_stream::Codec::Hevc));
+    let generation = queue.reset_generation;
+    drop(queue);
+    let reject = || {
+        decode_step::<()>(
+            &window,
+            generation,
+            "test",
+            Err(video_vulkan::RejectedPicture(-1).into()),
+        )
+    };
+    assert!(reject().unwrap().is_none());
+    assert!(reject().unwrap().is_none());
+    let mut queue = window.frames.lock().unwrap();
+    assert_eq!(queue.reset_generation, generation + 1);
+    assert!(queue.report.waiting_for_idr);
+    assert!(queue.take_keyframe_request(Instant::now()).is_some());
+    assert!(queue.take_keyframe_request(Instant::now()).is_none());
+    drop(queue);
+    assert!(
+        decode_step::<()>(&window, generation, "test", Err(anyhow::anyhow!("timeout"))).is_err()
+    );
+    assert_eq!(
+        decode_step(&window, generation, "test", Ok(2)).unwrap(),
+        Some(2)
+    );
+}
+
 fn receive(
     window: &Window,
     settings: Settings,
@@ -241,6 +315,7 @@ fn recover_surface(
 struct PlaybackStats {
     rates: crate::video_rates::RateSampler,
     last_present: Option<Instant>,
+    surface_recoveries: u64,
     display: crate::video_output::Snapshot,
 }
 impl PlaybackStats {
@@ -399,7 +474,9 @@ pub fn run(
         let mut sample = Instant::now();
         let mut stats = PlaybackStats::default();
         while !window.closing.load(Ordering::Acquire) {
-            native.dispatch()?;
+            native
+                .dispatch()
+                .inspect_err(|e| render_error("wayland_dispatch", e))?;
             let extent = native.buffer_size();
             if (config.width, config.height) != extent {
                 (config.width, config.height) = extent;
@@ -407,13 +484,29 @@ pub fn run(
             }
             let now = Instant::now();
             if now >= sample {
-                let mut snapshot = window.frames.lock().unwrap().report.clone();
-                decoder.available()?;
+                if decode_step(&window, generation, "completion", decoder.available())?.is_none() {
+                    decoder.reset_stream();
+                    continue;
+                }
+                let mut snapshot = {
+                    let mut queue = window.frames.lock().unwrap();
+                    queue.report.frames_decoded = decoder.decoded;
+                    queue.check_recovery(now);
+                    queue.report.clone()
+                };
                 decoder.snapshot(&mut snapshot);
+                let catch_ups = snapshot.adaptive_display_catch_up_activations;
                 stats.publish(&window, now, snapshot);
                 if crate::event_log::enabled() {
                     let mut data = session_sample(&window, extent, native.size, native.source);
                     data["wayland"] = native.sample();
+                    data["vulkan"] = serde_json::json!({
+                        "catch_up_activations":catch_ups,
+                        "picture_status_supported":context.decode_status,
+                        "timeline_sync":context.timeline_sync,
+                        "acquire_timeouts":decoder.acquire_timeouts,
+                        "surface_recoveries":stats.surface_recoveries
+                    });
                     crate::event_log::record("INFO", "linux_session_sample", data);
                 }
                 sample = now + Duration::from_secs(1);
@@ -426,27 +519,42 @@ pub fn run(
                 decoder.last_acquire(),
             )?;
             if reset != generation {
-                decoder = Decoder::for_stream(context.clone(), config.format, video.hdr, requested);
+                decoder.reset_stream();
                 generation = reset;
             }
             let busy = frame.is_some();
             if let Some(frame) = frame {
-                if decoder.available()? == 0 {
+                let Some(slots) =
+                    decode_step(&window, generation, "slot_poll", decoder.available())?
+                else {
+                    decoder.reset_stream();
+                    continue;
+                };
+                if slots == 0 {
                     let wait = Instant::now();
-                    decoder.wait_for_slot()?;
+                    if decode_step(&window, generation, "slot_wait", decoder.wait_for_slot())?
+                        .is_none()
+                    {
+                        decoder.reset_stream();
+                        continue;
+                    }
                     stats
                         .display
                         .local_timing
                         .decoder_slot_wait
                         .record(wait.elapsed());
                 }
-                let (next_generation, present) =
-                    submit_current(&window, generation, frame, |frame| {
-                        decoder.submit_oriented(&frame.bytes, frame.codec, frame.rotation)
-                    })?;
+                let submitted = submit_current(&window, generation, frame, |frame| {
+                    decoder.submit_oriented(&frame.bytes, frame.codec, frame.rotation)
+                });
+                let Some((next_generation, present)) =
+                    decode_step(&window, generation, "submit", submitted)?
+                else {
+                    decoder.reset_stream();
+                    continue;
+                };
                 if generation != next_generation {
-                    decoder =
-                        Decoder::for_stream(context.clone(), config.format, video.hdr, requested);
+                    decoder.reset_stream();
                     generation = next_generation;
                 } else if present {
                     if let Some(size) = decoder.frame_size() {
@@ -457,6 +565,7 @@ pub fn run(
                     }) {
                         Ok(shown) => shown,
                         Err(err) => {
+                            render_error("present", &err);
                             surface = recover_surface(
                                 err,
                                 surface,
@@ -466,9 +575,12 @@ pub fn run(
                                 video.hdr,
                                 &config,
                             )?;
-                            decoder.present_with(&surface, extent, || {
-                                native.before_present(crate::event_log::enabled())
-                            })?
+                            stats.surface_recoveries += 1;
+                            decoder
+                                .present_with(&surface, extent, || {
+                                    native.before_present(crate::event_log::enabled())
+                                })
+                                .inspect_err(|e| render_error("present_retry", e))?
                         }
                     };
                     if shown {
@@ -478,7 +590,9 @@ pub fn run(
                 }
             }
             let scheduled = (!busy && deadline < sample).then(Instant::now);
-            wait_for_event(&native, &window, &socket, busy, deadline).await?;
+            wait_for_event(&native, &window, &socket, busy, deadline)
+                .await
+                .inspect_err(|e| render_error("wayland_read", e))?;
             if let Some(wait) = scheduled {
                 stats.display.local_timing.audio_wait.record(wait.elapsed());
             }

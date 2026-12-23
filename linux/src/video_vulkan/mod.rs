@@ -35,9 +35,20 @@ pub struct Decoder {
     presented: u64,
     present_call: crate::video_output::Timing,
     acquire: crate::video_output::Timing,
+    pub(crate) acquire_timeouts: u64,
     prepare: crate::video_output::Timing,
     output_depth: Option<u8>,
 }
+
+/// Negative Vulkan result status on a completed decode submission.
+#[derive(Debug)]
+pub(crate) struct RejectedPicture(pub i32);
+impl std::fmt::Display for RejectedPicture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Vulkan rejected picture (status {})", self.0)
+    }
+}
+impl std::error::Error for RejectedPicture {}
 
 struct Frame {
     pipeline: Arc<wgpu::RenderPipeline>,
@@ -136,6 +147,7 @@ impl Decoder {
             presented: 0,
             present_call: Default::default(),
             acquire: Default::default(),
+            acquire_timeouts: 0,
             prepare: Default::default(),
             output_depth: match format {
                 wgpu::TextureFormat::Rgba8Unorm
@@ -159,6 +171,21 @@ impl Decoder {
         decoder.requested = requested;
         decoder
     }
+    // Retire references before the session. Retain the device, pipeline
+    // and cumulative counters across a recovery or generation boundary.
+    pub(crate) fn reset_stream(&mut self) {
+        self.frame = None;
+        self.frames.clear();
+        self.presentation = None;
+        self.session = None;
+        self.selection = Default::default();
+        self.stream = None;
+        self.av1 = None;
+        self.hevc = None;
+        self.completed_in_session = 0;
+        self.acquire.latest_ms = 0.;
+    }
+
     pub fn frame_size(&self) -> Option<(u32, u32)> {
         self.frame.as_ref().map(|frame| frame.size)
     }
@@ -486,7 +513,10 @@ impl Decoder {
         self.acquire.record(acquiring.elapsed());
         let target = match texture {
             Ok(target) => target,
-            Err(wgpu::SurfaceError::Timeout) => return Ok(false),
+            Err(wgpu::SurfaceError::Timeout) => {
+                self.acquire_timeouts += 1;
+                return Ok(false);
+            }
             Err(error) => return Err(error.into()),
         };
         let preparing = std::time::Instant::now();

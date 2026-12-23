@@ -124,6 +124,7 @@ struct Feedback {
     visible_intervals: u64,
     visible_gaps: u64,
     peak_ns: u64,
+    window_peak_ns: u64,
     newest_reply: u64,
 }
 impl Feedback {
@@ -180,6 +181,7 @@ impl Feedback {
             self.visible_intervals += 1;
             self.visible_gaps += gap;
             self.peak_ns = self.peak_ns.max(interval);
+            self.window_peak_ns = self.window_peak_ns.max(interval);
             if serial == prev + 1 {
                 self.consecutive += 1;
                 self.gaps += gap;
@@ -213,6 +215,7 @@ fn feedback_does_not_count_unsampled_commits_as_stalls() {
         (f.visible_intervals, f.visible_gaps, f.peak_ns),
         (3, 2, 33_000_000)
     );
+    assert_eq!(f.window_peak_ns, 33_000_000);
     assert_eq!((f.pending(), f.unsampled, f.refresh_ns), (0, 1, None));
     assert_eq!(f.request(), Some(8));
     assert_eq!(f.request(), Some(9));
@@ -364,13 +367,14 @@ impl Native {
             presentation.feedback(&self.handles.surface, &self.queue.handle(), serial);
         }
     }
-    pub(super) fn sample(&self) -> serde_json::Value {
+    pub(super) fn sample(&mut self) -> serde_json::Value {
+        let window_peak = std::mem::take(&mut self.state.feedback.window_peak_ns);
         let f = &self.state.feedback;
         serde_json::json!({"idle_supported":self.idle.is_some(),"idle_requested":self.inhibitor.is_some(),
         "feedback":self.presentation.as_ref().map(|_|serde_json::json!({
            "submitted":f.submitted,"presented":f.presented,"discarded":f.discarded,
            "pending":f.pending(),"coverage_breaks":f.coverage_breaks,"reordered":f.reordered,"unsampled":f.unsampled,"visible_intervals":f.visible_intervals,
-           "visible_gaps_25ms":f.visible_gaps,"visible_peak_ns":f.peak_ns,
+           "window_peak_ns":(window_peak>0).then_some(window_peak),"visible_gaps_25ms":f.visible_gaps,"visible_peak_ns":f.peak_ns,
            "consecutive":f.consecutive,"gaps_25ms":f.gaps,"refresh_ns":f.refresh_ns
         }))})
     }
