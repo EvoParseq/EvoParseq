@@ -20,6 +20,9 @@ Describe 'Native release packaging' {
                 @($zip.Entries | Where-Object Name -eq 'MIGRATION.md').Count | Should -Be 1
                 @($zip.Entries | Where-Object Name -eq 'SYMPHONIA-MPL-2.0.txt').Count | Should -Be 1
                 @($zip.Entries | Where-Object Name -eq 'SYMPHONIA-NOTICE.txt').Count | Should -Be 1
+                foreach ($name in 'LICENSE','GPU-EXCEPTION.md','THIRD-PARTY.txt') {
+                    @($zip.Entries | Where-Object Name -eq $name).Count | Should -Be 1
+                }
                 $stream = $executables[0].Open()
                 try {
                     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)) | Should -Be $expected
@@ -36,5 +39,47 @@ Describe 'Native release packaging' {
     It 'rejects a version that differs from the executable manifest' {
         Mock Get-Content { '0.0.0' } -ParameterFilter { $Path -eq 'VERSION' }
         { & $packageScript } | Should -Throw '*Native version mismatch*'
+    }
+}
+
+Describe 'Shared Windows license payload' {
+    BeforeAll {
+        $script:licenseScript = Join-Path $packageRoot 'scripts/package-licenses.ps1'
+        $script:noticeNames = @('LICENSE', 'GPU-EXCEPTION.md', 'THIRD-PARTY.txt')
+    }
+
+    It 'provides distinct MSI records for the original documents' {
+        $files = @(& $licenseScript)
+        $files.Count | Should -Be $noticeNames.Count
+        @($files.Id | Sort-Object -Unique).Count | Should -Be $noticeNames.Count
+        foreach ($name in $noticeNames) {
+            $matchesForName = @($files | Where-Object { $_.Name.Split('|')[-1] -eq $name })
+            $matchesForName.Count | Should -Be 1
+            $matchesForName[0].Component | Should -Be 'Documentation'
+            $matchesForName[0].Path | Should -Be (Join-Path $packageRoot $name)
+        }
+    }
+
+    It 'validates the last notice before copying the first' {
+        Mock Get-Item { [pscustomobject]@{Length=0} } -ParameterFilter { $LiteralPath -like '*THIRD-PARTY.txt' }
+        { & $licenseScript -Destination $TestDrive } | Should -Throw '*Empty license file: THIRD-PARTY.txt*'
+        Test-Path (Join-Path $TestDrive 'LICENSE') | Should -BeFalse
+    }
+
+    It 'rejects missing directories and preserves existing files' {
+        $path = Join-Path $TestDrive 'not-a-folder'
+        { & $licenseScript -Destination $path } | Should -Throw '*existing directory*'
+        Test-Path $path | Should -BeFalse
+        Set-Content -LiteralPath $path -Value 'preserve'
+        { & $licenseScript -Destination $path } | Should -Throw '*existing directory*'
+        Get-Content -LiteralPath $path | Should -Be 'preserve'
+    }
+
+    It 'copies the same license bytes into a ZIP staging directory' {
+        & $licenseScript -Destination $TestDrive
+        foreach ($name in $noticeNames) {
+            (Get-FileHash (Join-Path $TestDrive $name)).Hash |
+                Should -Be (Get-FileHash (Join-Path $packageRoot $name)).Hash
+        }
     }
 }

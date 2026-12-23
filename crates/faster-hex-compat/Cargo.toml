@@ -3,7 +3,7 @@ name = "faster-hex"
 version = "0.10.99"
 edition = "2021"
 rust-version = "1.95"
-license = "MIT"
+license = "GPL-3.0-only"
 publish = false
 description = "EvoParseq's narrow Nostr 0.45 hex compatibility adapter"
 

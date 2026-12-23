@@ -79,6 +79,28 @@ jobs:
       - name: Prepare isolated native release package
         shell: pwsh
         run: ./scripts/package-next.ps1 -Component Client
+      - name: Verify the portable client and ZIP include the original license bytes
+        shell: python
+        run: |
+          from pathlib import Path
+          import subprocess
+          import zipfile
+
+          files = {f: Path(f).read_bytes() for f in ("LICENSE", "GPU-EXCEPTION.md", "THIRD-PARTY.txt")}
+          exe = Path("dist/experimental-client/EvoParseq.exe").resolve()
+          exported = subprocess.check_output([exe, "--licenses"], timeout=30)
+          if exported != b"\n".join(files.values()):
+              raise SystemExit("Portable client license export differs from source")
+          archive, = Path("dist/next-release").glob("EvoParseq-Client-*.zip")
+          with zipfile.ZipFile(archive) as package:
+              for name, contents in files.items():
+                  if package.read(name) != contents:
+                      raise SystemExit(f"Incorrect license file in client ZIP: {name}")
+      - name: Archive the exact project sources alongside the release candidate
+        shell: pwsh
+        run: |
+          git archive --format=zip --prefix=EvoParseq/ --output=dist/next-release/EvoParseq-project-source.zip HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Project source archive failed' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: EvoParseq-native-client-win64

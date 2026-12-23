@@ -34,6 +34,25 @@ allow = [
 # to the actual versions instead of allowing CC0 for every future dependency.
 # See host/THIRD_PARTY_NOTICES.md. Advisory/source checks remain mandatory.
 exceptions = [
+    # First-party crates only. No global GPL allowance for dependencies.
+    { crate = "evoparseq", allow = ["GPL-3.0-only"] },
+    { crate = "evoparseq-client", allow = ["GPL-3.0-only"] },
+    { crate = "evoparseq-core", allow = ["GPL-3.0-only"] },
+    { crate = "evoparseq-desktop-linux", allow = ["GPL-3.0-only"] },
+    { crate = "evoparseq-host", allow = ["GPL-3.0-only"] },
+    { crate = "evoparseq-host-interop", allow = ["GPL-3.0-only"] },
+    { crate = "evoparseq-host-interop-armv7", allow = ["GPL-3.0-only"] },
+    { crate = "evoparseq-lowlat", allow = ["GPL-3.0-only"] },
+    { crate = "evoparseq-native-decode-sys", allow = ["GPL-3.0-only"] },
+    { crate = "evoparseq-native-encode-sys", allow = ["GPL-3.0-only"] },
+    { crate = "evoparseq-pq-probe", allow = ["GPL-3.0-only"] },
+    { crate = "evoparseq-qos-test", allow = ["GPL-3.0-only"] },
+    { crate = "evoparseq-socket-qos", allow = ["GPL-3.0-only"] },
+    { crate = "evoparseq-turn-integration", allow = ["GPL-3.0-only"] },
+    { crate = "evoparseq-tv", allow = ["GPL-3.0-only"] },
+    { crate = "evoparseq-video", allow = ["GPL-3.0-only"] },
+    { crate = "faster-hex@=0.10.99", allow = ["GPL-3.0-only"] },
+    # Upstream exceptions
     { crate = "bitcoin-consensus-encoding@=1.3.0", allow = ["CC0-1.0"] },
     { crate = "bitcoin-internals@=0.6.0", allow = ["CC0-1.0"] },
     { crate = "bitcoin-internals@=0.7.0", allow = ["CC0-1.0"] },

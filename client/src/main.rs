@@ -1,5 +1,18 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--licenses")) {
+        print!(
+            "{}",
+            concat!(
+                include_str!("../../LICENSE"),
+                "\n",
+                include_str!("../../GPU-EXCEPTION.md"),
+                "\n",
+                include_str!("../../THIRD-PARTY.txt")
+            )
+        );
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--version") {
         println!(
             "EvoParseq {} / EvoParseq protocol",
