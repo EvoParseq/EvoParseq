@@ -848,10 +848,38 @@ fn retry_after_work(shared: &Shared, frame: &Frame) -> bool {
 }
 #[cfg(evoparseq_product)]
 fn can_finish_previous(frame: &Frame, now: Instant) -> bool {
+    // Native AV1 has already finished reconstruction at this point. Only
+    // retry the existing backbuffer with DO_NOT_WAIT and playout slack.
+    // Keep the longer reserve for paths with outstanding reconstruction.
+    let reserve = if frame.codec == crate::video_stream::Codec::Av1 && frame.picture {
+        Duration::from_millis(2)
+    } else {
+        Duration::from_millis(5)
+    };
     !frame.idr
         && frame
             .present_at
-            .is_some_and(|at| at.saturating_duration_since(now) >= Duration::from_millis(5))
+            .is_some_and(|at| at.saturating_duration_since(now) >= reserve)
+}
+#[cfg(all(test, evoparseq_product))]
+#[test]
+fn av1_retry_needs_slack_and_never_precedes_random_access() {
+    use crate::video_stream::Codec;
+    let now = Instant::now();
+    let mut q = Queue::default();
+    assert!(q.submit_codec(vec![1], true, true, 0, Codec::Av1));
+    let mut frame = q.pop().unwrap();
+    frame.present_at = Some(now + Duration::from_millis(2));
+    assert!(!can_finish_previous(&frame, now));
+    frame.idr = false;
+    frame.picture = true;
+    assert!(can_finish_previous(&frame, now));
+    assert!(!can_finish_previous(&frame, now + Duration::from_micros(1)));
+    frame.picture = false;
+    assert!(!can_finish_previous(&frame, now));
+    frame.picture = true;
+    frame.codec = Codec::Hevc;
+    assert!(!can_finish_previous(&frame, now));
 }
 #[cfg(all(test, evoparseq_product))]
 #[test]

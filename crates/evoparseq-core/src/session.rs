@@ -1918,7 +1918,9 @@ async fn receive_frames(
             cadence.packet(now);
             if ack.previous&3==1 && header.part>=2{cadence.force(now);}
         }
-        assembly.push(header,payload,now).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=reassembly"))?;
+        assembly.push_with_path(header,payload,now,|| {
+            if cfg!(windows) && av1 { services.repair_path() } else { None }
+        }).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=reassembly"))?;
         for sequence in assembly.take_recovered(){
             timing.repaired_by_fec+=1;
             if ack.observe(sequence){if ack.newest==Some(sequence){newest_at=now;}cadence.force(now);}

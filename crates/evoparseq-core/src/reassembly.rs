@@ -32,6 +32,7 @@ struct Slot {
     deadline: u64,
     started: u64,
     seen_end: u16,
+    gap_due: u64,
     tail_observed: Option<u64>,
     burst_due: Option<u64>,
     burst_seen: bool,
@@ -60,11 +61,12 @@ impl Slot {
 
     fn repair_at(&self) -> Option<u64> {
         self.assembly.as_ref()?;
-        if self.cursor < self.seen_end {
-            Some(self.started.saturating_add(2_000))
-        } else {
-            self.tail_observed.map(|at| at.saturating_add(2_000))
+        let tail = self.tail_observed.map(|at| at.saturating_add(2_000));
+        if self.cursor >= self.seen_end {
+            return tail;
         }
+        let due = self.started.saturating_add(2_000).max(self.gap_due);
+        Some(tail.map_or(due, |at| at.min(due)))
     }
     fn storage(&self) -> usize {
         self.complete.as_ref().map_or_else(
@@ -286,6 +288,16 @@ impl Window {
         self.recovered.drain(..)
     }
     pub fn push(&mut self, h: Header, payload: &[u8], now: u64) -> Result<()> {
+        self.push_with_path(h, payload, now, || None)
+    }
+
+    pub(crate) fn push_with_path(
+        &mut self,
+        h: Header,
+        payload: &[u8],
+        now: u64,
+        path: impl FnOnce() -> Option<(u64, u64)>,
+    ) -> Result<()> {
         h.validate(payload.len())?;
         ensure!(
             matches!(h.channel, Channel::Video | Channel::Parity),
@@ -353,6 +365,7 @@ impl Window {
                     deadline: now.saturating_add(budget),
                     started: now,
                     seen_end: 0,
+                    gap_due: 0,
                     tail_observed: None,
                     burst_due: None,
                     burst_seen: false,
@@ -388,13 +401,27 @@ impl Window {
             .as_mut()
             .unwrap()
             .limit(ENCODED_BYTES.saturating_sub(other));
+        let had_gap = self.slots[index].cursor < self.slots[index].seen_end;
         let result = self.insert(index, h, payload, now);
         if result.as_ref().is_err_and(|e| e.is::<StorageFull>()) || self.storage() > ENCODED_BYTES {
             self.trace_reset("storage_limit", now);
             self.require_keyframe();
             return Ok(());
         }
-        result
+        result?;
+        let slot = &mut self.slots[index];
+        // A late hole can appear after the unit's initial reorder grace.
+        // Give in-flight data/parity at most 1 ms on a measured fast path.
+        // Never restart the clock on duplicates or progress in an open gap.
+        if !had_gap && slot.assembly.is_some() && slot.cursor < slot.seen_end {
+            slot.gap_due = match path() {
+                Some((rtt @ 1..=2_000, 0..=1_000)) => now
+                    .saturating_add(rtt.min(1_000))
+                    .min(slot.deadline.saturating_sub(4_000)),
+                _ => 0,
+            };
+        }
+        Ok(())
     }
     fn insert(&mut self, index: usize, h: Header, payload: &[u8], now: u64) -> Result<()> {
         let slot = &mut self.slots[index];
@@ -498,7 +525,7 @@ impl Window {
         let mut out = [0; 8];
         let mut len = 0;
         for slot in &self.slots {
-            if now.saturating_sub(slot.started) < 2_000 {
+            if slot.repair_at().is_none_or(|due| now < due) {
                 continue;
             }
             let Some(a) = &slot.assembly else {
@@ -781,6 +808,39 @@ mod tests {
         w.push(h(1, 1, true), data[1], 1).unwrap();
         assert_eq!(w.take_recovered().collect::<Vec<_>>(), vec![3, 5]);
         assert_eq!(w.ready().unwrap().bytes, b"aaabcc");
+    }
+    #[test]
+    fn late_gap_grace_applies_to_ack_and_timer_without_delaying_output() {
+        let mut w = Window::new(100_000).unwrap();
+        w.push(h(1, 0, true), b"a", 0).unwrap();
+        w.push_with_path(h(1, 2, true), b"c", 5000, || Some((1500, 300)))
+            .unwrap();
+        w.push_with_path(h(1, 2, true), b"c", 5500, || panic!("duplicate"))
+            .unwrap();
+        assert_eq!(w.next_repair_us(0), Some(6000));
+        assert_eq!(w.poll_repair(5999, Some(6000), &mut 0).1, 0);
+        assert_eq!(w.missing(6000).1, 1);
+        w.push(h(1, 1, true), b"b", 6000).unwrap();
+        assert_eq!(w.ready().unwrap().bytes, b"abc");
+        assert_eq!(w.next_repair_us(0), None);
+    }
+    #[test]
+    fn reorder_grace_preserves_deadlines_and_unknown_paths() {
+        for (path, due) in [
+            (None, 2000),
+            (Some((0, 0)), 2000),
+            (Some((2001, 0)), 2000),
+            (Some((500, 1001)), 2000),
+            (Some((500, 0)), 6000),
+        ] {
+            let mut w = Window::new(10_000).unwrap();
+            w.push(h(1, 0, true), b"a", 0).unwrap();
+            w.push_with_path(h(1, 2, true), b"c", 5800, || path)
+                .unwrap();
+            assert_eq!(w.next_repair_us(0), Some(due));
+            w.push(h(1, 1, true), b"b", 5900).unwrap();
+            assert_eq!(w.ready().unwrap().bytes, b"abc");
+        }
     }
     #[test]
     fn nacks_are_bounded_reorder_tolerant_and_wrap_safe() {
