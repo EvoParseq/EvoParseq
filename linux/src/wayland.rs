@@ -17,10 +17,14 @@ use wayland_client::{
 };
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols::wp::{
+    idle_inhibit::zv1::client::{
+        zwp_idle_inhibit_manager_v1 as idle_manager, zwp_idle_inhibitor_v1 as inhibitor,
+    },
     pointer_constraints::zv1::client::{
         zwp_confined_pointer_v1 as confined, zwp_locked_pointer_v1 as locked,
         zwp_pointer_constraints_v1 as constraints,
     },
+    presentation_time::client::{wp_presentation, wp_presentation_feedback as feedback},
     relative_pointer::zv1::client::{
         zwp_relative_pointer_manager_v1 as relative_manager, zwp_relative_pointer_v1 as relative,
     },
@@ -92,13 +96,79 @@ pub struct Native {
     pub size: (u32, u32),
     shortcuts: Option<crate::wayland_keys::Shortcuts>,
     queue: EventQueue<State>,
+    presentation: Option<wp_presentation::WpPresentation>,
+    idle: Option<idle_manager::ZwpIdleInhibitManagerV1>,
+    inhibitor: Option<inhibitor::ZwpIdleInhibitorV1>,
     state: State,
     fullscreen: bool,
     top: Option<xdg_toplevel::XdgToplevel>,
     child: Option<wl_subsurface::WlSubsurface>,
     viewport: Option<wp_viewport::WpViewport>,
 }
+// At most one outstanding protocol object. A compositor that never
+// replies cannot stall the stream or build up pending feedback requests.
+#[derive(Default)]
+struct Feedback {
+    pending: bool,
+    submitted: u64,
+    requested: u64,
+    presented: u64,
+    discarded: u64,
+    last: Option<(u64, u64)>,
+    consecutive: u64,
+    gaps: u64,
+    refresh_ns: Option<u32>,
+}
+impl Feedback {
+    fn request(&mut self) -> bool {
+        self.submitted += 1;
+        if self.pending {
+            return false;
+        }
+        self.pending = true;
+        self.requested = self.submitted;
+        true
+    }
+    fn complete(&mut self, time: Option<(u64, u32)>) {
+        self.pending = false;
+        if let Some((ns, refresh)) = time {
+            self.presented += 1;
+            self.refresh_ns = (refresh != 0).then_some(refresh);
+            if let Some((prev, last)) = self.last.replace((self.requested, ns))
+                && self.requested == prev + 1
+                && ns > last
+            {
+                self.consecutive += 1;
+                self.gaps += u64::from(ns - last >= 25_000_000);
+            }
+        } else {
+            self.discarded += 1;
+            self.last = None;
+        }
+    }
+}
+#[test]
+fn feedback_does_not_count_unsampled_commits_as_stalls() {
+    let mut f = Feedback::default();
+    for ms in [1, 17, 50] {
+        assert!(f.request());
+        f.complete(Some((ms * 1_000_000, 16_666_667)));
+    }
+    assert!(f.request());
+    assert!(!f.request());
+    f.complete(Some((66_000_000, 0)));
+    assert!(f.request());
+    f.complete(Some((150_000_000, 0)));
+    assert!(f.request());
+    f.complete(None);
+    assert_eq!(
+        (f.presented, f.discarded, f.consecutive, f.gaps),
+        (5, 1, 3, 1)
+    );
+    assert_eq!(f.refresh_ns, None);
+}
 struct State {
+    feedback: Feedback,
     target: wl_surface::WlSurface,
     layout: Option<crate::stream_layout::Layout>,
     pointer_inside: bool,
@@ -158,7 +228,10 @@ impl Native {
             viewport.set_destination(w as i32, h as i32);
             Some(viewport)
         });
+        let presentation = globals.bind(q, 1..=1, ()).ok();
+        let idle = globals.bind(q, 1..=1, ()).ok();
         let mut state = State {
+            feedback: Default::default(),
             target,
             layout,
             pointer_inside: layout.is_none(),
@@ -193,6 +266,9 @@ impl Native {
             crate::wayland_keys::Shortcuts::new(connection.clone(), state.target.clone()).ok();
         crate::clipboard::attach(&state.window, &connection);
         Ok(Self {
+            presentation,
+            idle,
+            inhibitor: None,
             shortcuts,
             connection,
             handles,
@@ -205,6 +281,36 @@ impl Native {
             viewport,
             fullscreen: layout.is_some_and(|l| l.fullscreen),
         })
+    }
+    pub(super) fn before_present(&mut self, diagnostics: bool) {
+        if let Some(presentation) = &self.presentation
+            && diagnostics
+            && self.state.feedback.request()
+        {
+            presentation.feedback(&self.handles.surface, &self.queue.handle(), ());
+        }
+    }
+    pub(super) fn sample(&self) -> serde_json::Value {
+        let f = &self.state.feedback;
+        serde_json::json!({"idle_supported":self.idle.is_some(),"idle_requested":self.inhibitor.is_some(),
+        "feedback":self.presentation.as_ref().map(|_|serde_json::json!({
+           "submitted":f.submitted,"presented":f.presented,"discarded":f.discarded,
+           "consecutive":f.consecutive,"gaps_25ms":f.gaps,"refresh_ns":f.refresh_ns
+        }))})
+    }
+    fn set_idle_inhibit(&mut self, enabled: bool) {
+        if !enabled {
+            if let Some(object) = self.inhibitor.take() {
+                object.destroy();
+            }
+        } else if self.inhibitor.is_none()
+            && let Some(manager) = &self.idle
+        {
+            // Inhibit the focused toplevel. The Vulkan subsurface has no
+            // input region and can be recreated independently of focus.
+            self.inhibitor =
+                Some(manager.create_inhibitor(&self.state.target, &self.queue.handle(), ()));
+        }
     }
     pub fn buffer_size(&self) -> (u32, u32) {
         if self.viewport.is_some()
@@ -240,6 +346,7 @@ impl Native {
             .focused
             .store(self.state.focused, Ordering::Release);
         self.size = self.state.size;
+        self.set_idle_inhibit(self.state.focused && self.state.window.ready());
         let window = &self.state.window;
         if let Some(shortcuts) = self.shortcuts.as_mut() {
             shortcuts.update(self.state.focused && window.controls().capture.keyboard());
@@ -312,6 +419,13 @@ impl Native {
 }
 impl Drop for Native {
     fn drop(&mut self) {
+        self.set_idle_inhibit(false);
+        if let Some(manager) = self.idle.take() {
+            manager.destroy();
+        }
+        if let Some(p) = self.presentation.take() {
+            p.destroy();
+        }
         if let Some(child) = self.child.take() {
             self.shortcuts.take();
             if let Some(lock) = self.state.lock.take() {
@@ -368,6 +482,30 @@ macro_rules! events {
         }
     };
 }
+delegate_noop!(State:ignore idle_manager::ZwpIdleInhibitManagerV1);
+delegate_noop!(State:ignore inhibitor::ZwpIdleInhibitorV1);
+delegate_noop!(State:ignore wp_presentation::WpPresentation);
+events!(feedback, WpPresentationFeedback, |s, _object, event, _q| {
+    match event {
+        feedback::Event::Presented {
+            tv_sec_hi,
+            tv_sec_lo,
+            tv_nsec,
+            refresh,
+            ..
+        } => {
+            // Presentation timestamps share a compositor clock, not necessarily
+            // Rust's clock. Only subtract consecutive feedback timestamps.
+            let sec = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
+            let ns = sec
+                .saturating_mul(1_000_000_000)
+                .saturating_add(u64::from(tv_nsec));
+            s.feedback.complete(Some((ns, refresh)));
+        }
+        feedback::Event::Discarded => s.feedback.complete(None),
+        _ => {}
+    }
+});
 events!(xdg_wm_base, XdgWmBase, |_s, wm, event, _q| {
     if let xdg_wm_base::Event::Ping { serial } = event {
         wm.pong(serial);
@@ -715,6 +853,13 @@ fn isolated_linux_wayland_session() {
         assert_eq!(video.size, (1280, 755));
         video.queue.roundtrip(&mut video.state).unwrap();
         video.state.focused = true;
+        session.shown.store(true, Ordering::Release);
+        video.dispatch().unwrap();
+        assert_eq!(video.inhibitor.is_some(), video.idle.is_some());
+        video.state.focused = false;
+        video.dispatch().unwrap();
+        assert!(video.inhibitor.is_none());
+        video.state.focused = true;
         session.panel.change(|s| s.input = ABSOLUTE);
         let pointer = video.state.pointer.clone().unwrap();
         let q = video.queue.handle();
@@ -836,6 +981,10 @@ fn isolated_linux_wayland_session() {
         });
     }
     queue.submit([encoder.finish()]);
+    native.before_present(false);
+    assert!(!native.state.feedback.pending);
+    native.before_present(true);
+    assert_eq!(native.state.feedback.pending, native.presentation.is_some());
     frame.present();
     let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !native.state.focused {
@@ -847,7 +996,17 @@ fn isolated_linux_wayland_session() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     window.panel.change(|s| s.input = ABSOLUTE);
+    window.shown.store(true, Ordering::Release);
     native.dispatch().unwrap();
+    let sample = native.sample();
+    assert_eq!(sample["idle_requested"], native.idle.is_some());
+    assert_eq!(
+        sample["feedback"].is_object(),
+        native.presentation.is_some()
+    );
+    window.shown.store(false, Ordering::Release);
+    native.dispatch().unwrap();
+    assert!(native.inhibitor.is_none());
     assert!(!desktop.active(1));
     *window.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
         permissions: [true, false, false],

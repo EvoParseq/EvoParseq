@@ -381,13 +381,6 @@ impl Drop for WorkerWake {
         }
     }
 }
-#[cfg(evoparseq_product)]
-impl crate::video_output::SampleTime {
-    pub fn record(&mut self, elapsed: Duration) {
-        self.count = self.count.saturating_add(1);
-        self.latest_ms = elapsed.as_secs_f64() * 1000.;
-    }
-}
 #[cfg(all(test, evoparseq_product))]
 #[test]
 fn compact_wait_samples() {
@@ -932,7 +925,9 @@ fn run(
                     // an already queued frame bypasses this wait altogether.
                     if wake.arm() {
                         drop(q);
+                        let waiting = Instant::now();
                         let ready = unsafe { wake.wait(display, audio_wait) };
+                        let elapsed = waiting.elapsed();
                         if let Some(renderer) = session.as_mut().and_then(|s| s.renderer.as_mut()) {
                             match ready {
                                 Ok(DisplayWake::Display) => renderer.latency_slot = true,
@@ -941,6 +936,7 @@ fn run(
                             }
                         }
                         q = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                        q.report.local_timing.display_event_wait.record(elapsed);
                         #[cfg(evoparseq_product)]
                         if let Some(at) = waited {
                             q.report.local_timing.audio_wait.record(at.elapsed());
@@ -3988,7 +3984,7 @@ impl Renderer {
         ready: Instant,
     ) -> Result<Presentation> {
         let dispatched = Instant::now();
-        let (skip, more_input) = {
+        let (skip, successor_due) = {
             let mut q = shared.0.lock().unwrap_or_else(|e| e.into_inner());
             q.report
                 .local_timing
@@ -3996,15 +3992,12 @@ impl Renderer {
                 .record(dispatched.duration_since(ready));
             let skip = q.should_skip_display();
 
-            (
-                skip,
-                q.report.queue_depth > 0 && q.decode_wait(Instant::now()).is_none(),
-            )
+            (skip, q.compute_display_backlog(dispatched))
         };
         // Reference decoding continues. No conversion/output write for stale
         // display updates; no waiting for a monitor on the decoder worker.
         let slot_ready = skip || self.poll_slot(shared);
-        let skipped = skip || (!slot_ready && more_input);
+        let skipped = skip || (!slot_ready && successor_due);
         // A skipped input cannot replace the pending backbuffer. Only the
         // conversion branch below can supersede an earlier display update.
         let result = if skipped {

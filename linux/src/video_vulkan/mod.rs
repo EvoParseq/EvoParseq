@@ -34,6 +34,8 @@ pub struct Decoder {
     completed_in_session: u64,
     presented: u64,
     present_call: crate::video_output::Timing,
+    acquire: crate::video_output::Timing,
+    prepare: crate::video_output::Timing,
     output_depth: Option<u8>,
 }
 
@@ -133,6 +135,8 @@ impl Decoder {
             completed_in_session: 0,
             presented: 0,
             present_call: Default::default(),
+            acquire: Default::default(),
+            prepare: Default::default(),
             output_depth: match format {
                 wgpu::TextureFormat::Rgba8Unorm
                 | wgpu::TextureFormat::Rgba8UnormSrgb
@@ -414,6 +418,12 @@ impl Decoder {
         report.frames_decoded = self.decoded;
         report.frames_presented = self.presented;
         report.local_timing.present_call = self.present_call.clone();
+        report.local_timing.swapchain_acquire = crate::video_output::SampleTime {
+            count: self.acquire.count,
+            latest_ms: self.acquire.latest_ms,
+        };
+        report.local_timing.swapchain_acquire_peak_ms = self.acquire.peak_ms;
+        report.local_timing.presentation_prepare = self.prepare.clone();
         describe_decoder(
             report,
             self.codec,
@@ -442,6 +452,14 @@ impl Decoder {
     /// Present only a freshly selected decoder output. The draw samples the
     /// original planes directly into the swapchain, including color conversion.
     pub fn present(&mut self, surface: &wgpu::Surface<'_>, size: (u32, u32)) -> Result<bool> {
+        self.present_with(surface, size, || {})
+    }
+    pub(crate) fn present_with(
+        &mut self,
+        surface: &wgpu::Surface<'_>,
+        size: (u32, u32),
+        before_present: impl FnOnce(),
+    ) -> Result<bool> {
         let Some(frame) = &self.frame else {
             return Ok(false);
         };
@@ -459,11 +477,15 @@ impl Decoder {
         {
             return Ok(false);
         }
-        let target = match surface.get_current_texture() {
+        let acquiring = std::time::Instant::now();
+        let texture = surface.get_current_texture();
+        self.acquire.record(acquiring.elapsed());
+        let target = match texture {
             Ok(target) => target,
             Err(wgpu::SurfaceError::Timeout) => return Ok(false),
             Err(error) => return Err(error.into()),
         };
+        let preparing = std::time::Instant::now();
         let view = target.texture.create_view(&Default::default());
         let mut commands = self
             .context
@@ -498,6 +520,8 @@ impl Decoder {
         if let Some(sync) = &frame.sync {
             sync.after_submit();
         }
+        self.prepare.record(preparing.elapsed());
+        before_present();
         let start = std::time::Instant::now();
         target.present();
         self.present_call.record(start.elapsed());

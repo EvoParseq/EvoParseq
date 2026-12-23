@@ -87,6 +87,12 @@ pub struct SampleTime {
     pub count: u64,
     pub latest_ms: f64,
 }
+impl SampleTime {
+    pub fn record(&mut self, elapsed: Duration) {
+        self.count = self.count.saturating_add(1);
+        self.latest_ms = elapsed.as_secs_f64() * 1000.;
+    }
+}
 #[derive(Clone, Default, Serialize)]
 pub struct LocalTiming {
     pub vpl_submit: SampleTime,
@@ -98,6 +104,11 @@ pub struct LocalTiming {
     pub decoder_residence: Timing,
     pub surface_dispatch: Timing,
     pub presentation_prepare: Timing,
+    /// Host-side waits, not GPU execution time. Display wait can overlap audio.
+    pub display_event_wait: SampleTime,
+    pub decoder_slot_wait: SampleTime,
+    pub swapchain_acquire: SampleTime,
+    pub swapchain_acquire_peak_ms: f64,
     pub present_call: Timing,
     /// Interval between accepted Present calls; not GPU/scanout timing.
     pub present_interval: Timing,
@@ -179,7 +190,7 @@ impl InFlight {
 }
 
 /// Baseline fixed policy: only omit obsolete display updates when at least
-/// two later compressed messages already await decoding. Never wait for input
+/// two later pictures are due for display. Never wait for input
 /// or discard references. The adaptive policy can tighten this after a late
 /// backlog episode; both policies use the existing bounded queue and worker.
 pub fn skip_display_for_backlog(queued: usize) -> bool {
@@ -369,6 +380,7 @@ pub struct Frame {
 pub struct Queue {
     pub mf_420_fallback: bool,
     pub(crate) compute_playout: bool,
+    submission_lead_us: u32,
     native_call: Option<(NativeOperation, Instant)>,
     pub native_stalled: bool,
     display_catch_up: DisplayCatchUp,
@@ -395,6 +407,7 @@ impl Default for Queue {
         Self {
             mf_420_fallback: false,
             compute_playout: false,
+            submission_lead_us: 2000,
             native_call: None,
             native_stalled: false,
             display_catch_up: Default::default(),
@@ -484,15 +497,32 @@ impl Queue {
     /// Read-only at every output/retry point. History advances only in pop().
     pub fn should_skip_display(&self) -> bool {
         let now = Instant::now();
-        let ready = self
-            .frames
-            .iter()
-            .filter(|f| f.present_at.is_none_or(|at| at <= now))
-            .count();
-        skip_display_for_backlog(ready)
-            || (self.display_catch_up.aggressive && self.compute_display_backlog(now))
+        // Only a due picture can supersede visible output. The decoder
+        // still consumes parameter-only packets and respects FIFO order.
+        let mut pictures = 0;
+        for frame in &self.frames {
+            if frame.present_at.is_some_and(|at| at > now) {
+                break;
+            }
+            if frame.picture {
+                pictures += 1;
+                if skip_display_for_backlog(pictures) {
+                    return true;
+                }
+            }
+        }
+        self.display_catch_up.aggressive && self.compute_display_backlog(now)
     }
-    /// A due picture can supersede an EvoHEVC display update, never its reference.
+    // Vulkan fence residence includes the time until the next fence poll.
+    // Learn the submission lead only from normal picture API service, excluding
+    // slot waits, random access, setup and compositor backpressure.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn observe_submission(&mut self, elapsed: Duration) {
+        let target = (elapsed.as_micros().min(4000) as u32 + 1000).max(2000);
+        self.submission_lead_us = (self.submission_lead_us * 3 + target).div_ceil(4);
+    }
+    /// Only a due picture can supersede output. A decode deadline can be
+    /// earlier than presentation, and a parameter set has no display output.
     pub(crate) fn compute_display_backlog(&self, now: Instant) -> bool {
         self.frames
             .front()
@@ -503,6 +533,7 @@ impl Queue {
             frame.present_at = present_at;
         }
     }
+    #[cfg(any(target_os = "linux", test))]
     pub fn decode_wait(&self, now: Instant) -> Option<Duration> {
         self.decode_wait_for_display(now, false)
     }
@@ -541,7 +572,7 @@ impl Queue {
                 10.
             }
         } else {
-            2.
+            f64::from(self.submission_lead_us) / 1000.
         };
         deadline
             .checked_sub(Duration::from_secs_f64(lead / 1000.))?
@@ -923,6 +954,7 @@ impl Queue {
     pub fn clear(&mut self) {
         self.av1_deferred_refresh = false;
         self.display_catch_up.reset();
+        self.submission_lead_us = 2000;
         self.report.frames_dropped = self
             .report
             .frames_dropped
@@ -1040,10 +1072,39 @@ mod tests {
             queued.present_at = None;
         }
         assert!(queue.should_skip_display());
+        queue.set_last_packet(0, false);
+        assert!(!queue.should_skip_display());
+        queue.frames.front_mut().unwrap().picture = false;
+        assert!(!queue.should_skip_display());
+        queue.set_last_packet(0, true);
+        assert!(!queue.should_skip_display());
+        queue.frames.front_mut().unwrap().picture = true;
+        assert!(queue.should_skip_display());
+        queue.frames.front_mut().unwrap().present_at =
+            Some(Instant::now() + Duration::from_secs(10));
+        assert!(!queue.should_skip_display());
+        queue.frames.front_mut().unwrap().present_at = None;
         assert_eq!(queue.pop().unwrap().timestamp_100ns, 1);
         assert_eq!(queue.pop().unwrap().timestamp_100ns, 2);
     }
     use super::*;
+    #[test]
+    fn early_decode_is_not_a_display_deadline_and_lead_is_bounded() {
+        let mut q = Queue::default();
+        let now = Instant::now();
+        q.submit(&[1], true, false, 0);
+        q.schedule_last(Some(now + Duration::from_millis(6)));
+        assert_eq!(q.decode_wait(now), Some(Duration::from_millis(4)));
+        for _ in 0..40 {
+            q.observe_submission(Duration::from_millis(60));
+        }
+        assert_eq!(q.decode_wait(now), Some(Duration::from_millis(1)));
+        assert!(q.decode_wait(now + Duration::from_millis(2)).is_none());
+        assert!(!q.compute_display_backlog(now + Duration::from_millis(2)));
+        assert!(q.compute_display_backlog(now + Duration::from_millis(6)));
+        q.clear();
+        assert_eq!(q.submission_lead_us, 2000);
+    }
     #[test]
     fn display_backlog_requires_a_due_picture_and_preserves_references() {
         let now = Instant::now();
@@ -1295,7 +1356,10 @@ mod tests {
     fn display_catch_up_drains_bursts_without_losing_the_tail_or_references() {
         let mut queue = Queue::with_display_policy(DisplayCatchUpPolicy::Adaptive);
         let mut identity = 0i64;
-        for burst in [1, 2, 3, 12, 1, 24, 1] {
+        for (burst, header_only) in [1, 2, 3, 12, 1, 24, 1]
+            .into_iter()
+            .flat_map(|len| [(len, false), (len, true)])
+        {
             let first = identity;
             for offset in 0..burst {
                 // Include parameter-set and random-access updates in the
@@ -1303,6 +1367,8 @@ mod tests {
                 let idr = offset == 0;
                 let parameters = offset == 0 || offset == 1;
                 assert!(queue.submit(&[identity as u8], idr, parameters, identity));
+                // Parameter sets may be standalone or prepended to a picture.
+                queue.set_last_packet(0, !(header_only && offset == 1));
                 identity += 1;
             }
             let mut decoded = Vec::new();
@@ -1313,7 +1379,7 @@ mod tests {
             let sample = Instant::now();
             while let Some(frame) = queue.pop_at(sample) {
                 decoded.push((frame.timestamp_100ns, frame.idr, frame.parameters));
-                if !queue.should_skip_display() {
+                if frame.picture && !queue.should_skip_display() {
                     displayed.push(frame.timestamp_100ns);
                 }
                 queue.recycle(frame.bytes);
@@ -1323,8 +1389,14 @@ mod tests {
                 .map(|(offset, id)| (id, offset == 0, offset <= 1))
                 .collect();
             assert_eq!(decoded, expected);
-            assert_eq!(displayed.len(), burst.min(2));
-            assert_eq!(displayed.last(), Some(&(identity - 1)));
+            let pictures: Vec<_> = (first..identity)
+                .filter(|&id| !header_only || id != first + 1)
+                .collect();
+            assert_eq!(displayed, &pictures[pictures.len().saturating_sub(2)..]);
+            if !header_only {
+                assert_eq!(displayed.len(), burst.min(2));
+                assert_eq!(displayed.last(), Some(&(identity - 1)));
+            }
             assert_eq!(queue.report.queue_depth, 0);
             assert_eq!(queue.report.queue_bytes, 0);
             assert_eq!(queue.report.frames_dropped, 0);
@@ -1361,7 +1433,7 @@ mod tests {
             for elapsed in arrivals {
                 let frame = queue.pop_at(now + Duration::from_millis(*elapsed)).unwrap();
                 decoded.push(frame.timestamp_100ns);
-                if !queue.should_skip_display() {
+                if frame.picture && !queue.should_skip_display() {
                     displayed.push(frame.timestamp_100ns);
                 }
                 // Output, retry and original-surface checks must not each add
@@ -1404,7 +1476,12 @@ mod tests {
             &[0, 0, 1, 0x09, 0x80],
         ] {
             let headers = drain(Adaptive, &[0, 50, 100, 150], Some(metadata));
-            assert_eq!(headers.1, fixed.1);
+            assert_eq!(headers.0, fixed.0);
+            assert_eq!(headers.1, [1, 2]);
+            assert_eq!(
+                headers.1,
+                drain(Fixed, &[0, 50, 100, 150], Some(metadata)).1
+            );
             assert_eq!(headers.2, 1);
         }
         let combined = [0, 0, 1, 0x67, 100, 0, 31, 0, 0, 1, 0x41, 0x80];

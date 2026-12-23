@@ -110,9 +110,16 @@ pub struct Meters {
     pub capture_progress: CaptureProgress,
     pub capture: AtomicU32,
     pub encode: AtomicU32,
+    pub acquire_peak: AtomicU32,
+    pub prepare_peak: AtomicU32,
+    pub encode_peak: AtomicU32,
 }
 #[cfg(any(all(windows, feature = "host-capture"), test))]
 impl Meters {
+    pub(crate) fn record_encode(&self, us: u32) {
+        self.encode.store(us, Ordering::Relaxed);
+        self.encode_peak.fetch_max(us, Ordering::Relaxed);
+    }
     // At most one outstanding hint. It describes the next capture, not
     // cumulative delay. A generation change cancels any old hint.
     pub(crate) fn suggest_spacing(&self, extra: u32) {
@@ -381,6 +388,17 @@ mod tests {
         assert_eq!(meters.cursor_composition.load(Ordering::Acquire), 0);
         assert_eq!(meters.cursor_changed.notified().now_or_never(), Some(()));
         assert!(meters.cursor_changed.notified().now_or_never().is_none());
+    }
+    #[test]
+    fn encode_samples_keep_a_window_peak_and_a_latest_value() {
+        let m = Meters::default();
+        for n in [900, 1500, 800] {
+            m.record_encode(n);
+        }
+        assert_eq!(m.encode.load(Ordering::Relaxed), 800);
+        assert_eq!(m.encode_peak.swap(0, Ordering::Relaxed), 1500);
+        m.record_encode(250);
+        assert_eq!(m.encode_peak.load(Ordering::Relaxed), 250);
     }
     #[test]
     fn first_frame_progress_distinguishes_dxgi_waits_and_capture_recovery() {

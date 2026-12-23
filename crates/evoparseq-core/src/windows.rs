@@ -1562,10 +1562,8 @@ impl Capture {
         };
         self.submitted.pop_front();
         self.timestamp_us = Some(stamp);
-        self.meters.encode.store(
-            start.elapsed().as_micros().max(1) as u32,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        self.meters
+            .record_encode(start.elapsed().as_micros().max(1) as u32);
         Ok(Some(bytes))
     }
     pub fn poll_access_unit(&mut self) -> Result<Option<Vec<u8>>> {
@@ -1755,6 +1753,11 @@ impl Capture {
                         if self.frames == 0 {
                             self.meters.capture_progress.captured();
                         }
+                        let preparing = Instant::now();
+                        self.meters.acquire_peak.fetch_max(
+                            preparing.duration_since(captured).as_micros().max(1) as u32,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
                         self.retained = None;
                         let sample = self.allocator.AllocateSample()?;
                         let buffer: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
@@ -1779,6 +1782,10 @@ impl Capture {
                         };
                         sample.SetSampleTime(i64::try_from(captured_at)?)?;
                         sample.SetSampleDuration(self.video.duration_100ns())?;
+                        self.meters.prepare_peak.fetch_max(
+                            preparing.elapsed().as_micros().max(1) as u32,
+                            std::sync::atomic::Ordering::Relaxed,
+                        );
                         self.meters.capture.store(
                             captured.elapsed().as_micros().max(1) as u32,
                             std::sync::atomic::Ordering::Relaxed,
@@ -1793,10 +1800,8 @@ impl Capture {
                         if let Some((bytes, timestamp)) = immediate {
                             self.timestamp_us = Some(timestamp);
                             if let Some(submitted) = self.submitted.pop_front() {
-                                self.meters.encode.store(
-                                    submitted.elapsed().as_micros().max(1) as u32,
-                                    std::sync::atomic::Ordering::Relaxed,
-                                );
+                                self.meters
+                                    .record_encode(submitted.elapsed().as_micros().max(1) as u32);
                                 #[cfg(feature = "nvenc")]
                                 if let Backend::Nvidia(enc) = &self.encoder {
                                     self.cadence.record(
@@ -1815,10 +1820,8 @@ impl Capture {
                         let (bytes, timestamp) = encoder.output()?;
                         self.timestamp_us = Some(timestamp);
                         if let Some(submitted) = self.submitted.pop_front() {
-                            self.meters.encode.store(
-                                submitted.elapsed().as_micros().max(1) as u32,
-                                std::sync::atomic::Ordering::Relaxed,
-                            );
+                            self.meters
+                                .record_encode(submitted.elapsed().as_micros().max(1) as u32);
                         }
                         return Ok(Some(bytes));
                     }

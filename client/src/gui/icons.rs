@@ -200,3 +200,44 @@ mod tests {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+pub(super) struct Startup(pub crate::stream_loading::Frame);
+
+#[cfg(target_os = "linux")]
+impl<M> canvas::Program<M> for Startup {
+    type State = ();
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &Renderer,
+        _: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        use crate::stream_loading::{Segment, ART};
+        let mut frame = Frame::new(renderer, bounds.size());
+        let [o, x, y] = self.0.corners([bounds.width / 2., bounds.height / 2.]);
+        let point = |(u, v): (f32, f32)| {
+            Point::new(
+                o[0] + ((x[0] - o[0]) * u + (y[0] - o[0]) * v) / 128.,
+                o[1] + ((x[1] - o[1]) * u + (y[1] - o[1]) * v) / 128.,
+            )
+        };
+        for layer in &ART {
+            let path = Path::new(|p| {
+                p.move_to(point(layer.start));
+                for segment in layer.segments {
+                    match *segment {
+                        Segment::Line(a) => p.line_to(point(a)),
+                        Segment::Curve(a, b, c) => p.bezier_curve_to(point(a), point(b), point(c)),
+                    }
+                }
+                p.close();
+            });
+            let [r, g, b] = layer.rgb;
+            frame.fill(&path, Color::from_rgb8(r, g, b));
+        }
+        vec![frame.into_geometry()]
+    }
+}

@@ -62,6 +62,8 @@ pub enum Message {
     Opened(window::Id),
     Close(window::Id),
     Tick,
+    #[cfg(target_os = "linux")]
+    AnimateStartup,
     Drag(window::Id),
     Minimize(window::Id),
     Maximize(window::Id),
@@ -938,6 +940,8 @@ impl App {
                     return iced::exit();
                 }
             }
+            #[cfg(target_os = "linux")]
+            Message::AnimateStartup => return Task::none(),
             Message::Tick => return self.tick(),
             #[cfg(target_os = "linux")]
             Message::Drag(id) if self.overlay == Some(id) => {
@@ -1301,6 +1305,21 @@ impl App {
         };
         let windows = Subscription::batch([
             presence,
+            #[cfg(target_os = "linux")]
+            if self.overlay.is_some()
+                && self.active.as_ref().is_some_and(|session| {
+                    !session.window.ready()
+                        && session
+                            .window
+                            .loading
+                            .frame(std::time::Instant::now())
+                            .is_some_and(|f| f.animated)
+                })
+            {
+                iced::time::every(crate::stream_loading::REDRAW).map(|_| Message::AnimateStartup)
+            } else {
+                Subscription::none()
+            },
             window::close_requests().map(Message::Close),
             window::resize_events().map(|(id, size)| Message::Resized(id, size)),
             #[cfg(target_os = "linux")]

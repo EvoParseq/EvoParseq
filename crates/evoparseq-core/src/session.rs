@@ -16,7 +16,7 @@ use crate::{
     reassembly::Window,
     recovery::{Ack, AckCadence},
     route::{Attempt, Failure, Plan},
-    signaling::{session_id, Body, Inbox, Signal},
+    signaling::{automatic::SessionInbox, session_id, Body, Inbox, Signal},
     transport::{Endpoint, Turn, TurnProvider, Unreachable},
 };
 #[cfg(any(feature = "host-capture", test))]
@@ -246,15 +246,16 @@ async fn receive_attempts(
         }
         endpoint.allow_mapping(attempt == Attempt::Direct && provider.port_mapping());
         let mut active = None;
+        let mut signaling = SessionInbox::new(mailbox);
         let result = tokio::select! {result=&mut stop=>result,result=async {
             let mut gathering=match started {Some(g)=>g,None=>endpoint.start_gathering()?};
             let mut local=step("ice_initial_candidates",gathering.initial(&endpoint)).await?;
             gathering.ready(&endpoint,&mut local,Some((&description.candidates,received)));
             let local_candidates=local.candidates.clone();
-            step("nostr_answer_publish",mailbox.send(&Signal::new(id.clone(),Body::Answer {description:local})?)).await?;
+            step("nostr_answer_publish",signaling.local().send(&Signal::new(id.clone(),Body::Answer {description:local})?)).await?;
             let remember=gathering.coordinate(&endpoint,&local_candidates,&description);
             endpoint.prepare_remote(&description)?;
-            let driver=candidates::Driver {endpoint:&endpoint,mailbox:&mut mailbox,gathering,
+            let driver=candidates::Driver {endpoint:&endpoint,mailbox:&mut signaling,gathering,
                 local:crate::candidate_exchange::Snapshot{candidates:local_candidates,complete:false},
                 remote:crate::candidate_exchange::Remote::new(description.candidates.clone())?,session:&id};
             let control=driver.run();tokio::pin!(control);
@@ -282,6 +283,7 @@ async fn receive_attempts(
         match result {
             Err(error) if error.is::<Unreachable>() => {
                 plan.failed(Failure::Unreachable);
+                mailbox = signaling.finish().await?;
             }
             other => return other,
         }
@@ -400,6 +402,21 @@ pub(crate) async fn serve_sessions<F: std::future::Future<Output = Result<Inbox>
     reopen: impl Fn() -> F,
 ) -> Result<()> {
     tokio::pin!(stop);
+    let reopen = &reopen;
+    let reconnect = |observer: Option<std::sync::Arc<crate::host_status::HostStatus>>| async move {
+        if let Some(status) = &observer {
+            status.set_signaling(crate::host_status::Signaling::Unavailable);
+        }
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            if let Ok(mut next) = reopen().await {
+                if let Some(status) = observer {
+                    next.observe(status);
+                }
+                break next;
+            }
+        }
+    };
     loop {
         inbox.lock_client(false);
         inbox.presence(crate::presence::State::Online).await;
@@ -411,32 +428,35 @@ pub(crate) async fn serve_sessions<F: std::future::Future<Output = Result<Inbox>
         let Ok(request) = request else {
             eprintln!("Signaling unavailable. Reconnecting...");
             let observer = inbox.observer();
-            if let Some(status) = &observer {
-                status.set_signaling(crate::host_status::Signaling::Unavailable);
-            }
-            inbox = tokio::select! { result=&mut stop=>return result, inbox=async {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
-                    if let Ok(next)=reopen().await {break next;}
-                }
-            }=>inbox };
-            if let Some(status) = observer {
-                inbox.observe(status);
-            }
+            inbox =
+                tokio::select! {result=&mut stop=>return result, next=reconnect(observer)=>next};
             continue;
         };
         // Own both handles outside the cancellable future. Drop the driver
         // and capture worker before closing DTLS, then the ICE agent.
         inbox.presence(crate::presence::State::Busy).await;
         let mut session = HostSession::default();
+        let observer = inbox.observer();
+        let mut signaling = SessionInbox::new(inbox);
         let outcome = tokio::select! { biased;
             result=&mut stop=>Control::Stop(result),
-            result=session.run(&mut inbox,request,limit,loopback,&start)=>Control::Session(result),
+            result=session.run(&mut signaling,request,limit,loopback,&start)=>Control::Session(result),
         };
         session.close().await;
         if let Control::Session(Err(error)) = &outcome {
             crate::diagnostics::observe_error(error);
         }
+        inbox = match signaling.finish().await {
+            Ok(restored) => restored,
+            Err(error) => {
+                crate::diagnostics::observe_error(&error);
+                if let Control::Stop(result) = outcome {
+                    return result;
+                }
+                inbox = tokio::select! {result=&mut stop=>return result, next=reconnect(observer)=>next};
+                continue;
+            }
+        };
         match outcome {
             Control::Stop(result) => {
                 inbox.presence(crate::presence::State::Offline).await;
@@ -474,12 +494,13 @@ impl HostSession {
     }
     async fn run(
         &mut self,
-        mailbox: &mut Inbox,
+        signaling: &mut SessionInbox,
         request: Signal,
         limit: Video,
         loopback: bool,
         start: &impl Fn(crate::config::Stream) -> Worker,
     ) -> Result<()> {
+        let mailbox = signaling.local();
         let Body::Connect {
             route: requested,
             stream,
@@ -544,7 +565,7 @@ impl HostSession {
         }
         let driver = candidates::Driver {
             endpoint,
-            mailbox,
+            mailbox: signaling,
             gathering,
             local: crate::candidate_exchange::Snapshot {
                 candidates: local_candidates,
@@ -1034,6 +1055,65 @@ fn sender_pressure_ignores_isolated_spikes_and_clears_on_recovery() {
     assert_eq!((p.streak, p.peak, p.hints), (0, 8000, 3));
 }
 
+// An optional burst split is counterproductive when its wake runs much
+// later than the entire split interval. Keep mandatory wire pacing intact.
+#[cfg(any(all(windows, feature = "host-capture"), test))]
+#[derive(Default)]
+struct GateTiming {
+    resume: u64,
+    peak: u64,
+}
+
+#[cfg(any(all(windows, feature = "host-capture"), test))]
+impl GateTiming {
+    fn observe(&mut self, gate: &BurstGate, now: u64) {
+        if gate.waited && gate.release != 0 && now >= gate.release {
+            let late = now - gate.release;
+            self.peak = self.peak.max(late);
+            // An optional split saves at most 2 ms. Back off proportionally
+            // when the scheduler misses even that entire interval.
+            if late >= 2_000 {
+                self.resume = self.resume.max(now.saturating_add(if late >= 4000 {
+                    250_000
+                } else {
+                    100_000
+                }));
+            }
+        }
+    }
+
+    fn threshold(&self, now: u64, limit: Option<usize>) -> Option<usize> {
+        limit.filter(|_| now >= self.resume)
+    }
+}
+
+#[test]
+fn optional_split_cools_down_only_after_a_late_gate() {
+    let mut timing = GateTiming::default();
+    let mut gate = BurstGate::plan(0, 40, Some(32), 4000, 3);
+    timing.observe(&gate, 9000);
+    assert_eq!(timing.peak, 0);
+    assert_eq!(gate.wait_until(20, 100, 30_000), Some(2000));
+    timing.observe(&gate, 1000);
+    timing.observe(&gate, 2100);
+    assert_eq!(timing.peak, 100);
+    assert_eq!(timing.threshold(2100, Some(32)), Some(32));
+    timing.observe(&gate, 4000);
+    assert_eq!(timing.threshold(103999, Some(32)), None);
+    assert_eq!(timing.threshold(104000, Some(32)), Some(32));
+    timing.observe(&gate, 6000);
+    assert_eq!(timing.peak, 4000);
+    let next = BurstGate {
+        waited: true,
+        release: 10_000,
+        ..Default::default()
+    };
+    timing.observe(&next, 12_000);
+    assert_eq!(timing.threshold(255_999, Some(32)), None);
+    assert_eq!(timing.threshold(256_000, Some(40)), Some(40));
+    assert_eq!(timing.threshold(256_000, None), None);
+}
+
 // A single release point for large, fully funded P pictures after a
 // cluster of holes. Never debit the shared audio/repair bucket in advance.
 #[cfg(any(all(windows, feature = "host-capture"), test))]
@@ -1131,6 +1211,8 @@ async fn send_worker(
     datagram: u16,
     mut worker: Worker,
 ) -> Result<()> {
+    #[cfg(windows)]
+    let _timer = MediaTimer::start();
     use crate::repair::{Kind, Outbox, Repair, Request, Sending};
     ensure!(
         (576..=1100).contains(&datagram),
@@ -1177,6 +1259,7 @@ async fn send_worker(
     let mut trimmed_bursts = 0u64;
     let mut picture = PictureBurst::default();
     let mut gate = BurstGate::default();
+    let mut gate_timing = GateTiming::default();
     let mut gated_pictures = 0u64;
     let mut peak_wire_us = 0u64;
     let mut peak_send_us = 0u64;
@@ -1255,12 +1338,13 @@ async fn send_worker(
                     if elapsed>=1_000_000 {
                         let sample=|n:u32|(n>0).then_some(n);
                         log::info!(target:crate::diagnostics::TARGET,"encoder_window elapsed_us={elapsed} width={} height={} requested_fps={} frames={count} idr={idrs} idr_feedback_requests={feedback_requests} idr_budget_requests={budget_requests} idr_capture_requests={capture_requests} idr_send_requests={send_requests} payload_bytes={size} payload_bps={} target_bps={} cap_bps={} capture_us={:?} encode_us={:?} fec_rows={} wire_budget_bps={} retries={} parity={} rtt_us={:?} jitter_us={:?}",video.width,video.height,video.fps,size.saturating_mul(8_000_000)/elapsed,controller.bitrate(),video.bitrate,sample(worker.meters.capture.load(Ordering::Relaxed)),sample(worker.meters.encode.load(Ordering::Relaxed)),controller.parity_rows(),controller.wire_budget(),repair.retries,repair.parity,controller.rtt_us(),controller.jitter_us());
-                        if video.evohevc {
-                            log::info!(target:crate::diagnostics::TARGET,"evohevc_host_window handoff_peak_us={handoff_peak_us:?} capture_to_sender_peak_us={source_peak_us:?}");
-                            handoff_peak_us=None;source_peak_us=None;
-                        }
+                        let stage=if video.evohevc {"evohevc_host_window"}else{"video_host_window"};
+                        let peak=|v:&std::sync::atomic::AtomicU32|sample(v.swap(0,Ordering::Relaxed));
+                        let retry=std::mem::take(&mut repair.policy);
+                        log::info!(target:crate::diagnostics::TARGET,"{stage} handoff_peak_us={handoff_peak_us:?} capture_to_sender_peak_us={source_peak_us:?} acquire_peak_us={:?} prepare_peak_us={:?} encode_peak_us={:?} retry_late_checks={} retry_wait_checks={} retry_exhausted_checks={} repeats_sent={}",peak(&worker.meters.acquire_peak),peak(&worker.meters.prepare_peak),peak(&worker.meters.encode_peak),retry.late,retry.waiting,retry.exhausted,retry.repeated);
+                        handoff_peak_us=None;source_peak_us=None;
                         encoder_window=(queued_at_us,0,0,0);
-                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={idr_coalesced} redundant_retries={redundant_retries} stale_repairs={stale_repairs} primary_priority={primary_priority} retries_total={retries_total} retry_wire_bytes={retry_wire_bytes} limited_plans={limited_plans} retired_units={retired_units} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us} send_wake_peak_us={send_wake_peak_us} capture_hints={capture_hints} spacing_peak_us={spacing_peak_us} fec_rows_saved={fec_saved_rows} late_parity={late_parity} idr_guard_us={idr_guard_us} relay_refreshes={relay_refreshes}",
+                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={idr_coalesced} redundant_retries={redundant_retries} stale_repairs={stale_repairs} primary_priority={primary_priority} retries_total={retries_total} retry_wire_bytes={retry_wire_bytes} repeat_plans={repeat_plans} gate_late_peak_us={gate_late_peak_us} limited_plans={limited_plans} burst_credit_bytes={burst_credit_bytes} retired_units={retired_units} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us} send_wake_peak_us={send_wake_peak_us} capture_hints={capture_hints} spacing_peak_us={spacing_peak_us} fec_rows_saved={fec_saved_rows} late_parity={late_parity} idr_guard_us={idr_guard_us} relay_refreshes={relay_refreshes}",
                             relay_refreshes=crate::diagnostics::active_relay_refreshes(),
                             idr_coalesced=key_requests.coalesced,
                             redundant_retries=outbox.acknowledged,
@@ -1268,7 +1352,10 @@ async fn send_worker(
                             primary_priority=outbox.yielded,
                             retries_total=repair.retries,
                             retry_wire_bytes=outbox.retry_wire,
+                            repeat_plans=repair.repeat_plans,
+                            gate_late_peak_us=gate_timing.peak,
                             limited_plans=outbox.limited,
+                            burst_credit_bytes=std::mem::take(&mut outbox.surplus_used),
                             retired_units=repair.retired,
                             capture_hints=pressure.hints,
                             spacing_peak_us=pressure.peak,
@@ -1277,6 +1364,8 @@ async fn send_worker(
                         pressure.peak=0;pressure.hints=0;fec_saved_rows=0;outbox.late_parity=0;trimmed_bursts=0;gated_pictures=0;peak_wire_us=0;peak_send_us=0;send_wake_peak_us=0;
                         outbox.retry_wire=0;
                         outbox.limited=0;
+                        repair.repeat_plans=0;
+                        gate_timing.peak=0;
                         repair.retired=0;
                         key_requests.coalesced=0;
                         outbox.acknowledged=0;
@@ -1333,7 +1422,7 @@ async fn send_worker(
                     trimmed_bursts+=1;
                     picture.shaped=true;
                 }
-                gate=picture.gate(parts,threshold,budget_10ms,serialized);
+                gate=picture.gate(parts,gate_timing.threshold(queued_at_us,threshold),budget_10ms,serialized);
                 repair.begin_picture(keyframe);
                 pending=Some(Sending{queued_at_us,bytes,ends,retry_bits:Vec::new(),parity_rows:rows,header:Header{channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:encoded.generation,budget_10ms},offset:0});
                 wake=Instant::now();frame=frame.wrapping_add(1);
@@ -1351,7 +1440,7 @@ async fn send_worker(
                     let began=Instant::now();
                     let sent=crate::deadline::host_send(connection,queued.bytes(),start+Duration::from_micros(queued.expires)).await?;
                     controller.queued(began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,start.elapsed().as_micros() as u64);
-                    if sent{match queued.kind{Kind::Parity=>repair.parity+=1,Kind::Retry=>{repair.retries+=1;outbox.retry_wire+=queued_wire as u64;}}}
+                    if sent{match queued.kind{Kind::Parity=>repair.parity+=1,Kind::Retry=>{repair.retry_sent(pending.as_mut(),queued,start.elapsed().as_micros() as u64);repair.retries+=1;outbox.retry_wire+=queued_wire as u64;}}}
                     outbox.pop_at(index);wake=Instant::now();continue;
                 }
                 if pending.is_none() && services.cursor_pending() {
@@ -1370,6 +1459,7 @@ async fn send_worker(
                     send_requests+=1;pending=None;key_requests.abandon(&mut repair,&mut outbox);
                     need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;
                 };
+                gate_timing.observe(&gate,now);
                 let waited=gate.waited;
                 if let Some(at)=gate.wait_until(sending.header.part,now,sending.expires()) {
                     gated_pictures+=u64::from(!waited);
@@ -1387,7 +1477,7 @@ async fn send_worker(
                 let sent_at=start.elapsed().as_micros() as u64;
                 let sent=crate::deadline::host_send(connection,&packet,start+Duration::from_micros(sending.expires())).await?;
                 controller.queued(began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,start.elapsed().as_micros() as u64);
-                if sent{controller.sent(sequence,packet.len()+64,sent_at)?;outbox.original_sent(packet.len()+64);}else{controller.abandoned(sequence)?;}
+                if sent{controller.sent(sequence,packet.len()+64,sent_at)?;outbox.original_sent(packet.len()+64,sent_at);}else{controller.abandoned(sequence)?;}
                 sequence=sequence.wrapping_add(1);
                 if !sent{
                     if sent_at>=expiry_log_at{
@@ -1435,7 +1525,15 @@ async fn send_worker(
                 let report=Feedback::decode(payload)?;let old=controller.bitrate();let now=start.elapsed().as_micros() as u64;
                 controller.feedback(report,now).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=feedback_window"))?;repair.level(controller.parity_rows(),now);
                 outbox.acknowledge(report.ack);
-                if !report.request_idr {for _ in 0..4{if !outbox.can_plan(datagram) || !repair.retry_requested(pending.as_mut(),Request{ack:report.ack,missing:report.nacks(),now,rtt:controller.repair_rtt()},payload_limit,&mut extra)?{break;}outbox.push(&extra,repair.deadline(),Kind::Retry)?;wake=Instant::now();}}
+                if !report.request_idr {
+                    for _ in 0..4 {
+                        if outbox.is_full(){break;}
+                        let request=Request{ack:report.ack,missing:report.nacks(),now,rtt:controller.repair_rtt()};
+                        if !repair.plan_retry(pending.as_mut(),request,payload_limit,&mut extra,Some(&mut outbox))?{break;}
+
+                        wake=Instant::now();
+                    }
+                }
                 if report.request_idr {
                     let admitted=key_requests.fixed_feedback(now,controller.rtt_us(),need_idr || pending.as_ref().is_some_and(|s|s.header.keyframe),report.ack);
                     if admitted{
@@ -1617,6 +1715,9 @@ impl Av1Recovery {
 struct ReceiveTiming {
     last_video: Option<(u32, u32, u64)>,
     handling_since: Option<u64>,
+    repaired_by_fec: u64,
+    nack_reports: u64,
+    full_reports: u64,
     gap: u64,
     handling: u64,
     report_at: u64,
@@ -1638,7 +1739,10 @@ impl ReceiveTiming {
         self.handling = self.handling.max(now.saturating_sub(at));
         if now >= self.report_at {
             if self.report_at != 0 {
-                log::info!(target:crate::diagnostics::TARGET,"video_receive_window intra_unit_read_gap_peak_us={} handler_peak_us={}",self.gap,self.handling);
+                log::info!(target:crate::diagnostics::TARGET,"video_receive_window intra_unit_read_gap_peak_us={} handler_peak_us={} fec_recovered={} nack_reports={} full_nack_reports={}",self.gap,self.handling,self.repaired_by_fec,self.nack_reports,self.full_reports);
+                self.repaired_by_fec = 0;
+                self.nack_reports = 0;
+                self.full_reports = 0;
                 self.gap = 0;
                 self.handling = 0;
             }
@@ -1663,6 +1767,28 @@ fn read_gaps_exclude_idle_between_frames_and_track_handler_separately() {
     t.finish(|| 2000010);
     assert_eq!((t.gap, t.handling), (0, 0));
 }
+// Scope timer resolution to live media. No busy waits or global policy
+// changes, and no matching end call for a failed request.
+#[cfg(windows)]
+struct MediaTimer(bool);
+#[cfg(windows)]
+impl MediaTimer {
+    fn start() -> Self {
+        let active = unsafe { ::windows::Win32::Media::timeBeginPeriod(1) } == 0;
+        log::info!(target:crate::diagnostics::TARGET,"media_timer_1ms={active}");
+        Self(active)
+    }
+}
+#[cfg(windows)]
+impl Drop for MediaTimer {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                ::windows::Win32::Media::timeEndPeriod(1);
+            }
+        }
+    }
+}
 async fn receive_frames(
     connection: &DTLSConn,
     sink: &mut impl VideoSink,
@@ -1670,6 +1796,8 @@ async fn receive_frames(
     codec: crate::config::VideoCodec,
 ) -> Result<()> {
     let start = Instant::now();
+    #[cfg(windows)]
+    let _timer = MediaTimer::start();
     let mut services = crate::services::Receiver::default();
     services.panel = sink.panel();
     let (clip_tx, clip_rx) = crate::clipboard::queue();
@@ -1697,7 +1825,9 @@ async fn receive_frames(
     let mut generation = None;
     loop {
         timing.finish(|| start.elapsed().as_micros() as u64);
-        let repair_due = ack.newest.and(assembly.next_repair_us(last_repair_check));
+        let repair_due = ack
+            .newest
+            .and_then(|_| assembly.repair_wake(last_repair_check, || services.repair_path()));
         let assembly_due = assembly.next_deadline_us();
         let next = cadence
             .due()
@@ -1723,9 +1853,8 @@ async fn receive_frames(
             }
             let request=want_idr && assembly.needs_keyframe() && (last_request==0 || now.saturating_sub(last_request)>=100_000);
             let (missing,missing_count)=assembly.poll_repair(now,repair_due,&mut last_repair_check);
-            // Later chunks of an IDR do not carry the key flag. Preserve the
-            // original budget throughout a pending subframe picture.
-            if !request && missing_count==8 && picture.deadline().is_none(){
+            // Protect all IDR chunks, including continuations without the key flag.
+            if !request && missing_count==8 && !picture.pending_key(){
                 assembly.observe_burst(now,services.repair_path());
             }
             if cadence.due().is_none() && !request && missing_count==0 {continue;}
@@ -1744,6 +1873,10 @@ async fn receive_frames(
             .encode(&body, &mut feedback)?;
             crate::deadline::send(connection,&feedback,Instant::now()+Duration::from_millis(20)).await?;
             sequence = sequence.wrapping_add(1);
+            if !request && missing_count>0 {
+                timing.nack_reports+=1;
+                timing.full_reports+=u64::from(missing_count==8);
+            }
             cadence.sent();if request {last_request=now;}
         }
         _=async {if let Some(panel)=&damage_panel{panel.av1_resync.notified().await;}},if damage_panel.is_some()=>{
@@ -1787,6 +1920,7 @@ async fn receive_frames(
         }
         assembly.push(header,payload,now).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=reassembly"))?;
         for sequence in assembly.take_recovered(){
+            timing.repaired_by_fec+=1;
             if ack.observe(sequence){if ack.newest==Some(sequence){newest_at=now;}cadence.force(now);}
             if let Some(panel)=&services.panel{panel.recovered.fetch_add(1,Ordering::Relaxed);}
         }

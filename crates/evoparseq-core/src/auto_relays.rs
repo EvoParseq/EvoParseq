@@ -65,6 +65,91 @@ enum StartupResult {
 #[path = "auto_relay_tests.rs"]
 mod tests;
 
+// The session driver borrows this owner across ICE. Only after exchange
+// completes may the mailbox move to the signaling reactor. Its original
+// sockets, replay guards and peer lock come back together on disconnect.
+pub(crate) struct SessionInbox {
+    local: Option<Inbox>,
+    stop: Option<tokio::sync::oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+    remote: Option<Arc<tokio::sync::Mutex<Option<Inbox>>>>,
+}
+impl SessionInbox {
+    pub(crate) fn new(inbox: Inbox) -> Self {
+        Self {
+            local: Some(inbox),
+            stop: None,
+            task: None,
+            remote: None,
+        }
+    }
+
+    pub(crate) fn local(&mut self) -> &mut Inbox {
+        self.local
+            .as_mut()
+            .expect("ICE owns the inbox until maintenance")
+    }
+
+    pub(crate) async fn maintain(&mut self) {
+        let manual = match self.local() {
+            Inbox::Automatic(inbox) => {
+                if inbox.executor.is_none() {
+                    inbox.executor = RefreshExecutor::start().await;
+                }
+                None
+            }
+            Inbox::Manual(m) if m.presence.is_none() => return,
+            Inbox::Manual(_) => RefreshExecutor::start().await,
+        };
+        let executor = match self.local() {
+            Inbox::Automatic(inbox) => inbox.executor.as_ref(),
+            Inbox::Manual(_) => manual.as_ref(),
+        };
+        log::info!(target:crate::diagnostics::TARGET,"relay_maintenance_isolated={}",executor.is_some());
+        let Some(handle) = executor.map(|e| e.handle.clone()) else {
+            // Resource exhaustion must not disconnect an authenticated peer.
+            if self.local().maintain().await.is_err() {
+                log::warn!(target:crate::diagnostics::TARGET,"relay_maintenance_failed isolated=false");
+            }
+            return;
+        };
+        self.launch(handle, manual);
+    }
+
+    fn launch(&mut self, handle: tokio::runtime::Handle, manual: Option<RefreshExecutor>) {
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        self.stop = Some(stop);
+        // Keep ownership outside the task. This lock is taken once per
+        // session, never on a media packet, and is released even on abort.
+        let remote = Arc::new(tokio::sync::Mutex::new(self.local.take()));
+        self.remote = Some(remote.clone());
+        self.task = Some(handle.spawn(async move {
+            let _lifetime = manual;
+            let mut slot=remote.lock().await;
+            let inbox=slot.as_mut().expect("single signaling reader");
+            tokio::select! {
+                biased;
+                _ = stopped => {},
+                result = inbox.maintain() => if result.is_err(){log::warn!(target:crate::diagnostics::TARGET,"relay_maintenance_failed isolated=true");},
+            }
+            inbox.mailbox_mut().rejected.flush();
+        }));
+    }
+
+    pub(crate) async fn finish(mut self) -> Result<Inbox> {
+        drop(self.stop.take());
+        if let Some(task) = self.task.take() {
+            if task.await.is_err() {
+                log::warn!(target:crate::diagnostics::TARGET,"relay_maintenance_interrupted=true");
+            }
+        }
+        if let Some(remote) = self.remote.take() {
+            self.local = remote.lock().await.take();
+        }
+        self.local.take().context("missing signaling mailbox")
+    }
+}
+
 pub(crate) enum Inbox {
     Manual(Box<Mailbox>),
     Automatic(Box<AutoMailbox>),
@@ -389,13 +474,6 @@ impl Inbox {
         }
     }
     pub(crate) async fn maintain(&mut self) -> Result<()> {
-        // Candidate exchange is finished. Cold discovery/ICE never waits for a worker.
-        if let Self::Automatic(inbox) = self {
-            if inbox.executor.is_none() {
-                inbox.executor = RefreshExecutor::start().await;
-                log::info!(target:crate::diagnostics::TARGET,"relay_refresh_isolated={}",inbox.executor.is_some());
-            }
-        }
         if matches!(self, Self::Manual(_)) && self.mailbox_mut().presence.is_none() {
             return std::future::pending().await;
         }
@@ -1374,6 +1452,7 @@ impl AutoMailbox {
         replacement
     }
     async fn ping_live(&mut self) -> Result<()> {
+        self.mailbox.rejected.flush();
         let nonces = self
             .mailbox
             .live
@@ -2002,6 +2081,8 @@ impl AutoMailbox {
             // outside the commit, independently of slow advertisement ACKs.
             self.refreshes.spawn_on(
                 async move {
+                    let mut old = old;
+                    old.rejected.flush();
                     drop(old);
                     Ok(None)
                 },

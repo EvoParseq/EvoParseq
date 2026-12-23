@@ -137,6 +137,7 @@ pub struct Controller {
     repair_activity: bool,
     last_repair: Option<u64>,
     last_cluster: Option<u64>,
+    last_fresh_hole: Option<u64>,
     evidence: Evidence,
     pressure: bool,
     inflight: u64,
@@ -185,6 +186,7 @@ impl Controller {
             repair_activity: false,
             last_repair: None,
             last_cluster: None,
+            last_fresh_hole: None,
             evidence: Evidence::default(),
             pressure: false,
             inflight: 0,
@@ -482,7 +484,18 @@ impl Controller {
         });
         // Require distinct, outstanding packets. Repeated feedback for a
         // single hole must not hold the burst limiter open.
-        if self.evidence.nacked - previously_nacked >= 2 {
+        let fresh_holes = self.evidence.nacked - previously_nacked;
+        // Short radio outages can straddle feedback packets. Count separate
+        // new losses within one frame, never repeated reports of one loss.
+        let clustered = fresh_holes >= 2
+            || (fresh_holes == 1
+                && self
+                    .last_fresh_hole
+                    .is_some_and(|t| now.saturating_sub(t) <= 16_000));
+        if fresh_holes != 0 {
+            self.last_fresh_hole = Some(now);
+        }
+        if clustered {
             self.last_cluster = Some(now);
         }
         self.evidence.reports += u64::from(delivered);
@@ -494,8 +507,11 @@ impl Controller {
             self.repair_activity = true;
         }
         let old_rows = self.parity_rows;
-        if !report.nacks().is_empty() || pressure || report.request_idr {
-            self.parity_rows = if report.nacks().len() >= 2
+        // Repeated NACKs still request selective repair, but cannot keep
+        // extending a two-row FEC window without new loss evidence.
+        if fresh_holes > 0 || pressure || report.request_idr {
+            self.parity_rows = if clustered
+                || report.nacks().len() >= 2
                 || (report.request_idr && self.burst_threshold(now).is_some())
             {
                 2
@@ -1042,6 +1058,26 @@ mod tests {
         assert_eq!(c.unit_rows(1_000_010, 40, false), 2);
     }
     #[test]
+    fn independent_losses_across_feedback_packets_raise_protection_once() {
+        let mut c = Controller::new(50_000_000, 0).unwrap();
+        for seq in 1..=5 {
+            c.sent(seq, 1000, 0).unwrap();
+        }
+        let mut f = report(5);
+        f.ack.previous = 0;
+        f.missing_count = 1;
+        f.missing[0] = 1;
+        c.feedback(f, 1_000).unwrap();
+        c.feedback(f, 2_000).unwrap();
+        assert_eq!(c.burst_threshold(2_000), None);
+        f.missing[0] = 2;
+        c.feedback(f, 3_000).unwrap();
+        assert_eq!(c.parity_rows(), 2);
+        assert_eq!(c.burst_threshold(3_000), Some(32));
+        c.feedback(f, 4_000).unwrap();
+        assert_eq!(c.last_cluster, Some(3000));
+    }
+    #[test]
     fn burst_threshold_uses_unique_outstanding_nacks_and_recovers() {
         let mut c = Controller::new(100_000_000, 0).unwrap();
         for seq in 1..=5 {
@@ -1057,6 +1093,8 @@ mod tests {
         c.feedback(f, 6000).unwrap();
         assert_eq!(c.burst_threshold(6000), Some(32));
         c.feedback(f, 7000).unwrap();
+        assert_eq!(c.protection_until, 2_006_000);
+        assert_eq!(c.parity_rows(), 2);
         assert_eq!(c.burst_threshold(506_000), Some(48));
         assert_eq!(c.burst_threshold(1_006_000), None);
     }

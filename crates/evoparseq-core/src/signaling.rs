@@ -283,6 +283,51 @@ enum Received {
     RelayControl(usize, Vec<serde_json::Value>),
 }
 const PEER_LIST_SUBSCRIPTION: &str = "evoparseq-peer";
+// Count rejected envelopes without logging their contents or producing a
+// synchronous log entry per replay. Validation and replay state stay intact.
+#[derive(Default)]
+struct Rejections {
+    since: Option<Instant>,
+    count: u64,
+    peak_us: u128,
+}
+impl Rejections {
+    fn record(&mut self, now: Instant, elapsed: Duration) -> bool {
+        self.count += 1;
+        self.peak_us = self.peak_us.max(elapsed.as_micros());
+        let start = *self.since.get_or_insert(now);
+        if now.duration_since(start) >= Duration::from_secs(1) {
+            self.flush();
+            return true;
+        }
+        false
+    }
+    fn flush(&mut self) {
+        if self.count > 0 {
+            log::warn!(target:crate::diagnostics::TARGET,"envelope_not_accepted count={} processing_peak_us={}", self.count,self.peak_us);
+            self.count = 0;
+            self.peak_us = 0;
+            self.since = None;
+        }
+    }
+}
+impl Drop for Rejections {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+#[test]
+fn rejected_burst_is_aggregated_without_payloads() {
+    let now = Instant::now();
+    let mut r = Rejections::default();
+    for i in 0..128 {
+        assert!(!r.record(now, Duration::from_micros(i)));
+    }
+    assert_eq!((r.count, r.peak_us), (128, 127));
+    assert!(r.record(now + Duration::from_secs(1), Duration::ZERO));
+    assert_eq!(r.count, 0);
+}
+
 pub struct Mailbox {
     protection: Option<std::sync::Arc<Protection>>,
     allowed: Vec<std::sync::Arc<Protection>>,
@@ -308,6 +353,7 @@ pub struct Mailbox {
     public_only: bool,
     pings: Vec<Option<(Vec<u8>, Instant)>>,
     peer_subscriptions: Vec<bool>,
+    rejected: Rejections,
 }
 pub(crate) struct Protection {
     pub identity: std::sync::Arc<crate::secure::Identity>,
@@ -412,6 +458,7 @@ impl Mailbox {
             public_only,
             pings: Vec::new(),
             peer_subscriptions: Vec::new(),
+            rejected: Rejections::default(),
         }
     }
     async fn attach(&mut self, relay_index: usize, mut socket: Socket) -> bool {
@@ -639,8 +686,9 @@ impl Mailbox {
                     continue;
                 };
                 let now = unix_seconds()?;
+                let started = Instant::now();
                 let Ok(signal) = self.unseal_signal(&event, now) else {
-                    log::warn!(target:crate::diagnostics::TARGET,"relay={} envelope_not_accepted reason_class=unclassified",self.relay_indices[index]);
+                    self.rejected.record(started, started.elapsed());
                     // A refresh can replay a whole inbox on each relay. The
                     // active host shares a single-thread runtime with media.
                     // Yield at the batch boundary after rejecting the event,

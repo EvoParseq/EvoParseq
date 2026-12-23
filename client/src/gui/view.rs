@@ -242,6 +242,41 @@ fn stream<'a>(app: &'a App, p: Palette, id: iced::window::Id) -> Element<'a, Mes
             }),
         );
     }
+    if let Some(frame) = app
+        .active
+        .as_ref()
+        .filter(|s| !s.window.ready())
+        .and_then(|s| s.window.loading.frame(std::time::Instant::now()))
+    {
+        use crate::stream_loading::{FONT_SIZE, TEXT_OFFSET};
+        let tile = iced::widget::canvas(super::icons::Startup(frame))
+            .width(160)
+            .height(160);
+        let label = container(
+            text(frame.text)
+                .size(FONT_SIZE)
+                .color(p.fg)
+                .align_x(iced::alignment::Horizontal::Center),
+        )
+        .center_x(Length::Fill)
+        .padding(iced::Padding {
+            top: ((layout.size.height - layout.caption()) * 0.5 + TEXT_OFFSET).max(0.),
+            ..Default::default()
+        });
+        base = base.push(
+            container(iced::widget::stack![
+                container(tile).center(Length::Fill),
+                label
+            ])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .clip(true)
+            .style(move |_| container::Style {
+                background: Some(p.bg.into()),
+                ..Default::default()
+            }),
+        );
+    }
     let mut content = iced::widget::stack![base];
     let place = |rect: iced::Rectangle, view: Element<'a, Message>| {
         container(

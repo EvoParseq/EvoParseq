@@ -101,6 +101,7 @@ pub fn open_release_url(url: &str) -> Result<()> {
     Ok(())
 }
 pub struct Window {
+    pub loading: crate::stream_loading::Loading,
     pub layout: Mutex<crate::stream_layout::Layout>,
     parent: Mutex<Option<Result<crate::stream::wayland::Parent>>>,
     attached: std::sync::Condvar,
@@ -121,6 +122,7 @@ pub struct Window {
 impl Window {
     pub(crate) fn new(panel: Arc<Panel>) -> Self {
         Window {
+            loading: crate::stream_loading::Loading::new(std::time::Instant::now()),
             panel,
             layout: Default::default(),
             parent: Default::default(),

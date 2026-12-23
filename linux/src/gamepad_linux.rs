@@ -25,44 +25,153 @@ unsafe extern "C" {
     fn SDL_JoystickEventState(state: i32) -> i32;
     fn SDL_GameControllerGetAxis(pad: *mut c_void, axis: i32) -> i16;
     fn SDL_GameControllerGetButton(pad: *mut c_void, button: i32) -> u8;
+    fn SDL_HapticOpenFromJoystick(joystick: *mut c_void) -> *mut c_void;
+    fn SDL_HapticRumbleInit(haptic: *mut c_void) -> i32;
+    fn SDL_HapticRumblePlay(haptic: *mut c_void, strength: f32, duration: u32) -> i32;
+    fn SDL_HapticRumbleStop(haptic: *mut c_void) -> i32;
+    fn SDL_HapticClose(haptic: *mut c_void);
     fn SDL_GameControllerRumble(pad: *mut c_void, low: u16, high: u16, duration: u32) -> i32;
 }
 const SUBSYSTEM: u32 = 0x2000;
-struct Pad {
-    raw: NonNull<c_void>,
-    id: i32,
-    motors: (u8, u8),
-    renew: Instant,
+const HAPTIC: u32 = 0x1000;
+// Use finite effects so even a failed stop or a lost client cannot leave
+// motors latched for a minute. Refresh via the existing controller poller.
+const EFFECT_MS: u32 = 600;
+type Levels = (u8, u8);
+#[derive(Default)]
+struct Vibration {
+    target: Levels,
+    retry: Option<Instant>,
+    failures: u8,
+    reported: Option<&'static str>,
 }
-impl Pad {
-    fn rumble(&mut self, low: u8, high: u8, renew: bool) {
-        if !renew && self.motors == (low, high) {
-            return;
+impl Vibration {
+    fn request(&mut self, levels: Levels, now: Instant) -> bool {
+        if self.target == levels {
+            return false;
         }
-        self.motors = (low, high);
-        self.renew = Instant::now() + Duration::from_secs(30);
-        // SDL caps effects at roughly 65 seconds. Renew a latched host level
-        // through the existing poller, without another timer/thread.
-        unsafe {
-            SDL_GameControllerRumble(
-                self.raw.as_ptr(),
-                u16::from(low) * 257,
-                u16::from(high) * 257,
-                if low == 0 && high == 0 { 0 } else { 60_000 },
+        self.target = levels;
+        // A stop is always immediate. Coalesce changing levels during
+        // a device error instead of retrying at input frequency.
+        if levels == (0, 0) || self.retry.is_none() {
+            self.failures = 0;
+        }
+        self.failures == 0 || self.due(now)
+    }
+    fn due(&self, now: Instant) -> bool {
+        self.retry.is_some_and(|at| at <= now)
+    }
+    fn result(&mut self, now: Instant, backend: Option<&'static str>) {
+        if backend.is_some() {
+            self.failures = 0;
+            self.retry = (self.target != (0, 0)).then(|| now + Duration::from_millis(350));
+        } else {
+            self.failures = self.failures.saturating_add(1);
+            self.retry = (self.failures < 3).then(|| now + Duration::from_millis(125));
+        }
+        let status = backend.unwrap_or("rejected");
+        if self.reported.replace(status) != Some(status) && crate::event_log::enabled() {
+            crate::event_log::record(
+                "INFO",
+                "controller_rumble",
+                serde_json::json!({"backend":status}),
             );
         }
     }
 }
+struct Pad {
+    raw: NonNull<c_void>,
+    id: i32,
+    vibration: Vibration,
+    haptic: Option<NonNull<c_void>>,
+    haptic_available: bool,
+}
+impl Pad {
+    fn apply(&mut self, now: Instant) {
+        let (low, high) = self.vibration.target;
+        let stop = low == 0 && high == 0;
+        // SAFETY: this poller owns the controller and closes its optional
+        // haptic handle before closing the underlying joystick.
+        let backend = unsafe {
+            if self.haptic.is_none()
+                && SDL_GameControllerRumble(
+                    self.raw.as_ptr(),
+                    u16::from(low) * 257,
+                    u16::from(high) * 257,
+                    if stop { 0 } else { EFFECT_MS },
+                ) == 0
+            {
+                Some("controller")
+            } else {
+                if self.haptic.is_none() && self.haptic_available && !stop {
+                    let joystick = SDL_GameControllerGetJoystick(self.raw.as_ptr());
+                    if !joystick.is_null()
+                        && let Some(h) = NonNull::new(SDL_HapticOpenFromJoystick(joystick))
+                    {
+                        if SDL_HapticRumbleInit(h.as_ptr()) == 0 {
+                            self.haptic = Some(h);
+                        } else {
+                            SDL_HapticClose(h.as_ptr());
+                        }
+                    }
+                }
+                self.haptic.and_then(|h| {
+                    let status = if stop {
+                        SDL_HapticRumbleStop(h.as_ptr())
+                    } else {
+                        SDL_HapticRumblePlay(h.as_ptr(), f32::from(low.max(high)) / 255., EFFECT_MS)
+                    };
+                    (status == 0).then_some("haptic")
+                })
+            }
+        };
+        self.vibration.result(now, backend);
+    }
+}
 impl Drop for Pad {
     fn drop(&mut self) {
+        // SAFETY: all handles are live, and are released in acquisition's
+        // reverse order before the SDL subsystems shut down.
         unsafe {
+            if let Some(h) = self.haptic.take() {
+                SDL_HapticRumbleStop(h.as_ptr());
+                SDL_HapticClose(h.as_ptr());
+            }
             SDL_GameControllerRumble(self.raw.as_ptr(), 0, 0, 0);
             SDL_GameControllerClose(self.raw.as_ptr());
         }
     }
 }
+#[test]
+fn rumble_retries_are_finite_and_stops_preempt_renewal() {
+    let mut v = Vibration::default();
+    let t = Instant::now();
+    assert!(v.request((1, 2), t));
+    v.result(t, None);
+    assert!(!v.request((2, 3), t));
+    assert!(!v.due(t));
+    for n in 1..=2 {
+        let at = t + Duration::from_millis(125 * n);
+        assert!(v.due(at));
+        v.result(at, None);
+    }
+    assert!(!v.due(t + Duration::from_secs(2)));
+    assert!(!v.request((2, 3), t + Duration::from_secs(2)));
+    assert!(v.request((5, 7), t + Duration::from_secs(2)));
+    assert_eq!(v.failures, 0);
+    assert!(v.request((0, 0), t));
+    v.result(t, Some("controller"));
+    assert!(v.request((1, 2), t));
+    v.result(t, Some("haptic"));
+    assert!(!v.request((1, 2), t));
+    assert!(v.due(t + Duration::from_millis(350)));
+    assert!(v.request((0, 0), t));
+    v.result(t, Some("haptic"));
+    assert!(!v.due(t + Duration::from_secs(1)));
+}
 pub struct Devices {
     pads: [Option<Pad>; 4],
+    haptic_available: bool,
     discovery: Instant,
     updated: Instant,
     observed: Option<(i32, usize, usize)>,
@@ -177,6 +286,7 @@ impl Devices {
         let now = Instant::now();
         Ok(Self {
             pads: std::array::from_fn(|_| None),
+            haptic_available: unsafe { SDL_InitSubSystem(HAPTIC) == 0 },
             discovery: now,
             updated: now,
             observed: None,
@@ -187,8 +297,8 @@ impl Devices {
         if now >= self.updated {
             unsafe { SDL_GameControllerUpdate() };
             for pad in self.pads.iter_mut().flatten() {
-                if pad.motors != (0, 0) && now >= pad.renew {
-                    pad.rumble(pad.motors.0, pad.motors.1, true);
+                if pad.vibration.due(now) {
+                    pad.apply(now);
                 }
             }
             self.updated = now + gamepad::POLL;
@@ -217,8 +327,9 @@ impl Devices {
                 *slot = Some(Pad {
                     raw,
                     id,
-                    motors: (0, 0),
-                    renew: now,
+                    haptic_available: self.haptic_available,
+                    haptic: None,
+                    vibration: Default::default(),
                 });
             }
         }
@@ -300,7 +411,10 @@ impl Devices {
             .and_then(|id| self.pads.get_mut(id))
             .and_then(Option::as_mut)
         {
-            pad.rumble(low, high, false);
+            let now = Instant::now();
+            if pad.vibration.request((low, high), now) {
+                pad.apply(now);
+            }
         }
     }
 }
@@ -309,7 +423,12 @@ impl Drop for Devices {
         for pad in &mut self.pads {
             *pad = None;
         }
-        unsafe { SDL_QuitSubSystem(SUBSYSTEM) };
+        unsafe {
+            if self.haptic_available {
+                SDL_QuitSubSystem(HAPTIC);
+            }
+            SDL_QuitSubSystem(SUBSYSTEM)
+        };
     }
 }
 

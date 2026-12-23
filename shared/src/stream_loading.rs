@@ -3,6 +3,70 @@ use std::time::{Duration, Instant};
 
 pub const SIZE: f32 = 96.;
 const FPS: u128 = 60;
+pub const REDRAW: Duration = Duration::from_nanos(1_000_000_000_u64.div_ceil(FPS as u64));
+// The desktop adapters draw these same paths into their existing window.
+// Coordinates use the original 128-unit EvoParseq SVG view box.
+pub type Point = (f32, f32);
+pub enum Segment {
+    Line(Point),
+    Curve(Point, Point, Point),
+}
+pub struct Layer {
+    pub rgb: [u8; 3],
+    pub start: Point,
+    pub segments: &'static [Segment],
+}
+pub const ART: [Layer; 4] = {
+    use Segment::{Curve, Line};
+    const K: f32 = 27. * 0.552_284_8;
+    [
+        Layer {
+            rgb: [16, 36, 61],
+            start: (35., 8.),
+            segments: &[
+                Line((93., 8.)),
+                Curve((93. + K, 8.), (120., 35. - K), (120., 35.)),
+                Line((120., 93.)),
+                Curve((120., 93. + K), (93. + K, 120.), (93., 120.)),
+                Line((35., 120.)),
+                Curve((35. - K, 120.), (8., 93. + K), (8., 93.)),
+                Line((8., 35.)),
+                Curve((8., 35. - K), (35. - K, 8.), (35., 8.)),
+            ],
+        },
+        Layer {
+            rgb: [59, 130, 246],
+            start: (57., 25.),
+            segments: &[
+                Line((57., 44.)),
+                Line((42., 53.)),
+                Line((42., 75.)),
+                Line((57., 84.)),
+                Line((57., 103.)),
+                Line((26., 85.)),
+                Line((26., 43.)),
+            ],
+        },
+        Layer {
+            rgb: [99, 216, 255],
+            start: (71., 25.),
+            segments: &[
+                Line((71., 44.)),
+                Line((86., 53.)),
+                Line((86., 75.)),
+                Line((71., 84.)),
+                Line((71., 103.)),
+                Line((102., 85.)),
+                Line((102., 43.)),
+            ],
+        },
+        Layer {
+            rgb: [230, 247, 255],
+            start: (64., 54.),
+            segments: &[Line((74., 64.)), Line((64., 74.)), Line((54., 64.))],
+        },
+    ]
+};
 pub const FONT_SIZE: f32 = 14.;
 pub const TEXT_OFFSET: f32 = 88.;
 pub const MAX_WAIT: Duration = Duration::from_secs(120);
