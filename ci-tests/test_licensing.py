@@ -32,11 +32,28 @@ class LicenseTests(unittest.TestCase):
         exceptions = {entry["crate"] for entry in policy["exceptions"]
                       if "GPL-3.0-only" in entry["allow"]}
         packages = set()
-        for path in FILES:
-            if not path.endswith("/Cargo.toml") or "vendor" in path.split("/"):
+        manifests = {
+            ROOT / path: tomllib.loads((ROOT / path).read_text(encoding="utf-8"))
+            for path in FILES
+            if pathlib.Path(path).name == "Cargo.toml" and "vendor" not in path.split("/")
+        }
+        for path, manifest in manifests.items():
+            package = manifest.get("package")
+            if package is None:
+                self.assertIn("workspace", manifest, path)
                 continue
-            package = tomllib.loads((ROOT / path).read_text(encoding="utf-8"))["package"]
-            self.assertEqual(package["license"], "GPL-3.0-only", path)
+            license_id = package.get("license")
+            if license_id == {"workspace": True}:
+                if "workspace" in package:
+                    parent = (path.parent / package["workspace"] / "Cargo.toml").resolve()
+                    workspace = manifests[parent]["workspace"]
+                else:
+                    workspace = next(
+                        manifests[d / "Cargo.toml"]["workspace"] for d in path.parents
+                        if "workspace" in manifests.get(d / "Cargo.toml", {})
+                    )
+                license_id = workspace.get("package", {}).get("license")
+            self.assertEqual(license_id, "GPL-3.0-only", path)
             key = package["name"]
             if key == "faster-hex":
                 key += "@=" + package["version"]

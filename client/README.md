@@ -1,6 +1,6 @@
 # EvoParseq Iced client
 
-For the portable Windows client, run `./EvoParseq.exe --licenses > licenses.txt` in PowerShell 7.4 or newer to export the GPL, GPU permission and third-party notices. The ZIP also includes these files.
+For the portable Windows client, run `EvoParseq.exe --licenses > licenses.txt` in Windows Command Prompt from the executable’s directory to export the GPL, GPU permission and third-party notices. The ZIP also includes these files.
 
 This is the next EvoParseq client on `evoparsec-next`. It
 connects only to the independent EvoParseq host. Pairing uses public keys only.

@@ -76,17 +76,26 @@ jobs:
           Copy-Item client/THIRD_PARTY_NOTICES.md dist/experimental-client/THIRD_PARTY_NOTICES.md
           git rev-parse HEAD | Set-Content -LiteralPath dist/experimental-client/SOURCE.txt -Encoding ascii
           Get-FileHash -Algorithm SHA256 dist/experimental-client/EvoParseq.exe | Format-List | Out-String | Set-Content -LiteralPath dist/experimental-client/SHA256.txt
-      - name: Verify the portable client includes every license text
-        shell: pwsh
-        run: |
-          $notices = Join-Path $env:RUNNER_TEMP 'client-licenses.txt'
-          & ./dist/experimental-client/EvoParseq.exe --licenses > $notices
-          if ($LASTEXITCODE -ne 0) { throw 'License export failed' }
-          $expected = ('LICENSE','GPU-EXCEPTION.md','THIRD-PARTY.txt' | ForEach-Object { [IO.File]::ReadAllText((Join-Path $PWD $_)) }) -join "`n"
-          if ([IO.File]::ReadAllText($notices) -cne $expected) { throw 'Incomplete portable client licenses' }
       - name: Prepare isolated native release package
         shell: pwsh
         run: ./scripts/package-next.ps1 -Component Client
+      - name: Verify the portable client and ZIP include the original license bytes
+        shell: python
+        run: |
+          from pathlib import Path
+          import subprocess
+          import zipfile
+
+          files = {f: Path(f).read_bytes() for f in ("LICENSE", "GPU-EXCEPTION.md", "THIRD-PARTY.txt")}
+          exe = Path("dist/experimental-client/EvoParseq.exe").resolve()
+          exported = subprocess.check_output([exe, "--licenses"], timeout=30)
+          if exported != b"\n".join(files.values()):
+              raise SystemExit("Portable client license export differs from source")
+          archive, = Path("dist/next-release").glob("EvoParseq-Client-*.zip")
+          with zipfile.ZipFile(archive) as package:
+              for name, contents in files.items():
+                  if package.read(name) != contents:
+                      raise SystemExit(f"Incorrect license file in client ZIP: {name}")
       - name: Archive the exact project sources alongside the release candidate
         shell: pwsh
         run: |
