@@ -1042,21 +1042,12 @@ struct CaptureGap {
     seen: bool,
 }
 
+// Wait through the full scheduled interval, including sender spacing.
+fn capture_sleep(scheduled: Instant, now: Instant) -> Duration {
+    scheduled.saturating_duration_since(now)
+}
+
 impl CaptureGap {
-    // Enter the blocking DXGI wait slightly early during steady capture.
-    // Keep the nominal deadline as the phase anchor, even on early wake.
-    fn sleep_before_acquire(
-        &self,
-        remaining: Duration,
-        period: Duration,
-        dxgi: bool,
-        hint_us: u32,
-    ) -> Duration {
-        if !dxgi || hint_us != 0 || self.timeouts != 0 || self.recent_fast < 4 {
-            return remaining;
-        }
-        remaining.saturating_sub((period / 16).min(Duration::from_micros(750)))
-    }
     fn cadence_break(&self, now: Instant, backend: &str) -> Option<Duration> {
         if backend != "dxgi" || !self.seen || self.recent_fast < 4 {
             return None;
@@ -1108,30 +1099,17 @@ impl Drop for CaptureGap {
 }
 
 #[test]
-fn capture_lead_is_bounded_and_preserves_sender_spacing() {
-    let mut gap = CaptureGap::new();
-    let ms = Duration::from_millis;
-    let wait = ms(3);
-    assert_eq!(gap.sleep_before_acquire(wait, ms(16), true, 0), wait);
-    for _ in 0..5 {
-        gap.observe(gap.last + ms(16), "dxgi", true);
+fn capture_wait_keeps_the_full_deadline_and_sender_spacing() {
+    let now = Instant::now();
+    for remaining in [1, 500, 750, 3_000, 16_667] {
+        let wait = Duration::from_micros(remaining);
+        let due = now + wait;
+        assert_eq!(capture_sleep(due, now), wait);
+        let hint = Duration::from_micros(1_000);
+        assert_eq!(capture_sleep(due + hint, now), wait + hint);
+        assert_eq!(capture_sleep(due, due), Duration::ZERO);
+        assert_eq!(capture_sleep(due, due + hint), Duration::ZERO);
     }
-    assert_eq!(
-        gap.sleep_before_acquire(wait, ms(16), true, 0),
-        Duration::from_micros(2250)
-    );
-    assert_eq!(
-        gap.sleep_before_acquire(wait, ms(8), true, 0),
-        Duration::from_micros(2500)
-    );
-    assert_eq!(
-        gap.sleep_before_acquire(Duration::from_micros(10), ms(16), true, 0),
-        Duration::ZERO
-    );
-    assert_eq!(gap.sleep_before_acquire(wait, ms(16), true, 1), wait);
-    assert_eq!(gap.sleep_before_acquire(wait, ms(16), false, 0), wait);
-    gap.observe(gap.last + ms(100), "dxgi", false);
-    assert_eq!(gap.sleep_before_acquire(wait, ms(16), true, 0), wait);
 }
 #[test]
 fn cadence_break_requires_prior_dxgi_activity() {
@@ -1756,21 +1734,17 @@ impl Capture {
                         if !self.refresh.get() {
                             self.next_frame += Duration::from_micros(u64::from(extra));
                         }
-                        let period =
-                            Duration::from_nanos(1_000_000_000 / u64::from(self.video.fps));
-                        let sleep = self.gap.sleep_before_acquire(
-                            self.next_frame.saturating_duration_since(now),
-                            period,
-                            self.cursorless.is_none(),
-                            extra,
-                        );
+                        let sleep = capture_sleep(self.next_frame, now);
                         if !sleep.is_zero() {
                             std::thread::sleep(sleep);
                         }
                         let woke = Instant::now();
                         let wake_late = woke.saturating_duration_since(self.next_frame);
-                        self.next_frame =
-                            crate::deadline::next_capture(self.next_frame, woke, period);
+                        self.next_frame = crate::deadline::next_capture(
+                            self.next_frame,
+                            woke,
+                            Duration::from_nanos(1_000_000_000 / u64::from(self.video.fps)),
+                        );
                         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
                         let mut acquired = Acquired(None);
                         let mut cursorless_frame = None;
