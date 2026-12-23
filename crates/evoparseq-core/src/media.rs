@@ -99,6 +99,8 @@ pub struct Meters {
     #[cfg(any(all(windows, feature = "host-capture"), test))]
     pub(crate) capture_spacing_us: AtomicU32,
     pub av1_full: AtomicBool,
+    #[cfg(all(windows, feature = "native-encoders"))]
+    pub(crate) amf_hevc_full: AtomicBool,
     pub cursor_composition: std::sync::atomic::AtomicU8,
     pub cursor_changed: tokio::sync::Notify,
     pub slice_rows: AtomicU32,
@@ -245,7 +247,9 @@ impl Worker {
             let result = (|| -> Result<()> {
                 // Construction and destruction both occur on the media thread;
                 // the source itself does not need Send or an unsafe Send impl.
-                let mut source = open()?;
+                use crate::diagnostics::MediaStage;
+                use anyhow::Context as _;
+                let mut source = open().context(MediaStage("capture_open"))?;
                 let mut epoch = source.epoch();
                 let mut current = initial.map(|mut value| {
                     value.slice_rows = source.slice_rows();
@@ -288,7 +292,9 @@ impl Worker {
                                             })
                                         {
                                             generation = generation.wrapping_add(1);
-                                            source.request_keyframe()?;
+                                            source
+                                                .request_keyframe()
+                                                .context(MediaStage("capture_keyframe"))?;
                                         }
                                         epoch = source.epoch();
                                         current = Some(LiveVideo {
@@ -312,17 +318,23 @@ impl Worker {
                     }
                     let rate = worker_bitrate.swap(0, Ordering::Relaxed);
                     if rate > 0 {
-                        source.set_bitrate(rate)?;
+                        source
+                            .set_bitrate(rate)
+                            .context(MediaStage("capture_bitrate"))?;
                     }
                     if worker_force.swap(false, Ordering::Acquire) {
-                        source.request_keyframe()?;
+                        source
+                            .request_keyframe()
+                            .context(MediaStage("capture_keyframe"))?;
                     }
                     if epoch != source.epoch() {
                         epoch = source.epoch();
                         generation = generation.wrapping_add(1);
-                        source.request_keyframe()?;
+                        source
+                            .request_keyframe()
+                            .context(MediaStage("capture_keyframe"))?;
                     }
-                    let mut piece = source.poll()?;
+                    let mut piece = source.poll().context(MediaStage("capture_poll"))?;
                     while let Some(bytes) = piece {
                         if tx
                             .blocking_send(Ok(Frame {
@@ -336,7 +348,9 @@ impl Worker {
                         {
                             return Ok(());
                         }
-                        piece = source.drain_picture()?;
+                        piece = source
+                            .drain_picture()
+                            .context(MediaStage("capture_drain"))?;
                     }
                 }
                 Ok(())
@@ -677,6 +691,13 @@ mod tests {
         let mut worker = Worker::spawn(|| -> Result<Saturating> {
             anyhow::bail!("synthetic initialization failure")
         });
-        assert!(worker.frames.recv().await.unwrap().is_err());
+        let error = worker.frames.recv().await.unwrap().unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<crate::diagnostics::MediaStage>()
+                .unwrap()
+                .0,
+            "capture_open"
+        );
     }
 }

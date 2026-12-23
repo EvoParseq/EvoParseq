@@ -130,7 +130,7 @@ impl Window {
             video_report: Default::default(),
             overlay_collapsed: AtomicBool::new(false),
             frames: Mutex::new(Queue::with_display_policy(
-                crate::video_output::DisplayCatchUpPolicy::Fixed,
+                crate::video_output::DisplayCatchUpPolicy::Adaptive,
             )),
             wake: Default::default(),
             stop: Default::default(),

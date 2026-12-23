@@ -35,10 +35,55 @@ pub struct Decoder {
     presented: u64,
     present_call: crate::video_output::Timing,
     acquire: crate::video_output::Timing,
+    pub(crate) acquire_timeouts: u64,
     prepare: crate::video_output::Timing,
     output_depth: Option<u8>,
 }
 
+/// Negative Vulkan result status on a completed decode submission.
+#[derive(Debug)]
+pub(crate) struct RejectedPicture(pub i32);
+impl std::fmt::Display for RejectedPicture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Vulkan rejected picture (status {})", self.0)
+    }
+}
+impl std::error::Error for RejectedPicture {}
+
+fn acquired_texture<T>(
+    texture: std::result::Result<T, wgpu::SurfaceError>,
+    timeouts: &mut u64,
+) -> Result<Option<T>> {
+    match texture {
+        Ok(target) => Ok(Some(target)),
+        Err(wgpu::SurfaceError::Timeout) => {
+            *timeouts += 1;
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+#[test]
+fn only_surface_timeouts_skip_the_current_update() {
+    let mut count = 0;
+    assert_eq!(
+        acquired_texture::<u8>(Err(wgpu::SurfaceError::Timeout), &mut count).unwrap(),
+        None
+    );
+    assert_eq!(acquired_texture(Ok(7), &mut count).unwrap(), Some(7));
+    for err in [
+        wgpu::SurfaceError::Lost,
+        wgpu::SurfaceError::Outdated,
+        wgpu::SurfaceError::OutOfMemory,
+    ] {
+        assert!(
+            acquired_texture::<u8>(Err(err), &mut count)
+                .unwrap_err()
+                .is::<wgpu::SurfaceError>()
+        );
+    }
+    assert_eq!(count, 1);
+}
 struct Frame {
     pipeline: Arc<wgpu::RenderPipeline>,
     bindings: wgpu::BindGroup,
@@ -136,6 +181,7 @@ impl Decoder {
             presented: 0,
             present_call: Default::default(),
             acquire: Default::default(),
+            acquire_timeouts: 0,
             prepare: Default::default(),
             output_depth: match format {
                 wgpu::TextureFormat::Rgba8Unorm
@@ -159,6 +205,21 @@ impl Decoder {
         decoder.requested = requested;
         decoder
     }
+    // Retire references before the session. Retain the device, pipeline
+    // and cumulative counters across a recovery or generation boundary.
+    pub(crate) fn reset_stream(&mut self) {
+        self.frame = None;
+        self.frames.clear();
+        self.presentation = None;
+        self.session = None;
+        self.selection = Default::default();
+        self.stream = None;
+        self.av1 = None;
+        self.hevc = None;
+        self.completed_in_session = 0;
+        self.acquire.latest_ms = 0.;
+    }
+
     pub fn frame_size(&self) -> Option<(u32, u32)> {
         self.frame.as_ref().map(|frame| frame.size)
     }
@@ -413,6 +474,10 @@ impl Decoder {
         Ok(output.is_some())
     }
 
+    pub(crate) fn last_acquire(&self) -> std::time::Duration {
+        std::time::Duration::from_secs_f64(self.acquire.latest_ms / 1000.)
+    }
+
     pub fn snapshot(&self, report: &mut crate::video_output::Snapshot) {
         report.enabled = true;
         report.frames_decoded = self.decoded;
@@ -432,9 +497,9 @@ impl Decoder {
         report.display_rgb_bit_depth = self.output_depth;
         report.adapter = Some(self.context.adapter_name.clone());
         report.presentation_mode = Some(if self.hdr {
-            "Vulkan HDR10 / BT.2020 PQ"
+            "Vulkan HDR10 / BT.2020 PQ / FIFO requested, maximum frame latency 1 requested"
         } else {
-            "Vulkan / AutoNoVsync requested, maximum frame latency 1 requested"
+            "Vulkan / FIFO requested, maximum frame latency 1 requested"
         });
         if let Some(frame) = &self.frame {
             report.width = Some(frame.size.0);
@@ -480,10 +545,8 @@ impl Decoder {
         let acquiring = std::time::Instant::now();
         let texture = surface.get_current_texture();
         self.acquire.record(acquiring.elapsed());
-        let target = match texture {
-            Ok(target) => target,
-            Err(wgpu::SurfaceError::Timeout) => return Ok(false),
-            Err(error) => return Err(error.into()),
+        let Some(target) = acquired_texture(texture, &mut self.acquire_timeouts)? else {
+            return Ok(false);
         };
         let preparing = std::time::Instant::now();
         let view = target.texture.create_view(&Default::default());
