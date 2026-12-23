@@ -268,7 +268,7 @@ impl Controller {
     // Use the same row count for admission, cost feedback and generation.
     // Keep strong protection for reference pictures and clustered losses.
     #[cfg(any(all(windows, feature = "host-capture"), test))]
-    pub(crate) fn unit_rows(&self, now: u64, parts: usize, reference: bool) -> u8 {
+    pub(crate) fn unit_rows(&self, now: u64, parts: usize, reference: bool, period_us: u64) -> u8 {
         if parts < 2 {
             return 0;
         }
@@ -280,9 +280,10 @@ impl Controller {
         // On a short path, also shed the extra row when a full second
         // has passed without a cluster and a retry can still fit.
         if parts <= 4
-            || self
-                .rtt_us()
-                .is_some_and(|rtt| rtt.saturating_add(self.variation.saturating_mul(2)) < 25_000)
+            || self.rtt_us().is_some_and(|rtt| {
+                rtt.saturating_add(self.variation.saturating_mul(2))
+                    < period_us.clamp(4_000, 25_000)
+            })
         {
             1
         } else {
@@ -1037,11 +1038,13 @@ mod tests {
         c.variation = 6000;
         c.parity_rows = 2;
         assert_eq!(c.repair_rtt(), 27000);
-        assert_eq!(c.unit_rows(0, 40, false), 2);
+        assert_eq!(c.unit_rows(0, 40, false, 25_000), 2);
         c.variation = 20000;
         assert_eq!(c.repair_rtt(), 35000);
         c.variation = 100;
-        assert_eq!(c.unit_rows(0, 40, false), 1);
+        assert_eq!(c.unit_rows(0, 40, false, 25_000), 1);
+        assert_eq!(c.unit_rows(0, 40, false, 8_333), 2);
+        assert_eq!(c.unit_rows(0, 40, false, 16_667), 1);
         c.last_cluster = Some(100);
         c.parity_rows = 1;
         c.sent(1, 1000, 100).unwrap();
@@ -1063,19 +1066,19 @@ mod tests {
     #[test]
     fn protection_tracks_unit_cost_clusters_and_retry_latency() {
         let mut c = Controller::new(100_000_000, 0).unwrap();
-        assert_eq!(c.unit_rows(0, 40, false), 0);
+        assert_eq!(c.unit_rows(0, 40, false, 25_000), 0);
         c.parity_rows = 2;
-        assert_eq!(c.unit_rows(0, 1, true), 0);
-        assert_eq!(c.unit_rows(0, 40, false), 2);
-        assert_eq!(c.unit_rows(0, 4, false), 1);
-        assert_eq!(c.unit_rows(0, 4, true), 2);
+        assert_eq!(c.unit_rows(0, 1, true, 25_000), 0);
+        assert_eq!(c.unit_rows(0, 40, false, 25_000), 2);
+        assert_eq!(c.unit_rows(0, 4, false, 25_000), 1);
+        assert_eq!(c.unit_rows(0, 4, true, 25_000), 2);
         c.min_rtt = Some(5000);
         c.rtt = 5000;
         c.last_cluster = Some(10);
-        assert_eq!(c.unit_rows(10, 4, false), 2);
-        assert_eq!(c.unit_rows(1_000_010, 40, false), 1);
+        assert_eq!(c.unit_rows(10, 4, false, 25_000), 2);
+        assert_eq!(c.unit_rows(1_000_010, 40, false, 25_000), 1);
         c.rtt = 60000;
-        assert_eq!(c.unit_rows(1_000_010, 40, false), 2);
+        assert_eq!(c.unit_rows(1_000_010, 40, false, 25_000), 2);
     }
     #[test]
     fn independent_losses_across_feedback_packets_raise_protection_once() {

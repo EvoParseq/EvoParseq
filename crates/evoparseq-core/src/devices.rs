@@ -486,14 +486,15 @@ impl Monitor {
         let (w, h, hz) = dimensions(video, mode);
         // Fullscreen games can restore the driver preferred rate after Windows
         // confirmed the requested timing. Match the successful recreation path.
-        let initial = preferred_refresh((w, h, hz), gpu.vendor_id, broaden);
+        let (initial, alternate) =
+            arrival_order((w, h, hz), gpu.vendor_id, broaden, video.codec, video.hdr);
         log::info!(target:crate::diagnostics::TARGET,"vdd_mode_arrival width={w} height={h} preferred_hz={initial} requested_hz={hz}");
         let physical = PhysicalGuard::snapshot();
         let added = match driver.add(gpu.luid, w, h, initial) {
-            Err(_) if initial != hz => {
+            Err(_) if initial != alternate => {
                 drop(driver);
                 driver = Driver::open(video.hdr, Arc::clone(meters))?;
-                driver.add(gpu.luid, w, h, hz)?
+                driver.add(gpu.luid, w, h, alternate)?
             }
             result => result?,
         };
@@ -504,6 +505,34 @@ impl Monitor {
             last_ping: Instant::now(),
             pending_mode: Some((w, h, hz)),
         })
+    }
+}
+// Avoid a synchronous Windows timing change at AMD AV1 SDR startup.
+fn arrival_order(
+    timing: (u32, u32, u32),
+    vendor: u32,
+    broaden: bool,
+    codec: crate::config::VideoCodec,
+    hdr: bool,
+) -> (u32, u32) {
+    let offered = preferred_refresh(timing, vendor, broaden);
+    if vendor == 0x1002 && codec == crate::config::VideoCodec::Av1 && !hdr {
+        (timing.2, offered)
+    } else {
+        (offered, timing.2)
+    }
+}
+#[test]
+fn amd_av1_sdr_prefers_exact_arrival_without_losing_advertised_fallback() {
+    use crate::config::VideoCodec::*;
+    for hz in [60, 120] {
+        let t = (1920, 1080, hz);
+        assert_eq!(arrival_order(t, 0x1002, true, Av1, false), (hz, 240));
+        assert_eq!(arrival_order(t, 0x1002, true, Av1, true), (240, hz));
+        assert_eq!(arrival_order(t, 0x1002, true, Hevc, false), (240, hz));
+        assert_eq!(arrival_order(t, 0x8086, true, Av1, false), (240, hz));
+        assert_eq!(arrival_order(t, 0x10de, true, Av1, false), (hz, hz));
+        assert_eq!(arrival_order(t, 0x1002, false, Av1, false), (hz, hz));
     }
 }
 fn preferred_refresh(timing: (u32, u32, u32), vendor: u32, broaden: bool) -> u32 {
