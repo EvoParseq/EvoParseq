@@ -1066,6 +1066,18 @@ struct GateTiming {
 
 #[cfg(any(all(windows, feature = "host-capture"), test))]
 impl GateTiming {
+    fn next_release(
+        &mut self,
+        gate: &mut BurstGate,
+        part: u16,
+        now: u64,
+        expires: u64,
+    ) -> Option<u64> {
+        // Measure the actual wake before advancing past either split.
+        self.observe(gate, now);
+        gate.wait_until(part, now, expires)
+    }
+
     fn observe(&mut self, gate: &BurstGate, now: u64) {
         let (due, waited) = match gate.early {
             Some((_, at)) => (at, gate.early_waited),
@@ -1213,6 +1225,28 @@ fn weak_link_replay_limits_initial_burst_and_leaves_clean_path_untouched() {
         }
         assert_eq!(buckets, expected);
     }
+}
+
+#[test]
+fn early_split_oversleep_is_recorded_before_advancing_and_causes_cooldown() {
+    let mut p = PictureBurst {
+        parts: 90,
+        wire_us: 12_000,
+        ..Default::default()
+    };
+    let mut gate = p.gate(90, Some(32), 3, 0);
+    gate.subdivide(&p, 90, Some(2000));
+    let mut timing = GateTiming::default();
+    assert_eq!(timing.next_release(&mut gate, 15, 200, 30_000), Some(1000));
+    assert_eq!(timing.next_release(&mut gate, 15, 600, 30_000), Some(1000));
+    assert_eq!(timing.peak, 0);
+    assert_eq!(timing.next_release(&mut gate, 15, 3500, 30_000), None);
+    assert_eq!(timing.peak, 2500);
+    assert!(gate.early.is_none());
+    assert_eq!(timing.next_release(&mut gate, 53, 4500, 30_000), None);
+    assert_eq!(timing.peak, 2500);
+    assert_eq!(timing.threshold(103_499, Some(32)), None);
+    assert_eq!(timing.threshold(103_500, Some(32)), Some(32));
 }
 
 #[test]
@@ -1575,9 +1609,8 @@ async fn send_worker(
                     send_requests+=1;pending=None;key_requests.abandon(&mut repair,&mut outbox);
                     need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;
                 };
-                gate_timing.observe(&gate,now);
                 let waited=gate.waited || gate.early_waited;
-                if let Some(at)=gate.wait_until(sending.header.part,now,sending.expires()) {
+                if let Some(at)=gate_timing.next_release(&mut gate,sending.header.part,now,sending.expires()) {
                     if !waited {
                         gated_pictures+=1;
                         early_splits+=u64::from(gate.early_waited);
