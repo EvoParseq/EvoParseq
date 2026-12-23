@@ -572,23 +572,12 @@ impl Queue {
             if frame.idr && self.report.frames_presented == 0 {
                 frame.present_at = None;
             } else {
-                self.schedule_native(target);
+                frame.present_at =
+                    target.map(|at| at.min(frame.queued_at + Duration::from_millis(8)));
             }
             return;
         }
         self.schedule_last(target);
-    }
-
-    // Common desktop policy. Keep the existing decoder-specific lead and
-    // allow asynchronous compute reconstruction its full 10 ms lead.
-    #[cfg(any(windows, target_os = "linux", test))]
-    pub fn schedule_native(&mut self, target: Option<Instant>) {
-        let cap = Duration::from_millis(if self.compute_playout { 10 } else { 8 });
-        let at = match self.frames.back() {
-            Some(frame) if frame.picture => target.map(|at| at.min(frame.queued_at + cap)),
-            _ => target,
-        };
-        self.schedule_last(at);
     }
 
     pub fn schedule_last(&mut self, present_at: Option<Instant>) {
@@ -647,8 +636,24 @@ impl Queue {
         } else {
             f64::from(self.submission_lead_us) / 1000.
         };
+        let lead = Duration::from_secs_f64(lead / 1000.);
+        // Two native pictures bunched closer than one decode lead would
+        // compete for the same slot. Advance only the first by the overlap
+        // (at most 2 ms), without changing either presentation timestamp.
+        let overlap = if front.picture && !self.compute_playout {
+            self.frames
+                .get(1)
+                .filter(|next| next.picture)
+                .and_then(|next| next.present_at)
+                .map_or(Duration::ZERO, |at| {
+                    lead.saturating_sub(at.saturating_duration_since(deadline))
+                        .min(Duration::from_millis(2))
+                })
+        } else {
+            Duration::ZERO
+        };
         deadline
-            .checked_sub(Duration::from_secs_f64(lead / 1000.))?
+            .checked_sub(lead + overlap)?
             .checked_duration_since(now)
     }
 
@@ -1107,21 +1112,25 @@ mod tests {
                 assert!(q.submit_codec(vec![1], index == 0, index == 0, index, codec));
                 q.set_last_packet(0, true);
                 q.frames.back_mut().unwrap().queued_at = now;
-                q.schedule_native(Some(now + Duration::from_millis(16)));
+                q.schedule_last(Some(now + Duration::from_millis(16)));
                 assert_eq!(
                     q.frames.back().unwrap().present_at,
-                    Some(now + Duration::from_millis(8))
+                    Some(now + Duration::from_millis(16))
                 );
             }
             q.compute_playout = true;
-            q.schedule_native(Some(now + Duration::from_millis(16)));
+            q.schedule_last(Some(now + Duration::from_millis(16)));
             assert_eq!(
                 q.frames.back().unwrap().present_at,
-                Some(now + Duration::from_millis(10))
+                Some(now + Duration::from_millis(16))
             );
             q.compute_playout = false;
-            assert!(q.decode_wait(now).is_some());
-            q.schedule_native(Some(now));
+            assert_eq!(q.decode_wait(now), Some(Duration::from_millis(12)));
+            q.schedule_last(Some(now + Duration::from_millis(17)));
+            assert_eq!(q.decode_wait(now), Some(Duration::from_millis(13)));
+            q.schedule_last(Some(now + Duration::from_millis(32)));
+            assert_eq!(q.decode_wait(now), Some(Duration::from_millis(14)));
+            q.schedule_last(Some(now));
             assert_eq!(q.decode_wait(now), None);
             assert!(q.frames.front().unwrap().idr);
         }

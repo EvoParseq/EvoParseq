@@ -1753,6 +1753,16 @@ struct FlightNacks {
     last: Option<([u32; 8], usize, u64)>,
 }
 impl FlightNacks {
+    // All codecs use the same authenticated packet feedback. Protect
+    // both an incomplete first key unit and every joined continuation.
+    fn eligible(
+        assembly: &Window,
+        picture: &crate::subframe::Join,
+        request: bool,
+        ack: Ack,
+    ) -> bool {
+        !request && ack.newest.is_some() && !assembly.assembling_key() && !picture.pending_key()
+    }
     fn fold(
         &mut self,
         missing: &[u32],
@@ -1783,6 +1793,61 @@ impl FlightNacks {
             ids[..missing.len()].copy_from_slice(missing);
             self.last = Some((ids, missing.len(), at));
         }
+    }
+}
+#[test]
+fn shared_feedback_protects_key_slices_and_tiles_until_joined() {
+    use crate::config::VideoCodec;
+    for codec in VideoCodec::ALL {
+        let mut assembly = Window::new(100_000).unwrap();
+        let mut picture = crate::subframe::Join::default();
+        let mut ack = Ack::default();
+        assert!(!FlightNacks::eligible(&assembly, &picture, false, ack));
+        ack.observe(1);
+        let mut header = Header {
+            channel: Channel::Video,
+            keyframe: true,
+            frame: 1,
+            sequence: 1,
+            part: 0,
+            parts: 2,
+            generation: 0,
+            timestamp_us: 42,
+            budget_10ms: 4,
+        };
+        let first = crate::subframe::pack(&[18, 0], 0, false, true).unwrap();
+        assembly.push(header, &first[..2], 0).unwrap();
+        assert!(!FlightNacks::eligible(&assembly, &picture, false, ack));
+        header.part = 1;
+        header.sequence = 2;
+        assembly.push(header, &first[2..], 100).unwrap();
+        let av1 = codec == VideoCodec::Av1;
+        assert!(picture
+            .push_codec(assembly.ready().unwrap(), 100, av1)
+            .unwrap()
+            .is_none());
+        assert!(!FlightNacks::eligible(&assembly, &picture, false, ack));
+        let next = Header {
+            keyframe: false,
+            sequence: 3,
+            frame: 2,
+            part: 0,
+            parts: 1,
+            ..header
+        };
+        assembly
+            .push(
+                next,
+                &crate::subframe::pack(&[34, 1, 1], 1, true, false).unwrap(),
+                200,
+            )
+            .unwrap();
+        assert!(picture
+            .push_codec(assembly.ready().unwrap(), 200, av1)
+            .unwrap()
+            .is_some());
+        assert!(!FlightNacks::eligible(&assembly, &picture, true, ack));
+        assert!(FlightNacks::eligible(&assembly, &picture, false, ack));
     }
 }
 #[test]
@@ -1973,7 +2038,7 @@ async fn receive_frames(
             let request=want_idr && assembly.needs_keyframe() && (last_request==0 || now.saturating_sub(last_request)>=100_000);
             let previous_check=last_repair_check;
             let (mut missing,mut missing_count)=assembly.poll_repair(now,repair_due,&mut last_repair_check);
-            let eligible=!request && ack.newest.is_some() && !picture.pending_key();
+            let eligible=FlightNacks::eligible(&assembly,&picture,request,ack);
             if !eligible {
                 flight_nacks.last=None;
             } else if flight_nacks.fold(&missing[..usize::from(missing_count)],now,repair_due,||services.repair_path()){

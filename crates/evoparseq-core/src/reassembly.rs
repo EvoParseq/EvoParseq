@@ -178,6 +178,9 @@ impl Window {
             deadline,
         })
     }
+    pub(crate) fn assembling_key(&self) -> bool {
+        self.slots.front().is_some_and(|s| s.header.keyframe)
+    }
     pub fn needs_keyframe(&self) -> bool {
         self.waiting_keyframe && self.next.is_none()
     }

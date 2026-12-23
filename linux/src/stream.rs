@@ -32,7 +32,7 @@ fn sink(
                 queue.submit_native_codec(buffer, info.idr, info.parameters, 0, info.codec);
             if accepted {
                 queue.set_last_packet(0, info.picture);
-                queue.schedule_native(at);
+                queue.schedule_last(at);
             }
             drop(queue);
             window.wake.notify_one();
