@@ -1067,8 +1067,12 @@ struct GateTiming {
 #[cfg(any(all(windows, feature = "host-capture"), test))]
 impl GateTiming {
     fn observe(&mut self, gate: &BurstGate, now: u64) {
-        if gate.waited && gate.release != 0 && now >= gate.release {
-            let late = now - gate.release;
+        let (due, waited) = match gate.early {
+            Some((_, at)) => (at, gate.early_waited),
+            None => (gate.release, gate.waited),
+        };
+        if waited && due != 0 && now >= due {
+            let late = now - due;
             self.peak = self.peak.max(late);
             // An optional split saves at most 2 ms. Back off proportionally
             // when the scheduler misses even that entire interval.
@@ -1114,11 +1118,15 @@ fn optional_split_cools_down_only_after_a_late_gate() {
     assert_eq!(timing.threshold(256_000, None), None);
 }
 
-// A single release point for large, fully funded P pictures after a
+// Bounded release points for large, fully funded P pictures after a
 // cluster of holes. Never debit the shared audio/repair bucket in advance.
 #[cfg(any(all(windows, feature = "host-capture"), test))]
 #[derive(Default)]
 struct BurstGate {
+    // Optional earlier split. Both times are absolute, so a delayed wake
+    // consumes the original interval instead of starting another timer.
+    early: Option<(u16, u64)>,
+    early_waited: bool,
     waited: bool,
     halfway: u16,
     release: u64,
@@ -1131,13 +1139,41 @@ impl BurstGate {
             return Self::default();
         }
         Self {
+            early: None,
+            early_waited: false,
             waited: false,
             halfway: parts.div_ceil(2) as u16,
             release: now.saturating_add((wire_us / 2).min(2000)),
         }
     }
 
+    // Only subdivide an already admitted split in the first transport
+    // unit. Wire time includes parity and headers. Never wait for more tiles.
+    fn subdivide(&mut self, picture: &PictureBurst, parts: usize, credit: Option<u64>) {
+        let Some(credit) = credit else { return };
+        if self.release == 0 || picture.parts != parts || picture.wire_us < credit * 3 {
+            return;
+        }
+        let first = (parts as u64 * credit).div_ceil(picture.wire_us).max(1);
+        if first < u64::from(self.halfway) {
+            // Balance the tail too, otherwise the last batch is still half
+            // the entire unit even on the most sensitive route.
+            self.halfway = (first + (parts as u64 - first).div_ceil(2)) as u16;
+            self.early = Some((first as u16, picture.start.saturating_add(1000)));
+        }
+    }
+
     fn wait_until(&mut self, part: u16, now: u64, expires: u64) -> Option<u64> {
+        if let Some((first, at)) = self.early {
+            if part < first {
+                return None;
+            }
+            if now < at && self.release < expires {
+                self.early_waited = true;
+                return Some(at);
+            }
+            self.early = None;
+        }
         if self.release == 0 || part < self.halfway {
             return None;
         }
@@ -1147,6 +1183,82 @@ impl BurstGate {
         }
         self.release = 0;
         None
+    }
+}
+
+#[test]
+fn weak_link_replay_limits_initial_burst_and_leaves_clean_path_untouched() {
+    // At 60 Mbps, 90 x 1000 bytes represents 12 ms of wire demand.
+    for (limit, credit, expected) in [
+        (None, None, [90, 0, 0]),
+        (Some(32), None, [45, 0, 45]),
+        (Some(32), Some(2000), [15, 38, 37]),
+        (Some(32), Some(4000), [30, 30, 30]),
+    ] {
+        let mut p = PictureBurst {
+            parts: 90,
+            wire_us: 12_000,
+            ..Default::default()
+        };
+        let mut gate = p.gate(90, limit, 3, 0);
+        gate.subdivide(&p, 90, credit);
+        let mut buckets = [0; 3];
+        let mut now = 0;
+        for part in 0..90 {
+            if let Some(at) = gate.wait_until(part, now, 30_000) {
+                now = at;
+                assert_eq!(gate.wait_until(part, now, 30_000), None);
+            }
+            buckets[(now / 1000) as usize] += 1;
+        }
+        assert_eq!(buckets, expected);
+    }
+}
+
+#[test]
+fn weak_link_splits_share_the_same_absolute_deadline() {
+    let mut picture = PictureBurst::default();
+    picture.begin(100, None, false);
+    picture.charge(96, 12_000);
+    let mut gate = picture.gate(96, Some(32), 3, 0);
+    gate.subdivide(&picture, 96, Some(2000));
+    assert_eq!(gate.wait_until(15, 100, 30_000), None);
+    assert_eq!(gate.wait_until(16, 300, 30_000), Some(1100));
+    assert_eq!(gate.wait_until(16, 700, 30_000), Some(1100));
+    assert_eq!(gate.wait_until(16, 1100, 30_000), None);
+    assert_eq!(gate.wait_until(56, 1200, 30_000), Some(2100));
+    assert_eq!(gate.wait_until(56, 2100, 30_000), None);
+    assert_eq!(gate.wait_until(95, 2200, 30_000), None);
+    for expiry in [1000, 30_000] {
+        let mut gate = BurstGate::plan(100, 96, Some(32), 12_000, 3);
+        gate.subdivide(&picture, 96, Some(2000));
+        let now = if expiry == 1000 { 200 } else { 5000 };
+        assert_eq!(gate.wait_until(16, now, expiry), None);
+        assert_eq!(gate.wait_until(56, now, expiry), None);
+    }
+}
+
+#[test]
+fn weak_link_cannot_add_a_gate_or_defer_continuations() {
+    for (parts, wire, credit, limit, key, debt) in [
+        (96, 12_000, None, Some(32), false, 0),
+        (96, 12_000, Some(2000), None, false, 0),
+        (96, 12_000, Some(2000), Some(32), true, 0),
+        (96, 12_000, Some(2000), Some(32), false, 100),
+        (48, 12_000, Some(2000), Some(32), false, 0),
+        (96, 5_000, Some(2000), Some(32), false, 0),
+    ] {
+        let mut p = PictureBurst {
+            parts: 96,
+            wire_us: wire,
+            key,
+            ..Default::default()
+        };
+        let mut gate = p.gate(parts, limit, 3, debt);
+        let before = (gate.halfway, gate.release);
+        gate.subdivide(&p, parts, credit);
+        assert_eq!(gate.early, None);
+        assert_eq!((gate.halfway, gate.release), before);
     }
 }
 
@@ -1261,6 +1373,7 @@ async fn send_worker(
     let mut gate = BurstGate::default();
     let mut gate_timing = GateTiming::default();
     let mut gated_pictures = 0u64;
+    let mut early_splits = 0u64;
     let mut peak_wire_us = 0u64;
     let mut peak_send_us = 0u64;
     let mut send_wake_peak_us = 0u64;
@@ -1344,7 +1457,7 @@ async fn send_worker(
                         log::info!(target:crate::diagnostics::TARGET,"{stage} handoff_peak_us={handoff_peak_us:?} capture_to_sender_peak_us={source_peak_us:?} acquire_peak_us={:?} prepare_peak_us={:?} encode_peak_us={:?} retry_late_checks={} retry_wait_checks={} retry_exhausted_checks={} repeats_sent={}",peak(&worker.meters.acquire_peak),peak(&worker.meters.prepare_peak),peak(&worker.meters.encode_peak),retry.late,retry.waiting,retry.exhausted,retry.repeated);
                         handoff_peak_us=None;source_peak_us=None;
                         encoder_window=(queued_at_us,0,0,0);
-                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={idr_coalesced} redundant_retries={redundant_retries} stale_repairs={stale_repairs} primary_priority={primary_priority} retries_total={retries_total} retry_wire_bytes={retry_wire_bytes} repeat_plans={repeat_plans} gate_late_peak_us={gate_late_peak_us} limited_plans={limited_plans} burst_credit_bytes={burst_credit_bytes} retired_units={retired_units} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us} send_wake_peak_us={send_wake_peak_us} capture_hints={capture_hints} spacing_peak_us={spacing_peak_us} fec_rows_saved={fec_saved_rows} late_parity={late_parity} idr_guard_us={idr_guard_us} relay_refreshes={relay_refreshes}",
+                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={idr_coalesced} redundant_retries={redundant_retries} stale_repairs={stale_repairs} primary_priority={primary_priority} retries_total={retries_total} retry_wire_bytes={retry_wire_bytes} repeat_plans={repeat_plans} gate_late_peak_us={gate_late_peak_us} limited_plans={limited_plans} burst_credit_bytes={burst_credit_bytes} retired_units={retired_units} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} early_splits={early_splits} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us} send_wake_peak_us={send_wake_peak_us} capture_hints={capture_hints} spacing_peak_us={spacing_peak_us} fec_rows_saved={fec_saved_rows} late_parity={late_parity} idr_guard_us={idr_guard_us} relay_refreshes={relay_refreshes}",
                             relay_refreshes=crate::diagnostics::active_relay_refreshes(),
                             idr_coalesced=key_requests.coalesced,
                             redundant_retries=outbox.acknowledged,
@@ -1361,7 +1474,7 @@ async fn send_worker(
                             spacing_peak_us=pressure.peak,
                             late_parity=outbox.late_parity,
                             idr_guard_us=key_requests.burst_guard);
-                        pressure.peak=0;pressure.hints=0;fec_saved_rows=0;outbox.late_parity=0;trimmed_bursts=0;gated_pictures=0;peak_wire_us=0;peak_send_us=0;send_wake_peak_us=0;
+                        pressure.peak=0;pressure.hints=0;fec_saved_rows=0;outbox.late_parity=0;trimmed_bursts=0;gated_pictures=0;early_splits=0;peak_wire_us=0;peak_send_us=0;send_wake_peak_us=0;
                         outbox.retry_wire=0;
                         outbox.limited=0;
                         repair.repeat_plans=0;
@@ -1423,6 +1536,9 @@ async fn send_worker(
                     picture.shaped=true;
                 }
                 gate=picture.gate(parts,gate_timing.threshold(queued_at_us,threshold),budget_10ms,serialized);
+                if gate.release != 0 {
+                    gate.subdivide(&picture,parts,controller.burst_credit_us(queued_at_us));
+                }
                 repair.begin_picture(keyframe);
                 pending=Some(Sending{queued_at_us,bytes,ends,retry_bits:Vec::new(),parity_rows:rows,header:Header{channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:encoded.generation,budget_10ms},offset:0});
                 wake=Instant::now();frame=frame.wrapping_add(1);
@@ -1460,9 +1576,12 @@ async fn send_worker(
                     need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;
                 };
                 gate_timing.observe(&gate,now);
-                let waited=gate.waited;
+                let waited=gate.waited || gate.early_waited;
                 if let Some(at)=gate.wait_until(sending.header.part,now,sending.expires()) {
-                    gated_pictures+=u64::from(!waited);
+                    if !waited {
+                        gated_pictures+=1;
+                        early_splits+=u64::from(gate.early_waited);
+                    }
                     wake=start+Duration::from_micros(at);
                     continue;
                 }

@@ -137,6 +137,8 @@ pub struct Controller {
     repair_activity: bool,
     last_repair: Option<u64>,
     last_cluster: Option<u64>,
+    cluster_anchor: Option<u64>,
+    recurring_cluster: Option<u64>,
     last_fresh_hole: Option<u64>,
     evidence: Evidence,
     pressure: bool,
@@ -186,6 +188,8 @@ impl Controller {
             repair_activity: false,
             last_repair: None,
             last_cluster: None,
+            cluster_anchor: None,
+            recurring_cluster: None,
             last_fresh_hole: None,
             evidence: Evidence::default(),
             pressure: false,
@@ -247,6 +251,14 @@ impl Controller {
             self.fec_repair = 0;
         }
     }
+    // Initial burst allowance, expressed in microseconds at the wire rate.
+    // Use observed delivery pressure, never an assumed radio or link speed.
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub(crate) fn burst_credit_us(&self, now: u64) -> Option<u64> {
+        let age = now.checked_sub(self.recurring_cluster?)?;
+        (age < 500_000).then_some(2_000 + age / 125)
+    }
+
     // Ease back from half an ACK bitmap to a full one over one second.
     pub(crate) fn burst_threshold(&self, now: u64) -> Option<usize> {
         let age = now.checked_sub(self.last_cluster?)?;
@@ -496,6 +508,14 @@ impl Controller {
             self.last_fresh_hole = Some(now);
         }
         if clustered {
+            // Several reports about one short outage are one episode.
+            match self.cluster_anchor.map(|t| now.saturating_sub(t)) {
+                Some(0..=16_000) => {}
+                gap => {
+                    self.cluster_anchor = Some(now);
+                    self.recurring_cluster = gap.filter(|&us| us <= 1_000_000).map(|_| now);
+                }
+            }
             self.last_cluster = Some(now);
         }
         self.evidence.reports += u64::from(delivered);
@@ -1076,6 +1096,31 @@ mod tests {
         assert_eq!(c.burst_threshold(3_000), Some(32));
         c.feedback(f, 4_000).unwrap();
         assert_eq!(c.last_cluster, Some(3000));
+    }
+    #[test]
+    fn burst_credit_needs_distinct_loss_episodes_and_relaxes_without_new_feedback() {
+        let mut c = Controller::new(50_000_000, 0).unwrap();
+        assert_eq!(c.burst_credit_us(0), None);
+        let cluster = |c: &mut Controller, now, first| {
+            for seq in first..=first + 2 {
+                c.sent(seq, 1000, now - 1000).unwrap();
+            }
+            let mut f = report(first + 2);
+            f.ack.previous = 0;
+            f.missing[..2].copy_from_slice(&[first, first + 1]);
+            f.missing_count = 2;
+            c.feedback(f, now).unwrap();
+            c.feedback(f, now + 1).unwrap();
+        };
+        cluster(&mut c, 2_000, 1);
+        cluster(&mut c, 5_000, 4);
+        assert_eq!(c.burst_credit_us(5_001), None);
+        cluster(&mut c, 30_000, 7);
+        assert_eq!(c.burst_credit_us(30_000), Some(2_000));
+        assert_eq!(c.burst_credit_us(280_000), Some(4_000));
+        assert_eq!(c.burst_credit_us(530_000), None);
+        cluster(&mut c, 1_100_000, 10);
+        assert_eq!(c.burst_credit_us(1_100_000), None);
     }
     #[test]
     fn burst_threshold_uses_unique_outstanding_nacks_and_recovers() {
