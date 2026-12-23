@@ -9,6 +9,8 @@ use std::{
 };
 #[link(name = "SDL2")]
 unsafe extern "C" {
+    fn SDL_ClearError();
+    fn SDL_GetError() -> *const std::ffi::c_char;
     fn SDL_SetHint(name: *const std::ffi::c_char, value: *const std::ffi::c_char) -> i32;
     fn SDL_InitSubSystem(flags: u32) -> i32;
     fn SDL_QuitSubSystem(flags: u32);
@@ -30,6 +32,7 @@ unsafe extern "C" {
     fn SDL_HapticRumblePlay(haptic: *mut c_void, strength: f32, duration: u32) -> i32;
     fn SDL_HapticRumbleStop(haptic: *mut c_void) -> i32;
     fn SDL_HapticClose(haptic: *mut c_void);
+    fn SDL_GameControllerHasRumble(pad: *mut c_void) -> i32;
     fn SDL_GameControllerRumble(pad: *mut c_void, low: u16, high: u16, duration: u32) -> i32;
 }
 const SUBSYSTEM: u32 = 0x2000;
@@ -37,13 +40,24 @@ const HAPTIC: u32 = 0x1000;
 // Use finite effects so even a failed stop or a lost client cannot leave
 // motors latched for a minute. Refresh via the existing controller poller.
 const EFFECT_MS: u32 = 600;
+type Outcome = Result<&'static str, &'static str>;
+fn rumble_event(stop: bool, backend: Outcome) -> (&'static str, serde_json::Value) {
+    let level = if backend.is_ok() { "INFO" } else { "WARN" };
+    let details = serde_json::json!({
+        "backend":backend.unwrap_or("rejected"),
+        "operation":if stop {"stop"} else {"play"},
+        "failure_stage":backend.err()
+    });
+    (level, details)
+}
 type Levels = (u8, u8);
 #[derive(Default)]
 struct Vibration {
     target: Levels,
     retry: Option<Instant>,
     failures: u8,
-    reported: Option<&'static str>,
+    reported: [Option<Outcome>; 2],
+    last_error: Option<&'static str>,
 }
 impl Vibration {
     fn request(&mut self, levels: Levels, now: Instant) -> bool {
@@ -61,21 +75,34 @@ impl Vibration {
     fn due(&self, now: Instant) -> bool {
         self.retry.is_some_and(|at| at <= now)
     }
-    fn result(&mut self, now: Instant, backend: Option<&'static str>) {
-        if backend.is_some() {
+    fn result(&mut self, now: Instant, backend: Outcome) {
+        if backend.is_ok() {
             self.failures = 0;
             self.retry = (self.target != (0, 0)).then(|| now + Duration::from_millis(350));
         } else {
             self.failures = self.failures.saturating_add(1);
-            self.retry = (self.failures < 3).then(|| now + Duration::from_millis(125));
+            // Short game pulses can end before a 125 ms retry. Use the
+            // existing controller tick once, then back off and stop.
+            self.retry = match self.failures {
+                1 => Some(now + gamepad::POLL),
+                2 => Some(now + Duration::from_millis(125)),
+                _ => None,
+            };
         }
-        let status = backend.unwrap_or("rejected");
-        if self.reported.replace(status) != Some(status) && crate::event_log::enabled() {
-            crate::event_log::record(
-                "INFO",
-                "controller_rumble",
-                serde_json::json!({"backend":status}),
-            );
+        let stop = self.target == (0, 0);
+        // A successful stop or a fallback effect is not proof that the
+        // controller's play operation recovered.
+        if !stop && backend == Ok("controller") {
+            self.last_error = None;
+        }
+
+        // A successful stop says nothing about the previous play request.
+        // Track the two outcomes independently to avoid logging every pulse.
+        if self.reported[usize::from(stop)].replace(backend) != Some(backend)
+            && crate::event_log::enabled()
+        {
+            let (level, details) = rumble_event(stop, backend);
+            crate::event_log::record(level, "controller_rumble", details);
         }
     }
 }
@@ -86,44 +113,133 @@ struct Pad {
     haptic: Option<NonNull<c_void>>,
     haptic_available: bool,
 }
+// Both paths operate on the same SDL instance. Never probe another pad.
+// If an established haptic handle fails, release it and try the controller
+// immediately, so that a short pulse need not outlast the retry interval.
+fn play_effect<H: Copy>(
+    active: &mut Option<H>,
+    stop: bool,
+    mut controller: impl FnMut() -> bool,
+    open: impl FnOnce() -> Result<H, &'static str>,
+    play: impl FnOnce(H) -> bool,
+    close: impl FnOnce(H),
+) -> Outcome {
+    let existing = active.is_some();
+    let handle = if let Some(h) = *active {
+        h
+    } else {
+        if controller() {
+            return Ok("controller");
+        }
+        if stop {
+            return Err("controller_stop");
+        }
+        open()?
+    };
+    if play(handle) {
+        *active = Some(handle);
+        return Ok("haptic");
+    }
+    *active = None;
+    close(handle);
+    if existing && controller() {
+        return Ok("controller");
+    }
+    Err(if stop { "haptic_stop" } else { "haptic_play" })
+}
+// SDL errors can contain private paths or device names. Only report
+// fixed categories and never copy the diagnostic text into the log.
+fn error_kind(error: &[u8]) -> &'static str {
+    let contains = |needle: &[u8]| {
+        error
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+    };
+    if contains(b"permission denied") || contains(b"access denied") {
+        "permission"
+    } else if contains(b"not supported") || contains(b"unsupported") {
+        "unsupported"
+    } else if contains(b"busy") {
+        "busy"
+    } else if contains(b"no such device") || contains(b"disconnected") {
+        "disconnected"
+    } else {
+        "unknown"
+    }
+}
+fn report_controller_error(last: &mut Option<&'static str>, error: &[u8]) -> bool {
+    let reason = error_kind(error);
+    if last.replace(reason) == Some(reason) {
+        return false;
+    }
+    crate::event_log::record(
+        "WARN",
+        "controller_rumble_error",
+        serde_json::json!({"reason":reason}),
+    );
+    true
+}
 impl Pad {
     fn apply(&mut self, now: Instant) {
         let (low, high) = self.vibration.target;
         let stop = low == 0 && high == 0;
-        // SAFETY: this poller owns the controller and closes its optional
-        // haptic handle before closing the underlying joystick.
+        let raw = self.raw.as_ptr();
+        // SAFETY: this poller owns the controller and closes any associated
+        // haptic handle before the joystick. No pointer outlives the pad.
         let backend = unsafe {
-            if self.haptic.is_none()
-                && SDL_GameControllerRumble(
-                    self.raw.as_ptr(),
-                    u16::from(low) * 257,
-                    u16::from(high) * 257,
-                    if stop { 0 } else { EFFECT_MS },
-                ) == 0
-            {
-                Some("controller")
-            } else {
-                if self.haptic.is_none() && self.haptic_available && !stop {
-                    let joystick = SDL_GameControllerGetJoystick(self.raw.as_ptr());
-                    if !joystick.is_null()
-                        && let Some(h) = NonNull::new(SDL_HapticOpenFromJoystick(joystick))
-                    {
-                        if SDL_HapticRumbleInit(h.as_ptr()) == 0 {
-                            self.haptic = Some(h);
-                        } else {
-                            SDL_HapticClose(h.as_ptr());
-                        }
+            play_effect(
+                &mut self.haptic,
+                stop,
+                || {
+                    let diagnose = !stop && crate::event_log::enabled();
+                    if diagnose {
+                        SDL_ClearError();
                     }
-                }
-                self.haptic.and_then(|h| {
-                    let status = if stop {
+                    let ok = SDL_GameControllerRumble(
+                        raw,
+                        u16::from(low) * 257,
+                        u16::from(high) * 257,
+                        if stop { 0 } else { EFFECT_MS },
+                    ) == 0;
+                    if !ok && diagnose {
+                        // SDL owns the thread-local string until the next SDL call.
+                        let error = SDL_GetError();
+                        let text = if error.is_null() {
+                            &[][..]
+                        } else {
+                            std::ffi::CStr::from_ptr(error).to_bytes()
+                        };
+                        report_controller_error(&mut self.vibration.last_error, text);
+                    }
+                    ok
+                },
+                || {
+                    if !self.haptic_available {
+                        return Err("haptic_subsystem");
+                    }
+                    let joystick =
+                        NonNull::new(SDL_GameControllerGetJoystick(raw)).ok_or("joystick")?;
+                    let h = NonNull::new(SDL_HapticOpenFromJoystick(joystick.as_ptr()))
+                        .ok_or("haptic_open")?;
+                    if SDL_HapticRumbleInit(h.as_ptr()) != 0 {
+                        SDL_HapticClose(h.as_ptr());
+                        return Err("haptic_init");
+                    }
+                    Ok(h)
+                },
+                |h| {
+                    let result = if stop {
                         SDL_HapticRumbleStop(h.as_ptr())
                     } else {
                         SDL_HapticRumblePlay(h.as_ptr(), f32::from(low.max(high)) / 255., EFFECT_MS)
                     };
-                    (status == 0).then_some("haptic")
-                })
-            }
+                    result == 0
+                },
+                |h| {
+                    SDL_HapticRumbleStop(h.as_ptr());
+                    SDL_HapticClose(h.as_ptr());
+                },
+            )
         };
         self.vibration.result(now, backend);
     }
@@ -143,30 +259,183 @@ impl Drop for Pad {
     }
 }
 #[test]
+fn rejected_play_is_distinct_from_an_accepted_stop_in_diagnostics() {
+    let (level, failed) = rumble_event(false, Err("haptic_open"));
+    assert_eq!(level, "WARN");
+    assert_eq!(
+        failed,
+        serde_json::json!({
+            "backend":"rejected","operation":"play","failure_stage":"haptic_open"
+        })
+    );
+    let (level, stopped) = rumble_event(true, Ok("controller"));
+    assert_eq!(level, "INFO");
+    assert_eq!(
+        stopped,
+        serde_json::json!({
+            "backend":"controller","operation":"stop","failure_stage":null
+        })
+    );
+    let mut last = None;
+    assert!(report_controller_error(
+        &mut last,
+        b"private path: permission denied"
+    ));
+    assert_eq!(last, Some("permission"));
+    assert!(!report_controller_error(
+        &mut last,
+        b"different device: access denied"
+    ));
+    assert!(report_controller_error(&mut last, b""));
+    assert_eq!(last, Some("unknown"));
+}
+#[test]
+fn short_pulse_retries_on_poll_and_stop_cancels() {
+    let mut v = Vibration::default();
+    let t = Instant::now();
+    assert!(v.request((255, 0), t));
+    v.last_error = Some("busy");
+    v.result(t, Err("haptic_open"));
+    assert!(v.due(t + gamepad::POLL));
+    assert!(v.request((0, 0), t));
+    v.result(t, Ok("controller"));
+    assert!(!v.due(t + gamepad::POLL));
+    assert_eq!(v.reported[0], Some(Err("haptic_open")));
+    assert_eq!(v.last_error, Some("busy"));
+    assert!(v.request((255, 0), t));
+    v.result(t, Ok("haptic"));
+    assert_eq!(v.last_error, Some("busy"));
+    v.result(t, Ok("controller"));
+    assert_eq!(v.last_error, None);
+}
+#[test]
+fn rumble_errors_only_expose_categories() {
+    for (message, expected) in [
+        ("path: Permission denied", "permission"),
+        ("ACCESS DENIED", "permission"),
+        ("Controller unsupported", "unsupported"),
+        ("not supported", "unsupported"),
+        ("device busy", "busy"),
+        ("disconnected", "disconnected"),
+        ("No such device", "disconnected"),
+        ("Private device name", "unknown"),
+    ] {
+        assert_eq!(error_kind(message.as_bytes()), expected);
+    }
+}
+#[test]
+fn failed_haptic_is_closed_and_controller_retried_on_same_tick() {
+    let mut h = None;
+    let mut closed = None;
+    assert_eq!(
+        play_effect(&mut h, false, || false, || Ok(42), |_| true, |_| panic!()),
+        Ok("haptic")
+    );
+    assert_eq!(h, Some(42));
+    assert_eq!(
+        play_effect(
+            &mut h,
+            false,
+            || true,
+            || panic!(),
+            |_| false,
+            |id| closed = Some(id)
+        ),
+        Ok("controller")
+    );
+    assert_eq!(closed, Some(42));
+    assert_eq!(h, None);
+    assert_eq!(
+        play_effect(
+            &mut h,
+            true,
+            || false,
+            || panic!(),
+            |_| panic!(),
+            |_| panic!()
+        ),
+        Err("controller_stop")
+    );
+    assert_eq!(
+        play_effect(
+            &mut h,
+            false,
+            || false,
+            || Err("haptic_open"),
+            |_| panic!(),
+            |_| panic!()
+        ),
+        Err("haptic_open")
+    );
+    assert_eq!(
+        play_effect(
+            &mut h,
+            false,
+            || false,
+            || Ok(43),
+            |_| false,
+            |id| closed = Some(id)
+        ),
+        Err("haptic_play")
+    );
+    assert_eq!(closed, Some(43));
+    assert_eq!(h, None);
+    assert_eq!(
+        play_effect(
+            &mut h,
+            false,
+            || true,
+            || panic!(),
+            |_| panic!(),
+            |_| panic!()
+        ),
+        Ok("controller")
+    );
+    h = Some(44);
+    assert_eq!(
+        play_effect(
+            &mut h,
+            true,
+            || false,
+            || panic!(),
+            |_| false,
+            |id| closed = Some(id)
+        ),
+        Err("haptic_stop")
+    );
+    assert_eq!(closed, Some(44));
+    assert_eq!(h, None);
+}
+#[test]
 fn rumble_retries_are_finite_and_stops_preempt_renewal() {
     let mut v = Vibration::default();
     let t = Instant::now();
     assert!(v.request((1, 2), t));
-    v.result(t, None);
+    v.result(t, Err("haptic_open"));
     assert!(!v.request((2, 3), t));
     assert!(!v.due(t));
     for n in 1..=2 {
         let at = t + Duration::from_millis(125 * n);
         assert!(v.due(at));
-        v.result(at, None);
+        v.result(at, Err("haptic_open"));
     }
     assert!(!v.due(t + Duration::from_secs(2)));
     assert!(!v.request((2, 3), t + Duration::from_secs(2)));
     assert!(v.request((5, 7), t + Duration::from_secs(2)));
     assert_eq!(v.failures, 0);
     assert!(v.request((0, 0), t));
-    v.result(t, Some("controller"));
+    v.result(t, Ok("controller"));
+    assert_eq!(
+        v.reported,
+        [Some(Err("haptic_open")), Some(Ok("controller"))]
+    );
     assert!(v.request((1, 2), t));
-    v.result(t, Some("haptic"));
+    v.result(t, Ok("haptic"));
+    assert_eq!(v.reported, [Some(Ok("haptic")), Some(Ok("controller"))]);
     assert!(!v.request((1, 2), t));
     assert!(v.due(t + Duration::from_millis(350)));
     assert!(v.request((0, 0), t));
-    v.result(t, Some("haptic"));
+    v.result(t, Ok("haptic"));
     assert!(!v.due(t + Duration::from_secs(1)));
 }
 pub struct Devices {
@@ -324,6 +593,15 @@ impl Devices {
             if let Some(raw) = NonNull::new(unsafe { SDL_GameControllerOpen(index) }) {
                 let id =
                     unsafe { SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(raw.as_ptr())) };
+                if crate::event_log::enabled() {
+                    // SAFETY: raw was just opened and belongs to this poller.
+                    let supported = unsafe { SDL_GameControllerHasRumble(raw.as_ptr()) } != 0;
+                    crate::event_log::record(
+                        "INFO",
+                        "controller_rumble_capabilities",
+                        serde_json::json!({"controller":supported,"haptic_subsystem":self.haptic_available}),
+                    );
+                }
                 *slot = Some(Pad {
                     raw,
                     id,
