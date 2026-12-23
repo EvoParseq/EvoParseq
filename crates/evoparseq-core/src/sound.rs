@@ -68,20 +68,60 @@ pub struct Task {
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
+fn supervise(
+    live: &AtomicBool,
+    stop: &AtomicBool,
+    mut run: impl FnMut(&AtomicBool, &AtomicBool, bool) -> Result<()>,
+    mut pause: impl FnMut(Duration),
+) {
+    let mut failures = 0u32;
+    while !stop.load(Ordering::Acquire) {
+        let began = Instant::now();
+        let result = run(live, stop, failures != 0);
+        let opened = live.swap(false, Ordering::AcqRel);
+        let Err(error) = result else { break };
+        let code = error
+            .downcast_ref::<windows::core::Error>()
+            .map(|e| e.code());
+        let Some(hr) = code else {
+            log::warn!(target:crate::diagnostics::TARGET,"audio_pipeline=unavailable hresult=None");
+            break;
+        };
+        // E_NOTFOUND is returned while Windows has no default render endpoint.
+        const NO_ENDPOINT: windows::core::HRESULT = windows::core::HRESULT(0x80070490u32 as i32);
+        if !matches!(
+            hr,
+            AUDCLNT_E_DEVICE_INVALIDATED
+                | AUDCLNT_E_RESOURCES_INVALIDATED
+                | AUDCLNT_E_SERVICE_NOT_RUNNING
+                | NO_ENDPOINT
+        ) {
+            log::warn!(target:crate::diagnostics::TARGET,"audio_pipeline=unavailable hresult={}",hr.0 as u32);
+            break;
+        }
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        if opened && began.elapsed() >= Duration::from_secs(5) {
+            failures = 0;
+        }
+        let delay = (50u64 << failures.min(6)).min(2000);
+        failures = failures.saturating_add(1);
+        if failures.is_power_of_two() {
+            log::warn!(target:crate::diagnostics::TARGET,"audio_pipeline=reopening hresult={} attempt={failures} delay_ms={delay}",hr.0 as u32);
+        }
+        pause(Duration::from_millis(delay));
+    }
+}
+
 impl Task {
-    fn spawn(run: impl FnOnce(&AtomicBool, &AtomicBool) -> Result<()> + Send + 'static) -> Self {
+    fn spawn(
+        run: impl FnMut(&AtomicBool, &AtomicBool, bool) -> Result<()> + Send + 'static,
+    ) -> Self {
         let live = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let (a, b) = (live.clone(), stop.clone());
-        let thread = thread::spawn(move || {
-            if let Err(error) = run(&a, &b) {
-                let code = error
-                    .downcast_ref::<windows::core::Error>()
-                    .map(|e| e.code().0 as u32);
-                log::warn!(target:crate::diagnostics::TARGET,"audio_pipeline=unavailable hresult={code:?}");
-            }
-            a.store(false, Ordering::Relaxed);
-        });
+        let thread = thread::spawn(move || supervise(&a, &b, run, thread::park_timeout));
         Self {
             live,
             stop,
@@ -89,7 +129,7 @@ impl Task {
         }
     }
     pub fn capture(tx: mpsc::Sender<Packet>, codec: Codec) -> Self {
-        Self::spawn(move |live, stop| {
+        Self::spawn(move |live, stop, reopened| {
             let stream = Stream::start(true)?;
             let mut encoder = if codec == Codec::Aac {
                 Some(crate::aac::Codec::open(true)?)
@@ -99,7 +139,10 @@ impl Task {
             let mut blocks = crate::audio::CaptureBlocks::new(codec);
             unsafe {
                 let input: IAudioCaptureClient = stream.client.GetService()?;
-                live.store(true, Ordering::Relaxed);
+                if reopened {
+                    log::info!(target:crate::diagnostics::TARGET,"audio_pipeline=restored direction=capture");
+                }
+                live.store(true, Ordering::Release);
                 while !stop.load(Ordering::Relaxed) {
                     if input.GetNextPacketSize()? == 0 {
                         thread::sleep(Duration::from_millis(3));
@@ -174,8 +217,9 @@ impl Task {
         })
     }
     fn finish(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
             let _ = thread.join();
         }
     }
@@ -196,6 +240,16 @@ impl Drop for Captured<'_> {
         }
     }
 }
+struct ResetClock<'a>(&'a crate::control::Panel);
+impl Drop for ResetClock<'_> {
+    fn drop(&mut self) {
+        self.0
+            .playout
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+}
 pub struct Playback {
     tx: std::sync::mpsc::SyncSender<(Packet, Instant)>,
     pub task: Task,
@@ -205,18 +259,24 @@ impl Playback {
     pub fn open(panel: Arc<crate::control::Panel>) -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel::<(Packet, Instant)>(2);
         let clock = panel.clone();
-        let task = Task::spawn(move |live, stop| {
+        let task = Task::spawn(move |live, stop, reopened| {
+            let _reset = ResetClock(&clock);
             let stream = Stream::start(false)?;
             let render: IAudioRenderClient = unsafe { stream.client.GetService()? };
             let mut decoder = None;
             let mut previous = None;
             let mut codec = None;
-            live.store(true, Ordering::Relaxed);
+            if reopened {
+                log::info!(target:crate::diagnostics::TARGET,"audio_pipeline=restored direction=render");
+            }
+            let opened = Instant::now();
+            live.store(true, Ordering::Release);
             while !stop.load(Ordering::Relaxed) {
                 let Ok((packet, arrived)) = rx.recv_timeout(Duration::from_millis(10)) else {
                     continue;
                 };
-                if arrived.elapsed() > Duration::from_millis(100) {
+                if (reopened && arrived < opened) || arrived.elapsed() > Duration::from_millis(100)
+                {
                     continue;
                 }
                 packet.validate()?;
@@ -321,6 +381,93 @@ fn render_pcm(
 }
 #[cfg(test)]
 mod tests {
+    use super::*;
+    fn failure(code: windows::core::HRESULT) -> anyhow::Error {
+        windows::core::Error::from_hresult(code).into()
+    }
+    #[test]
+    fn endpoint_reopens_on_original_worker_after_transient_failures() {
+        let live = AtomicBool::new(false);
+        let stop = AtomicBool::new(false);
+        let mut attempts = 0;
+        let mut delays = Vec::new();
+        supervise(
+            &live,
+            &stop,
+            |ready, _, retry| {
+                assert_eq!(retry, attempts > 0);
+                attempts += 1;
+                match attempts {
+                    1 => {
+                        ready.store(true, Ordering::Release);
+                        Err(failure(AUDCLNT_E_DEVICE_INVALIDATED))
+                    }
+                    2 => Err(failure(windows::core::HRESULT(0x80070490u32 as i32))),
+                    3 => Err(failure(AUDCLNT_E_RESOURCES_INVALIDATED)),
+                    4..=9 => Err(failure(AUDCLNT_E_SERVICE_NOT_RUNNING)),
+                    _ => {
+                        ready.store(true, Ordering::Release);
+                        Ok(())
+                    }
+                }
+            },
+            |delay| {
+                assert!(!live.load(Ordering::Acquire));
+                delays.push(delay.as_millis());
+            },
+        );
+        assert_eq!(attempts, 10);
+        assert_eq!(delays, [50, 100, 200, 400, 800, 1600, 2000, 2000, 2000]);
+        assert!(!live.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn stop_interrupts_recovery_and_fatal_errors_do_not_loop() {
+        let live = AtomicBool::new(false);
+        let stop = AtomicBool::new(false);
+        for error in [
+            anyhow::anyhow!("codec"),
+            failure(windows::Win32::Foundation::E_INVALIDARG),
+        ] {
+            let mut once = Some(error);
+            supervise(
+                &live,
+                &stop,
+                |_, _, _| Err(once.take().unwrap()),
+                |_| panic!("unexpected retry"),
+            );
+            assert!(once.is_none());
+        }
+        let mut count = 0;
+        supervise(
+            &live,
+            &stop,
+            |_, _, _| {
+                count += 1;
+                Err(failure(AUDCLNT_E_DEVICE_INVALIDATED))
+            },
+            |_| stop.store(true, Ordering::Release),
+        );
+        assert_eq!(count, 1);
+        let mut task = Task::spawn(|_, stop, _| {
+            while !stop.load(Ordering::Acquire) {
+                thread::park();
+            }
+            Ok(())
+        });
+        task.finish();
+        assert!(task.thread.is_none());
+    }
+
+    #[test]
+    fn invalidation_discards_previous_playout_clock() {
+        let panel = crate::control::Panel::default();
+        let now = Instant::now();
+        panel.playout.lock().unwrap().observe(100, now, now);
+        assert!(panel.playout.lock().unwrap().target(100, now).is_some());
+        drop(ResetClock(&panel));
+        assert!(panel.playout.lock().unwrap().target(100, now).is_none());
+    }
     #[test]
     fn bounded_interleaved_pcm() {
         for n in 0..=500 {
