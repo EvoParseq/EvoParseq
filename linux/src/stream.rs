@@ -391,6 +391,7 @@ fn completed_job_failure_at_any_slot_boundary_stops_presentation() {
             0,
             crate::video_stream::Codec::Hevc
         ));
+        window.frames.lock().unwrap().set_last_packet(0, true);
         let now = Instant::now();
         let (frame, generation) =
             dequeue(&window, now, &mut Instant::now(), Duration::ZERO).unwrap();
