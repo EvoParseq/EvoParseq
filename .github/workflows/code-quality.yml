@@ -25,6 +25,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Verify GPL scope and third-party license inventory
+        run: python3 -m unittest discover -s ci-tests -p test_licensing.py -v
       - name: Prepare Flatpak inspection fixture tools
         run: |
           sudo apt-get update

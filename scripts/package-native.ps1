@@ -43,7 +43,7 @@ try {
     $taskPackageName = "EvoParseq-v$taskVersion-win64"
     $taskPackage = Join-Path $taskStaging $taskPackageName
     New-Item -ItemType Directory -Path $taskPackage -Force | Out-Null
-    foreach ($taskFile in @('EvoParseq.exe','README.md','LICENSE','CHANGELOG.md','MIGRATION.md')) { Copy-Item -LiteralPath $taskFile -Destination $taskPackage }
+    foreach ($taskFile in @('EvoParseq.exe','README.md','LICENSE','GPU-EXCEPTION.md','THIRD-PARTY.txt','CHANGELOG.md','MIGRATION.md')) { Copy-Item -LiteralPath $taskFile -Destination $taskPackage }
     Copy-Item vendor/webrtc-util-0.12.0/LICENSE-MIT (Join-Path $taskPackage 'WEBRTC-UTIL-LICENSE-MIT.txt')
     Copy-Item vendor/webrtc-util-0.12.0/LICENSE-APACHE (Join-Path $taskPackage 'WEBRTC-UTIL-LICENSE-APACHE.txt')
     Copy-Item vendor/webrtc-util-0.12.0/LOCAL-CHANGES.md (Join-Path $taskPackage 'WEBRTC-UTIL-LOCAL-CHANGES.md')

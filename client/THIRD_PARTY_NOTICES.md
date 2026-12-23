@@ -40,7 +40,7 @@ versioned license approvals in `deny.toml`, covering:
 - secp256k1-sys 0.10.1
 
 This does not approve an unspecified future version, disable vulnerability or
-source checks, or change the project's own MIT license. Published package
+source checks, or change the licenses of these components. Published package
 metadata and the upstream [rust-bitcoin license](https://github.com/rust-bitcoin/rust-bitcoin/blob/master/LICENSE)
 and [Rust secp256k1 license](https://github.com/rust-bitcoin/rust-secp256k1/blob/master/LICENSE)
 were checked for this integration. The published `hex-conservative`,

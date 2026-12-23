@@ -17,6 +17,21 @@ to the previous product direction; they are being retired here as part of the
 are retained for future ports. Other branches and published releases are
 unaffected. Use matching client and host builds from this branch.
 
+## License
+
+EvoParseq's original code in this revision is licensed under the
+[GNU General Public License, version 3 only](LICENSE) (`GPL-3.0-only`).
+The copyright holders of that code grant the
+[additional permission for GPU drivers](GPU-EXCEPTION.md) under section 7.
+The permission is separate from the standard GPL text and applies only
+where the contributors have authorized it.
+
+Earlier MIT releases keep their original terms. The original MIT notice,
+third-party terms and attributions are in [THIRD-PARTY.txt](THIRD-PARTY.txt).
+Vendored code, external libraries, imported material and optional drivers
+retain their respective licenses. See the [distribution checklist](docs/LICENSING.md)
+for source access, license choices and release requirements.
+
 ## What works today
 
 - **Direct connectivity first**, with one connection flow for LAN, VPN and

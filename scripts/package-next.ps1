@@ -20,7 +20,9 @@ $target = Join-Path $directory $asset
 if ($Component -eq 'Client') {
   $source = Join-Path $root 'dist/experimental-client'
   Copy-Item (Join-Path $root 'CHANGELOG_NEXT.md') $source
-  Copy-Item (Join-Path $root 'LICENSE') $source
+  foreach ($notice in 'LICENSE','GPU-EXCEPTION.md','THIRD-PARTY.txt') {
+    Copy-Item (Join-Path $root $notice) $source
+  }
   Compress-Archive -Path (Join-Path $source '*') -DestinationPath $target
 } else {
   Copy-Item (Join-Path $root 'host/EvoParseqHost-win64.msi') $target

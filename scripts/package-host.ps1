@@ -16,6 +16,8 @@ $payload = @(
   @{Id='Readme';Component='Documentation';Name='README.md';Path=(Join-Path $root 'host/README.md')},
   @{Id='Notices';Component='Documentation';Name='NOTICES.MD|THIRD_PARTY_NOTICES.md';Path=(Join-Path $root 'host/THIRD_PARTY_NOTICES.md')},
   @{Id='Changelog';Component='Documentation';Name='CHANGES.MD|CHANGELOG_NEXT.md';Path=(Join-Path $root 'CHANGELOG_NEXT.md')},
+  @{Id='GpuPermission';Component='Documentation';Name='GPUPERM.MD|GPU-EXCEPTION.md';Path=(Join-Path $root 'GPU-EXCEPTION.md')},
+  @{Id='Dependencies';Component='Documentation';Name='THIRDP.TXT|THIRD-PARTY.txt';Path=(Join-Path $root 'THIRD-PARTY.txt')},
   @{Id='License';Component='Documentation';Name='LICENSE';Path=(Join-Path $root 'LICENSE')}
 )
 # Only the two upstream driver packages are distributed. Never execute upstream scripts.

@@ -20,6 +20,9 @@ Describe 'Native release packaging' {
                 @($zip.Entries | Where-Object Name -eq 'MIGRATION.md').Count | Should -Be 1
                 @($zip.Entries | Where-Object Name -eq 'SYMPHONIA-MPL-2.0.txt').Count | Should -Be 1
                 @($zip.Entries | Where-Object Name -eq 'SYMPHONIA-NOTICE.txt').Count | Should -Be 1
+                foreach ($name in 'LICENSE','GPU-EXCEPTION.md','THIRD-PARTY.txt') {
+                    @($zip.Entries | Where-Object Name -eq $name).Count | Should -Be 1
+                }
                 $stream = $executables[0].Open()
                 try {
                     [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)) | Should -Be $expected
