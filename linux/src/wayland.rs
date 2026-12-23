@@ -108,7 +108,11 @@ pub struct Native {
 // Protocol metadata only. Never wait for replies or keep a frame alive.
 #[derive(Default)]
 struct Feedback {
-    pending: u8,
+    // (commit serial, previous sampled serial), no image references.
+    outstanding: [Option<(u64, u64)>; 4],
+    last_requested: u64,
+    coverage_breaks: u64,
+    reordered: u64,
     submitted: u64,
     unsampled: u64,
     presented: u64,
@@ -123,29 +127,43 @@ struct Feedback {
     newest_reply: u64,
 }
 impl Feedback {
+    fn pending(&self) -> usize {
+        self.outstanding.iter().flatten().count()
+    }
     fn request(&mut self) -> Option<u64> {
         self.submitted += 1;
-        if self.pending >= 4 {
+        let Some(slot) = self.outstanding.iter_mut().find(|s| s.is_none()) else {
             self.unsampled += 1;
             return None;
-        }
-        self.pending += 1;
+        };
+        *slot = Some((self.submitted, self.last_requested));
+        self.last_requested = self.submitted;
         Some(self.submitted)
     }
     fn complete(&mut self, serial: u64, time: Option<(u64, u32)>) {
-        self.pending -= 1;
+        let Some((_, previous)) = self
+            .outstanding
+            .iter_mut()
+            .find_map(|s| s.take_if(|(id, _)| *id == serial))
+        else {
+            return;
+        };
         if time.is_some() {
             self.presented += 1;
         } else {
             self.discarded += 1;
         }
-        // A missing callback breaks coverage. A confirmed discard, however,
-        // is part of the interval between two actually visible commits.
-        if serial != self.newest_reply + 1 {
-            self.last = None;
-        }
+        // Never bridge an unsampled surface commit: it may have been
+        // visible. Distinguish that uncertainty from out-of-order replies.
         if serial <= self.newest_reply {
             return;
+        }
+        if previous != self.newest_reply {
+            self.reordered += 1;
+            self.last = None;
+        } else if serial != previous + 1 {
+            self.coverage_breaks += 1;
+            self.last = None;
         }
         self.newest_reply = serial;
         let Some((ns, refresh)) = time else { return };
@@ -173,6 +191,9 @@ fn feedback_does_not_count_unsampled_commits_as_stalls() {
     }
     assert_eq!(f.request(), None);
     f.complete(1, Some((1_000_000, 16_666_667)));
+    f.complete(1, None);
+    f.complete(99, None);
+    assert_eq!(f.pending(), 3);
     f.complete(2, Some((17_000_000, 16_666_667)));
     f.complete(3, None);
     f.complete(4, Some((50_000_000, 16_666_667)));
@@ -188,12 +209,14 @@ fn feedback_does_not_count_unsampled_commits_as_stalls() {
         (f.visible_intervals, f.visible_gaps, f.peak_ns),
         (3, 2, 33_000_000)
     );
-    assert_eq!((f.pending, f.unsampled, f.refresh_ns), (0, 1, None));
+    assert_eq!((f.pending(), f.unsampled, f.refresh_ns), (0, 1, None));
     assert_eq!(f.request(), Some(8));
     assert_eq!(f.request(), Some(9));
     f.complete(9, Some((300_000_000, 0)));
     f.complete(8, Some((200_000_000, 0)));
-    assert_eq!((f.visible_intervals, f.pending), (3, 0));
+    f.complete(8, None);
+    assert_eq!((f.visible_intervals, f.pending()), (3, 0));
+    assert_eq!((f.coverage_breaks, f.reordered, f.discarded), (1, 1, 1));
 }
 struct State {
     feedback: Feedback,
@@ -323,7 +346,7 @@ impl Native {
         serde_json::json!({"idle_supported":self.idle.is_some(),"idle_requested":self.inhibitor.is_some(),
         "feedback":self.presentation.as_ref().map(|_|serde_json::json!({
            "submitted":f.submitted,"presented":f.presented,"discarded":f.discarded,
-           "pending":f.pending,"unsampled":f.unsampled,"visible_intervals":f.visible_intervals,
+           "pending":f.pending(),"coverage_breaks":f.coverage_breaks,"reordered":f.reordered,"unsampled":f.unsampled,"visible_intervals":f.visible_intervals,
            "visible_gaps_25ms":f.visible_gaps,"visible_peak_ns":f.peak_ns,
            "consecutive":f.consecutive,"gaps_25ms":f.gaps,"refresh_ns":f.refresh_ns
         }))})
@@ -1021,11 +1044,11 @@ fn isolated_linux_wayland_session() {
     }
     queue.submit([encoder.finish()]);
     native.before_present(false);
-    assert_eq!(native.state.feedback.pending, 0);
+    assert_eq!(native.state.feedback.pending(), 0);
     native.before_present(true);
     assert_eq!(
-        native.state.feedback.pending,
-        u8::from(native.presentation.is_some())
+        native.state.feedback.pending(),
+        usize::from(native.presentation.is_some())
     );
     frame.present();
     let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
