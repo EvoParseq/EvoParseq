@@ -1069,6 +1069,9 @@ fn sender_pressure_ignores_isolated_spikes_and_clears_on_recovery() {
 #[cfg(any(all(windows, feature = "host-capture"), test))]
 #[derive(Default)]
 struct GateTiming {
+    early_resume: u64,
+    early_wakes: u64,
+    early_misses: u64,
     resume: u64,
     peak: u64,
 }
@@ -1095,6 +1098,15 @@ impl GateTiming {
         if waited && due != 0 && now >= due {
             let late = now - due;
             self.peak = self.peak.max(late);
+            if gate.early.is_some() {
+                self.early_wakes += 1;
+                // Waking at or beyond the second batch collapses both
+                // releases. Avoid paying for a useless wake on each picture.
+                if now >= gate.release {
+                    self.early_misses += 1;
+                    self.early_resume = now.saturating_add(100_000);
+                }
+            }
             // An optional split saves at most 2 ms. Back off proportionally
             // when the scheduler misses even that entire interval.
             if late >= 2_000 {
@@ -1256,6 +1268,30 @@ fn early_split_oversleep_is_recorded_before_advancing_and_causes_cooldown() {
     assert_eq!(timing.peak, 2500);
     assert_eq!(timing.threshold(103_499, Some(32)), None);
     assert_eq!(timing.threshold(103_500, Some(32)), Some(32));
+}
+
+#[test]
+fn missed_early_release_preserves_the_original_gate() {
+    for (wake, missed) in [(1100, false), (1999, false), (2000, true), (2200, true)] {
+        let mut p = PictureBurst {
+            parts: 90,
+            wire_us: 12_000,
+            ..Default::default()
+        };
+        let mut gate = p.gate(90, Some(32), 3, 0);
+        gate.subdivide(&p, 90, Some(2000));
+        let mut timing = GateTiming::default();
+        assert_eq!(timing.next_release(&mut gate, 15, 500, 30_000), Some(1000));
+        assert_eq!(timing.next_release(&mut gate, 15, wake, 30_000), None);
+        assert_eq!(
+            timing.next_release(&mut gate, 53, wake, 30_000),
+            (!missed).then_some(2000)
+        );
+        assert_eq!(timing.early_wakes, 1);
+        assert_eq!(timing.early_misses, u64::from(missed));
+        assert_eq!(timing.early_resume, if missed { wake + 100_000 } else { 0 });
+        assert_eq!(timing.threshold(wake, Some(32)), Some(32));
+    }
 }
 
 #[test]
@@ -1506,7 +1542,7 @@ async fn send_worker(
                         }
                         handoff_peak_us=None;source_peak_us=None;
                         encoder_window=(queued_at_us,0,0,0);
-                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={idr_coalesced} redundant_retries={redundant_retries} stale_repairs={stale_repairs} primary_priority={primary_priority} retries_total={retries_total} retry_wire_bytes={retry_wire_bytes} repeat_plans={repeat_plans} gate_late_peak_us={gate_late_peak_us} limited_plans={limited_plans} burst_credit_bytes={burst_credit_bytes} retired_units={retired_units} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} early_splits={early_splits} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us} send_wake_peak_us={send_wake_peak_us} capture_hints={capture_hints} spacing_peak_us={spacing_peak_us} fec_rows_saved={fec_saved_rows} late_parity={late_parity} idr_guard_us={idr_guard_us} relay_refreshes={relay_refreshes}",
+                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={idr_coalesced} redundant_retries={redundant_retries} stale_repairs={stale_repairs} primary_priority={primary_priority} retries_total={retries_total} retry_wire_bytes={retry_wire_bytes} repeat_plans={repeat_plans} gate_late_peak_us={gate_late_peak_us} limited_plans={limited_plans} burst_credit_bytes={burst_credit_bytes} retired_units={retired_units} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} early_splits={early_splits} early_wakes={early_wakes} early_misses={early_misses} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us} send_wake_peak_us={send_wake_peak_us} capture_hints={capture_hints} spacing_peak_us={spacing_peak_us} fec_rows_saved={fec_saved_rows} late_parity={late_parity} idr_guard_us={idr_guard_us} relay_refreshes={relay_refreshes}",
                             relay_refreshes=crate::diagnostics::active_relay_refreshes(),
                             idr_coalesced=key_requests.coalesced,
                             redundant_retries=outbox.acknowledged,
@@ -1516,6 +1552,8 @@ async fn send_worker(
                             retry_wire_bytes=outbox.retry_wire,
                             repeat_plans=repair.repeat_plans,
                             gate_late_peak_us=gate_timing.peak,
+                            early_wakes=gate_timing.early_wakes,
+                            early_misses=gate_timing.early_misses,
                             limited_plans=outbox.limited,
                             burst_credit_bytes=std::mem::take(&mut outbox.surplus_used),
                             retired_units=repair.retired,
@@ -1527,7 +1565,7 @@ async fn send_worker(
                         outbox.retry_wire=0;
                         outbox.limited=0;
                         repair.repeat_plans=0;
-                        gate_timing.peak=0;
+                        gate_timing.peak=0;gate_timing.early_wakes=0;gate_timing.early_misses=0;
                         repair.retired=0;
                         key_requests.coalesced=0;
                         outbox.acknowledged=0;
@@ -1585,7 +1623,7 @@ async fn send_worker(
                     picture.shaped=true;
                 }
                 gate=picture.gate(parts,gate_timing.threshold(queued_at_us,threshold),budget_10ms,serialized);
-                if gate.release != 0 {
+                if gate.release != 0 && queued_at_us >= gate_timing.early_resume {
                     gate.subdivide(&picture,parts,controller.burst_credit_us(queued_at_us));
                 }
                 repair.begin_picture(keyframe);

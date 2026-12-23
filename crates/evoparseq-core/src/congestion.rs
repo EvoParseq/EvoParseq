@@ -526,6 +526,17 @@ impl Controller {
         if !report.nacks().is_empty() || report.request_idr || pressure {
             self.last_repair = Some(now);
             self.repair_activity = true;
+        } else if self.recurring_cluster.is_some()
+            && report.ack.previous == u64::MAX
+            && sample.is_some()
+            && delivered_bytes > 0
+            && self.last_repair.is_some_and(|last| {
+                first_sent_at.saturating_sub(last) >= self.rtt.saturating_mul(2).max(100_000)
+            })
+        {
+            // A full ACK history plus fresh delivery after a quiet interval
+            // retires only the extra split. Preserve FEC and normal pacing.
+            self.recurring_cluster = None;
         }
         let old_rows = self.parity_rows;
         // Repeated NACKs still request selective repair, but cannot keep
@@ -1125,6 +1136,33 @@ mod tests {
         cluster(&mut c, 1_100_000, 10);
         assert_eq!(c.burst_credit_us(1_100_000), None);
     }
+    #[test]
+    fn clean_delivery_retires_only_the_extra_split() {
+        let mut c = Controller::new(50_000_000, 0).unwrap();
+        c.last_cluster = Some(10_000);
+        c.recurring_cluster = c.last_cluster;
+        c.last_repair = c.last_cluster;
+        c.rtt = 60_000;
+        c.parity_rows = 2;
+        c.protection_until = 1_000_000;
+        c.sent(1, 1000, 20_000).unwrap();
+        c.feedback(report(1), 21_000).unwrap();
+        assert!(c.burst_credit_us(21_000).is_some());
+        // An old ACK cannot clear the extra gate even after the timer.
+        c.feedback(report(1), 160_000).unwrap();
+        assert!(c.burst_credit_us(160_000).is_some());
+        c.sent(2, 1000, 170_000).unwrap();
+        let mut partial = report(2);
+        partial.ack.previous = 1;
+        c.feedback(partial, 171_000).unwrap();
+        assert!(c.burst_credit_us(171_000).is_some());
+        c.sent(3, 1000, 180_000).unwrap();
+        c.feedback(report(3), 181_000).unwrap();
+        assert_eq!(c.burst_credit_us(181_000), None);
+        assert!(c.burst_threshold(181_000).is_some());
+        assert_eq!(c.parity_rows, 2);
+    }
+
     #[test]
     fn burst_threshold_uses_unique_outstanding_nacks_and_recovers() {
         let mut c = Controller::new(100_000_000, 0).unwrap();
