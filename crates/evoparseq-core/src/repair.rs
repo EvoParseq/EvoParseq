@@ -56,10 +56,10 @@ pub struct Repair {
     rows: u8,
     planned_deadline: u64,
     awaiting_key: bool,
-    pub(crate) av1_reorder_guard: bool,
+    pub(crate) frame_period_us: u64,
     // Keep the last 32 first-send timestamps independently of sequence
     // spacing. Eviction only forfeits a repeat, never an initial repair.
-    attempts: [Option<(u32, u64)>; 32],
+    attempts: [Option<(u32, u64, RetryOrigin)>; 32],
     #[cfg(any(all(windows, feature = "host-capture"), test))]
     next_attempt: usize,
     pub repeat_plans: u64,
@@ -79,8 +79,30 @@ pub(crate) struct RetryPolicyCounts {
     pub explicit_nack_sent: u64,
     #[cfg(any(all(windows, feature = "host-capture"), test))]
     pub inferred_ack_sent: u64,
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub explicit_confirmed: u64,
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub inferred_confirmed: u64,
 }
 impl Repair {
+    // A later ACK proves delivery, not which copy arrived. Reuse the
+    // existing retry history; eviction or bitmap rollover leaves it unknown.
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub(crate) fn observe_delivery(&mut self, ack: Ack) {
+        for entry in &mut self.attempts {
+            if let Some((id, _, origin)) = *entry {
+                if ack.contains(id) {
+                    if origin == RetryOrigin::Inferred {
+                        self.policy.inferred_confirmed += 1;
+                    } else {
+                        self.policy.explicit_confirmed += 1;
+                    }
+                    *entry = None;
+                }
+            }
+        }
+    }
+
     pub fn protect(&mut self, now: u64) {
         self.rows = self.rows.max(1);
         self.until = now.saturating_add(2_000_000);
@@ -249,14 +271,14 @@ impl Repair {
         if queued.origin == RetryOrigin::Repeat {
             self.policy.repeated += 1;
             for entry in &mut self.attempts {
-                if entry.is_some_and(|(id, _)| id == queued.sequence) {
+                if entry.is_some_and(|(id, _, _)| id == queued.sequence) {
                     *entry = None;
                     break;
                 }
             }
             return;
         }
-        self.attempts[self.next_attempt] = Some((queued.sequence, now));
+        self.attempts[self.next_attempt] = Some((queued.sequence, now, queued.origin));
         self.next_attempt = (self.next_attempt + 1) % self.attempts.len();
         if let Some(s) = current
             .filter(|s| s.header.frame == queued.frame)
@@ -345,7 +367,11 @@ impl Repair {
         // Use the short-LAN interval only when a full repair datagram
         // still fits. Otherwise preserve credit for first attempts.
         let retry_interval = rtt.max(if queue.is_some_and(|q| q.allowance >= MAX_DATAGRAM + 64) {
-            4_000
+            if missing.len() == 1 && (1..=2000).contains(&rtt) && self.frame_period_us != 0 {
+                (self.frame_period_us / 6).clamp(2000, 4000)
+            } else {
+                4_000
+            }
         } else {
             10_000
         });
@@ -375,9 +401,9 @@ impl Repair {
             } else {
                 s.header.part
             };
-            // Short AV1 paths can afford one more ACK observation, but never
+            // Short measured paths can afford one more ACK observation, but never
             // hold back a key frame or a repair close to its deadline.
-            let guard = self.av1_reorder_guard
+            let guard = self.frame_period_us != 0
                 && !s.header.keyframe
                 && (1..=4_000).contains(&rtt)
                 && s.expires().saturating_sub(now) > rtt + 13_000;
@@ -414,9 +440,14 @@ impl Repair {
                 if queue.is_none() || origin == RetryOrigin::Inferred || repeat.is_some() {
                     continue;
                 }
-                match self.attempts.iter().flatten().find(|&&(id, _)| id == seq) {
+                match self
+                    .attempts
+                    .iter()
+                    .flatten()
+                    .find(|&&(id, _, _)| id == seq)
+                {
                     None => self.policy.exhausted += 1,
-                    Some(&(_, sent)) if now.saturating_sub(sent) < retry_interval => {
+                    Some(&(_, sent, _)) if now.saturating_sub(sent) < retry_interval => {
                         self.policy.waiting += 1
                     }
                     Some(_) => repeat = Some((pos, i, RetryOrigin::Repeat)),
@@ -448,7 +479,7 @@ pub struct Queued {
     #[cfg(any(all(windows, feature = "host-capture"), test))]
     origin: RetryOrigin,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RetryOrigin {
     Explicit,
     Inferred,
@@ -635,6 +666,17 @@ impl Outbox {
         pacer: &crate::recovery::Pacer,
         pending: Option<&Sending>,
     ) -> Option<(usize, &mut Queued)> {
+        self.ready_for_picture(now, rtt, pacer, pending, false)
+    }
+
+    pub(crate) fn ready_for_picture(
+        &mut self,
+        now: u64,
+        rtt: u64,
+        pacer: &crate::recovery::Pacer,
+        pending: Option<&Sending>,
+        final_unit: bool,
+    ) -> Option<(usize, &mut Queued)> {
         let mut index = 0;
         while let Some(p) = self.queue.get(index) {
             let wire = p.len + 64;
@@ -654,7 +696,14 @@ impl Outbox {
                 let parts = usize::from(frame.header.parts.saturating_sub(frame.header.part));
                 let remaining = frame.bytes.len().saturating_sub(frame.offset)
                     + parts * (crate::protocol::HEADER + 64);
-                if (p.kind == Kind::Retry && self.retry_credit < wire)
+                // Let at most two final originals precede their own parity
+                // when both fit. Never jump a repair for an older dependency.
+                if (final_unit
+                    && (1..=2).contains(&parts)
+                    && p.kind == Kind::Parity
+                    && p.frame == frame.header.frame
+                    && arrival.saturating_add(pacer.serialization_us(now, remaining)) < p.expires)
+                    || (p.kind == Kind::Retry && self.retry_credit < wire)
                     || now.saturating_add(pacer.serialization_us(now, remaining + wire))
                         >= frame.expires()
                 {
@@ -903,10 +952,10 @@ mod tests {
     }
 
     #[test]
-    fn inferred_av1_repair_requires_received_successors_only_with_slack() {
-        let plan = |av1, key, now, rtt, previous, missing: &[u32]| {
+    fn inferred_video_repair_requires_received_successors_only_with_slack() {
+        let plan = |live, key, now, rtt, previous, missing: &[u32]| {
             let mut r = Repair {
-                av1_reorder_guard: av1,
+                frame_period_us: if live { 16_666 } else { 0 },
                 ..Default::default()
             };
             let mut unit = sending(0, 1);
@@ -973,6 +1022,9 @@ mod tests {
         assert_eq!(q.acknowledged, 1);
         r.retry_sent(None, q.next(2).unwrap(), 2);
         assert_eq!(r.policy.inferred_ack_sent, 1);
+        ack.observe(1);
+        r.observe_delivery(ack);
+        assert_eq!(r.policy.inferred_confirmed, 1);
         assert_eq!(r.policy.explicit_nack_sent, 0);
         assert_eq!(r.retries, 1);
     }
@@ -990,7 +1042,12 @@ mod tests {
         header.encode(&[7; 3], &mut packet).unwrap();
         q.push(&packet, 100_000, Kind::Retry).unwrap();
         r.retry_sent(None, q.next(10).unwrap(), 10);
-        assert_eq!(r.attempts[0], Some((7, 10)));
+        assert_eq!(r.attempts[0], Some((7, 10, RetryOrigin::Explicit)));
+        let mut ack = Ack::default();
+        ack.observe(7);
+        r.observe_delivery(ack);
+        r.observe_delivery(ack);
+        assert_eq!(r.policy.explicit_confirmed, 1);
         assert_eq!(r.next_attempt, 1);
     }
 
@@ -1094,6 +1151,60 @@ mod tests {
         assert_eq!((q.stale, q.late_parity), (1, 1));
         assert!(q.is_empty());
     }
+    #[test]
+    fn only_final_originals_precede_same_unit_parity_with_slack() {
+        let mut q = Outbox::default();
+        let mut frame = sending(1, 10);
+        frame.header.part = 8;
+        frame.offset = 24;
+        let pacer = crate::recovery::Pacer::new(8_000_000).unwrap();
+        let mut bytes = Vec::new();
+        frame.header.encode(&[1; 50], &mut bytes).unwrap();
+        q.push(&bytes, 100_000, Kind::Parity).unwrap();
+        assert!(q
+            .ready_for_picture(0, 1000, &pacer, Some(&frame), true)
+            .is_none());
+        assert!(q
+            .ready_for_picture(0, 1000, &pacer, Some(&frame), false)
+            .is_some());
+        frame.header.frame += 1;
+        assert!(q
+            .ready_for_picture(0, 1000, &pacer, Some(&frame), true)
+            .is_some());
+        assert!(q.ready_for_picture(0, 1000, &pacer, None, true).is_some());
+    }
+
+    #[test]
+    fn fast_single_repeat_tracks_frame_period_without_bypassing_credit() {
+        let mut r = Repair {
+            frame_period_us: 8333,
+            ..Default::default()
+        };
+        r.finish(sending(0, 3));
+        let mut q = Outbox::default();
+        let mut bytes = Vec::new();
+        let request = |now| Request {
+            ack: Ack {
+                newest: Some(2),
+                previous: 0,
+            },
+            missing: &[0],
+            now,
+            rtt: 700,
+        };
+        assert!(r
+            .plan_retry(None, request(0), 3, &mut bytes, Some(&mut q))
+            .unwrap());
+        r.retry_sent(None, q.next(1).unwrap(), 1);
+        q.pop();
+        assert!(!r
+            .plan_retry(None, request(2000), 3, &mut bytes, Some(&mut q))
+            .unwrap());
+        assert!(r
+            .plan_retry(None, request(2001), 3, &mut bytes, Some(&mut q))
+            .unwrap());
+    }
+
     #[test]
     fn recovery_shares_wire_credit_and_rechecks_delivery() {
         let mut q = Outbox::default();

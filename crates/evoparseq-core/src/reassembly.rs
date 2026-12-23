@@ -33,6 +33,7 @@ struct Slot {
     started: u64,
     seen_end: u16,
     gap_due: u64,
+    single_due: Option<u64>,
     tail_observed: Option<u64>,
     burst_due: Option<u64>,
     burst_seen: bool,
@@ -67,7 +68,11 @@ impl Slot {
         }
         // A successor only establishes the suffix. It must not bypass
         // the grace for a newly exposed interior hole.
-        Some(self.started.saturating_add(2_000).max(self.gap_due))
+        Some(
+            self.single_due
+                .unwrap_or_else(|| self.started.saturating_add(2_000))
+                .max(self.gap_due),
+        )
     }
     fn storage(&self) -> usize {
         self.complete.as_ref().map_or_else(
@@ -367,6 +372,7 @@ impl Window {
                     started: now,
                     seen_end: 0,
                     gap_due: 0,
+                    single_due: None,
                     tail_observed: None,
                     burst_due: None,
                     burst_seen: false,
@@ -414,8 +420,25 @@ impl Window {
         // A late hole can appear after the unit's initial reorder grace.
         // Give in-flight data/parity at most 1 ms on a measured fast path.
         // Never restart the clock on duplicates or progress in an open gap.
-        if !had_gap && slot.assembly.is_some() && slot.cursor < slot.seen_end {
-            slot.gap_due = match path() {
+        let single = slot.seen_end == slot.header.parts
+            && slot.single_due.is_none()
+            && slot.assembly.as_ref().is_some_and(Assembly::one_missing);
+        let fresh = !had_gap && slot.assembly.is_some() && slot.cursor < slot.seen_end;
+        if !fresh && !single {
+            return Ok(());
+        }
+        let measured = path();
+        if single {
+            // All but one fragment received and the suffix actually observed.
+            // Never infer an unsent tail, slide expiry or postpone an older hole.
+            let grace = match measured {
+                Some((rtt @ 1..=2000, jitter @ 0..=1000)) => (rtt + jitter).clamp(750, 2000),
+                _ => 2000,
+            };
+            slot.single_due = Some(slot.started.saturating_add(grace));
+        }
+        if fresh {
+            slot.gap_due = match measured {
                 Some((rtt @ 1..=2_000, 0..=1_000)) => now
                     .saturating_add(rtt.min(1_000))
                     .min(slot.deadline.saturating_sub(4_000)),
@@ -817,6 +840,25 @@ mod tests {
         w.push(h(1, 1, true), data[1], 1).unwrap();
         assert_eq!(w.take_recovered().collect::<Vec<_>>(), vec![3, 5]);
         assert_eq!(w.ready().unwrap().bytes, b"aaabcc");
+    }
+    #[test]
+    fn measured_single_hole_repairs_early_but_never_guesses_tail() {
+        for (path, due) in [
+            (Some((600, 100)), 750),
+            (Some((1200, 100)), 1300),
+            (None, 2000),
+            (Some((8000, 200)), 2000),
+        ] {
+            let mut w = Window::new(100_000).unwrap();
+            w.push(h(1, 0, true), b"a", 0).unwrap();
+            assert!(w.next_repair_us(0).is_none());
+            w.push_with_path(h(1, 2, true), b"c", 100, || path).unwrap();
+            assert_eq!(w.next_repair_us(0), Some(due));
+            assert_eq!(w.missing(due - 1).1, 0);
+            assert_eq!(w.missing(due).1, 1);
+            w.push(h(1, 1, true), b"b", due).unwrap();
+            assert!(w.ready().is_some());
+        }
     }
     #[test]
     fn late_gap_grace_applies_to_ack_and_timer_without_delaying_output() {

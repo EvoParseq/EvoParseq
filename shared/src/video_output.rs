@@ -572,12 +572,23 @@ impl Queue {
             if frame.idr && self.report.frames_presented == 0 {
                 frame.present_at = None;
             } else {
-                frame.present_at =
-                    target.map(|at| at.min(frame.queued_at + Duration::from_millis(8)));
+                self.schedule_native(target);
             }
             return;
         }
         self.schedule_last(target);
+    }
+
+    // Common desktop policy. Keep the existing decoder-specific lead and
+    // allow asynchronous compute reconstruction its full 10 ms lead.
+    #[cfg(any(windows, target_os = "linux", test))]
+    pub fn schedule_native(&mut self, target: Option<Instant>) {
+        let cap = Duration::from_millis(if self.compute_playout { 10 } else { 8 });
+        let at = match self.frames.back() {
+            Some(frame) if frame.picture => target.map(|at| at.min(frame.queued_at + cap)),
+            _ => target,
+        };
+        self.schedule_last(at);
     }
 
     pub fn schedule_last(&mut self, present_at: Option<Instant>) {
@@ -593,6 +604,16 @@ impl Queue {
     pub(crate) fn decode_wait_for_display(&self, now: Instant, pending: bool) -> Option<Duration> {
         let front = self.frames.front()?;
         let deadline = front.present_at?;
+        // A second picture already due must not sit behind a future
+        // audio anchor after a clock adjustment. Keep reference order.
+        if front.picture
+            && self
+                .frames
+                .get(1)
+                .is_some_and(|next| next.picture && next.present_at.is_some_and(|at| at <= now))
+        {
+            return None;
+        }
         // Start decoding shortly before the audio-queue target. This reuses the
         // existing compressed queue and wakeup, without holding decoded frames.
         let measured = &self.report.local_timing.decoder_residence;
@@ -1074,6 +1095,36 @@ mod tests {
             (g.interval_us, g.since_arrival_us, g.queued),
             (30000, 7000, 3)
         );
+    }
+
+    #[test]
+    fn native_targets_keep_decoder_lead_and_catch_up_in_order() {
+        use crate::video_stream::Codec;
+        for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
+            let mut q = Queue::default();
+            let now = Instant::now();
+            for index in 0..2 {
+                assert!(q.submit_codec(vec![1], index == 0, index == 0, index, codec));
+                q.set_last_packet(0, true);
+                q.frames.back_mut().unwrap().queued_at = now;
+                q.schedule_native(Some(now + Duration::from_millis(16)));
+                assert_eq!(
+                    q.frames.back().unwrap().present_at,
+                    Some(now + Duration::from_millis(8))
+                );
+            }
+            q.compute_playout = true;
+            q.schedule_native(Some(now + Duration::from_millis(16)));
+            assert_eq!(
+                q.frames.back().unwrap().present_at,
+                Some(now + Duration::from_millis(10))
+            );
+            q.compute_playout = false;
+            assert!(q.decode_wait(now).is_some());
+            q.schedule_native(Some(now));
+            assert_eq!(q.decode_wait(now), None);
+            assert!(q.frames.front().unwrap().idr);
+        }
     }
 
     #[test]

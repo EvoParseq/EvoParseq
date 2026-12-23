@@ -169,6 +169,9 @@ impl Assembly {
     pub(crate) fn limit(&mut self, bytes: usize) {
         self.memory_limit = bytes.min(MAX_FRAME);
     }
+    pub(crate) fn one_missing(&self) -> bool {
+        self.parts.saturating_sub(self.received) == 1
+    }
     pub(crate) fn fragment(&self, part: u16) -> Option<&[u8]> {
         self.fragments
             .get(usize::from(part))
