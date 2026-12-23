@@ -266,6 +266,10 @@ pub struct Snapshot {
     pub post_cabac_presents: u64,
     pub present_gaps_25ms: u64,
     pub gaps_during_refresh: u64,
+    #[serde(skip)]
+    pub last_av1_arrival: Option<Instant>,
+    pub av1_arrival_gaps: u64,
+    pub av1_gap_sample: Option<GapSample>,
     pub local_timing: LocalTiming,
     pub presentation_mode: Option<&'static str>,
     pub display_updates_skipped: u64,
@@ -337,12 +341,34 @@ pub struct Throughput {
     pub presentation_fps: f64,
     pub decoder_input_mbps: Option<f64>,
 }
+#[derive(Clone, Serialize)]
+pub struct GapSample {
+    pub interval_us: u64,
+    pub since_arrival_us: u64,
+    pub queued: usize,
+    pub busy_total: u64,
+    pub skipped_total: u64,
+    pub audio_wait_total: u64,
+}
 impl Snapshot {
     pub fn record_present_gap(&mut self, interval: Duration, refreshing: bool) {
         self.local_timing.present_interval.record(interval);
         if interval >= Duration::from_millis(25) {
             self.present_gaps_25ms += 1;
             self.gaps_during_refresh += u64::from(refreshing);
+        }
+    }
+    #[cfg(any(windows, test))]
+    pub fn record_av1_gap(&mut self, now: Instant, interval: Duration) {
+        if let Some(at) = self.last_av1_arrival {
+            self.av1_gap_sample = Some(GapSample {
+                interval_us: interval.as_micros() as u64,
+                since_arrival_us: now.saturating_duration_since(at).as_micros() as u64,
+                queued: self.queue_depth,
+                busy_total: self.presentations_busy,
+                skipped_total: self.display_updates_skipped,
+                audio_wait_total: self.local_timing.audio_wait.count,
+            });
         }
     }
     pub fn record_decoder_input(&mut self, bytes: usize) {
@@ -528,6 +554,27 @@ impl Queue {
             .front()
             .is_some_and(|next| next.picture && next.present_at.is_none_or(|at| at <= now))
     }
+    // Only the Windows native AV1 adapter opts into this policy. Use the
+    // existing enqueue timestamp, never a new wake or a decoded-frame queue.
+    #[cfg(any(windows, test))]
+    pub fn schedule_av1(&mut self, target: Option<Instant>) {
+        if let Some(frame) = self.frames.back_mut().filter(|f| f.picture) {
+            if let Some(previous) = self.report.last_av1_arrival.replace(frame.queued_at) {
+                if frame.queued_at.saturating_duration_since(previous) >= Duration::from_millis(25)
+                {
+                    self.report.av1_arrival_gaps += 1;
+                }
+            }
+            // Let the first random access picture initialize immediately.
+            // Subsequent pictures retain the common 16 ms A/V bound.
+            if frame.idr && self.report.frames_presented == 0 {
+                frame.present_at = None;
+                return;
+            }
+        }
+        self.schedule_last(target);
+    }
+
     pub fn schedule_last(&mut self, present_at: Option<Instant>) {
         if let Some(frame) = self.frames.back_mut() {
             frame.present_at = present_at;
@@ -973,6 +1020,41 @@ impl Queue {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn av1_first_picture_starts_immediately_then_tracks_audio_and_arrival_gaps() {
+        let mut q = Queue::default();
+        let now = Instant::now();
+        q.report.record_av1_gap(now, Duration::from_millis(28));
+        assert!(q.report.av1_gap_sample.is_none());
+        for (i, elapsed) in [0, 16, 42].into_iter().enumerate() {
+            assert!(q.submit_codec(
+                vec![1],
+                i == 0,
+                i == 0,
+                i as i64,
+                crate::video_stream::Codec::Av1
+            ));
+            q.set_last_packet(0, true);
+            let at = now + Duration::from_millis(elapsed);
+            q.frames.back_mut().unwrap().queued_at = at;
+            let target = Some(at + Duration::from_millis(16));
+            q.schedule_av1(target);
+            assert_eq!(
+                q.frames.back().unwrap().present_at,
+                if i == 0 { None } else { target }
+            );
+            q.report.frames_presented += 1;
+        }
+        assert_eq!(q.report.av1_arrival_gaps, 1);
+        q.report
+            .record_av1_gap(now + Duration::from_millis(49), Duration::from_millis(30));
+        let g = q.report.av1_gap_sample.unwrap();
+        assert_eq!(
+            (g.interval_us, g.since_arrival_us, g.queued),
+            (30000, 7000, 3)
+        );
+    }
+
     #[test]
     fn presentation_gaps_sample_refresh_state_only_at_submission() {
         let mut s = Snapshot::default();

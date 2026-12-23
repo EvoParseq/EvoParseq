@@ -703,7 +703,11 @@ impl Pipeline {
 
                 if accepted {
                     q.set_last_packet(_rotation, info.picture);
-                    q.schedule_last(at);
+                    if cfg!(evoparseq_product) && info.codec == crate::video_stream::Codec::Av1 {
+                        q.schedule_av1(at);
+                    } else {
+                        q.schedule_last(at);
+                    }
                 }
                 accepted
             }
@@ -4214,6 +4218,11 @@ impl Renderer {
                         && evoparseq_core::diagnostics::active_relay_refreshes() > 0;
                     #[cfg(not(evoparseq_product))]
                     let refreshing = false;
+                    if interval >= Duration::from_millis(25)
+                        && s.codec == Some(crate::video_stream::Codec::Av1)
+                    {
+                        s.record_av1_gap(now, interval);
+                    }
                     s.record_present_gap(interval, refreshing)
                 });
             }

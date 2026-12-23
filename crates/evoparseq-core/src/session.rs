@@ -1720,9 +1720,61 @@ struct ReceiveTiming {
     repaired_by_fec: u64,
     nack_reports: u64,
     full_reports: u64,
+    folded_nacks: u64,
     gap: u64,
     handling: u64,
     report_at: u64,
+}
+// A regular ACK can wake us before the repair timer. Do not repeat the
+// same single NACK during its measured flight, or slide the original timer.
+#[derive(Default)]
+struct SingleNack {
+    last: Option<(u32, u64)>,
+}
+impl SingleNack {
+    fn fold(
+        &mut self,
+        missing: &[u32],
+        now: u64,
+        due: Option<u64>,
+        path: impl FnOnce() -> Option<(u64, u64)>,
+    ) -> bool {
+        let [seq] = missing else {
+            if !missing.is_empty() {
+                self.last = None;
+            }
+            return false;
+        };
+        if let Some((id, sent)) = self.last {
+            if id == *seq && due.is_some_and(|at| at > now) {
+                if let Some((rtt @ 1..=2000, jitter @ 0..=1000)) = path() {
+                    if now.saturating_sub(sent) < (rtt + jitter).min(2000) {
+                        return true;
+                    }
+                }
+            }
+        }
+        self.last = Some((*seq, now));
+        false
+    }
+}
+#[test]
+fn ack_wakes_fold_only_in_flight_single_repairs() {
+    let mut n = SingleNack::default();
+    let path = || Some((700, 200));
+    let due = Some(5000);
+    assert!(!n.fold(&[1], 1000, due, path));
+    assert!(n.fold(&[1], 1200, due, path));
+    assert!(n.fold(&[1], 1899, due, path));
+    assert!(!n.fold(&[1], 1900, due, path));
+    assert!(!n.fold(&[2], 2000, due, path));
+    assert!(!n.fold(&[2], 2100, Some(2100), path));
+    assert!(!n.fold(&[2], 2200, due, || None));
+    assert!(!n.fold(&[2], 2300, due, || Some((5000, 100))));
+    assert!(!n.fold(&[2, 3], 2350, due, path));
+    assert!(!n.fold(&[2], 2400, due, path));
+    assert!(!n.fold(&[], 2500, due, path));
+    assert!(n.fold(&[2], 2501, due, path));
 }
 impl ReceiveTiming {
     fn video(&mut self, generation: u32, frame: u32, now: u64) {
@@ -1741,10 +1793,11 @@ impl ReceiveTiming {
         self.handling = self.handling.max(now.saturating_sub(at));
         if now >= self.report_at {
             if self.report_at != 0 {
-                log::info!(target:crate::diagnostics::TARGET,"video_receive_window intra_unit_read_gap_peak_us={} handler_peak_us={} fec_recovered={} nack_reports={} full_nack_reports={}",self.gap,self.handling,self.repaired_by_fec,self.nack_reports,self.full_reports);
+                log::info!(target:crate::diagnostics::TARGET,"video_receive_window intra_unit_read_gap_peak_us={} handler_peak_us={} fec_recovered={} nack_reports={} full_nack_reports={} folded_nacks={}",self.gap,self.handling,self.repaired_by_fec,self.nack_reports,self.full_reports,self.folded_nacks);
                 self.repaired_by_fec = 0;
                 self.nack_reports = 0;
                 self.full_reports = 0;
+                self.folded_nacks = 0;
                 self.gap = 0;
                 self.handling = 0;
             }
@@ -1821,6 +1874,7 @@ async fn receive_frames(
     let mut want_idr = false;
     let mut last_request = 0u64;
     let mut last_repair_check = 0u64;
+    let mut single_nack = SingleNack::default();
     let mut timing = ReceiveTiming::default();
     let mut first_packet = true;
     let mut first_frame = true;
@@ -1854,7 +1908,15 @@ async fn receive_frames(
                 picture=Default::default();assembly.require_keyframe();want_idr=true;
             }
             let request=want_idr && assembly.needs_keyframe() && (last_request==0 || now.saturating_sub(last_request)>=100_000);
-            let (missing,missing_count)=assembly.poll_repair(now,repair_due,&mut last_repair_check);
+            let previous_check=last_repair_check;
+            let (mut missing,mut missing_count)=assembly.poll_repair(now,repair_due,&mut last_repair_check);
+            if cfg!(windows) && av1 && !request && !picture.pending_key()
+                && single_nack.fold(&missing[..usize::from(missing_count)],now,repair_due,||services.repair_path()){
+                missing_count=0;
+                missing=[0;8];
+                last_repair_check=previous_check;
+                timing.folded_nacks+=1;
+            }
             // Protect all IDR chunks, including continuations without the key flag.
             if !request && missing_count==8 && !picture.pending_key(){
                 assembly.observe_burst(now,services.repair_path());
