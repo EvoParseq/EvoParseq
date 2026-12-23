@@ -44,6 +44,7 @@ modules:
         install -Dm755 target/$(rustc -vV | sed -n 's/^host: //p')/release/evoparseq-desktop-linux /app/bin/evoparseq-linux
       - install -Dm644 linux/flatpak/io.github.vampywiz17.EvoParseq.desktop -t /app/share/applications
       - install -Dm644 assets/evoparseq.svg /app/share/icons/hicolor/scalable/apps/io.github.vampywiz17.EvoParseq.svg
+      - install -Dm644 GPU-EXCEPTION.md THIRD-PARTY.txt -t /app/share/licenses/evoparseq
       - install -Dm644 LICENSE /app/share/licenses/evoparseq/LICENSE
       - install -Dm644 linux/vendor/smithay-clipboard/LICENSE /app/share/licenses/evoparseq/smithay-clipboard-MIT
       - install -Dm644 linux/vendor/wgpu-hal/LICENSE.MIT /app/share/licenses/evoparseq/wgpu-hal-MIT

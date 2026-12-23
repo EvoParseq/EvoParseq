@@ -3,7 +3,7 @@ name = "evoparseq-tv"
 version = "0.2.0"
 edition = "2021"
 publish = false
-license = "MIT"
+license = "GPL-3.0-only"
 rust-version = "1.95"
 
 # Shared sources contain Windows-only feature-gated LOWLAT/HID helpers. Accept

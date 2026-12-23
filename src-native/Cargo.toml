@@ -4,7 +4,7 @@ version = "0.9.9-dev.5"
 edition = "2021"
 rust-version = "1.90"
 publish = false
-license = "MIT"
+license = "GPL-3.0-only"
 
 # Native Windows application.
 [features]

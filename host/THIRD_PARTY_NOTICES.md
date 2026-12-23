@@ -13,7 +13,7 @@ versioned license approvals in `deny.toml`, covering:
 - secp256k1-sys 0.10.1
 
 This does not approve an unspecified future version, disable vulnerability or
-source checks, or change the project's own MIT license. Published package
+source checks, or change the licenses of these components. Published package
 metadata and the upstream [rust-bitcoin license](https://github.com/rust-bitcoin/rust-bitcoin/blob/master/LICENSE)
 and [Rust secp256k1 license](https://github.com/rust-bitcoin/rust-secp256k1/blob/master/LICENSE)
 were checked for this integration. The published `hex-conservative`,
@@ -86,7 +86,7 @@ above apply with these retained copyright notices:
 
 ## Rubylight 7.9.6 display and virtual HID
 
-The host links the two Rust driver protocol crates. The optional MSI payloads contain the unchanged signed driver packages from [Rubylight v7.9.6](https://github.com/RamazanKara/Rubylight/releases/tag/v7.9.6). The display package is used under the MIT option. The gamepad package supplies keyboard and mouse HID endpoints. The Rubylight host is not included.
+The host links the two Rust driver protocol crates. The optional MSI payloads contain the unchanged signed driver packages from [Rubylight v7.9.6](https://github.com/RamazanKara/Rubylight/releases/tag/v7.9.6). The display package is used under the MIT option. The gamepad package supplies keyboard, mouse and gamepad HID endpoints. The Rubylight host is not included.
 
 MIT License
 
@@ -147,8 +147,8 @@ AMF v1.5.2 API headers, copyright (c) 2016 Advanced Micro Devices, Inc.
 All rights reserved. Intel libvpl v2.16.0 API headers, copyright (c) 2020
 Intel Corporation. Both use the MIT permission and disclaimer reproduced
 above. Exact upstream licenses are retained in
-`host/crates/native-encode-sys/vendor/amf/LICENSE.txt` and
-`host/crates/native-encode-sys/vendor/vpl/LICENSE` in the source distribution.
+`crates/native-encode-sys/vendor/amf/LICENSE.txt` and
+`crates/native-encode-sys/vendor/vpl/LICENSE` in the source distribution.
 Only API declarations are used; no AMD/Intel SDK implementation or FFmpeg
 library is compiled or bundled. Vendor driver/dispatcher DLLs are separate
 runtime prerequisites. AMD's standards notice does not grant codec patent

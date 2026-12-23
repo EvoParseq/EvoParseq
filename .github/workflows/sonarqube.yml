@@ -132,7 +132,7 @@ jobs:
           $configuration.Run.Throw = $true
           $configuration.Run.PassThru = $true
           $configuration.CodeCoverage.Enabled = $true
-          $configuration.CodeCoverage.Path = './scripts/package-native.ps1'
+          $configuration.CodeCoverage.Path = @('./scripts/package-native.ps1', './scripts/package-licenses.ps1')
           $configuration.CodeCoverage.OutputPath = './coverage/pester.xml'
           $configuration.CodeCoverage.OutputFormat = 'JaCoCo'
           $result = Invoke-Pester -Configuration $configuration
@@ -143,13 +143,15 @@ jobs:
           import xml.etree.ElementTree as ET
           root = Path(os.environ['GITHUB_WORKSPACE']).resolve()
           generic = ET.Element('coverage', version='1')
-          measured = ET.SubElement(generic, 'file', path='scripts/package-native.ps1')
-          sources = [node for node in ET.parse('coverage/pester.xml').iter('sourcefile') if node.get('name', '').replace('\\', '/').rsplit('/', 1)[-1] == 'package-native.ps1']
-          assert len(sources) == 1, 'Missing or ambiguous actual packaging coverage'
-          lines = sources[0].findall('line')
-          assert lines and any(int(line.get('ci', '0')) > 0 for line in lines), 'Empty packaging execution report'
-          for line in lines:
-              ET.SubElement(measured, 'lineToCover', lineNumber=line.attrib['nr'], covered=str(int(line.get('ci', '0')) > 0).lower())
+          sources = list(ET.parse('coverage/pester.xml').iter('sourcefile'))
+          for script in ('package-native.ps1', 'package-licenses.ps1'):
+              matches = [node for node in sources if node.get('name', '').replace('\\', '/').rsplit('/', 1)[-1] == script]
+              assert len(matches) == 1, f'Missing or ambiguous actual packaging coverage for {script}'
+              lines = matches[0].findall('line')
+              assert lines and any(int(line.get('ci', '0')) > 0 for line in lines), f'Empty execution report for {script}'
+              measured = ET.SubElement(generic, 'file', path='scripts/' + script)
+              for line in lines:
+                  ET.SubElement(measured, 'lineToCover', lineNumber=line.attrib['nr'], covered=str(int(line.get('ci', '0')) > 0).lower())
           ET.ElementTree(generic).write('coverage/powershell.xml', encoding='utf-8', xml_declaration=True)
           def normalize_lcov(raw, report, required_source_prefix):
               output = []

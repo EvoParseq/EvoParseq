@@ -43,6 +43,7 @@ jobs:
           New-Item -ItemType Directory -Force dist/qos-tool | Out-Null
           Copy-Item -LiteralPath tools/qos-latency/target/x86_64-pc-windows-msvc/release/evoparseq-qos-test.exe -Destination dist/qos-tool/EvoParseq-QoS-Test.exe
           Copy-Item -LiteralPath tools/qos-latency/README.md -Destination dist/qos-tool/README-hu.md
+          Copy-Item -LiteralPath GPU-EXCEPTION.md,THIRD-PARTY.txt -Destination dist/qos-tool
           Copy-Item -LiteralPath LICENSE -Destination dist/qos-tool/LICENSE.txt
           '${{ github.sha }}' | Set-Content -Encoding utf8 dist/qos-tool/SOURCE.txt
           cargo tree --locked --manifest-path tools/qos-latency/Cargo.toml | Set-Content -Encoding utf8 dist/qos-tool/dependencies.txt
