@@ -155,14 +155,18 @@ impl Feedback {
         }
         // Never bridge an unsampled surface commit: it may have been
         // visible. Distinguish that uncertainty from out-of-order replies.
+        // Count sampling breaks independently of delivery order. Count
+        // each late reply once, not both sides of the discontinuity.
+        if serial != previous + 1 {
+            self.coverage_breaks += 1;
+            self.last = None;
+        }
         if serial <= self.newest_reply {
+            self.reordered += 1;
+            self.last = None;
             return;
         }
         if previous != self.newest_reply {
-            self.reordered += 1;
-            self.last = None;
-        } else if serial != previous + 1 {
-            self.coverage_breaks += 1;
             self.last = None;
         }
         self.newest_reply = serial;
@@ -217,6 +221,25 @@ fn feedback_does_not_count_unsampled_commits_as_stalls() {
     f.complete(8, None);
     assert_eq!((f.visible_intervals, f.pending()), (3, 0));
     assert_eq!((f.coverage_breaks, f.reordered, f.discarded), (1, 1, 1));
+}
+#[test]
+fn feedback_late_visible_reply_and_unsampled_commit_break_coverage_independently() {
+    let mut f = Feedback::default();
+    for serial in 1..=4 {
+        assert_eq!(f.request(), Some(serial));
+    }
+    assert_eq!(f.request(), None);
+    for serial in 1..=3 {
+        f.complete(serial, Some((serial * 16_000_000, 0)));
+    }
+    assert_eq!(f.request(), Some(6));
+    f.complete(6, Some((96_000_000, 0)));
+    f.complete(4, Some((97_000_000, 0)));
+    assert_eq!(f.request(), Some(7));
+    f.complete(7, Some((130_000_000, 0)));
+    assert_eq!((f.coverage_breaks, f.reordered), (1, 1));
+    assert_eq!((f.visible_intervals, f.visible_gaps), (2, 0));
+    assert_eq!(f.pending(), 0);
 }
 struct State {
     feedback: Feedback,
