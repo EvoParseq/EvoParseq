@@ -454,6 +454,9 @@ impl Window {
         slot.fix(now, &mut self.recovered)
     }
     pub fn ready(&mut self) -> Option<Complete> {
+        self.ready_timed().map(|(unit, _)| unit)
+    }
+    pub(crate) fn ready_timed(&mut self) -> Option<(Complete, u64)> {
         let slot = self.slots.front()?;
         if Some(slot.header.frame) != self.next || slot.complete.is_none() {
             return None;
@@ -464,18 +467,21 @@ impl Window {
         if slot.header.keyframe {
             self.waiting_keyframe = false;
         }
-        Some(Complete {
-            header: Header {
-                channel: Channel::Video,
-                part: 0,
-                sequence: slot
-                    .header
-                    .sequence
-                    .wrapping_sub(u32::from(slot.header.part)),
-                ..slot.header
+        Some((
+            Complete {
+                header: Header {
+                    channel: Channel::Video,
+                    part: 0,
+                    sequence: slot
+                        .header
+                        .sequence
+                        .wrapping_sub(u32::from(slot.header.part)),
+                    ..slot.header
+                },
+                bytes: slot.complete.take().unwrap(),
             },
-            bytes: slot.complete.take().unwrap(),
-        })
+            slot.started,
+        ))
     }
     /// NACK only observed holes after a short reordering grace. No fabricated
     /// sequence numbers for an entirely unobserved frame or an unsent tail.
@@ -702,9 +708,11 @@ mod tests {
         assert!(!w.needs_keyframe());
         w.push(h(1, 2, true), b"c", 200).unwrap();
         w.push(h(1, 1, true), b"b", 300).unwrap();
-        let key = w.ready().unwrap();
+        let (key, started) = w.ready_timed().unwrap();
+        assert_eq!(started, 0);
         assert_eq!((key.header.frame, key.bytes), (1, b"abc".to_vec()));
-        let p = w.ready().unwrap();
+        let (p, started) = w.ready_timed().unwrap();
+        assert_eq!(started, 100);
         assert_eq!(
             (p.header.frame, p.header.timestamp_us, p.bytes),
             (2, 2, b"ppp".to_vec())

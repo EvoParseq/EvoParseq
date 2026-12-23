@@ -1721,17 +1721,21 @@ struct ReceiveTiming {
     nack_reports: u64,
     full_reports: u64,
     folded_nacks: u64,
+    short_reports: u64,
+    last_picture: Option<(u32, u64, u64)>,
+    assembly_peak: u64,
+    gap_logs: u8,
     gap: u64,
     handling: u64,
     report_at: u64,
 }
 // A regular ACK can wake us before the repair timer. Do not repeat the
-// same single NACK during its measured flight, or slide the original timer.
+// same short NACK list during its measured flight, or slide the original timer.
 #[derive(Default)]
-struct SingleNack {
-    last: Option<(u32, u64)>,
+struct FlightNacks {
+    last: Option<([u32; 8], usize, u64)>,
 }
-impl SingleNack {
+impl FlightNacks {
     fn fold(
         &mut self,
         missing: &[u32],
@@ -1739,10 +1743,10 @@ impl SingleNack {
         due: Option<u64>,
         path: impl FnOnce() -> Option<(u64, u64)>,
     ) -> bool {
-        let Some((id, sent)) = self.last.take() else {
+        let Some((ids, len, sent)) = self.last.take() else {
             return false;
         };
-        if missing != [id] || due.is_none_or(|at| at <= now) {
+        if missing != &ids[..len] || due.is_none_or(|at| at <= now) {
             return false;
         }
         let Some((rtt @ 1..=2000, jitter @ 0..=1000)) = path() else {
@@ -1751,40 +1755,62 @@ impl SingleNack {
         if now.saturating_sub(sent) >= (rtt + jitter).min(2000) {
             return false;
         }
-        self.last = Some((id, sent));
+        self.last = Some((ids, len, sent));
         true
     }
 
-    fn sent(&mut self, seq: u32, at: u64) {
-        self.last = Some((seq, at));
+    fn sent(&mut self, missing: &[u32], at: u64) {
+        self.last = None;
+        if (1..8).contains(&missing.len()) {
+            let mut ids = [0; 8];
+            ids[..missing.len()].copy_from_slice(missing);
+            self.last = Some((ids, missing.len(), at));
+        }
     }
 }
 #[test]
-fn ack_wakes_fold_only_in_flight_single_repairs() {
-    let mut n = SingleNack::default();
+fn ack_wakes_fold_only_identical_in_flight_short_repairs() {
+    let mut n = FlightNacks::default();
     let path = || Some((700, 200));
     let due = Some(5000);
     assert!(!n.fold(&[1], 1000, due, path));
     assert!(!n.fold(&[1], 1000, due, path));
-    n.sent(1, 1000);
+    n.sent(&[1], 1000);
     assert!(n.fold(&[1], 1200, due, path));
     assert!(n.fold(&[1], 1899, due, path));
     assert!(!n.fold(&[1], 1900, due, path));
     assert!(!n.fold(&[2], 2000, due, path));
-    n.sent(2, 2000);
+    n.sent(&[2], 2000);
     assert!(!n.fold(&[2], 2100, Some(2100), path));
-    n.sent(2, 2100);
+    n.sent(&[2], 2100);
     assert!(!n.fold(&[2], 2200, due, || None));
-    n.sent(2, 2200);
+    n.sent(&[2], 2200);
     assert!(!n.fold(&[2], 2300, due, || Some((5000, 100))));
-    n.sent(2, 2300);
+    n.sent(&[2], 2300);
     assert!(!n.fold(&[2, 3], 2350, due, path));
     assert!(!n.fold(&[2], 2400, due, path));
-    n.sent(2, 2400);
+    n.sent(&[2], 2400);
     assert!(!n.fold(&[], 2500, due, path));
+    n.sent(&[2, 3], 2600);
+    assert!(n.fold(&[2, 3], 2700, due, path));
+    assert!(!n.fold(&[2, 4], 2800, due, path));
+    n.sent(&[5; 8], 2900);
+    assert!(!n.fold(&[5; 8], 3000, due, path));
     assert!(!n.fold(&[2], 2501, due, path));
 }
 impl ReceiveTiming {
+    // Compare intervals within each clock domain. The sender's timestamp
+    // and the local clock have independent origins.
+    fn picture(&mut self, generation: u32, source: u64, now: u64) -> Option<(u64, u64)> {
+        let (g, ts, at) = self.last_picture.replace((generation, source, now))?;
+        let gap = now.saturating_sub(at);
+        if g != generation || gap < 25_000 || self.gap_logs >= 4 {
+            return None;
+        }
+        let interval = source.checked_sub(ts)?;
+        self.gap_logs += 1;
+        Some((interval, gap))
+    }
     fn video(&mut self, generation: u32, frame: u32, now: u64) {
         if let Some((g, f, at)) = self.last_video.replace((generation, frame, now)) {
             if g == generation && f == frame {
@@ -1801,7 +1827,10 @@ impl ReceiveTiming {
         self.handling = self.handling.max(now.saturating_sub(at));
         if now >= self.report_at {
             if self.report_at != 0 {
-                log::info!(target:crate::diagnostics::TARGET,"video_receive_window intra_unit_read_gap_peak_us={} handler_peak_us={} fec_recovered={} nack_reports={} full_nack_reports={} folded_nacks={}",self.gap,self.handling,self.repaired_by_fec,self.nack_reports,self.full_reports,self.folded_nacks);
+                log::info!(target:crate::diagnostics::TARGET,"video_receive_window intra_unit_read_gap_peak_us={} handler_peak_us={} fec_recovered={} nack_reports={} full_nack_reports={} folded_nacks={} short_multi_nacks={} unit_assembly_peak_us={}",self.gap,self.handling,self.repaired_by_fec,self.nack_reports,self.full_reports,self.folded_nacks,self.short_reports,self.assembly_peak);
+                self.short_reports = 0;
+                self.assembly_peak = 0;
+                self.gap_logs = 0;
                 self.repaired_by_fec = 0;
                 self.nack_reports = 0;
                 self.full_reports = 0;
@@ -1817,6 +1846,15 @@ impl ReceiveTiming {
 fn read_gaps_exclude_idle_between_frames_and_track_handler_separately() {
     let mut t = ReceiveTiming::default();
     t.finish(|| panic!());
+    assert_eq!(t.picture(1, 100, 0), None);
+    assert_eq!(t.picture(1, 200, 24999), None);
+    assert_eq!(t.picture(1, 300, 49999), Some((100, 25000)));
+    assert_eq!(t.picture(2, 400, 80000), None);
+    assert_eq!(t.picture(2, 0, 110000), None);
+    for i in 1..=3 {
+        assert!(t.picture(2, i, 110000 + i * 30000).is_some());
+    }
+    assert_eq!(t.picture(2, 4, 230000), None);
     t.video(1, 1, 1);
     t.finish(|| 4);
     t.video(1, 1, 40);
@@ -1882,7 +1920,7 @@ async fn receive_frames(
     let mut want_idr = false;
     let mut last_request = 0u64;
     let mut last_repair_check = 0u64;
-    let mut single_nack = SingleNack::default();
+    let mut flight_nacks = FlightNacks::default();
     let mut timing = ReceiveTiming::default();
     let mut first_packet = true;
     let mut first_frame = true;
@@ -1920,8 +1958,8 @@ async fn receive_frames(
             let (mut missing,mut missing_count)=assembly.poll_repair(now,repair_due,&mut last_repair_check);
             let eligible=cfg!(windows) && av1 && !request && ack.newest.is_some() && !picture.pending_key();
             if !eligible {
-                single_nack.last=None;
-            } else if single_nack.fold(&missing[..usize::from(missing_count)],now,repair_due,||services.repair_path()){
+                flight_nacks.last=None;
+            } else if flight_nacks.fold(&missing[..usize::from(missing_count)],now,repair_due,||services.repair_path()){
                 missing_count=0;
                 missing=[0;8];
                 last_repair_check=previous_check;
@@ -1949,10 +1987,11 @@ async fn receive_frames(
             sequence = sequence.wrapping_add(1);
             if sent && ack.newest.is_some() && !request && missing_count>0 {
                 timing.nack_reports+=1;
+                timing.short_reports+=u64::from((2..8).contains(&missing_count));
                 timing.full_reports+=u64::from(missing_count==8);
             }
-            if sent && eligible && missing_count==1 {
-                single_nack.sent(missing[0],start.elapsed().as_micros() as u64);
+            if sent && eligible && missing_count>0 {
+                flight_nacks.sent(&missing[..usize::from(missing_count)],start.elapsed().as_micros() as u64);
             }
             cadence.sent();if request {last_request=now;}
         }
@@ -2003,11 +2042,18 @@ async fn receive_frames(
             if ack.observe(sequence){if ack.newest==Some(sequence){newest_at=now;}cadence.force(now);}
             if let Some(panel)=&services.panel{panel.recovered.fetch_add(1,Ordering::Relaxed);}
         }
-        while let Some(complete)=assembly.ready(){
+        while let Some((complete,unit_start))=assembly.ready_timed(){
+            let unit_us=now.saturating_sub(unit_start);
+            timing.assembly_peak=timing.assembly_peak.max(unit_us);
             let after_encode=crate::subframe::completed_split(&complete.bytes);
             let (complete,split)=match picture.push_codec(complete,now,av1){Ok(Some(value))=>value,Ok(None)=>continue,Err(_)=>{picture=Default::default();assembly.require_keyframe();want_idr=true;cadence.force(now);break;}};
             if let Some(panel)=&services.panel{if panel.split_picture.load(Ordering::Relaxed)!=split || panel.split_after_encode.load(Ordering::Relaxed)!=after_encode {log::info!(target:crate::diagnostics::TARGET,"video_split={split} after_encode={after_encode}");}panel.split_picture.store(split,Ordering::Relaxed);panel.split_after_encode.store(after_encode,Ordering::Relaxed);}
             let header=complete.header;
+            if av1 {
+                if let Some((source_gap,arrival_gap))=timing.picture(header.generation,header.timestamp_us,now){
+                    log::info!(target:crate::diagnostics::TARGET,"av1_picture_gap frame={} source_interval_us={source_gap} assembled_interval_us={arrival_gap} final_unit_assembly_us={unit_us} split={split}",header.frame);
+                }
+            }
             if generation.is_some_and(|previous|previous!=header.generation){sink.configuration_changed();}
             generation=Some(header.generation);
             let accepted=if recovery.skip(split,header.keyframe){false}else{

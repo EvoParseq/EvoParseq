@@ -566,11 +566,16 @@ impl Queue {
                 }
             }
             // Let the first random access picture initialize immediately.
-            // Subsequent pictures retain the common 16 ms A/V bound.
+            // For steady state keep the actual audio target when close.
+            // Limit the scheduled offset to half a 60 Hz interval, including
+            // decode lead. Re-evaluating a wake cannot move this cutoff.
             if frame.idr && self.report.frames_presented == 0 {
                 frame.present_at = None;
-                return;
+            } else {
+                frame.present_at =
+                    target.map(|at| at.min(frame.queued_at + Duration::from_millis(8)));
             }
+            return;
         }
         self.schedule_last(target);
     }
@@ -1041,11 +1046,27 @@ mod tests {
             q.schedule_av1(target);
             assert_eq!(
                 q.frames.back().unwrap().present_at,
-                if i == 0 { None } else { target }
+                if i == 0 {
+                    None
+                } else {
+                    Some(at + Duration::from_millis(8))
+                }
             );
             q.report.frames_presented += 1;
         }
         assert_eq!(q.report.av1_arrival_gaps, 1);
+        let mut scheduled = Queue::default();
+        scheduled.report.frames_presented = 1;
+        assert!(scheduled.submit_codec(vec![1], true, true, 0, crate::video_stream::Codec::Av1));
+        scheduled.set_last_packet(0, true);
+        scheduled.frames.front_mut().unwrap().queued_at = now;
+        scheduled.schedule_av1(Some(now + Duration::from_millis(16)));
+        assert_eq!(scheduled.decode_wait(now), Some(Duration::from_millis(6)));
+        assert_eq!(scheduled.decode_wait(now + Duration::from_millis(7)), None);
+        scheduled.schedule_av1(Some(now + Duration::from_millis(3)));
+        assert_eq!(scheduled.decode_wait(now), Some(Duration::from_millis(1)));
+        scheduled.schedule_av1(None);
+        assert_eq!(scheduled.decode_wait(now), None);
         q.report
             .record_av1_gap(now + Duration::from_millis(49), Duration::from_millis(30));
         let g = q.report.av1_gap_sample.unwrap();
