@@ -1533,9 +1533,16 @@ impl Capture {
                     .map(Box::new)
                     .map(Backend::Nvidia),
                 #[cfg(feature = "native-encoders")]
-                0x1002 => crate::amf::Encoder::open(&device, video, rows)
-                    .map(Box::new)
-                    .map(Backend::Amd),
+                0x1002 => crate::amf::Encoder::open(
+                    &device,
+                    video,
+                    rows,
+                    meters
+                        .amf_hevc_full
+                        .load(std::sync::atomic::Ordering::Acquire),
+                )
+                .map(Box::new)
+                .map(Backend::Amd),
                 #[cfg(feature = "native-encoders")]
                 0x8086 => crate::quicksync::Encoder::open(&device, video, rows)
                     .map(Box::new)

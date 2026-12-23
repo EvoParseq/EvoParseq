@@ -99,6 +99,8 @@ pub struct Meters {
     #[cfg(any(all(windows, feature = "host-capture"), test))]
     pub(crate) capture_spacing_us: AtomicU32,
     pub av1_full: AtomicBool,
+    #[cfg(all(windows, feature = "native-encoders"))]
+    pub(crate) amf_hevc_full: AtomicBool,
     pub cursor_composition: std::sync::atomic::AtomicU8,
     pub cursor_changed: tokio::sync::Notify,
     pub slice_rows: AtomicU32,

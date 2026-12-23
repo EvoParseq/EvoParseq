@@ -164,10 +164,14 @@ impl Resources {
                 // Drain other completed jobs so Drop never retries this status.
                 job.pending = false;
                 if let Err(error) = decoded_status(status.as_raw()) {
-                    if !error.is::<super::RejectedPicture>() {
-                        return Err(error);
+                    // Drain all fenced statuses. A non-picture failure
+                    // must not be hidden behind a recoverable rejection.
+                    if rejected.as_ref().is_none_or(|first: &anyhow::Error| {
+                        first.is::<super::RejectedPicture>()
+                            && !error.is::<super::RejectedPicture>()
+                    }) {
+                        rejected = Some(error);
                     }
-                    rejected = Some(error);
                     continue;
                 }
             }

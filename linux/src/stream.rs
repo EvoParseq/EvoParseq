@@ -247,6 +247,21 @@ async fn wait_for_event(
     Ok(())
 }
 
+async fn reset_after_rejection(
+    decoder: &mut Decoder,
+    native: &wayland::Native,
+    window: &Window,
+    socket: &DisplayFd,
+    sample: Instant,
+) -> Result<()> {
+    decoder.reset_stream();
+    // Give compositor events the usual busy turn before rechecking the
+    // compressed queue. An IDR may already be there without another wake.
+    wait_for_event(native, window, socket, true, sample)
+        .await
+        .inspect_err(|e| render_error("wayland_recovery", e))
+}
+
 fn video_surface(
     instance: &wgpu::Instance,
     native: &wayland::Native,
@@ -484,8 +499,9 @@ pub fn run(
             }
             let now = Instant::now();
             if now >= sample {
+                sample = now + Duration::from_secs(1);
                 if decode_step(&window, generation, "completion", decoder.available())?.is_none() {
-                    decoder.reset_stream();
+                    reset_after_rejection(&mut decoder, &native, &window, &socket, sample).await?;
                     continue;
                 }
                 let mut snapshot = {
@@ -509,7 +525,6 @@ pub fn run(
                     });
                     crate::event_log::record("INFO", "linux_session_sample", data);
                 }
-                sample = now + Duration::from_secs(1);
             }
             let mut deadline = sample;
             let (frame, reset) = dequeue(
@@ -527,7 +542,7 @@ pub fn run(
                 let Some(slots) =
                     decode_step(&window, generation, "slot_poll", decoder.available())?
                 else {
-                    decoder.reset_stream();
+                    reset_after_rejection(&mut decoder, &native, &window, &socket, sample).await?;
                     continue;
                 };
                 if slots == 0 {
@@ -535,7 +550,8 @@ pub fn run(
                     if decode_step(&window, generation, "slot_wait", decoder.wait_for_slot())?
                         .is_none()
                     {
-                        decoder.reset_stream();
+                        reset_after_rejection(&mut decoder, &native, &window, &socket, sample)
+                            .await?;
                         continue;
                     }
                     stats
@@ -550,7 +566,7 @@ pub fn run(
                 let Some((next_generation, present)) =
                     decode_step(&window, generation, "submit", submitted)?
                 else {
-                    decoder.reset_stream();
+                    reset_after_rejection(&mut decoder, &native, &window, &socket, sample).await?;
                     continue;
                 };
                 if generation != next_generation {
