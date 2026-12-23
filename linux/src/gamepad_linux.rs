@@ -41,6 +41,15 @@ const HAPTIC: u32 = 0x1000;
 // motors latched for a minute. Refresh via the existing controller poller.
 const EFFECT_MS: u32 = 600;
 type Outcome = Result<&'static str, &'static str>;
+fn rumble_event(stop: bool, backend: Outcome) -> (&'static str, serde_json::Value) {
+    let level = if backend.is_ok() { "INFO" } else { "WARN" };
+    let details = serde_json::json!({
+        "backend":backend.unwrap_or("rejected"),
+        "operation":if stop {"stop"} else {"play"},
+        "failure_stage":backend.err()
+    });
+    (level, details)
+}
 type Levels = (u8, u8);
 #[derive(Default)]
 struct Vibration {
@@ -92,15 +101,8 @@ impl Vibration {
         if self.reported[usize::from(stop)].replace(backend) != Some(backend)
             && crate::event_log::enabled()
         {
-            crate::event_log::record(
-                if backend.is_ok() { "INFO" } else { "WARN" },
-                "controller_rumble",
-                serde_json::json!({
-                    "backend":backend.unwrap_or("rejected"),
-                    "operation":if stop {"stop"} else {"play"},
-                    "failure_stage":backend.err()
-                }),
-            );
+            let (level, details) = rumble_event(stop, backend);
+            crate::event_log::record(level, "controller_rumble", details);
         }
     }
 }
@@ -165,6 +167,18 @@ fn error_kind(error: &[u8]) -> &'static str {
         "unknown"
     }
 }
+fn report_controller_error(last: &mut Option<&'static str>, error: &[u8]) -> bool {
+    let reason = error_kind(error);
+    if last.replace(reason) == Some(reason) {
+        return false;
+    }
+    crate::event_log::record(
+        "WARN",
+        "controller_rumble_error",
+        serde_json::json!({"reason":reason}),
+    );
+    true
+}
 impl Pad {
     fn apply(&mut self, now: Instant) {
         let (low, high) = self.vibration.target;
@@ -190,18 +204,12 @@ impl Pad {
                     if !ok && diagnose {
                         // SDL owns the thread-local string until the next SDL call.
                         let error = SDL_GetError();
-                        let reason = if error.is_null() {
-                            "unknown"
+                        let text = if error.is_null() {
+                            &[][..]
                         } else {
-                            error_kind(std::ffi::CStr::from_ptr(error).to_bytes())
+                            std::ffi::CStr::from_ptr(error).to_bytes()
                         };
-                        if self.vibration.last_error.replace(reason) != Some(reason) {
-                            crate::event_log::record(
-                                "WARN",
-                                "controller_rumble_error",
-                                serde_json::json!({"reason":reason}),
-                            );
-                        }
+                        report_controller_error(&mut self.vibration.last_error, text);
                     }
                     ok
                 },
@@ -249,6 +257,37 @@ impl Drop for Pad {
             SDL_GameControllerClose(self.raw.as_ptr());
         }
     }
+}
+#[test]
+fn rejected_play_is_distinct_from_an_accepted_stop_in_diagnostics() {
+    let (level, failed) = rumble_event(false, Err("haptic_open"));
+    assert_eq!(level, "WARN");
+    assert_eq!(
+        failed,
+        serde_json::json!({
+            "backend":"rejected","operation":"play","failure_stage":"haptic_open"
+        })
+    );
+    let (level, stopped) = rumble_event(true, Ok("controller"));
+    assert_eq!(level, "INFO");
+    assert_eq!(
+        stopped,
+        serde_json::json!({
+            "backend":"controller","operation":"stop","failure_stage":null
+        })
+    );
+    let mut last = None;
+    assert!(report_controller_error(
+        &mut last,
+        b"private path: permission denied"
+    ));
+    assert_eq!(last, Some("permission"));
+    assert!(!report_controller_error(
+        &mut last,
+        b"different device: access denied"
+    ));
+    assert!(report_controller_error(&mut last, b""));
+    assert_eq!(last, Some("unknown"));
 }
 #[test]
 fn short_pulse_retries_on_poll_and_stop_cancels() {
