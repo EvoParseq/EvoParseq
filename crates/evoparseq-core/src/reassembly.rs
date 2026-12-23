@@ -32,6 +32,8 @@ struct Slot {
     deadline: u64,
     started: u64,
     seen_end: u16,
+    gap_due: u64,
+    single_due: Option<u64>,
     tail_observed: Option<u64>,
     burst_due: Option<u64>,
     burst_seen: bool,
@@ -60,11 +62,17 @@ impl Slot {
 
     fn repair_at(&self) -> Option<u64> {
         self.assembly.as_ref()?;
-        if self.cursor < self.seen_end {
-            Some(self.started.saturating_add(2_000))
-        } else {
-            self.tail_observed.map(|at| at.saturating_add(2_000))
+        let tail = self.tail_observed.map(|at| at.saturating_add(2_000));
+        if self.cursor >= self.seen_end {
+            return tail;
         }
+        // A successor only establishes the suffix. It must not bypass
+        // the grace for a newly exposed interior hole.
+        Some(
+            self.single_due
+                .unwrap_or_else(|| self.started.saturating_add(2_000))
+                .max(self.gap_due),
+        )
     }
     fn storage(&self) -> usize {
         self.complete.as_ref().map_or_else(
@@ -169,6 +177,9 @@ impl Window {
             repair_cursor: None,
             deadline,
         })
+    }
+    pub(crate) fn assembling_key(&self) -> bool {
+        self.slots.front().is_some_and(|s| s.header.keyframe)
     }
     pub fn needs_keyframe(&self) -> bool {
         self.waiting_keyframe && self.next.is_none()
@@ -286,6 +297,16 @@ impl Window {
         self.recovered.drain(..)
     }
     pub fn push(&mut self, h: Header, payload: &[u8], now: u64) -> Result<()> {
+        self.push_with_path(h, payload, now, || None)
+    }
+
+    pub(crate) fn push_with_path(
+        &mut self,
+        h: Header,
+        payload: &[u8],
+        now: u64,
+        path: impl FnOnce() -> Option<(u64, u64)>,
+    ) -> Result<()> {
         h.validate(payload.len())?;
         ensure!(
             matches!(h.channel, Channel::Video | Channel::Parity),
@@ -353,6 +374,8 @@ impl Window {
                     deadline: now.saturating_add(budget),
                     started: now,
                     seen_end: 0,
+                    gap_due: 0,
+                    single_due: None,
                     tail_observed: None,
                     burst_due: None,
                     burst_seen: false,
@@ -388,13 +411,44 @@ impl Window {
             .as_mut()
             .unwrap()
             .limit(ENCODED_BYTES.saturating_sub(other));
+        let had_gap = self.slots[index].cursor < self.slots[index].seen_end;
         let result = self.insert(index, h, payload, now);
         if result.as_ref().is_err_and(|e| e.is::<StorageFull>()) || self.storage() > ENCODED_BYTES {
             self.trace_reset("storage_limit", now);
             self.require_keyframe();
             return Ok(());
         }
-        result
+        result?;
+        let slot = &mut self.slots[index];
+        // A late hole can appear after the unit's initial reorder grace.
+        // Give in-flight data/parity at most 1 ms on a measured fast path.
+        // Never restart the clock on duplicates or progress in an open gap.
+        let single = slot.seen_end == slot.header.parts
+            && slot.single_due.is_none()
+            && slot.assembly.as_ref().is_some_and(Assembly::one_missing);
+        let fresh = !had_gap && slot.assembly.is_some() && slot.cursor < slot.seen_end;
+        if !fresh && !single {
+            return Ok(());
+        }
+        let measured = path();
+        if single {
+            // All but one fragment received and the suffix actually observed.
+            // Never infer an unsent tail, slide expiry or postpone an older hole.
+            let grace = match measured {
+                Some((rtt @ 1..=2000, jitter @ 0..=1000)) => (rtt + jitter).clamp(750, 2000),
+                _ => 2000,
+            };
+            slot.single_due = Some(slot.started.saturating_add(grace));
+        }
+        if fresh {
+            slot.gap_due = match measured {
+                Some((rtt @ 1..=2_000, 0..=1_000)) => now
+                    .saturating_add(rtt.min(1_000))
+                    .min(slot.deadline.saturating_sub(4_000)),
+                _ => 0,
+            };
+        }
+        Ok(())
     }
     fn insert(&mut self, index: usize, h: Header, payload: &[u8], now: u64) -> Result<()> {
         let slot = &mut self.slots[index];
@@ -426,6 +480,9 @@ impl Window {
         slot.fix(now, &mut self.recovered)
     }
     pub fn ready(&mut self) -> Option<Complete> {
+        self.ready_timed().map(|(unit, _)| unit)
+    }
+    pub(crate) fn ready_timed(&mut self) -> Option<(Complete, u64)> {
         let slot = self.slots.front()?;
         if Some(slot.header.frame) != self.next || slot.complete.is_none() {
             return None;
@@ -436,18 +493,21 @@ impl Window {
         if slot.header.keyframe {
             self.waiting_keyframe = false;
         }
-        Some(Complete {
-            header: Header {
-                channel: Channel::Video,
-                part: 0,
-                sequence: slot
-                    .header
-                    .sequence
-                    .wrapping_sub(u32::from(slot.header.part)),
-                ..slot.header
+        Some((
+            Complete {
+                header: Header {
+                    channel: Channel::Video,
+                    part: 0,
+                    sequence: slot
+                        .header
+                        .sequence
+                        .wrapping_sub(u32::from(slot.header.part)),
+                    ..slot.header
+                },
+                bytes: slot.complete.take().unwrap(),
             },
-            bytes: slot.complete.take().unwrap(),
-        })
+            slot.started,
+        ))
     }
     /// NACK only observed holes after a short reordering grace. No fabricated
     /// sequence numbers for an entirely unobserved frame or an unsent tail.
@@ -498,7 +558,7 @@ impl Window {
         let mut out = [0; 8];
         let mut len = 0;
         for slot in &self.slots {
-            if now.saturating_sub(slot.started) < 2_000 {
+            if slot.repair_at().is_none_or(|due| now < due) {
                 continue;
             }
             let Some(a) = &slot.assembly else {
@@ -674,9 +734,11 @@ mod tests {
         assert!(!w.needs_keyframe());
         w.push(h(1, 2, true), b"c", 200).unwrap();
         w.push(h(1, 1, true), b"b", 300).unwrap();
-        let key = w.ready().unwrap();
+        let (key, started) = w.ready_timed().unwrap();
+        assert_eq!(started, 0);
         assert_eq!((key.header.frame, key.bytes), (1, b"abc".to_vec()));
-        let p = w.ready().unwrap();
+        let (p, started) = w.ready_timed().unwrap();
+        assert_eq!(started, 100);
         assert_eq!(
             (p.header.frame, p.header.timestamp_us, p.bytes),
             (2, 2, b"ppp".to_vec())
@@ -781,6 +843,70 @@ mod tests {
         w.push(h(1, 1, true), data[1], 1).unwrap();
         assert_eq!(w.take_recovered().collect::<Vec<_>>(), vec![3, 5]);
         assert_eq!(w.ready().unwrap().bytes, b"aaabcc");
+    }
+    #[test]
+    fn measured_single_hole_repairs_early_but_never_guesses_tail() {
+        for (path, due) in [
+            (Some((600, 100)), 750),
+            (Some((1200, 100)), 1300),
+            (None, 2000),
+            (Some((8000, 200)), 2000),
+        ] {
+            let mut w = Window::new(100_000).unwrap();
+            w.push(h(1, 0, true), b"a", 0).unwrap();
+            assert!(w.next_repair_us(0).is_none());
+            w.push_with_path(h(1, 2, true), b"c", 100, || path).unwrap();
+            assert_eq!(w.next_repair_us(0), Some(due));
+            assert_eq!(w.missing(due - 1).1, 0);
+            assert_eq!(w.missing(due).1, 1);
+            w.push(h(1, 1, true), b"b", due).unwrap();
+            assert!(w.ready().is_some());
+        }
+    }
+    #[test]
+    fn late_gap_grace_applies_to_ack_and_timer_without_delaying_output() {
+        let mut w = Window::new(100_000).unwrap();
+        w.push(h(1, 0, true), b"a", 0).unwrap();
+        w.push_with_path(h(1, 2, true), b"c", 5000, || Some((1500, 300)))
+            .unwrap();
+        w.push_with_path(h(1, 2, true), b"c", 5500, || panic!("duplicate"))
+            .unwrap();
+        assert_eq!(w.next_repair_us(0), Some(6000));
+        assert_eq!(w.poll_repair(5999, Some(6000), &mut 0).1, 0);
+        assert_eq!(w.missing(6000).1, 1);
+        w.push(h(1, 1, true), b"b", 6000).unwrap();
+        assert_eq!(w.ready().unwrap().bytes, b"abc");
+        assert_eq!(w.next_repair_us(0), None);
+    }
+    #[test]
+    fn observed_tail_cannot_preempt_a_new_interior_gap() {
+        let mut w = Window::new(100_000).unwrap();
+        w.push(h(1, 0, true), b"a", 0).unwrap();
+        w.push(h(2, 0, false), b"d", 1000).unwrap();
+        assert_eq!(w.next_repair_us(0), Some(3000));
+        w.push_with_path(h(1, 2, true), b"c", 2600, || Some((1000, 0)))
+            .unwrap();
+        assert_eq!(w.next_repair_us(0), Some(3600));
+        assert_eq!(w.missing(3000).1, 0);
+        assert_eq!(w.missing(3600).1, 1);
+    }
+    #[test]
+    fn reorder_grace_preserves_deadlines_and_unknown_paths() {
+        for (path, due) in [
+            (None, 2000),
+            (Some((0, 0)), 2000),
+            (Some((2001, 0)), 2000),
+            (Some((500, 1001)), 2000),
+            (Some((500, 0)), 6000),
+        ] {
+            let mut w = Window::new(10_000).unwrap();
+            w.push(h(1, 0, true), b"a", 0).unwrap();
+            w.push_with_path(h(1, 2, true), b"c", 5800, || path)
+                .unwrap();
+            assert_eq!(w.next_repair_us(0), Some(due));
+            w.push(h(1, 1, true), b"b", 5900).unwrap();
+            assert_eq!(w.ready().unwrap().bytes, b"abc");
+        }
     }
     #[test]
     fn nacks_are_bounded_reorder_tolerant_and_wrap_safe() {

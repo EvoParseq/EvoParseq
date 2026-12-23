@@ -31,6 +31,10 @@ fn decoder_sample(s: &crate::video_output::Snapshot) -> serde_json::Value {
     "queue_peak":s.queue_peak_depth,"queue_bytes":s.queue_bytes,"waiting_for_idr":s.waiting_for_idr,
     "recovering":s.recovering,"busy":s.presentations_busy,"not_visible":s.presentations_not_visible,
     });
+    if s.last_av1_arrival.is_some() {
+        sample["av1_arrival_gaps_25ms"] = serde_json::json!(s.av1_arrival_gaps);
+        sample["last_av1_present_gap"] = serde_json::json!(s.av1_gap_sample);
+    }
     sample["timing_ms"] = timings;
     sample["timing_ms"]["graphics_wait"] =
         serde_json::json!(s.native_graphics_wait.as_ref().and_then(timing));
@@ -67,6 +71,13 @@ mod tests {
         let sample = decoder_sample(&s);
         assert_eq!(sample["compute_skips"]["backlog"], 0);
         assert_eq!(sample["post_cabac_presents"], 0);
+        assert!(sample.get("av1_arrival_gaps_25ms").is_none());
+        let now = std::time::Instant::now();
+        s.last_av1_arrival = Some(now);
+        s.record_av1_gap(now + Duration::from_millis(7), Duration::from_millis(27));
+        let gap = decoder_sample(&s);
+        assert_eq!(gap["av1_arrival_gaps_25ms"], 0);
+        assert_eq!(gap["last_av1_present_gap"]["since_arrival_us"], 7000);
         assert_eq!(sample["refresh_active_at_gap_end"], 0);
         assert!(!sample.to_string().contains("PrivateUser"));
         assert_eq!(sample["fallback"], true);

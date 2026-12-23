@@ -866,6 +866,55 @@ pub(crate) fn topology_transition(error: &anyhow::Error) -> bool {
 fn recovery_ready(retained: bool, pending: usize, requested: bool) -> bool {
     retained && pending == 0 && requested
 }
+// An invalid duplication must be released before DuplicateOutput. Keep
+// the encoder only for a single startup retry on an unchanged SDR VDD.
+fn replace_startup_duplication<T>(
+    slot: &mut Option<T>,
+    allowed: &mut bool,
+    frames: u64,
+    reopen: impl FnOnce() -> Option<T>,
+) -> bool {
+    if frames != 0 || !std::mem::take(allowed) {
+        return false;
+    }
+    *slot = None;
+    *slot = reopen();
+    slot.is_some()
+}
+
+#[test]
+fn startup_duplication_retry_is_once_and_only_before_video() {
+    let mut slot = Some(1);
+    let mut allowed = true;
+    assert!(!replace_startup_duplication(
+        &mut slot,
+        &mut allowed,
+        1,
+        || panic!()
+    ));
+    assert_eq!(slot, Some(1));
+    assert!(replace_startup_duplication(
+        &mut slot,
+        &mut allowed,
+        0,
+        || Some(2)
+    ));
+    assert!(!replace_startup_duplication(
+        &mut slot,
+        &mut allowed,
+        0,
+        || panic!()
+    ));
+    assert_eq!(slot, Some(2));
+    allowed = true;
+    assert!(!replace_startup_duplication(
+        &mut slot,
+        &mut allowed,
+        0,
+        || None
+    ));
+    assert!(slot.is_none());
+}
 /// All COM and GPU ownership stays on the creating thread; no unsafe Send impl.
 pub struct Capture {
     #[cfg(feature = "nvenc")]
@@ -879,6 +928,7 @@ pub struct Capture {
     submitted: std::collections::VecDeque<Instant>,
     encoder: Backend,
     duplication: Option<IDXGIOutputDuplication>,
+    startup_duplication_retry: bool,
     output: IDXGIOutput1,
     capture_bounds: [i32; 4],
     conversion: Conversion,
@@ -1495,6 +1545,10 @@ impl Capture {
                 submitted: Default::default(),
                 encoder,
                 duplication,
+                startup_duplication_retry: session_vdd
+                    && !video.hdr
+                    && video.codec == crate::config::VideoCodec::Av1
+                    && identity.vendor_id == 0x1002,
                 output,
                 capture_bounds: [rect.left, rect.top, rect.right, rect.bottom],
                 conversion,
@@ -1674,6 +1728,36 @@ impl Capture {
                                     self.meters.capture_progress.timeout();
                                     self.gap.observe(Instant::now(), "dxgi", false);
                                     return self.recover_idle();
+                                }
+                                Err(error) if error.code() == DXGI_ERROR_ACCESS_LOST => {
+                                    if replace_startup_duplication(
+                                        &mut self.duplication,
+                                        &mut self.startup_duplication_retry,
+                                        self.frames,
+                                        || {
+                                            if self._desktop.capture_changed(true).ok()? {
+                                                return None;
+                                            }
+                                            let output: IDXGIOutput6 = self.output.cast().ok()?;
+                                            let desc = output.GetDesc1().ok()?;
+                                            let rect = desc.DesktopCoordinates;
+                                            if !desc.AttachedToDesktop.as_bool()
+                                                || desc.Rotation != DXGI_MODE_ROTATION_IDENTITY
+                                                || !sdr_space(desc.ColorSpace)
+                                                || [rect.left, rect.top, rect.right, rect.bottom]
+                                                    != self.capture_bounds
+                                            {
+                                                return None;
+                                            }
+                                            self.output.DuplicateOutput(&self._device).ok()
+                                        },
+                                    ) {
+                                        log::info!(target:crate::diagnostics::TARGET,"capture_recovery=duplication_only reason=startup_access_lost");
+                                        return Ok(None);
+                                    }
+                                    return Err(capture_error(error, "acquire_frame", || {
+                                        self._desktop.capture_changed(true)
+                                    }));
                                 }
                                 result => result.map_err(|error| {
                                     capture_error(error, "acquire_frame", || {

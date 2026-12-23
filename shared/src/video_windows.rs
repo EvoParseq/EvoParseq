@@ -703,7 +703,11 @@ impl Pipeline {
 
                 if accepted {
                     q.set_last_packet(_rotation, info.picture);
-                    q.schedule_last(at);
+                    if cfg!(evoparseq_product) && info.codec == crate::video_stream::Codec::Av1 {
+                        q.schedule_av1(at);
+                    } else {
+                        q.schedule_last(at);
+                    }
                 }
                 accepted
             }
@@ -848,10 +852,38 @@ fn retry_after_work(shared: &Shared, frame: &Frame) -> bool {
 }
 #[cfg(evoparseq_product)]
 fn can_finish_previous(frame: &Frame, now: Instant) -> bool {
+    // Native AV1 has already finished reconstruction at this point. Only
+    // retry the existing backbuffer with DO_NOT_WAIT and playout slack.
+    // Keep the longer reserve for paths with outstanding reconstruction.
+    let reserve = if frame.codec == crate::video_stream::Codec::Av1 && frame.picture {
+        Duration::from_millis(2)
+    } else {
+        Duration::from_millis(5)
+    };
     !frame.idr
         && frame
             .present_at
-            .is_some_and(|at| at.saturating_duration_since(now) >= Duration::from_millis(5))
+            .is_some_and(|at| at.saturating_duration_since(now) >= reserve)
+}
+#[cfg(all(test, evoparseq_product))]
+#[test]
+fn av1_retry_needs_slack_and_never_precedes_random_access() {
+    use crate::video_stream::Codec;
+    let now = Instant::now();
+    let mut q = Queue::default();
+    assert!(q.submit_codec(vec![1], true, true, 0, Codec::Av1));
+    let mut frame = q.pop().unwrap();
+    frame.present_at = Some(now + Duration::from_millis(2));
+    assert!(!can_finish_previous(&frame, now));
+    frame.idr = false;
+    frame.picture = true;
+    assert!(can_finish_previous(&frame, now));
+    assert!(!can_finish_previous(&frame, now + Duration::from_micros(1)));
+    frame.picture = false;
+    assert!(!can_finish_previous(&frame, now));
+    frame.picture = true;
+    frame.codec = Codec::Hevc;
+    assert!(!can_finish_previous(&frame, now));
 }
 #[cfg(all(test, evoparseq_product))]
 #[test]
@@ -882,6 +914,22 @@ fn run(
     let scheduling = crate::media_scheduling::Registration::video();
     update(shared, |s| s.mmcss_registered = scheduling.is_some());
     let mut session: Option<Session> = None;
+    #[cfg(evoparseq_product)]
+    let mut prepared = {
+        let av1 = window
+            .panel
+            .video
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|live| {
+                live.video.codec == evoparseq_core::config::VideoCodec::Av1 && !live.video.evohevc
+            });
+        prepare_av1(shared, av1 && !verify_synthetic_pixels, || unsafe {
+            PreparedAv1::open(preferred_gpu)
+        })
+    };
+    #[cfg(not(evoparseq_product))]
+    let mut prepared: Option<PreparedAv1> = None;
     let mut reuse_vsr_session = false;
     let mut vsr_disabled = false;
     let mut headers = Vec::new();
@@ -1254,7 +1302,7 @@ fn run(
                     HWND(hwnd as *mut _),
                     (verify_synthetic_pixels, window.as_ref()),
                     preferred_gpu,
-                    (frame.codec, &frame.bytes),
+                    (frame.codec, &frame.bytes, prepared.take()),
                     hevc,
                     surface_generation,
                     (
@@ -1659,6 +1707,95 @@ unsafe fn create_device(
     Ok((device, context))
 }
 
+// Only device-scoped state may precede the first validated random access
+// unit. Drop the decoder before its device, and the device before COM.
+struct PreparedAv1 {
+    device: WarmDevice,
+    runtime: Runtime,
+}
+struct WarmDevice {
+    #[cfg(evoparseq_product)]
+    intel: Option<Box<crate::vpl_decode::Decoder>>,
+    #[cfg(not(evoparseq_product))]
+    intel: Option<()>,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+}
+
+#[cfg(evoparseq_product)]
+impl PreparedAv1 {
+    unsafe fn open(preferred: Option<&crate::connection_settings::GpuPreference>) -> Result<Self> {
+        let runtime = Runtime::start()?;
+        let (device, context) = create_device(preferred)?;
+        let dxgi: IDXGIDevice = api("video-device", device.cast())?;
+        let adapter = api("video-adapter", dxgi.GetAdapter())?;
+        let intel = if api("video-vendor", adapter.GetDesc())?.VendorId == 0x8086 {
+            let protection: ID3D10Multithread = api("video-d3d11-multithread", device.cast())?;
+            let _ = protection.SetMultithreadProtected(true);
+            crate::vpl_decode::Decoder::open(&device, crate::video_stream::Codec::Av1)
+                .ok()
+                .map(Box::new)
+        } else {
+            None
+        };
+        Ok(Self {
+            device: WarmDevice {
+                intel,
+                device,
+                context,
+            },
+            runtime,
+        })
+    }
+}
+
+#[cfg(any(evoparseq_product, test))]
+fn prepare_av1<T>(shared: &Shared, enabled: bool, open: impl FnOnce() -> Result<T>) -> Option<T> {
+    if !enabled {
+        return None;
+    }
+    let started = Instant::now();
+    {
+        let mut q = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+        if q.stopped || q.report.failure_stage.is_some() {
+            return None;
+        }
+        q.begin_native_call(NativeOperation::Setup, started);
+    }
+    let _guard = NativeRelease(Some(shared.clone()));
+    let device = open().ok();
+    crate::event_log::record(
+        "INFO",
+        "video_av1_device_prepare",
+        serde_json::json!({"ready":device.is_some(),"elapsed_us":started.elapsed().as_micros() as u64}),
+    );
+    device
+}
+
+#[test]
+fn av1_preparation_is_optional_and_never_locks_the_input_queue_during_setup() {
+    let shared = Arc::new((Mutex::new(Queue::default()), Condvar::new(), None));
+    let skip = || -> Result<u8> { panic!("unexpected setup") };
+    assert_eq!(prepare_av1(&shared, false, skip), None);
+    assert_eq!(
+        prepare_av1(&shared, true, || Err::<u8, _>(unavailable("device"))),
+        None
+    );
+    assert_eq!(
+        prepare_av1(&shared, true, || {
+            assert!(shared.0.try_lock().is_ok());
+            Ok(42)
+        }),
+        Some(42)
+    );
+    let mut q = shared.0.lock().unwrap();
+    q.check_native_call(Instant::now() + Duration::from_secs(60));
+    assert!(!q.native_stalled);
+    q.stopped = true;
+    drop(q);
+    assert_eq!(prepare_av1(&shared, true, skip), None);
+}
+
 struct Runtime;
 impl Runtime {
     unsafe fn start() -> Result<Self> {
@@ -2005,12 +2142,14 @@ impl Session {
         hwnd: HWND,
         (verify_synthetic_pixels, _window): (bool, &crate::window::Window),
         preferred_gpu: Option<&crate::connection_settings::GpuPreference>,
-        (codec, _startup): (crate::video_stream::Codec, &[u8]),
+        (codec, _startup, prepared): (crate::video_stream::Codec, &[u8], Option<PreparedAv1>),
         hevc: Option<crate::video_stream::HevcConfiguration>,
         surface_generation: u64,
         policy: (bool, bool, PresentationMode),
     ) -> Result<Self> {
         let (_allow_vendor, _zero_copy, presentation_mode) = policy;
+        let prepared =
+            prepared.filter(|_| codec == crate::video_stream::Codec::Av1 && _allow_vendor);
         let mut fallback = None;
         let zero_copy_status =
             _zero_copy.then(|| "Unavailable: select a supported GPU and enable HEVC".into());
@@ -2140,7 +2279,10 @@ impl Session {
                     "chroma":hevc.map(|h|h.chroma),"surface_generation":surface_generation}),
             );
         }
-        let runtime = Runtime::start()?;
+        let (runtime, warm) = match prepared {
+            Some(p) => (p.runtime, Some(p.device)),
+            None => (Runtime::start()?, None),
+        };
         #[cfg(evoparseq_product)]
         let request = _window
             .panel
@@ -2199,7 +2341,15 @@ impl Session {
         };
         #[cfg(evoparseq_product)]
         let preferred_gpu = preferred_gpu.or(automatic.as_ref());
-        let mut renderer = Renderer::create(hwnd, preferred_gpu, presentation_mode, compute)?;
+        let (device, context, _intel) = match warm.filter(|_| !compute) {
+            Some(warm) => (warm.device, warm.context, warm.intel),
+            None => {
+                let (device, context) = create_device(preferred_gpu)?;
+                (device, context, None)
+            }
+        };
+        let mut renderer =
+            Renderer::create_on_device(hwnd, device, context, presentation_mode, compute)?;
         renderer.verify_synthetic_pixels = verify_synthetic_pixels;
         #[cfg(evoparseq_product)]
         {
@@ -2241,6 +2391,9 @@ impl Session {
                         .map(Hardware::Amd)
                     },
                     || {
+                        if let Some(decoder) = _intel {
+                            return Ok(Hardware::Intel(decoder));
+                        }
                         crate::vpl_decode::Decoder::open(device, codec)
                             .map(Box::new)
                             .map(Hardware::Intel)
@@ -3608,15 +3761,6 @@ impl Renderer {
             serde_json::json!({"failed":true}),
         );
     }
-    unsafe fn create(
-        hwnd: HWND,
-        preferred_gpu: Option<&crate::connection_settings::GpuPreference>,
-        mode: PresentationMode,
-        compute: bool,
-    ) -> Result<Self> {
-        let (device, context) = create_device(preferred_gpu)?;
-        Self::create_on_device(hwnd, device, context, mode, compute)
-    }
     unsafe fn create_on_device(
         hwnd: HWND,
         device: ID3D11Device,
@@ -4074,6 +4218,11 @@ impl Renderer {
                         && evoparseq_core::diagnostics::active_relay_refreshes() > 0;
                     #[cfg(not(evoparseq_product))]
                     let refreshing = false;
+                    if interval >= Duration::from_millis(25)
+                        && s.codec == Some(crate::video_stream::Codec::Av1)
+                    {
+                        s.record_av1_gap(now, interval);
+                    }
                     s.record_present_gap(interval, refreshing)
                 });
             }
