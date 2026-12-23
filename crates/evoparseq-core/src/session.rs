@@ -1232,6 +1232,7 @@ async fn send_worker(
         .store(controller.bitrate(), Ordering::Relaxed);
     let mut pacer = Pacer::new(controller.wire_budget())?;
     let mut repair = Repair::default();
+    repair.av1_reorder_guard = video.codec == crate::config::VideoCodec::Av1;
     let mut outbox = Outbox::default();
     let mut services = crate::services::Host::default();
     #[cfg(windows)]
@@ -1307,6 +1308,7 @@ async fn send_worker(
                 if let Some(configuration)=encoded.configuration {
                     if configuration.video.bitrate!=video.bitrate{controller.set_cap(configuration.video.bitrate)?;worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);pacer.set_bitrate(controller.wire_budget())?;}
                     video=configuration.video;
+                    repair.av1_reorder_guard = video.codec == crate::config::VideoCodec::Av1;
                 }
                 let changed=generation!=Some(encoded.generation);
                 if changed{picture=PictureBurst::default();pressure.streak=0;worker.meters.take_spacing();repair.clear();outbox.clear();key_requests=KeyRequests::default();generation=Some(encoded.generation);}
@@ -1341,7 +1343,7 @@ async fn send_worker(
                         let stage=if video.evohevc {"evohevc_host_window"}else{"video_host_window"};
                         let peak=|v:&std::sync::atomic::AtomicU32|sample(v.swap(0,Ordering::Relaxed));
                         let retry=std::mem::take(&mut repair.policy);
-                        log::info!(target:crate::diagnostics::TARGET,"{stage} handoff_peak_us={handoff_peak_us:?} capture_to_sender_peak_us={source_peak_us:?} acquire_peak_us={:?} prepare_peak_us={:?} encode_peak_us={:?} retry_late_checks={} retry_wait_checks={} retry_exhausted_checks={} repeats_sent={}",peak(&worker.meters.acquire_peak),peak(&worker.meters.prepare_peak),peak(&worker.meters.encode_peak),retry.late,retry.waiting,retry.exhausted,retry.repeated);
+                        log::info!(target:crate::diagnostics::TARGET,"{stage} handoff_peak_us={handoff_peak_us:?} capture_to_sender_peak_us={source_peak_us:?} acquire_peak_us={:?} prepare_peak_us={:?} encode_peak_us={:?} retry_late_checks={} retry_wait_checks={} retry_exhausted_checks={} repeats_sent={} explicit_nack_sent={} inferred_ack_sent={}",peak(&worker.meters.acquire_peak),peak(&worker.meters.prepare_peak),peak(&worker.meters.encode_peak),retry.late,retry.waiting,retry.exhausted,retry.repeated,retry.explicit_nack_sent,retry.inferred_ack_sent);
                         handoff_peak_us=None;source_peak_us=None;
                         encoder_window=(queued_at_us,0,0,0);
                         log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={idr_coalesced} redundant_retries={redundant_retries} stale_repairs={stale_repairs} primary_priority={primary_priority} retries_total={retries_total} retry_wire_bytes={retry_wire_bytes} repeat_plans={repeat_plans} gate_late_peak_us={gate_late_peak_us} limited_plans={limited_plans} burst_credit_bytes={burst_credit_bytes} retired_units={retired_units} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us} send_wake_peak_us={send_wake_peak_us} capture_hints={capture_hints} spacing_peak_us={spacing_peak_us} fec_rows_saved={fec_saved_rows} late_parity={late_parity} idr_guard_us={idr_guard_us} relay_refreshes={relay_refreshes}",
@@ -1440,7 +1442,7 @@ async fn send_worker(
                     let began=Instant::now();
                     let sent=crate::deadline::host_send(connection,queued.bytes(),start+Duration::from_micros(queued.expires)).await?;
                     controller.queued(began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,start.elapsed().as_micros() as u64);
-                    if sent{match queued.kind{Kind::Parity=>repair.parity+=1,Kind::Retry=>{repair.retry_sent(pending.as_mut(),queued,start.elapsed().as_micros() as u64);repair.retries+=1;outbox.retry_wire+=queued_wire as u64;}}}
+                    if sent{match queued.kind{Kind::Parity=>repair.parity+=1,Kind::Retry=>{repair.retry_sent(pending.as_mut(),queued,start.elapsed().as_micros() as u64);outbox.retry_wire+=queued_wire as u64;}}}
                     outbox.pop_at(index);wake=Instant::now();continue;
                 }
                 if pending.is_none() && services.cursor_pending() {

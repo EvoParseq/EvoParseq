@@ -56,6 +56,7 @@ pub struct Repair {
     rows: u8,
     planned_deadline: u64,
     awaiting_key: bool,
+    pub(crate) av1_reorder_guard: bool,
     // Keep the last 32 first-send timestamps independently of sequence
     // spacing. Eviction only forfeits a repeat, never an initial repair.
     attempts: [Option<(u32, u64)>; 32],
@@ -74,6 +75,10 @@ pub(crate) struct RetryPolicyCounts {
     pub exhausted: u64,
     #[cfg(any(all(windows, feature = "host-capture"), test))]
     pub repeated: u64,
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub explicit_nack_sent: u64,
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub inferred_ack_sent: u64,
 }
 impl Repair {
     pub fn protect(&mut self, now: u64) {
@@ -236,7 +241,12 @@ impl Repair {
     pub(crate) fn retry_sent(&mut self, current: Option<&mut Sending>, queued: &Queued, now: u64) {
         // A successful write can outlive the history entry. Commit its
         // timestamp independently, even after eviction under memory pressure.
-        if queued.repeated {
+        self.retries += 1;
+        match queued.origin {
+            RetryOrigin::Inferred => self.policy.inferred_ack_sent += 1,
+            RetryOrigin::Explicit | RetryOrigin::Repeat => self.policy.explicit_nack_sent += 1,
+        }
+        if queued.origin == RetryOrigin::Repeat {
             self.policy.repeated += 1;
             for entry in &mut self.attempts {
                 if entry.is_some_and(|(id, _)| id == queued.sequence) {
@@ -294,7 +304,14 @@ impl Repair {
         }
         .encode(data, out)?;
         if let Some(q) = queue {
-            if !q.enqueue(out, s.expires(), Kind::Retry, repeated)? {
+            let origin = if repeated {
+                RetryOrigin::Repeat
+            } else if request.missing.is_empty() {
+                RetryOrigin::Inferred
+            } else {
+                RetryOrigin::Explicit
+            };
+            if !q.enqueue(out, s.expires(), Kind::Retry, origin)? {
                 return Ok(false);
             }
             self.repeat_plans += u64::from(repeated);
@@ -364,9 +381,19 @@ impl Repair {
             } else {
                 s.header.part
             };
+            // Short AV1 paths can afford one more ACK observation, but never
+            // hold back a key frame or a repair close to its deadline.
+            let guard = self.av1_reorder_guard
+                && !s.header.keyframe
+                && (1..=4_000).contains(&rtt)
+                && s.expires().saturating_sub(now) > rtt + 13_000;
             let bitmap = (stop.saturating_sub(65)..stop).rev().filter(|i| {
                 let seq = base.wrapping_add(u32::from(*i));
-                (2..=64).contains(&latest.wrapping_sub(seq)) && !ack.contains(seq)
+                let distance = latest.wrapping_sub(seq);
+                // The latest packet plus two real successors, even across wrap.
+                (2..=64).contains(&distance)
+                    && !ack.contains(seq)
+                    && (!guard || (ack.previous & ((1u64 << (distance - 1)) - 1)).count_ones() >= 2)
             });
             // Explicit assembly requests take precedence across all frames.
             // Avoid spending their budget on inferred gaps of a newer frame.
@@ -417,7 +444,13 @@ pub struct Queued {
     #[cfg(any(all(windows, feature = "host-capture"), test))]
     part: u16,
     #[cfg(any(all(windows, feature = "host-capture"), test))]
-    repeated: bool,
+    origin: RetryOrigin,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RetryOrigin {
+    Explicit,
+    Inferred,
+    Repeat,
 }
 impl Queued {
     pub fn update_budget(&mut self, now: u64) {
@@ -513,10 +546,16 @@ impl Outbox {
             .any(|p| p.kind == Kind::Retry && p.sequence == sequence)
     }
     pub fn push(&mut self, bytes: &[u8], expires: u64, kind: Kind) -> Result<bool> {
-        self.enqueue(bytes, expires, kind, false)
+        self.enqueue(bytes, expires, kind, RetryOrigin::Explicit)
     }
-    fn enqueue(&mut self, bytes: &[u8], expires: u64, kind: Kind, repeated: bool) -> Result<bool> {
-        debug_assert!(!repeated || kind == Kind::Retry);
+    fn enqueue(
+        &mut self,
+        bytes: &[u8],
+        expires: u64,
+        kind: Kind,
+        origin: RetryOrigin,
+    ) -> Result<bool> {
+        debug_assert!(origin == RetryOrigin::Explicit || kind == Kind::Retry);
         let (header, _) = Header::decode(bytes)?;
         if self.queue.len() == 4 {
             return Ok(false);
@@ -550,7 +589,7 @@ impl Outbox {
                 #[cfg(any(all(windows, feature = "host-capture"), test))]
                 part: header.part,
                 #[cfg(any(all(windows, feature = "host-capture"), test))]
-                repeated,
+                origin,
             },
         );
         Ok(true)
@@ -761,6 +800,9 @@ mod tests {
         repair.retry_sent(None, p, 4010);
         q.pop();
         assert_eq!(repair.policy.repeated, 1);
+        assert_eq!(repair.policy.explicit_nack_sent, 2);
+        assert_eq!(repair.policy.inferred_ack_sent, 0);
+        assert_eq!(repair.retries, 2);
         assert!(!plan(&mut repair, &mut q, 19000, &[0]));
         assert_eq!(repair.policy.exhausted, 1);
         assert!(!plan(&mut repair, &mut q, 199000, &[101]));
@@ -856,6 +898,71 @@ mod tests {
         q.pop();
         assert!(!plan(&mut repair, &mut q, &mut current, 196_000, 32));
         assert_eq!(q.limited, 1);
+    }
+
+    #[test]
+    fn inferred_av1_repair_requires_received_successors_only_with_slack() {
+        let plan = |av1, key, now, rtt, previous, missing: &[u32]| {
+            let mut r = Repair {
+                av1_reorder_guard: av1,
+                ..Default::default()
+            };
+            let mut unit = sending(0, 1);
+            unit.header.sequence = u32::MAX;
+            unit.header.keyframe = key;
+            r.finish(unit);
+            let mut q = Outbox::default();
+            let request = Request {
+                ack: Ack {
+                    newest: Some(3),
+                    previous,
+                },
+                missing,
+                now,
+                rtt,
+            };
+            r.plan_retry(None, request, 3, &mut Vec::new(), Some(&mut q))
+                .unwrap()
+        };
+        assert!(!plan(true, false, 1, 1000, 0b001, &[]));
+        assert!(plan(true, false, 1, 1000, 0b101, &[]));
+        assert!(!plan(true, false, 1, 1000, 0b1111, &[]));
+        assert!(plan(true, false, 1, 1000, 0, &[u32::MAX]));
+        assert!(plan(false, false, 1, 1000, 0, &[]));
+        assert!(plan(true, true, 1, 1000, 0, &[]));
+        assert!(plan(true, false, 1, 5000, 0, &[]));
+        assert!(plan(true, false, 190_000, 1000, 0, &[]));
+        assert!(!plan(true, false, 199_000, 1000, 0, &[]));
+    }
+
+    #[test]
+    fn only_sent_repairs_count_and_keep_their_planning_origin() {
+        let mut r = Repair::default();
+        r.finish(sending(0, 4));
+        let mut q = Outbox::default();
+        let mut ack = Ack {
+            newest: Some(3),
+            previous: 0,
+        };
+        for missing in [&[][..], &[2][..]] {
+            let request = Request {
+                ack,
+                missing,
+                now: 1,
+                rtt: 1000,
+            };
+            assert!(r
+                .plan_retry(None, request, 3, &mut Vec::new(), Some(&mut q))
+                .unwrap());
+        }
+        assert_eq!(r.retries, 0);
+        ack.observe(2);
+        q.acknowledge(ack);
+        assert_eq!(q.acknowledged, 1);
+        r.retry_sent(None, q.next(2).unwrap(), 2);
+        assert_eq!(r.policy.inferred_ack_sent, 1);
+        assert_eq!(r.policy.explicit_nack_sent, 0);
+        assert_eq!(r.retries, 1);
     }
 
     #[test]
