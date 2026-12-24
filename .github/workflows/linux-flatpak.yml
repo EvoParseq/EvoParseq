@@ -52,7 +52,7 @@ jobs:
         run: |
           stage="$RUNNER_TEMP/linux-flatpak-src"
           mkdir -p "$stage"
-          git archive HEAD Cargo.toml Cargo.lock client VERSION_NEXT CHANGELOG_NEXT.md linux .cargo assets/evoparseq.svg assets/evoparseq.png LICENSE shared crates vendor ci-tests | tar -x -C "$stage"
+          git archive HEAD Cargo.toml Cargo.lock client VERSION_NEXT CHANGELOG_NEXT.md linux .cargo assets/evoparseq.svg assets/evoparseq.png LICENSE GPU-EXCEPTION.md THIRD-PARTY.txt shared crates vendor ci-tests | tar -x -C "$stage"
           cd "$stage"
           rustfmt --edition 2024 --config skip_children=true --check linux/src/*.rs linux/src/video_vulkan/*.rs linux/tests/*.rs
           cargo vendor --manifest-path linux/Cargo.toml --locked --versioned-dirs .cargo-vendor > .cargo/config.toml
@@ -70,6 +70,9 @@ jobs:
           test -s "$RUNNER_TEMP/flatpak-build/files/share/icons/Adwaita/cursors/default"
           test -s "$RUNNER_TEMP/flatpak-build/files/share/icons/Adwaita/cursors/text"
           test -s "$RUNNER_TEMP/flatpak-build/files/share/icons/Adwaita/cursors/ew-resize"
+          for notice in LICENSE GPU-EXCEPTION.md THIRD-PARTY.txt; do
+            cmp "$notice" "$RUNNER_TEMP/flatpak-build/files/share/licenses/evoparseq/$notice"
+          done
           flatpak build-bundle --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo "$RUNNER_TEMP/flatpak-repo" "$RUNNER_TEMP/EvoParseq-Linux.flatpak" io.github.vampywiz17.EvoParseq
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' linux/Cargo.toml | head -n1)
           mv "$RUNNER_TEMP/EvoParseq-Linux.flatpak" "$RUNNER_TEMP/EvoParseq-Linux-v${version}-x86_64.flatpak"

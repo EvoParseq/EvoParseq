@@ -564,6 +564,15 @@ impl<F: FnOnce() -> windows::core::Result<()>> Drop for Acquired<F> {
 }
 
 #[derive(Debug)]
+pub(crate) struct CaptureOutputDeadline;
+impl std::fmt::Display for CaptureOutputDeadline {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("capture/encoder produced no output before deadline")
+    }
+}
+impl std::error::Error for CaptureOutputDeadline {}
+
+#[derive(Debug)]
 struct FrameStateLost;
 impl std::fmt::Display for FrameStateLost {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1026,6 +1035,7 @@ impl crate::media::Source for Capture {
 // Wall time between desktop images, including scheduling gaps. A timeout
 // alone is normal on a static desktop and does not imply a driver failure.
 struct CaptureGap {
+    recent_fast: u8,
     last: Instant,
     timeouts: u64,
     reported: bool,
@@ -1033,9 +1043,17 @@ struct CaptureGap {
 }
 
 impl CaptureGap {
+    fn cadence_break(&self, now: Instant, backend: &str) -> Option<Duration> {
+        if backend != "dxgi" || !self.seen || self.recent_fast < 4 {
+            return None;
+        }
+        let interval = now.duration_since(self.last);
+        (interval >= Duration::from_millis(25)).then_some(interval)
+    }
     fn new() -> Self {
         log::info!(target:crate::diagnostics::TARGET,"capture_state=waiting");
         Self {
+            recent_fast: 0,
             last: Instant::now(),
             timeouts: 0,
             reported: false,
@@ -1055,8 +1073,13 @@ impl CaptureGap {
             return;
         }
         if long || !self.seen {
-            log::info!(target:crate::diagnostics::TARGET,"capture_state=ready backend={backend} gap_us={} timeouts={} startup={}",elapsed.as_micros(),self.timeouts,!self.seen);
+            log::info!(target:crate::diagnostics::TARGET,"capture_state=ready backend={backend} gap_us={} timeouts={} startup={} recent_fast_images={}",elapsed.as_micros(),self.timeouts,!self.seen,self.recent_fast);
         }
+        self.recent_fast = if self.seen && elapsed < Duration::from_millis(25) {
+            self.recent_fast.saturating_add(1)
+        } else {
+            0
+        };
         self.seen = true;
         self.last = now;
         self.reported = false;
@@ -1070,6 +1093,25 @@ impl Drop for CaptureGap {
     }
 }
 
+#[test]
+fn cadence_break_requires_prior_dxgi_activity() {
+    let mut gap = CaptureGap::new();
+    let ms = Duration::from_millis;
+    let start = gap.last;
+    assert_eq!(gap.cadence_break(start + ms(50), "dxgi"), None);
+    for n in 1..=5 {
+        gap.observe(start + ms(n * 16), "dxgi", true);
+        assert_eq!(
+            gap.cadence_break(gap.last + ms(25), "dxgi"),
+            (n == 5).then_some(ms(25))
+        );
+    }
+    assert_eq!(gap.cadence_break(gap.last + ms(24), "dxgi"), None);
+    assert_eq!(gap.cadence_break(gap.last + ms(30), "wgc"), None);
+    gap.observe(gap.last + ms(26), "dxgi", true);
+    assert_eq!(gap.cadence_break(gap.last + ms(26), "dxgi"), None);
+    assert!(CaptureOutputDeadline.to_string().contains("deadline"));
+}
 #[test]
 fn desktop_gap_tracks_acquisitions_not_timeout_count() {
     let mut gap = CaptureGap::new();
@@ -1086,12 +1128,14 @@ fn desktop_gap_tracks_acquisitions_not_timeout_count() {
     assert!(gap.seen && !gap.reported);
     assert_eq!(gap.timeouts, 0);
     gap.observe(ms(410), "dxgi", true);
+    assert_eq!(gap.recent_fast, 1);
     gap.observe(ms(655), "wgc", false);
     assert!(!gap.reported);
     gap.observe(ms(660), "wgc", false);
     assert!(gap.reported);
     gap.observe(ms(670), "wgc", true);
     assert_eq!(gap.last, ms(670));
+    assert_eq!(gap.recent_fast, 0);
     assert_eq!(gap.timeouts, 0);
 }
 
@@ -1515,9 +1559,16 @@ impl Capture {
                     .map(Box::new)
                     .map(Backend::Nvidia),
                 #[cfg(feature = "native-encoders")]
-                0x1002 => crate::amf::Encoder::open(&device, video, rows)
-                    .map(Box::new)
-                    .map(Backend::Amd),
+                0x1002 => crate::amf::Encoder::open(
+                    &device,
+                    video,
+                    rows,
+                    meters
+                        .amf_hevc_full
+                        .load(std::sync::atomic::Ordering::Acquire),
+                )
+                .map(Box::new)
+                .map(Backend::Amd),
                 #[cfg(feature = "native-encoders")]
                 0x8086 => crate::quicksync::Encoder::open(&device, video, rows)
                     .map(Box::new)
@@ -1649,10 +1700,7 @@ impl Capture {
         unsafe {
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
-                ensure!(
-                    Instant::now() < deadline,
-                    "capture/encoder produced no output before deadline"
-                );
+                ensure!(Instant::now() < deadline, CaptureOutputDeadline);
                 let event = if self.input_ready {
                     METransformNeedInput.0 as u32
                 } else {
@@ -1825,7 +1873,13 @@ impl Capture {
                         } else {
                             "dxgi"
                         };
-                        self.gap.observe(Instant::now(), backend, true);
+                        let acquired_at = Instant::now();
+                        // DXGI exposes accumulated updates, not application intent.
+                        // A timeout alone cannot distinguish a still scene from a stall.
+                        if let Some(interval) = self.gap.cadence_break(acquired_at, backend) {
+                            log::info!(target:crate::diagnostics::TARGET,"dxgi_cadence_break interval_us={} timeouts={} accumulated_frames={} desktop_update={}",interval.as_micros(),self.gap.timeouts,info.AccumulatedFrames,info.LastPresentTime>0);
+                        }
+                        self.gap.observe(acquired_at, backend, true);
                         if self.video.hdr {
                             let mut d = D3D11_TEXTURE2D_DESC::default();
                             desktop.GetDesc(&mut d);

@@ -311,7 +311,15 @@ fn startup_settings(video: Video, rows: u32, tuned: bool) -> Vec<(PCWSTR, AMFVar
     properties
 }
 
-fn negotiate<T>(codec: VideoCodec, mut open: impl FnMut(bool, bool) -> Result<T>) -> Result<T> {
+fn negotiate<T>(
+    codec: VideoCodec,
+    hevc_full: bool,
+    mut open: impl FnMut(bool, bool) -> Result<T>,
+) -> Result<T> {
+    if codec == VideoCodec::Hevc && hevc_full {
+        log::warn!(target:crate::diagnostics::TARGET,"amf_hevc_output=full_frame recovery=true");
+        return open(false, true);
+    }
     if codec != VideoCodec::H264 {
         if let Ok(encoder) = open(true, true) {
             return Ok(encoder);
@@ -350,9 +358,9 @@ pub(crate) struct Encoder {
     _library: Option<libloading::os::windows::Library>,
 }
 impl Encoder {
-    pub fn open(device: &ID3D11Device, video: Video, rows: u32) -> Result<Self> {
+    pub fn open(device: &ID3D11Device, video: Video, rows: u32, hevc_full: bool) -> Result<Self> {
         video.validate()?;
-        negotiate(video.codec, |split, tuned| {
+        negotiate(video.codec, hevc_full, |split, tuned| {
             log::info!(target:crate::diagnostics::TARGET,"amf_init codec={:?} split={split} tuned={tuned}",video.codec);
             Self::open_mode(device, video, rows, split, tuned)
         })
@@ -1210,6 +1218,12 @@ mod tests {
     }
     #[test]
     fn always_prefer_working_split_output_over_full_frames() {
+        for (codec, split) in [(VideoCodec::Hevc, false), (VideoCodec::Av1, true)] {
+            assert_eq!(
+                negotiate(codec, true, |s, t| Ok((s, t))).unwrap(),
+                (split, true)
+            );
+        }
         for (codec, attempts) in [
             (
                 VideoCodec::Av1,
@@ -1220,7 +1234,7 @@ mod tests {
         ] {
             for success in 0..=attempts.len() {
                 let mut seen = Vec::new();
-                let result = negotiate(codec, |a, b| {
+                let result = negotiate(codec, false, |a, b| {
                     seen.push((a, b));
                     anyhow::ensure!(seen.len() == success + 1, "not supported");
                     Ok(())
@@ -1274,7 +1288,7 @@ mod tests {
                     ..Default::default()
                 };
                 let mut attempts = 0;
-                let result: Result<()> = negotiate(codec, |_split, tuned| {
+                let result: Result<()> = negotiate(codec, false, |_split, tuned| {
                     attempts += 1;
                     let props = startup_settings(video, 0, tuned);
                     let names: Vec<_> = props

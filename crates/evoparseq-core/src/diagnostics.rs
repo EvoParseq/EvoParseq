@@ -115,6 +115,15 @@ pub(crate) fn transport_error(op: &'static str, error: &dtls::Error) {
     let io = io_cause(error);
     log::warn!(target:TARGET,"dtls_operation={op} code={} io_kind={:?} os_code={:?}",dtls_code(error),io.map(std::io::Error::kind),io.and_then(std::io::Error::raw_os_error));
 }
+/// Static labels only. Never serialize the error chain or driver text.
+#[derive(Debug)]
+pub(crate) struct MediaStage(pub &'static str);
+impl std::fmt::Display for MediaStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
 /// Controlled error identities only; retain the complete original error for callers.
 pub(crate) fn observe_error(error: &anyhow::Error) {
     if let Some(cause) = error.downcast_ref::<dtls::Error>() {
@@ -126,15 +135,21 @@ pub(crate) fn observe_error(error: &anyhow::Error) {
         Some(dtls::Error::ErrDeadlineExceeded) => "dtls_deadline",
         Some(_) => "dtls_other",
         None if error.is::<tokio::time::error::Elapsed>() => "timeout",
+        None if error.is::<std::io::Error>() => "io",
+        None if error.is::<MediaStage>() => "media",
         None => "other",
     };
+    let stage = error
+        .downcast_ref::<MediaStage>()
+        .map_or("unknown", |s| s.0);
+    let io = error.downcast_ref::<std::io::Error>();
     #[cfg(windows)]
     let hresult = error
         .downcast_ref::<windows::core::Error>()
         .map(|error| error.code().0 as u32);
     #[cfg(not(windows))]
     let hresult: Option<u32> = None;
-    log::warn!(target:TARGET,"failure_kind={kind} hresult={hresult:?}");
+    log::warn!(target:TARGET,"failure_kind={kind} hresult={hresult:?} stage={stage} io_kind={:?} os_code={:?}",io.map(std::io::Error::kind),io.and_then(std::io::Error::raw_os_error));
 }
 struct Console;
 impl log::Log for Console {
@@ -341,12 +356,21 @@ mod tests {
             assert!(error.is::<dtls::Error>());
         }
         observe_error(&anyhow::anyhow!("NEVER_LOG_PRIVATE_ERROR"));
+        observe_error(
+            &anyhow::anyhow!("NEVER_LOG_PRIVATE_ERROR").context(MediaStage("capture_poll")),
+        );
+        observe_error(
+            &anyhow::Error::new(std::io::Error::other("NEVER_LOG_PRIVATE_ERROR"))
+                .context(MediaStage("control_apply")),
+        );
         #[cfg(windows)]
         observe_error(
             &windows::core::Error::from_hresult(windows::Win32::Foundation::E_ACCESSDENIED).into(),
         );
         let messages = RECORDS.with(|r| r.borrow_mut().take().unwrap().join("\n"));
         assert!(messages.contains("failure_kind=other"));
+        assert!(messages.contains("failure_kind=media") && messages.contains("stage=capture_poll"));
+        assert!(messages.contains("failure_kind=io") && messages.contains("stage=control_apply"));
         assert!(!messages.contains("NEVER_LOG_PRIVATE_ERROR"));
         #[cfg(windows)]
         assert!(messages.contains("hresult=Some(2147942405)"));

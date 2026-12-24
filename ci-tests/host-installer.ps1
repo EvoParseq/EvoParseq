@@ -97,6 +97,11 @@ Assert-Preserved
 Install-Msi $first 'fa'
 Assert-Installed
 Assert-Preserved
+foreach ($notice in 'LICENSE','GPU-EXCEPTION.md','THIRD-PARTY.txt') {
+    if ((Get-FileHash (Join-Path $program $notice)).Hash -ne (Get-FileHash (Join-Path $root $notice)).Hash) {
+        throw "Installed licensing file differs from source: $notice"
+    }
+}
 [IO.File]::AppendAllText((Join-Path $program 'README.md'), 'CI update replacement fixture')
 # UI-less package verification never registers PnP devices or publishers.
 Install-Msi $output 'i' 0 'HostFeature,VDisplay,VInput'

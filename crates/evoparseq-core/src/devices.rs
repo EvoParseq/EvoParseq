@@ -565,31 +565,88 @@ fn dimensions(v: Video, _mode: u8) -> (u32, u32, u32) {
 // key cannot reset the budget if the driver repeatedly stalls on TILE_LAST.
 #[cfg(feature = "native-encoders")]
 #[derive(Default)]
-struct StallBudget(u8);
+struct StallBudget {
+    av1: u8,
+    hevc: u8,
+}
 #[cfg(feature = "native-encoders")]
 impl StallBudget {
-    fn take(&mut self, codec: crate::config::VideoCodec, error: &anyhow::Error) -> Option<u8> {
-        if self.0 >= 2
-            || codec != crate::config::VideoCodec::Av1
-            || !error.is::<crate::amf::OutputStall>()
-        {
+    fn take(
+        &mut self,
+        meters: &Meters,
+        codec: crate::config::VideoCodec,
+        error: &anyhow::Error,
+    ) -> Option<u8> {
+        if !error.is::<crate::amf::OutputStall>() {
             return None;
         }
-        self.0 += 1;
-        Some(self.0)
+        let (attempts, full) = match codec {
+            crate::config::VideoCodec::Av1 => (&mut self.av1, &meters.av1_full),
+            crate::config::VideoCodec::Hevc => (&mut self.hevc, &meters.amf_hevc_full),
+            _ => return None,
+        };
+        if *attempts >= 2 {
+            return None;
+        }
+        *attempts += 1;
+        if *attempts == 2 {
+            full.store(true, Ordering::Release);
+        }
+        Some(*attempts)
     }
 }
 #[cfg(all(test, feature = "native-encoders"))]
 #[test]
-fn stall_budget_is_per_session_and_accepts_only_amf_av1_deadlines() {
+fn stall_budget_is_per_session_and_accepts_only_amf_av1_and_hevc_deadlines() {
     use crate::config::VideoCodec::*;
     let mut budget = StallBudget::default();
+    let meters = Meters::default();
     let timeout = anyhow::Error::new(crate::amf::OutputStall).context("capture");
-    assert_eq!(budget.take(Hevc, &timeout), None);
-    assert_eq!(budget.take(Av1, &anyhow::anyhow!("other")), None);
-    assert_eq!(budget.take(Av1, &timeout), Some(1));
-    assert_eq!(budget.take(Av1, &timeout), Some(2));
-    assert_eq!(budget.take(Av1, &timeout), None);
+    assert_eq!(budget.take(&meters, H264, &timeout), None);
+
+    assert_eq!(budget.take(&meters, Hevc, &timeout), Some(1));
+    assert!(!meters.amf_hevc_full.load(Ordering::Acquire));
+    assert_eq!(budget.take(&meters, Hevc, &timeout), Some(2));
+    assert!(meters.amf_hevc_full.load(Ordering::Acquire));
+    assert!(!meters.av1_full.load(Ordering::Acquire));
+    assert_eq!(budget.take(&meters, Hevc, &timeout), None);
+    assert_eq!(budget.take(&meters, Av1, &anyhow::anyhow!("other")), None);
+    assert_eq!(budget.take(&meters, Av1, &timeout), Some(1));
+    assert!(!meters.av1_full.load(Ordering::Acquire));
+    assert_eq!(budget.take(&meters, Av1, &timeout), Some(2));
+    assert!(meters.av1_full.load(Ordering::Acquire));
+    assert_eq!(budget.take(&meters, Av1, &timeout), None);
+}
+// One reopen per outage. A lone successful key or first slice is
+// insufficient evidence of sustained progress.
+#[derive(Default)]
+struct CaptureDeadline {
+    remaining: u8,
+}
+impl CaptureDeadline {
+    fn take(&mut self, error: &anyhow::Error) -> bool {
+        if self.remaining != 0 || !error.is::<crate::windows::CaptureOutputDeadline>() {
+            return false;
+        }
+        self.remaining = 60;
+        true
+    }
+    fn produced(&mut self) {
+        self.remaining = self.remaining.saturating_sub(1);
+    }
+}
+#[test]
+fn capture_deadline_rearms_only_after_sustained_output() {
+    let mut budget = CaptureDeadline::default();
+    assert!(!budget.take(&anyhow::anyhow!("timeout")));
+    let stall = anyhow::Error::new(crate::windows::CaptureOutputDeadline);
+    assert!(budget.take(&stall));
+    for _ in 0..59 {
+        budget.produced();
+    }
+    assert!(!budget.take(&stall));
+    budget.produced();
+    assert!(budget.take(&stall));
 }
 pub struct Desktop {
     #[cfg(feature = "native-encoders")]
@@ -602,6 +659,7 @@ pub struct Desktop {
     epoch: u32,
     recoveries: u8,
     frame_reset_used: bool,
+    deadline: CaptureDeadline,
     first_physical: Option<Instant>,
     // Last: retain display power through capture and owned-monitor cleanup.
     _power: crate::display_power::DisplayPower,
@@ -621,6 +679,7 @@ impl Desktop {
             epoch: 0,
             recoveries: 0,
             frame_reset_used: false,
+            deadline: CaptureDeadline::default(),
             first_physical: None,
             _power: power,
         };
@@ -1113,11 +1172,8 @@ impl Desktop {
     fn output_result(&mut self, result: Result<Option<Vec<u8>>>) -> Result<Option<Vec<u8>>> {
         #[cfg(feature = "native-encoders")]
         if let Err(error) = &result {
-            if let Some(attempt) = self.stalls.take(self.video.codec, error) {
-                if attempt == 2 {
-                    self.meters.av1_full.store(true, Ordering::Release);
-                }
-                log::warn!(target:crate::diagnostics::TARGET,"amf_recovery=started reason=output_deadline attempt={attempt}");
+            if let Some(attempt) = self.stalls.take(&self.meters, self.video.codec, error) {
+                log::warn!(target:crate::diagnostics::TARGET,"amf_recovery=started reason=output_deadline attempt={attempt} codec={:?}",self.video.codec);
                 // Reopen on the owning worker. Keep the display, transport and
                 // input session alive. The epoch boundary forces a new key.
                 self.reopen()?;
@@ -1208,6 +1264,14 @@ impl Source for Desktop {
             return Ok(None);
         }
         match result {
+            // The outer capture loop exhausted its output deadline. Normal
+            // static-desktop timeouts return Ok(None) and never reach here.
+            Err(error) if self.deadline.take(&error) => {
+                log::warn!(target:crate::diagnostics::TARGET,"capture_recovery=started reason=output_deadline");
+                self.reopen()?;
+                log::info!(target:crate::diagnostics::TARGET,"capture_recovery=completed reason=output_deadline");
+                Ok(None)
+            }
             Err(error) if take_frame_reset(&error, &mut self.frame_reset_used) => {
                 log::warn!(target:crate::diagnostics::TARGET,"capture_recovery=started reason=dxgi_frame_state");
                 self.reopen()?;
@@ -1238,6 +1302,7 @@ impl Source for Desktop {
             result => {
                 if matches!(&result, Ok(Some(_))) {
                     self.recoveries = 0;
+                    self.deadline.produced();
                 }
                 self.output_result(result)
             }

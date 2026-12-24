@@ -77,6 +77,8 @@ jobs:
               exit 1
             fi
           done
+      - name: Include license texts in both APK variants
+        run: install -Dm644 LICENSE GPU-EXCEPTION.md THIRD-PARTY.txt -t android-tv/app/src/main/assets/licenses
       - name: Restore protected release signing key
         if: github.event_name != 'pull_request'
         env:
@@ -110,7 +112,7 @@ jobs:
         run: |
           mkdir -p dist/android-tv
           cp android-tv/app/build/outputs/apk/release/app-release.apk dist/android-tv/EvoParseq-TV.apk
-          cp android-tv/README.md LICENSE dist/android-tv/
+          cp android-tv/README.md LICENSE GPU-EXCEPTION.md THIRD-PARTY.txt dist/android-tv/
           cp src-native/vendor/webrtc-0.14.0/LICENSE-MIT dist/android-tv/WEBRTC-LICENSE-MIT.txt
           cp src-native/vendor/webrtc-0.14.0/LICENSE-APACHE dist/android-tv/WEBRTC-LICENSE-APACHE.txt
           cp vendor/webrtc-util-0.12.0/LICENSE-MIT dist/android-tv/WEBRTC-UTIL-LICENSE-MIT.txt

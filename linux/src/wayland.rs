@@ -105,67 +105,144 @@ pub struct Native {
     child: Option<wl_subsurface::WlSubsurface>,
     viewport: Option<wp_viewport::WpViewport>,
 }
-// At most one outstanding protocol object. A compositor that never
-// replies cannot stall the stream or build up pending feedback requests.
+// Protocol metadata only. Never wait for replies or keep a frame alive.
 #[derive(Default)]
 struct Feedback {
-    pending: bool,
+    // (commit serial, previous sampled serial), no image references.
+    outstanding: [Option<(u64, u64)>; 4],
+    last_requested: u64,
+    coverage_breaks: u64,
+    reordered: u64,
     submitted: u64,
-    requested: u64,
+    unsampled: u64,
     presented: u64,
     discarded: u64,
     last: Option<(u64, u64)>,
     consecutive: u64,
     gaps: u64,
     refresh_ns: Option<u32>,
+    visible_intervals: u64,
+    visible_gaps: u64,
+    peak_ns: u64,
+    window_peak_ns: u64,
+    newest_reply: u64,
 }
 impl Feedback {
-    fn request(&mut self) -> bool {
-        self.submitted += 1;
-        if self.pending {
-            return false;
-        }
-        self.pending = true;
-        self.requested = self.submitted;
-        true
+    fn pending(&self) -> usize {
+        self.outstanding.iter().flatten().count()
     }
-    fn complete(&mut self, time: Option<(u64, u32)>) {
-        self.pending = false;
-        if let Some((ns, refresh)) = time {
+    fn request(&mut self) -> Option<u64> {
+        self.submitted += 1;
+        let Some(slot) = self.outstanding.iter_mut().find(|s| s.is_none()) else {
+            self.unsampled += 1;
+            return None;
+        };
+        *slot = Some((self.submitted, self.last_requested));
+        self.last_requested = self.submitted;
+        Some(self.submitted)
+    }
+    fn complete(&mut self, serial: u64, time: Option<(u64, u32)>) {
+        let Some((_, previous)) = self
+            .outstanding
+            .iter_mut()
+            .find_map(|s| s.take_if(|(id, _)| *id == serial))
+        else {
+            return;
+        };
+        if time.is_some() {
             self.presented += 1;
-            self.refresh_ns = (refresh != 0).then_some(refresh);
-            if let Some((prev, last)) = self.last.replace((self.requested, ns))
-                && self.requested == prev + 1
-                && ns > last
-            {
-                self.consecutive += 1;
-                self.gaps += u64::from(ns - last >= 25_000_000);
-            }
         } else {
             self.discarded += 1;
+        }
+        // Never bridge an unsampled surface commit: it may have been
+        // visible. Distinguish that uncertainty from out-of-order replies.
+        // Count sampling breaks independently of delivery order. Count
+        // each late reply once, not both sides of the discontinuity.
+        if serial != previous + 1 {
+            self.coverage_breaks += 1;
             self.last = None;
+        }
+        if serial <= self.newest_reply {
+            self.reordered += 1;
+            self.last = None;
+            return;
+        }
+        if previous != self.newest_reply {
+            self.last = None;
+        }
+        self.newest_reply = serial;
+        let Some((ns, refresh)) = time else { return };
+        self.refresh_ns = (refresh != 0).then_some(refresh);
+        if let Some((prev, last)) = self.last.replace((serial, ns))
+            && ns > last
+        {
+            let interval = ns - last;
+            let gap = u64::from(interval >= 25_000_000);
+            self.visible_intervals += 1;
+            self.visible_gaps += gap;
+            self.peak_ns = self.peak_ns.max(interval);
+            self.window_peak_ns = self.window_peak_ns.max(interval);
+            if serial == prev + 1 {
+                self.consecutive += 1;
+                self.gaps += gap;
+            }
         }
     }
 }
 #[test]
 fn feedback_does_not_count_unsampled_commits_as_stalls() {
     let mut f = Feedback::default();
-    for ms in [1, 17, 50] {
-        assert!(f.request());
-        f.complete(Some((ms * 1_000_000, 16_666_667)));
+    for serial in 1..=4 {
+        assert_eq!(f.request(), Some(serial));
     }
-    assert!(f.request());
-    assert!(!f.request());
-    f.complete(Some((66_000_000, 0)));
-    assert!(f.request());
-    f.complete(Some((150_000_000, 0)));
-    assert!(f.request());
-    f.complete(None);
+    assert_eq!(f.request(), None);
+    f.complete(1, Some((1_000_000, 16_666_667)));
+    f.complete(1, None);
+    f.complete(99, None);
+    assert_eq!(f.pending(), 3);
+    f.complete(2, Some((17_000_000, 16_666_667)));
+    f.complete(3, None);
+    f.complete(4, Some((50_000_000, 16_666_667)));
+    assert_eq!(f.request(), Some(6));
+    f.complete(6, Some((150_000_000, 0)));
+    assert_eq!(f.request(), Some(7));
+    f.complete(7, Some((175_000_000, 0)));
     assert_eq!(
         (f.presented, f.discarded, f.consecutive, f.gaps),
-        (5, 1, 3, 1)
+        (5, 1, 2, 1)
     );
-    assert_eq!(f.refresh_ns, None);
+    assert_eq!(
+        (f.visible_intervals, f.visible_gaps, f.peak_ns),
+        (3, 2, 33_000_000)
+    );
+    assert_eq!(f.window_peak_ns, 33_000_000);
+    assert_eq!((f.pending(), f.unsampled, f.refresh_ns), (0, 1, None));
+    assert_eq!(f.request(), Some(8));
+    assert_eq!(f.request(), Some(9));
+    f.complete(9, Some((300_000_000, 0)));
+    f.complete(8, Some((200_000_000, 0)));
+    f.complete(8, None);
+    assert_eq!((f.visible_intervals, f.pending()), (3, 0));
+    assert_eq!((f.coverage_breaks, f.reordered, f.discarded), (1, 1, 1));
+}
+#[test]
+fn feedback_late_visible_reply_and_unsampled_commit_break_coverage_independently() {
+    let mut f = Feedback::default();
+    for serial in 1..=4 {
+        assert_eq!(f.request(), Some(serial));
+    }
+    assert_eq!(f.request(), None);
+    for serial in 1..=3 {
+        f.complete(serial, Some((serial * 16_000_000, 0)));
+    }
+    assert_eq!(f.request(), Some(6));
+    f.complete(6, Some((96_000_000, 0)));
+    f.complete(4, Some((97_000_000, 0)));
+    assert_eq!(f.request(), Some(7));
+    f.complete(7, Some((130_000_000, 0)));
+    assert_eq!((f.coverage_breaks, f.reordered), (1, 1));
+    assert_eq!((f.visible_intervals, f.visible_gaps), (2, 0));
+    assert_eq!(f.pending(), 0);
 }
 struct State {
     feedback: Feedback,
@@ -285,16 +362,19 @@ impl Native {
     pub(super) fn before_present(&mut self, diagnostics: bool) {
         if let Some(presentation) = &self.presentation
             && diagnostics
-            && self.state.feedback.request()
+            && let Some(serial) = self.state.feedback.request()
         {
-            presentation.feedback(&self.handles.surface, &self.queue.handle(), ());
+            presentation.feedback(&self.handles.surface, &self.queue.handle(), serial);
         }
     }
-    pub(super) fn sample(&self) -> serde_json::Value {
+    pub(super) fn sample(&mut self) -> serde_json::Value {
+        let window_peak = std::mem::take(&mut self.state.feedback.window_peak_ns);
         let f = &self.state.feedback;
         serde_json::json!({"idle_supported":self.idle.is_some(),"idle_requested":self.inhibitor.is_some(),
         "feedback":self.presentation.as_ref().map(|_|serde_json::json!({
            "submitted":f.submitted,"presented":f.presented,"discarded":f.discarded,
+           "pending":f.pending(),"coverage_breaks":f.coverage_breaks,"reordered":f.reordered,"unsampled":f.unsampled,"visible_intervals":f.visible_intervals,
+           "window_peak_ns":(window_peak>0).then_some(window_peak),"visible_gaps_25ms":f.visible_gaps,"visible_peak_ns":f.peak_ns,
            "consecutive":f.consecutive,"gaps_25ms":f.gaps,"refresh_ns":f.refresh_ns
         }))})
     }
@@ -485,27 +565,36 @@ macro_rules! events {
 delegate_noop!(State:ignore idle_manager::ZwpIdleInhibitManagerV1);
 delegate_noop!(State:ignore inhibitor::ZwpIdleInhibitorV1);
 delegate_noop!(State:ignore wp_presentation::WpPresentation);
-events!(feedback, WpPresentationFeedback, |s, _object, event, _q| {
-    match event {
-        feedback::Event::Presented {
-            tv_sec_hi,
-            tv_sec_lo,
-            tv_nsec,
-            refresh,
-            ..
-        } => {
-            // Presentation timestamps share a compositor clock, not necessarily
-            // Rust's clock. Only subtract consecutive feedback timestamps.
-            let sec = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
-            let ns = sec
-                .saturating_mul(1_000_000_000)
-                .saturating_add(u64::from(tv_nsec));
-            s.feedback.complete(Some((ns, refresh)));
+impl Dispatch<feedback::WpPresentationFeedback, u64> for State {
+    fn event(
+        s: &mut Self,
+        _: &feedback::WpPresentationFeedback,
+        event: feedback::Event,
+        serial: &u64,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            feedback::Event::Presented {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+                refresh,
+                ..
+            } => {
+                // Presentation timestamps share a compositor clock, not necessarily
+                // Rust's clock. Only subtract consecutive feedback timestamps.
+                let sec = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
+                let ns = sec
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(u64::from(tv_nsec));
+                s.feedback.complete(*serial, Some((ns, refresh)));
+            }
+            feedback::Event::Discarded => s.feedback.complete(*serial, None),
+            _ => {}
         }
-        feedback::Event::Discarded => s.feedback.complete(None),
-        _ => {}
     }
-});
+}
 events!(xdg_wm_base, XdgWmBase, |_s, wm, event, _q| {
     if let xdg_wm_base::Event::Ping { serial } = event {
         wm.pong(serial);
@@ -947,7 +1036,7 @@ fn isolated_linux_wayland_session() {
         .block_on(adapter.request_device(&Default::default()))
         .unwrap();
     let config = super::configure_surface(&surface, &adapter, &device, (640, 360), false).unwrap();
-    assert_eq!(config.present_mode, wgpu::PresentMode::AutoNoVsync);
+    assert_eq!(config.present_mode, wgpu::PresentMode::Fifo);
     assert_eq!(config.desired_maximum_frame_latency, 1);
     // Inject presentation errors, then acquire and present on the real recovered surface.
     let mut surface = surface;
@@ -982,9 +1071,12 @@ fn isolated_linux_wayland_session() {
     }
     queue.submit([encoder.finish()]);
     native.before_present(false);
-    assert!(!native.state.feedback.pending);
+    assert_eq!(native.state.feedback.pending(), 0);
     native.before_present(true);
-    assert_eq!(native.state.feedback.pending, native.presentation.is_some());
+    assert_eq!(
+        native.state.feedback.pending(),
+        usize::from(native.presentation.is_some())
+    );
     frame.present();
     let limit = std::time::Instant::now() + std::time::Duration::from_secs(5);
     while !native.state.focused {

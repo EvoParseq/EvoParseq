@@ -4,6 +4,56 @@ use ash::vk::{self, native as n};
 use lowlat_decode::h264::{Job, dpb::MAX_FRAMES, pps::Pps, sps::Sps};
 use std::sync::{Arc, Mutex, OnceLock};
 
+fn decoded_status(value: i32) -> Result<()> {
+    if value < 0 {
+        return Err(super::RejectedPicture(value).into());
+    }
+    ensure!(value > 0, "Vulkan status unavailable after fence");
+    Ok(())
+}
+
+#[test]
+fn only_negative_completed_status_is_a_picture_rejection() {
+    assert!(decoded_status(1).is_ok());
+    assert!(
+        decoded_status(-1)
+            .unwrap_err()
+            .is::<super::RejectedPicture>()
+    );
+    assert!(
+        !decoded_status(0)
+            .unwrap_err()
+            .is::<super::RejectedPicture>()
+    );
+}
+
+// Drain every completed job. A fatal error takes precedence over a
+// recoverable picture rejection regardless of slot order.
+fn accept_status(status: i32, failure: &mut Option<anyhow::Error>) -> bool {
+    let Err(error) = decoded_status(status) else {
+        return true;
+    };
+    if failure.as_ref().is_none_or(|first| {
+        first.is::<super::RejectedPicture>() && !error.is::<super::RejectedPicture>()
+    }) {
+        *failure = Some(error);
+    }
+    false
+}
+#[test]
+fn mixed_completed_slots_preserve_fatal_status() {
+    for sequence in [[-1, 1, 0], [0, -1, 1], [-1, -2, 1]] {
+        let mut failure = None;
+        for status in sequence {
+            assert_eq!(accept_status(status, &mut failure), status == 1)
+        }
+        let error = failure.unwrap();
+        assert_eq!(error.is::<super::RejectedPicture>(), !sequence.contains(&0));
+        if !sequence.contains(&0) {
+            assert_eq!(error.to_string(), "Vulkan rejected picture (status -1)");
+        }
+    }
+}
 const WAIT_NS: u64 = 100_000_000;
 const MAX_INPUT: u64 = crate::video_output::MAX_BYTES as u64;
 
@@ -105,6 +155,7 @@ impl Resources {
     }
 
     fn reap(&mut self, block: bool) -> Result<()> {
+        let mut rejected = None;
         for job in &mut self.jobs {
             if !job.pending {
                 continue;
@@ -136,17 +187,19 @@ impl Resources {
                         vk::QueryResultFlags::WITH_STATUS_KHR,
                     )?;
                 }
-                ensure!(
-                    status.as_raw() > 0,
-                    "Vulkan decoder rejected the picture: {status:?}"
-                );
+                // The fence has retired this job even when decoding failed.
+                // Drain other completed jobs so Drop never retries this status.
+                job.pending = false;
+                if !accept_status(status.as_raw(), &mut rejected) {
+                    continue;
+                }
             }
             // Observed submit-to-fence time includes polling delay; it is not GPU execution time.
             self.residence.record(job.started.elapsed());
             job.pending = false;
             self.completed += 1;
         }
-        Ok(())
+        rejected.map_or(Ok(()), Err)
     }
     fn wait(&mut self) -> Result<()> {
         self.reap(true)
@@ -188,7 +241,10 @@ impl Drop for Resources {
 impl Drop for Session {
     fn drop(&mut self) {
         if let Some(mut resources) = self.resources.take() {
-            if resources.wait().is_err() || resources.context.wait_graphics().is_err() {
+            // A rejected picture is already fenced. Only an incomplete
+            // drain, device error or graphics wait can leave work in flight.
+            let drained = resources.wait().is_ok() || resources.jobs.iter().all(|job| !job.pending);
+            if !drained || resources.context.wait_graphics().is_err() {
                 // A timed-out driver may still own these objects. Retain their
                 // device as well, rather than freeing GPU-visible memory early.
                 static RETIRED: OnceLock<Mutex<Vec<Box<Resources>>>> = OnceLock::new();
