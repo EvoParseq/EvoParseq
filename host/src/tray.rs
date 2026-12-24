@@ -951,6 +951,30 @@ mod tests {
             quit: Cell::new(false),
         };
         let hwnd = unsafe { form(&context, &class) }.unwrap();
+        // No icon is registered for this fixture, so the shell cannot display a real notification.
+        {
+            let mut state = context.state.borrow_mut();
+            assert!(state.updates.begin(true));
+            state
+                .updates
+                .finish(Ok(Outcome::Available(updates::Available {
+                    version: "2.0.0".into(),
+                    notes: "Fixture".into(),
+                    download_url: String::new(),
+                    release_url: String::new(),
+                })));
+            assert!(state.updates.notice().is_some());
+        }
+        unsafe {
+            SendMessageW(hwnd, WM_TIMER, TIMER, 0);
+        }
+        assert!(context.state.borrow().updates.notice().is_none());
+        assert!(context.state.borrow().updates.release.is_some());
+        unsafe {
+            SendMessageW(hwnd, CALLBACK, 0, NIN_BALLOONUSERCLICK as isize);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+        }
+        context.state.borrow_mut().updates = Default::default();
         let mut state = context.state.borrow_mut();
         state.refresh();
         assert!(state.last.as_ref().unwrap().desired);
