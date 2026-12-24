@@ -20,6 +20,13 @@ impl AckCadence {
             self.due = Some(now.saturating_add(10_000));
         }
     }
+    // Drain a few already queued datagrams before reporting a possible
+    // gap. Bound by packet count as well as time on coarse timer systems.
+    pub(crate) fn gap(&mut self, now: u64) {
+        let until = now.saturating_add(250);
+        self.due = Some(self.due.unwrap_or(until).min(until));
+        self.packets = self.packets.max(28);
+    }
     pub fn force(&mut self, now: u64) {
         self.due = Some(now);
     }
@@ -31,6 +38,23 @@ impl AckCadence {
     }
 }
 
+#[test]
+fn gap_feedback_cannot_slide_or_override_immediate_feedback() {
+    let mut c = AckCadence::default();
+    c.packet(0);
+    c.gap(1);
+    for now in 2..5 {
+        c.packet(now);
+        c.gap(now);
+        assert_eq!(c.due(), Some(251));
+    }
+    c.packet(5);
+    c.gap(5);
+    assert_eq!(c.due(), Some(5));
+    c.sent();
+    c.packet(10);
+    assert_eq!(c.due(), Some(10010));
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Ack {
     pub newest: Option<u32>,

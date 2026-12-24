@@ -705,6 +705,8 @@ impl Pipeline {
                     q.set_last_packet(_rotation, info.picture);
                     if cfg!(evoparseq_product) && info.codec == crate::video_stream::Codec::Av1 {
                         q.schedule_av1(at);
+                    } else if cfg!(evoparseq_product) && !q.compute_playout {
+                        q.schedule_native(at);
                     } else {
                         q.schedule_last(at);
                     }

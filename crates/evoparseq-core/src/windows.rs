@@ -1042,6 +1042,11 @@ struct CaptureGap {
     seen: bool,
 }
 
+// Wait through the full scheduled interval, including sender spacing.
+fn capture_sleep(scheduled: Instant, now: Instant) -> Duration {
+    scheduled.saturating_duration_since(now)
+}
+
 impl CaptureGap {
     fn cadence_break(&self, now: Instant, backend: &str) -> Option<Duration> {
         if backend != "dxgi" || !self.seen || self.recent_fast < 4 {
@@ -1093,6 +1098,19 @@ impl Drop for CaptureGap {
     }
 }
 
+#[test]
+fn capture_wait_keeps_the_full_deadline_and_sender_spacing() {
+    let now = Instant::now();
+    for remaining in [1, 500, 750, 3_000, 16_667] {
+        let wait = Duration::from_micros(remaining);
+        let due = now + wait;
+        assert_eq!(capture_sleep(due, now), wait);
+        let hint = Duration::from_micros(1_000);
+        assert_eq!(capture_sleep(due + hint, now), wait + hint);
+        assert_eq!(capture_sleep(due, due), Duration::ZERO);
+        assert_eq!(capture_sleep(due, due + hint), Duration::ZERO);
+    }
+}
 #[test]
 fn cadence_break_requires_prior_dxgi_activity() {
     let mut gap = CaptureGap::new();
@@ -1563,9 +1581,15 @@ impl Capture {
                     &device,
                     video,
                     rows,
-                    meters
-                        .amf_hevc_full
-                        .load(std::sync::atomic::Ordering::Acquire),
+                    if video.codec == crate::config::VideoCodec::H264 {
+                        meters
+                            .amf_avc_full
+                            .load(std::sync::atomic::Ordering::Acquire)
+                    } else {
+                        meters
+                            .amf_hevc_full
+                            .load(std::sync::atomic::Ordering::Acquire)
+                    },
                 )
                 .map(Box::new)
                 .map(Backend::Amd),
@@ -1716,12 +1740,15 @@ impl Capture {
                         if !self.refresh.get() {
                             self.next_frame += Duration::from_micros(u64::from(extra));
                         }
-                        if self.next_frame > now {
-                            std::thread::sleep(self.next_frame - now);
+                        let sleep = capture_sleep(self.next_frame, now);
+                        if !sleep.is_zero() {
+                            std::thread::sleep(sleep);
                         }
+                        let woke = Instant::now();
+                        let wake_late = woke.saturating_duration_since(self.next_frame);
                         self.next_frame = crate::deadline::next_capture(
                             self.next_frame,
-                            Instant::now(),
+                            woke,
                             Duration::from_nanos(1_000_000_000 / u64::from(self.video.fps)),
                         );
                         let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
@@ -1877,7 +1904,7 @@ impl Capture {
                         // DXGI exposes accumulated updates, not application intent.
                         // A timeout alone cannot distinguish a still scene from a stall.
                         if let Some(interval) = self.gap.cadence_break(acquired_at, backend) {
-                            log::info!(target:crate::diagnostics::TARGET,"dxgi_cadence_break interval_us={} timeouts={} accumulated_frames={} desktop_update={}",interval.as_micros(),self.gap.timeouts,info.AccumulatedFrames,info.LastPresentTime>0);
+                            log::info!(target:crate::diagnostics::TARGET,"dxgi_cadence_break interval_us={} wake_late_us={} acquire_us={} timeouts={} accumulated_frames={} desktop_update={}",interval.as_micros(),wake_late.as_micros(),acquired_at.saturating_duration_since(captured).as_micros(),self.gap.timeouts,info.AccumulatedFrames,info.LastPresentTime>0);
                         }
                         self.gap.observe(acquired_at, backend, true);
                         if self.video.hdr {
