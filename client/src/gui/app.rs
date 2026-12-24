@@ -19,6 +19,7 @@ pub struct App {
     pub live_video: desktop::VideoDraft,
     pub live_slice_rows: u32,
     pub public: String,
+    pub pairing_qr: Option<evoparseq_core::pairing_qr::PairingQr>,
     pub log_path: PathBuf,
     logging_initialized: bool,
     identity: PathBuf,
@@ -54,8 +55,9 @@ pub struct App {
 pub enum Message {
     #[cfg(any(windows, test))]
     Ignore,
-    CheckUpdates,
+    CheckUpdates(bool),
     UpdatesChecked(Result<evoparseq_core::updates::Outcome, String>),
+    DismissUpdate,
     OpenUpdate(bool),
     Logging(bool),
     Presence(Vec<evoparseq_core::presence::Entry>),
@@ -85,6 +87,7 @@ pub enum Message {
     Save,
     Appearance(Appearance),
     CopyKey,
+    ToggleQr,
     CopyHost,
     Connect,
     ConnectTo(usize),
@@ -233,6 +236,7 @@ pub fn run() -> Result<()> {
             live_video: desktop::VideoDraft::new(&book),
             live_slice_rows: book.slice_rows,
             book: book.clone(),
+            pairing_qr: None,
             public: public.clone(),
             log_path: log_path.clone(),
             logging_initialized,
@@ -270,7 +274,10 @@ pub fn run() -> Result<()> {
         };
         (
             app,
-            Task::batch([open.map(Message::Opened), Task::done(Message::CheckUpdates)]),
+            Task::batch([
+                open.map(Message::Opened),
+                Task::done(Message::CheckUpdates(true)),
+            ]),
         )
     };
     iced::daemon(boot, App::update, view::view)
@@ -326,6 +333,7 @@ impl App {
             live_video: desktop::VideoDraft::new(&book),
             live_slice_rows: book.slice_rows,
             book,
+            pairing_qr: None,
             public: evoparseq_core::secure::Identity::generate()
                 .public
                 .to_string(),
@@ -836,8 +844,8 @@ impl App {
                 }
             }
             Message::RememberSize(None) => {}
-            Message::CheckUpdates => {
-                if self.updates.begin() {
+            Message::CheckUpdates(startup) => {
+                if self.updates.begin(startup) {
                     return Task::perform(
                         async {
                             tokio::task::spawn_blocking(|| {
@@ -859,7 +867,9 @@ impl App {
             Message::UpdatesChecked(result) => {
                 self.updates.finish(result.map_err(anyhow::Error::msg))
             }
+            Message::DismissUpdate => self.updates.dismiss(),
             Message::OpenUpdate(download) => {
+                self.updates.dismiss();
                 let url = if let Some(release) = &self.updates.release {
                     if download {
                         &release.download_url
@@ -985,6 +995,7 @@ impl App {
                 }
             }
             Message::Navigate(page) => {
+                self.pairing_qr = None;
                 if page == Page::Settings {
                     #[cfg(target_os = "linux")]
                     {
@@ -1076,6 +1087,18 @@ impl App {
                     self.edit.error = None;
                 } else {
                     self.error("Computer is no longer available");
+                }
+            }
+            Message::ToggleQr => {
+                if self.pairing_qr.take().is_none() {
+                    match evoparseq_core::pairing_qr::PairingQr::new(&self.public) {
+                        Ok(qr) => {
+                            let task = self.update(Message::Navigate(Page::Identity));
+                            self.pairing_qr = Some(qr);
+                            return task;
+                        }
+                        Err(error) => self.error(error),
+                    }
                 }
             }
             Message::CopyKey => return iced::clipboard::write(self.public.clone()),
@@ -1380,9 +1403,23 @@ mod tests {
             env!("CARGO_PKG_VERSION")
         );
         assert!(platform::open_release_url("https://untrusted.invalid").is_err());
+        app.updates.begin(true);
+        let _ = app.update(Message::UpdatesChecked(Ok(
+            evoparseq_core::updates::Outcome::Available(evoparseq_core::updates::Available {
+                version: "2.0.0".into(),
+                notes: "New".into(),
+                download_url: String::new(),
+                release_url: String::new(),
+            }),
+        )));
+        assert!(app.updates.notice().is_some());
+        let _ = view::view(&app, app.main);
+        let _ = app.update(Message::DismissUpdate);
+        assert!(app.updates.notice().is_none());
+        app.updates = Default::default();
         let _ = app.update(Message::OpenUpdate(true));
-        app.updates.begin();
-        let _ = app.update(Message::CheckUpdates);
+        app.updates.begin(false);
+        let _ = app.update(Message::CheckUpdates(false));
         assert_eq!(app.updates.phase, evoparseq_core::updates::Phase::Checking);
         let _ = app.update(Message::UpdatesChecked(Err("fixture".into())));
         assert_eq!(app.updates.phase, evoparseq_core::updates::Phase::Failed);
@@ -1416,6 +1453,23 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let app = App::fixture(dir.clone(), Book::default(), window::Id::unique());
         (app, dir)
+    }
+    #[test]
+    fn sharing_public_key_is_explicit_and_dismissible() {
+        let (mut app, dir) = fixture();
+        let original = app.public.clone();
+        let compact = crate::desktop::compact_key(&original);
+        assert_eq!(compact.chars().count(), 11);
+        assert!(compact.ends_with(&original[original.len() - 5..]));
+        for visible in [true, false, true] {
+            assert_eq!(app.public, original);
+            let _ = app.update(Message::ToggleQr);
+            assert_eq!(app.pairing_qr.is_some(), visible);
+            let _ = view::view(&app, app.main);
+        }
+        let _ = app.update(Message::Navigate(Page::Identity));
+        assert!(app.pairing_qr.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn restored_size_is_validated_debounced_and_flushed_on_close() {

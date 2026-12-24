@@ -13,7 +13,10 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::Gdi::COLOR_WINDOW,
+    Graphics::Gdi::{
+        BeginPaint, DrawTextW, EndPaint, FillRect, GetStockObject, InvalidateRect, BLACK_BRUSH,
+        COLOR_WINDOW, DT_CALCRECT, DT_CENTER, DT_WORDBREAK, PAINTSTRUCT, WHITE_BRUSH,
+    },
     Storage::FileSystem::SYNCHRONIZE,
     System::{LibraryLoader::GetModuleHandleW, Threading::*},
     UI::{
@@ -26,6 +29,7 @@ use windows_sys::Win32::{
 const CALLBACK: u32 = WM_APP + 1;
 const TIMER: usize = 1;
 const SETTINGS: usize = 100;
+const QR: usize = 115;
 const COPY: usize = 101;
 const CONNECT: usize = 102;
 const DISCONNECT: usize = 103;
@@ -81,6 +85,7 @@ impl Drop for Menu {
 struct State {
     hwnd: HWND,
     public: HWND,
+    qr_window: HWND,
     peer: HWND,
     status: HWND,
     last: Option<Reply>,
@@ -98,6 +103,7 @@ impl State {
         Self {
             hwnd: null_mut(),
             public: null_mut(),
+            qr_window: null_mut(),
             peer: null_mut(),
             status: null_mut(),
             last: None,
@@ -142,8 +148,8 @@ impl State {
             Ok(())
         }
     }
-    fn begin_update(&mut self) {
-        if self.updates.begin() {
+    fn begin_update(&mut self, startup: bool) {
+        if self.updates.begin(startup) {
             match std::thread::Builder::new()
                 .name("release-metadata".into())
                 .spawn(self.adapter.check_update)
@@ -217,6 +223,7 @@ impl State {
                 self.public,
                 self.peer,
                 GetDlgItem(self.hwnd, COPY as i32),
+                GetDlgItem(self.hwnd, QR as i32),
                 GetDlgItem(self.hwnd, SAVE as i32),
             ] {
                 EnableWindow(handle, self.last.is_some() as i32);
@@ -284,7 +291,7 @@ impl State {
     fn action(&mut self, action: usize) -> Result<()> {
         match action {
             VDD => open_release(self.hwnd, VDD_URL)?,
-            CHECK_UPDATE => self.begin_update(),
+            CHECK_UPDATE => self.begin_update(false),
             DOWNLOAD_UPDATE | CHANGELOG => {
                 let url = match (&self.updates.release, action) {
                     (Some(release), DOWNLOAD_UPDATE) => release.download_url.as_str(),
@@ -295,6 +302,19 @@ impl State {
                 open_release(self.hwnd, url)?;
             }
             SETTINGS => self.show(),
+            QR => unsafe {
+                let mut text = [0u16; 514];
+                let n = GetWindowTextW(self.public, text.as_mut_ptr(), text.len() as i32);
+                ensure!(n > 0, "Host public key unavailable");
+                ensure!(n <= 512, "Host public key exceeds the pairing limit");
+                let qr = evoparseq_core::pairing_qr::PairingQr::new(&String::from_utf16(
+                    &text[..n as usize],
+                )?)?;
+                QR_IMAGE.replace(Some(qr));
+                InvalidateRect(self.qr_window, null(), 1);
+                ShowWindow(self.qr_window, SW_SHOW);
+                SetForegroundWindow(self.qr_window);
+            },
             COPY => unsafe {
                 SendMessageW(self.public, EM_SETSEL, 0, -1);
                 SendMessageW(self.public, WM_COPY, 0, 0);
@@ -498,6 +518,9 @@ unsafe extern "system" fn procedure(
     }
     match message {
         WM_CLOSE => {
+            if let Ok(state) = context.state.try_borrow() {
+                ShowWindow(state.qr_window, SW_HIDE);
+            }
             ShowWindow(hwnd, SW_HIDE);
             0
         }
@@ -521,7 +544,7 @@ unsafe extern "system" fn procedure(
             match message {
                 CALLBACK => match (lparam as u32) & 0xffff {
                     WM_CONTEXTMENU | WM_RBUTTONUP => state.menu(),
-                    NIN_SELECT | WM_LBUTTONDBLCLK => state.show(),
+                    NIN_BALLOONUSERCLICK | NIN_SELECT | WM_LBUTTONDBLCLK => state.show(),
                     _ => {}
                 },
                 WM_COMMAND if (wparam >> 16) == BN_CLICKED as usize => {
@@ -534,6 +557,31 @@ unsafe extern "system" fn procedure(
                         context.restore_icon.set(true);
                     }
                     state.refresh();
+                    if let Some(notice) = state.updates.notice() {
+                        state.updates.dismiss();
+                        let mut data = NOTIFYICONDATAW {
+                            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                            hWnd: hwnd,
+                            uID: 1,
+                            uFlags: NIF_INFO,
+                            dwInfoFlags: NIIF_INFO,
+                            ..Default::default()
+                        };
+                        for (to, from) in data
+                            .szInfoTitle
+                            .iter_mut()
+                            .zip("EvoParseq Host - Update available".encode_utf16())
+                        {
+                            *to = from;
+                        }
+                        for (to, from) in data.szInfo.iter_mut().take(255).zip(
+                            format!("{notice} Open Settings to review and download.")
+                                .encode_utf16(),
+                        ) {
+                            *to = from;
+                        }
+                        Shell_NotifyIconW(NIM_MODIFY, &data);
+                    }
                 }
                 _ => {}
             }
@@ -542,6 +590,65 @@ unsafe extern "system" fn procedure(
         _ => DefWindowProcW(hwnd, message, wparam, lparam),
     }
 }
+// One tray per UI thread. Painting never borrows the controller during a synchronous window message.
+thread_local! {static QR_IMAGE:RefCell<Option<evoparseq_core::pairing_qr::PairingQr>>=const{RefCell::new(None)};}
+unsafe extern "system" fn qr_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_CLOSE => {
+            ShowWindow(hwnd, SW_HIDE);
+            0
+        }
+        WM_PAINT => {
+            let mut paint = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut paint);
+            let mut area = RECT::default();
+            GetClientRect(hwnd, &mut area);
+            FillRect(dc, &area, GetStockObject(WHITE_BRUSH) as _);
+            let mut hint = wide(evoparseq_core::pairing_qr::HINT);
+            let flags = DT_CENTER | DT_WORDBREAK;
+            let mut measure = RECT {
+                right: (area.right - 24).max(1),
+                ..Default::default()
+            };
+            let height = DrawTextW(dc, hint.as_mut_ptr(), -1, &mut measure, flags | DT_CALCRECT);
+            let mut caption = RECT {
+                left: 12,
+                right: area.right - 12,
+                top: (area.bottom - height - 12).max(0),
+                bottom: area.bottom,
+            };
+            DrawTextW(dc, hint.as_mut_ptr(), -1, &mut caption, flags);
+            area.bottom = (caption.top - 8).max(0);
+            QR_IMAGE.with_borrow(|image| {
+                if let Some(qr) = image {
+                    let side = qr.side as i32;
+                    let unit = (area.right.min(area.bottom) / side).max(1);
+                    let ox = (area.right - side * unit) / 2;
+                    let oy = (area.bottom - side * unit) / 2;
+                    let black = GetStockObject(BLACK_BRUSH);
+                    for &(x, y, len) in &qr.runs {
+                        let left = ox + x as i32 * unit;
+                        let top = oy + y as i32 * unit;
+                        FillRect(
+                            dc,
+                            &RECT {
+                                left,
+                                top,
+                                right: left + len as i32 * unit,
+                                bottom: top + unit,
+                            },
+                            black as _,
+                        );
+                    }
+                }
+            });
+            EndPaint(hwnd, &paint);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w, l),
+    }
+}
+
 unsafe fn form(context: &Context, class: &[u16]) -> Result<HWND> {
     let instance = GetModuleHandleW(null());
     let definition = WNDCLASSW {
@@ -618,6 +725,41 @@ unsafe fn form(context: &Context, class: &[u16]) -> Result<HWND> {
         140,
         28,
         COPY,
+    );
+    let qr_class = wide("EvoParseqHostPublicKeyQr");
+    let qr_def = WNDCLASSW {
+        lpfnWndProc: Some(qr_proc),
+        lpszClassName: qr_class.as_ptr(),
+        ..definition
+    };
+    ensure!(
+        RegisterClassW(&qr_def) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS,
+        "QR registration failed"
+    );
+    state.qr_window = CreateWindowExW(
+        0,
+        qr_class.as_ptr(),
+        wide("EvoParseq Host - Email public key").as_ptr(),
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        480,
+        584,
+        hwnd,
+        null_mut(),
+        instance,
+        null(),
+    );
+    ensure!(!state.qr_window.is_null(), "Cannot open QR window");
+    child(
+        "BUTTON",
+        evoparseq_core::pairing_qr::SHOW,
+        BS_PUSHBUTTON as u32,
+        175,
+        117,
+        155,
+        28,
+        QR,
     );
     child(
         "STATIC",
@@ -760,7 +902,7 @@ pub fn run(stop_event: Option<&str>) -> Result<()> {
     let hwnd = unsafe { form(&context, &class)? };
     let result: Result<()> = (|| {
         context.state.borrow_mut().refresh();
-        context.state.borrow_mut().begin_update();
+        context.state.borrow_mut().begin_update(true);
         if context.state.borrow_mut().notify(NIM_ADD).is_err() {
             context.restore_icon.set(true);
         }
@@ -926,6 +1068,30 @@ mod tests {
             quit: Cell::new(false),
         };
         let hwnd = unsafe { form(&context, &class) }.unwrap();
+        // No icon is registered for this fixture, so the shell cannot display a real notification.
+        {
+            let mut state = context.state.borrow_mut();
+            assert!(state.updates.begin(true));
+            state
+                .updates
+                .finish(Ok(Outcome::Available(updates::Available {
+                    version: "2.0.0".into(),
+                    notes: "Fixture".into(),
+                    download_url: String::new(),
+                    release_url: String::new(),
+                })));
+            assert!(state.updates.notice().is_some());
+        }
+        unsafe {
+            SendMessageW(hwnd, WM_TIMER, TIMER, 0);
+        }
+        assert!(context.state.borrow().updates.notice().is_none());
+        assert!(context.state.borrow().updates.release.is_some());
+        unsafe {
+            SendMessageW(hwnd, CALLBACK, 0, NIN_BALLOONUSERCLICK as isize);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+        }
+        context.state.borrow_mut().updates = Default::default();
         let mut state = context.state.borrow_mut();
         state.refresh();
         assert!(state.last.as_ref().unwrap().desired);
@@ -1011,6 +1177,11 @@ mod tests {
             .public
             .to_string();
         unsafe {
+            SetWindowTextW(state.public, wide(&peer).as_ptr());
+            state.action(QR).unwrap();
+            assert!(QR_IMAGE.with_borrow(Option::is_some));
+            SendMessageW(state.qr_window, WM_PAINT, 0, 0);
+            SendMessageW(state.qr_window, WM_CLOSE, 0, 0);
             SetWindowTextW(state.peer, wide(peer).as_ptr());
         }
         state.action(SAVE).unwrap();

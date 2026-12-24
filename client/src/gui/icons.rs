@@ -174,6 +174,33 @@ impl<M> canvas::Program<M> for Icon {
         vec![frame.into_geometry()]
     }
 }
+pub struct Qr<'a>(pub &'a evoparseq_core::pairing_qr::PairingQr);
+impl<M> canvas::Program<M> for Qr<'_> {
+    type State = ();
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &Renderer,
+        _: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let unit = (bounds.width.min(bounds.height) / self.0.side as f32)
+            .floor()
+            .max(1.0);
+        frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::WHITE);
+        for &(x, y, w) in &self.0.runs {
+            frame.fill_rectangle(
+                Point::new(x as f32 * unit, y as f32 * unit),
+                iced::Size::new(w as f32 * unit, unit),
+                Color::BLACK,
+            );
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -37,6 +37,7 @@ struct Slot {
     tail_observed: Option<u64>,
     burst_due: Option<u64>,
     burst_seen: bool,
+    continued: bool,
     cursor: u16,
     assembly: Option<Assembly>,
     complete: Option<Vec<u8>>,
@@ -60,6 +61,33 @@ impl Slot {
         }
     }
 
+    // Only the first full page of the blocked unit can earn an early
+    // continuation. Require another observed hole, never guess a suffix.
+    fn has_continuation(&self, page: Option<(u32, u16)>) -> bool {
+        let Some((frame, next)) = page else {
+            return false;
+        };
+        !self.continued
+            && frame == self.header.frame
+            && next >= self.cursor
+            && next < self.seen_end
+            && self
+                .assembly
+                .as_ref()
+                .is_some_and(|a| a.fragment(next).is_none())
+    }
+    // Only an incomplete parity group covering the actual hole can
+    // justify extra reorder grace. Never wait for an unobserved suffix.
+    fn awaiting_parity(&self) -> bool {
+        self.parity.iter().any(|group| {
+            group.rows.iter().any(Option::is_none)
+                && group.rows.iter().flatten().next().is_some_and(|row| {
+                    self.cursor
+                        .checked_sub(group.header.part)
+                        .is_some_and(|offset| offset < u16::from(row[0]))
+                })
+        })
+    }
     fn repair_at(&self) -> Option<u64> {
         self.assembly.as_ref()?;
         let tail = self.tail_observed.map(|at| at.saturating_add(2_000));
@@ -379,6 +407,7 @@ impl Window {
                     tail_observed: None,
                     burst_due: None,
                     burst_seen: false,
+                    continued: false,
                     cursor: 0,
                     assembly: Some(Assembly::continuation(self.deadline)?),
                     complete: None,
@@ -421,7 +450,7 @@ impl Window {
         result?;
         let slot = &mut self.slots[index];
         // A late hole can appear after the unit's initial reorder grace.
-        // Give in-flight data/parity at most 1 ms on a measured fast path.
+        // Allow 1 ms for data or up to 2 ms for observed parity on fast paths.
         // Never restart the clock on duplicates or progress in an open gap.
         let single = slot.seen_end == slot.header.parts
             && slot.single_due.is_none()
@@ -442,8 +471,12 @@ impl Window {
         }
         if fresh {
             slot.gap_due = match measured {
-                Some((rtt @ 1..=2_000, 0..=1_000)) => now
-                    .saturating_add(rtt.min(1_000))
+                Some((rtt @ 1..=2_000, jitter @ 0..=1_000)) => now
+                    .saturating_add(if !slot.header.keyframe && slot.awaiting_parity() {
+                        (rtt + jitter + 500).min(2000)
+                    } else {
+                        rtt.min(1_000)
+                    })
                     .min(slot.deadline.saturating_sub(4_000)),
                 _ => 0,
             };
@@ -523,7 +556,20 @@ impl Window {
         if last_nack == 0 {
             return Some(due);
         }
-        let interval = path()
+        let measured = path();
+        if let Some((rtt @ 1..=1500, jitter @ 0..=500)) = measured {
+            if let Some(head) = self
+                .slots
+                .front()
+                .filter(|s| s.has_continuation(self.repair_cursor))
+            {
+                let earliest = last_nack.saturating_add((rtt + 2 * jitter).max(1000));
+                if head.repair_at().is_some_and(|at| at <= earliest) {
+                    return Some(due.max(earliest));
+                }
+            }
+        }
+        let interval = measured
             .filter(|(rtt, _)| *rtt > 0)
             .map_or(10_000, |(rtt, jitter)| {
                 rtt.saturating_add(jitter.saturating_mul(2))
@@ -540,6 +586,16 @@ impl Window {
         last_check: &mut u64,
     ) -> ([u32; 8], u8) {
         let (missing, next) = self.page(now, self.repair_cursor);
+        if missing.1 > 0 {
+            if let Some(head) = self.slots.front_mut() {
+                if self
+                    .repair_cursor
+                    .is_some_and(|(frame, _)| frame == head.header.frame)
+                {
+                    head.continued = true;
+                }
+            }
+        }
         self.repair_cursor = next;
         if missing.1 > 0 || due.is_some_and(|at| at <= now) {
             *last_check = now;
@@ -845,6 +901,39 @@ mod tests {
         assert_eq!(w.ready().unwrap().bytes, b"aaabcc");
     }
     #[test]
+    fn parity_can_close_a_late_gap_before_feedback_without_holding_output() {
+        let mut w = Window::new(100_000).unwrap();
+        for part in 0..3 {
+            w.push(h(1, part, true), b"x", 0).unwrap();
+        }
+        assert!(w.ready().is_some());
+        let parity = Header {
+            channel: Channel::Parity,
+            ..h(2, 0, false)
+        };
+        let row = |i| crate::fec::encode(3, i, 1, |_| b"x").unwrap();
+        w.push(h(2, 0, false), b"x", 1000).unwrap();
+        w.push_with_path(parity, &row(0), 5000, || Some((900, 200)))
+            .unwrap();
+        assert_eq!(w.next_repair_us(0), Some(6600));
+        assert_eq!(w.missing(6000).1, 0);
+        w.push(parity, &row(1), 6001).unwrap();
+        assert_eq!(w.ready().unwrap().bytes, b"xxx");
+        // Parity first already proves the gap. A late data packet cannot
+        // postpone an outstanding request.
+        let parity = Header {
+            channel: Channel::Parity,
+            ..h(3, 0, false)
+        };
+        w.push(parity, &row(0), 7000).unwrap();
+        w.push_with_path(h(3, 2, false), b"x", 11000, || Some((900, 200)))
+            .unwrap();
+        assert_eq!(w.next_repair_us(0), Some(9000));
+        w.push(parity, &row(1), 11001).unwrap();
+        assert_eq!(w.ready().unwrap().bytes, b"xxx");
+        assert_eq!(w.next_repair_us(0), None);
+    }
+    #[test]
     fn measured_single_hole_repairs_early_but_never_guesses_tail() {
         for (path, due) in [
             (Some((600, 100)), 750),
@@ -967,6 +1056,31 @@ mod tests {
         );
         w.require_keyframe();
         assert_eq!(w.repair_cursor, None);
+    }
+    #[test]
+    fn fast_continuation_is_once_per_head_and_requires_an_observed_ninth_hole() {
+        let mut w = Window::new(100_000).unwrap();
+        let packet = |part| Header {
+            sequence: 100 + u32::from(part),
+            parts: 30,
+            ..h(1, part, true)
+        };
+        w.push(packet(18), b"x", 10).unwrap();
+        let mut last = 0;
+        assert_eq!(w.poll_repair(2100, None, &mut last).1, 8);
+        let fast = || Some((500, 100));
+        assert_eq!(w.repair_wake(last, fast), Some(3100));
+        assert_eq!(w.repair_wake(last, || Some((1500, 500))), Some(4600));
+        assert_eq!(w.repair_wake(last, || Some((500, 501))), Some(6100));
+        assert_eq!(w.repair_wake(last, || None), Some(12100));
+        let (page, n) = w.poll_repair(3100, Some(3100), &mut last);
+        assert_eq!(n, 8);
+        assert_eq!(page, [100, 108, 109, 110, 111, 112, 113, 114]);
+        assert_eq!(w.repair_wake(last, fast), Some(7100));
+        w.require_keyframe();
+        w.push(packet(8), b"x", 4000).unwrap();
+        assert_eq!(w.poll_repair(6100, None, &mut last).1, 8);
+        assert_eq!(w.repair_wake(last, fast), Some(10100));
     }
     #[test]
     fn empty_repair_wake_advances_timer_but_plain_ack_does_not() {

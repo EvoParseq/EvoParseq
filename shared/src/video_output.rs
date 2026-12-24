@@ -554,7 +554,7 @@ impl Queue {
             .front()
             .is_some_and(|next| next.picture && next.present_at.is_none_or(|at| at <= now))
     }
-    // Only the Windows native AV1 adapter opts into this policy. Use the
+    // Only the Windows native adapter opts into this policy. Use the
     // existing enqueue timestamp, never a new wake or a decoded-frame queue.
     #[cfg(any(windows, test))]
     pub fn schedule_av1(&mut self, target: Option<Instant>) {
@@ -565,6 +565,13 @@ impl Queue {
                     self.report.av1_arrival_gaps += 1;
                 }
             }
+        }
+        self.schedule_native(target);
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn schedule_native(&mut self, target: Option<Instant>) {
+        if let Some(frame) = self.frames.back_mut().filter(|f| f.picture) {
             // Let the first random access picture initialize immediately.
             // For steady state keep the actual audio target when close.
             // Limit the scheduled offset to half a 60 Hz interval, including
@@ -1102,6 +1109,22 @@ mod tests {
             q.report.frames_presented += 1;
         }
         assert_eq!(q.report.av1_arrival_gaps, 1);
+        for codec in [
+            crate::video_stream::Codec::H264,
+            crate::video_stream::Codec::Hevc,
+        ] {
+            let mut native = Queue::default();
+            assert!(native.submit_codec(vec![1], true, true, 0, codec));
+            native.set_last_packet(0, true);
+            native.frames.front_mut().unwrap().queued_at = now;
+            let target = Some(now + Duration::from_millis(24));
+            native.schedule_native(target);
+            assert_eq!(native.decode_wait(now), None);
+            native.report.frames_presented = 1;
+            native.schedule_native(target);
+            assert_eq!(native.decode_wait(now), Some(Duration::from_millis(6)));
+            assert_eq!(native.report.av1_arrival_gaps, 0);
+        }
         let mut scheduled = Queue::default();
         scheduled.report.frames_presented = 1;
         assert!(scheduled.submit_codec(vec![1], true, true, 0, crate::video_stream::Codec::Av1));

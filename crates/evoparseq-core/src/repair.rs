@@ -401,19 +401,24 @@ impl Repair {
             } else {
                 s.header.part
             };
-            // Short measured paths can afford one more ACK observation, but never
+            // Short measured paths can require stronger evidence, but never
             // hold back a key frame or a repair close to its deadline.
             let guard = self.frame_period_us != 0
                 && !s.header.keyframe
                 && (1..=4_000).contains(&rtt)
                 && s.expires().saturating_sub(now) > rtt + 13_000;
-            // On sub-millisecond links one more received successor helps
-            // distinguish reordering within a burst. No extra timer or ACK.
-            let evidence = if rtt <= 1_000 { 3 } else { 2 };
+            // In addition to newest, require five successors on a 1ms
+            // path. Relax by one per ms as the retry flight grows.
+            let evidence = match rtt {
+                0..=1000 => 5,
+                1001..=2000 => 4,
+                2001..=3000 => 3,
+                _ => 2,
+            };
             let bitmap = (stop.saturating_sub(65)..stop).rev().filter(|i| {
                 let seq = base.wrapping_add(u32::from(*i));
                 let distance = latest.wrapping_sub(seq);
-                // The latest packet plus two real successors, even across wrap.
+                // Count only real successors, even across wrap.
                 (2..=64).contains(&distance)
                     && !ack.contains(seq)
                     && (!guard
@@ -953,7 +958,7 @@ mod tests {
 
     #[test]
     fn inferred_video_repair_requires_received_successors_only_with_slack() {
-        let plan = |live, key, now, rtt, previous, missing: &[u32]| {
+        let check = |live, key, now, rtt, newest, previous, missing: &[u32]| {
             let mut r = Repair {
                 frame_period_us: if live { 16_666 } else { 0 },
                 ..Default::default()
@@ -965,7 +970,7 @@ mod tests {
             let mut q = Outbox::default();
             let request = Request {
                 ack: Ack {
-                    newest: Some(3),
+                    newest: Some(newest),
                     previous,
                 },
                 missing,
@@ -975,10 +980,28 @@ mod tests {
             r.plan_retry(None, request, 3, &mut Vec::new(), Some(&mut q))
                 .unwrap()
         };
+        for (rtt, bits) in [
+            (1000, 5),
+            (1001, 4),
+            (2000, 4),
+            (2001, 3),
+            (3000, 3),
+            (3001, 2),
+            (4000, 2),
+        ] {
+            let previous = (1u64 << bits) - 1;
+            assert!(check(true, false, 1, rtt, 5, previous, &[]));
+            assert!(!check(true, false, 1, rtt, 5, previous - 1, &[]));
+        }
+        let plan = |live, key, now, rtt, previous, missing: &[u32]| {
+            check(live, key, now, rtt, 3, previous, missing)
+        };
         assert!(!plan(true, false, 1, 1000, 0b001, &[]));
         assert!(!plan(true, false, 1, 1000, 0b101, &[]));
-        assert!(plan(true, false, 1, 1000, 0b111, &[]));
-        assert!(plan(true, false, 1, 1001, 0b101, &[]));
+        assert!(!plan(true, false, 1, 1000, 0b111, &[]));
+        assert!(!plan(true, false, 1, 1001, 0b101, &[]));
+        assert!(!plan(true, false, 1, 2001, 0b101, &[]));
+        assert!(plan(true, false, 1, 4000, 0b111, &[]));
         assert!(!plan(true, false, 1, 1000, 0b1111, &[]));
         assert!(plan(true, false, 1, 1000, 0, &[u32::MAX]));
         assert!(plan(false, false, 1, 1000, 0, &[]));

@@ -26,6 +26,7 @@ fn capture_deadlines_do_not_accumulate_sleep_jitter_or_replay_missed_ticks() {
             due = next_capture(due, woke, period);
             assert_eq!(due, start + period * tick);
         }
+        assert_eq!(next_capture(due, due - period / 16, period), due + period);
         assert_eq!(next_capture(due, due + period / 2, period), due + period);
         let late = due + period * 4;
         assert_eq!(next_capture(due, late, period), late + period);
