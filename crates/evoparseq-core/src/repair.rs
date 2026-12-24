@@ -42,6 +42,23 @@ impl Sending {
             .sequence
             .wrapping_sub(u32::from(self.header.part - 1 - i))
     }
+
+    // An untruncated report about a completed unit, with ACK evidence
+    // through its end. These are the last *reported* holes, not proof
+    // that every other original arrived. Never infer a missing suffix.
+    fn closing(&self, request: &Request<'_>) -> bool {
+        let Some((&first, rest)) = request.missing.split_first() else {
+            return false;
+        };
+        let start = self.sequence(0);
+        let within = |id: u32| id.wrapping_sub(start) < u32::from(self.header.parts);
+        rest.len() < 7
+            && within(first)
+            && request.ack.newest.is_some_and(|id| {
+                id == self.header.sequence || crate::protocol::newer(id, self.header.sequence)
+            })
+            && rest.iter().filter(|&&id| within(id)).take(2).count() < 2
+    }
 }
 pub struct Request<'a> {
     pub ack: Ack,
@@ -336,14 +353,17 @@ impl Repair {
         let s = self.history.get_mut(pos).or(current).unwrap();
         let seq = s.sequence(i);
         let data = s.part(i, limit);
+        let closing =
+            completed && queue.as_ref().is_some_and(|q| q.clustered) && s.closing(&request);
         if queue.as_mut().is_some_and(|q| {
-            !q.admit(
+            !q.admit_repair(
                 (crate::protocol::HEADER + data.len()) as u16,
                 &request,
                 origin,
                 completed
                     && request.missing.first() == Some(&seq)
                     && request.now.saturating_sub(s.queued_at_us) >= request.rtt,
+                closing,
             )
         }) {
             return Ok(false);
@@ -356,9 +376,10 @@ impl Repair {
         }
         .encode(data, out)?;
         if let Some(q) = queue {
-            if !q.enqueue(out, s.expires(), Kind::Retry, origin)? {
+            if !q.enqueue(out, s.expires(), Kind::Retry, origin, closing)? {
                 return Ok(false);
             }
+            q.closing_plans += u64::from(closing);
             self.repeat_plans += u64::from(repeated);
         } else {
             s.mark_retry(i);
@@ -508,6 +529,7 @@ pub struct Queued {
     pub kind: Kind,
     pub sequence: u32,
     frame: u32,
+    closing: bool,
     #[cfg(any(all(windows, feature = "host-capture"), test))]
     part: u16,
     #[cfg(any(all(windows, feature = "host-capture"), test))]
@@ -535,6 +557,10 @@ pub struct Outbox {
     // Byte counters only. No additional queued packet or media storage.
     surplus: usize,
     surplus_until: u64,
+    clustered: bool,
+    completion_credit: usize,
+    pub(crate) completion_used: u64,
+    pub(crate) closing_plans: u64,
     reserve_until: u64,
     pub(crate) inferred_deferred: u64,
     pub surplus_used: u64,
@@ -553,6 +579,10 @@ impl Default for Outbox {
             allowance: Self::BURST,
             surplus: 0,
             surplus_until: 0,
+            clustered: false,
+            completion_credit: 0,
+            completion_used: 0,
+            closing_plans: 0,
             reserve_until: 0,
             inferred_deferred: 0,
             surplus_used: 0,
@@ -567,18 +597,27 @@ impl Default for Outbox {
 }
 impl Outbox {
     const BURST: usize = 4 * (MAX_DATAGRAM + 64);
+    const EXTRA: usize = Self::BURST / 2;
+
+    pub(crate) fn set_clustered(&mut self, enabled: bool) {
+        self.clustered = enabled;
+        if !enabled {
+            self.completion_credit = 0;
+        }
+    }
 
     // Charge the actual candidate size before marking it attempted.
     // Only first repairs of explicitly reported clusters or the oldest
     // completed dependency on short paths can use recent overflow.
     // Admission, pacing and arrival checks still
     // apply, including the primary-video priority and the four-entry limit.
-    fn admit(
+    fn admit_repair(
         &mut self,
         datagram: u16,
         request: &Request<'_>,
         origin: RetryOrigin,
         head: bool,
+        closing: bool,
     ) -> bool {
         let wire = usize::from(datagram) + 64;
         let needed = wire.saturating_sub(self.allowance);
@@ -591,16 +630,28 @@ impl Outbox {
             self.inferred_deferred += 1;
             return false;
         }
-        let selective = origin == RetryOrigin::Explicit && (1..=25_000).contains(&request.rtt);
+        let short = (1..=25_000).contains(&request.rtt);
+        let selective = origin == RetryOrigin::Explicit && short;
+        // Keep one packet of the extension for a short final report.
+        let completion = if closing {
+            self.completion_credit
+        } else if head && request.missing.len() >= 2 {
+            self.completion_credit.saturating_sub(MAX_DATAGRAM + 64)
+        } else {
+            0
+        };
         if needed > 0
             && !self.is_full()
-            && selective
-            && (request.missing.len() >= 2 || head)
+            && (selective && (request.missing.len() >= 2 || head || closing)
+                || (closing && origin == RetryOrigin::Repeat && short))
             && request.now < self.surplus_until
-            && self.surplus >= needed
+            && self.surplus + completion >= needed
         {
+            let extra = needed.saturating_sub(self.surplus);
             self.allowance += needed;
-            self.surplus -= needed;
+            self.surplus -= needed - extra;
+            self.completion_credit -= extra;
+            self.completion_used += extra as u64;
             self.surplus_used += needed as u64;
         }
         let admitted = self.can_plan(datagram);
@@ -627,6 +678,7 @@ impl Outbox {
         self.queue.is_empty()
     }
     pub fn clear(&mut self) {
+        self.set_clustered(false);
         self.surplus = 0;
         self.reserve_until = 0;
         self.queue.clear();
@@ -639,7 +691,7 @@ impl Outbox {
             .any(|p| p.kind == Kind::Retry && p.sequence == sequence)
     }
     pub fn push(&mut self, bytes: &[u8], expires: u64, kind: Kind) -> Result<bool> {
-        self.enqueue(bytes, expires, kind, RetryOrigin::Explicit)
+        self.enqueue(bytes, expires, kind, RetryOrigin::Explicit, false)
     }
     fn enqueue(
         &mut self,
@@ -647,6 +699,7 @@ impl Outbox {
         expires: u64,
         kind: Kind,
         origin: RetryOrigin,
+        closing: bool,
     ) -> Result<bool> {
         debug_assert!(origin == RetryOrigin::Explicit || kind == Kind::Retry);
         let (header, _) = Header::decode(bytes)?;
@@ -666,6 +719,9 @@ impl Outbox {
             .queue
             .iter()
             .position(|p| {
+                if (closing || p.closing) && p.frame != header.frame {
+                    return crate::protocol::newer(p.frame, header.frame);
+                }
                 p.expires > expires
                     || (p.expires == expires && kind == Kind::Retry && p.kind == Kind::Parity)
             })
@@ -679,6 +735,7 @@ impl Outbox {
                 kind,
                 sequence: header.sequence,
                 frame: header.frame,
+                closing,
                 #[cfg(any(all(windows, feature = "host-capture"), test))]
                 part: header.part,
                 #[cfg(any(all(windows, feature = "host-capture"), test))]
@@ -700,12 +757,19 @@ impl Outbox {
         self.allowance = earned.min(Self::BURST);
         if now >= self.surplus_until {
             self.surplus = 0;
+            self.completion_credit = 0;
             self.surplus_until = now.saturating_add(50_000);
         }
-        self.surplus = self
-            .surplus
-            .saturating_add(earned - self.allowance)
-            .min(2 * (MAX_DATAGRAM + 64));
+        let overflow = self.surplus.saturating_add(earned - self.allowance);
+        self.surplus = overflow.min(Self::EXTRA);
+        // Only previously discarded 1/8 earnings. The ordinary surplus
+        // fills first, and both accounts expire on the same fixed tick.
+        if self.clustered {
+            self.completion_credit = self
+                .completion_credit
+                .saturating_add(overflow - self.surplus)
+                .min(Self::EXTRA);
+        }
         self.retry_credit = self
             .retry_credit
             .saturating_add(wire / 4)
@@ -1390,6 +1454,92 @@ mod tests {
     }
 
     #[test]
+    fn completion_budget_only_spends_overflow_for_the_oldest_observed_dependency() {
+        let mut r = Repair::default();
+        let mut unit = sending(0, 5);
+        unit.header.sequence = 2; // The first two parts straddle sequence wrap.
+        r.finish(unit);
+        let mut q = Outbox::default();
+        q.set_clustered(true);
+        let mut packet = vec![];
+        let wire = crate::protocol::HEADER + 3 + 64;
+        // Fill both surplus accounts using only 1/8 earnings.
+        q.original_sent(8 * (Outbox::EXTRA + wire), 10);
+        assert_eq!((q.surplus, q.completion_credit), (Outbox::EXTRA, wire));
+        q.allowance = 0;
+        q.surplus = 0;
+        let later = sending(1, 4);
+        Header {
+            part: 0,
+            ..later.header
+        }
+        .encode(b"fec", &mut packet)
+        .unwrap();
+        assert!(q.push(&packet, 180_000, Kind::Parity).unwrap());
+        let mut plan = |q: &mut Outbox, newest, missing: &[u32]| {
+            r.plan_retry(
+                None,
+                Request {
+                    ack: Ack {
+                        newest: Some(newest),
+                        previous: 0,
+                    },
+                    missing,
+                    now: 10_000,
+                    rtt: 5_000,
+                },
+                3,
+                &mut packet,
+                Some(q),
+            )
+            .unwrap()
+        };
+        assert!(!plan(&mut q, 1, &[u32::MAX]));
+        assert!(!plan(&mut q, 2, &[u32::MAX, 0, 1]));
+        assert!(!plan(
+            &mut q,
+            110,
+            &[u32::MAX, 100, 101, 102, 103, 104, 105, 106]
+        ));
+        assert!(plan(&mut q, 110, &[u32::MAX, 0, 100]));
+        assert_eq!(q.queue[0].sequence, u32::MAX);
+        assert!(q.queue[1].kind == Kind::Parity);
+        assert_eq!(
+            (q.allowance, q.completion_credit, q.closing_plans),
+            (0, 0, 1)
+        );
+        assert_eq!(q.completion_used, wire as u64);
+        assert!(!plan(&mut q, 110, &[0]));
+    }
+
+    #[test]
+    fn overflow_cannot_renew_itself_or_escape_the_fixed_epoch() {
+        let mut q = Outbox::default();
+        q.set_clustered(true);
+        q.original_sent(100_000, 1);
+        assert_eq!(q.completion_credit, Outbox::EXTRA);
+        q.allowance = 0;
+        q.surplus = 0;
+        let req = Request {
+            ack: Ack::default(),
+            missing: &[1, 2],
+            now: 49_999,
+            rtt: 5_000,
+        };
+        assert!(!q.admit_repair(1100, &req, RetryOrigin::Explicit, false, false));
+        assert!(q.admit_repair(1100, &req, RetryOrigin::Explicit, true, false));
+        q.allowance = 0;
+        assert!(!q.admit_repair(1100, &req, RetryOrigin::Explicit, true, false));
+        let expired = Request { now: 50_001, ..req };
+        assert!(!q.admit_repair(1100, &expired, RetryOrigin::Explicit, true, true));
+        q.original_sent(8, 50_001);
+        assert_eq!((q.allowance, q.completion_credit), (1, 0));
+        q.original_sent(100_000, 50_002);
+        q.set_clustered(false);
+        assert_eq!(q.completion_credit, 0);
+    }
+
+    #[test]
     fn depleted_cluster_protects_one_earned_repair_without_expanding_credit() {
         let mut q = Outbox {
             allowance: 0,
@@ -1401,15 +1551,15 @@ mod tests {
             rtt: 5000,
             now: 20,
         };
-        assert!(!q.admit(1000, &req, RetryOrigin::Explicit, true));
+        assert!(!q.admit_repair(1000, &req, RetryOrigin::Explicit, true, false));
         assert_eq!(q.reserve_until, 5020);
         q.original_sent(8 * 1064, 21);
         req.missing = &[];
         req.now = 5019;
-        assert!(!q.admit(1000, &req, RetryOrigin::Inferred, false));
+        assert!(!q.admit_repair(1000, &req, RetryOrigin::Inferred, false, false));
         assert_eq!((q.allowance, q.inferred_deferred), (1064, 1));
         req.now = 5020;
-        assert!(q.admit(1000, &req, RetryOrigin::Inferred, false));
+        assert!(q.admit_repair(1000, &req, RetryOrigin::Inferred, false, false));
         q.clear();
         assert_eq!(q.reserve_until, 0);
     }
@@ -1458,18 +1608,18 @@ mod tests {
             rtt: 4000,
             now: 20,
         };
-        assert!(!q.admit(1000, &req, RetryOrigin::Repeat, true));
+        assert!(!q.admit_repair(1000, &req, RetryOrigin::Repeat, true, false));
         req.missing = &[1];
-        assert!(!q.admit(1000, &req, RetryOrigin::Explicit, false));
+        assert!(!q.admit_repair(1000, &req, RetryOrigin::Explicit, false, false));
         req.missing = &[1, 2];
         req.rtt = 25_001;
-        assert!(!q.admit(1000, &req, RetryOrigin::Explicit, true));
+        assert!(!q.admit_repair(1000, &req, RetryOrigin::Explicit, true, false));
         req.rtt = 8000;
-        assert!(q.admit(1000, &req, RetryOrigin::Explicit, false));
+        assert!(q.admit_repair(1000, &req, RetryOrigin::Explicit, false, false));
         assert_eq!((q.allowance, q.surplus_used), (1064, 1064));
         q.allowance = 0;
         req.now = 50010;
-        assert!(!q.admit(1000, &req, RetryOrigin::Explicit, true));
+        assert!(!q.admit_repair(1000, &req, RetryOrigin::Explicit, true, false));
         q.original_sent(1024, 50010);
         assert_eq!((q.allowance, q.surplus), (128, 0));
         q.original_sent(100_000, 51000);

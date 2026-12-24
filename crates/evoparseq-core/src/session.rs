@@ -1616,7 +1616,7 @@ async fn send_monitored(
                         }
                         handoff_peak_us=None;source_peak_us=None;
                         encoder_window=(queued_at_us,0,0,0);
-                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={idr_coalesced} redundant_retries={redundant_retries} stale_repairs={stale_repairs} primary_priority={primary_priority} retries_total={retries_total} retry_wire_bytes={retry_wire_bytes} repeat_plans={repeat_plans} gate_late_peak_us={gate_late_peak_us} limited_plans={limited_plans} inferred_deferred={inferred_deferred} early_lead_us={early_lead_us} burst_credit_bytes={burst_credit_bytes} retired_units={retired_units} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} early_splits={early_splits} early_wakes={early_wakes} early_misses={early_misses} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us} send_wake_peak_us={send_wake_peak_us} capture_hints={capture_hints} spacing_peak_us={spacing_peak_us} fec_rows_saved={fec_saved_rows} late_parity={late_parity} idr_guard_us={idr_guard_us} relay_refreshes={relay_refreshes}",
+                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={idr_coalesced} redundant_retries={redundant_retries} stale_repairs={stale_repairs} primary_priority={primary_priority} retries_total={retries_total} retry_wire_bytes={retry_wire_bytes} repeat_plans={repeat_plans} gate_late_peak_us={gate_late_peak_us} limited_plans={limited_plans} inferred_deferred={inferred_deferred} early_lead_us={early_lead_us} burst_credit_bytes={burst_credit_bytes} closing_plans={closing_plans} completion_credit_bytes={completion_credit_bytes} retired_units={retired_units} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} early_splits={early_splits} early_wakes={early_wakes} early_misses={early_misses} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us} send_wake_peak_us={send_wake_peak_us} capture_hints={capture_hints} spacing_peak_us={spacing_peak_us} fec_rows_saved={fec_saved_rows} late_parity={late_parity} idr_guard_us={idr_guard_us} relay_refreshes={relay_refreshes}",
                             relay_refreshes=crate::diagnostics::active_relay_refreshes(),
                             idr_coalesced=key_requests.coalesced,
                             redundant_retries=outbox.acknowledged,
@@ -1632,6 +1632,8 @@ async fn send_monitored(
                             inferred_deferred=outbox.inferred_deferred,
                             early_lead_us=gate_timing.early_lead,
                             burst_credit_bytes=std::mem::take(&mut outbox.surplus_used),
+                            closing_plans=std::mem::take(&mut outbox.closing_plans),
+                            completion_credit_bytes=std::mem::take(&mut outbox.completion_used),
                             retired_units=repair.retired,
                             capture_hints=pressure.hints,
                             spacing_peak_us=pressure.peak,
@@ -1813,6 +1815,7 @@ async fn send_monitored(
                 let (report,remote)=Feedback::decode_with(payload,link.negotiated).context(MediaStage("feedback_decode"))?;let old=controller.bitrate();let now=start.elapsed().as_micros() as u64;
                 let observation=crate::link::Observation{local:link.sample(now),remote};
                 controller.feedback_on(report,now,Some(header.sequence),observation).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=feedback_window"))?;repair.level(controller.parity_rows(),now);
+                outbox.set_clustered(controller.clustered_repairs(now));
                 outbox.acknowledge(report.ack);
                 repair.observe_delivery(report.ack);
                 if !report.request_idr {

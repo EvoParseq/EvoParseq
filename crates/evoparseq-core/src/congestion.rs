@@ -414,6 +414,16 @@ impl Controller {
     pub fn parity_rows(&self) -> u8 {
         self.parity_rows
     }
+    // A report repeating the same NACK cannot refresh last_cluster. A link
+    // label alone never unlocks the extra part of the earned repair budget.
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub(crate) fn clustered_repairs(&self, now: u64) -> bool {
+        self.parity_rows == 2
+            && self
+                .last_cluster
+                .is_some_and(|at| now.saturating_sub(at) < 100_000)
+            && self.repair_rtt() <= 25_000
+    }
     pub fn queued(&mut self, delay: u64, now: u64) {
         if self
             .pacing_at
@@ -1368,6 +1378,24 @@ mod tests {
         c.feedback(report(1), 200000).unwrap();
         assert_eq!(c.rate, 36_000_000);
     }
+    #[test]
+    fn repair_extension_requires_recent_cluster_and_short_measured_flight() {
+        let mut c = Controller::new(50_000_000, 0).unwrap();
+        c.last_cluster = Some(1);
+        c.parity_rows = 2;
+        assert!(!c.clustered_repairs(1));
+        c.min_rtt = Some(4000);
+        c.rtt = 5000;
+        c.variation = 1000;
+        assert!(c.clustered_repairs(100_000));
+        assert!(!c.clustered_repairs(100_001));
+        c.rtt = 24_000;
+        assert!(!c.clustered_repairs(2));
+        c.rtt = 4000;
+        c.parity_rows = 1;
+        assert!(!c.clustered_repairs(3));
+    }
+
     #[test]
     fn protection_tracks_unit_cost_clusters_and_retry_latency() {
         let mut c = Controller::new(100_000_000, 0).unwrap();
