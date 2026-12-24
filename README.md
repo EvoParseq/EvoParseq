@@ -10,8 +10,7 @@ paired host public keys through an Iced interface, with light/dark themes and
 translucent session controls. No account login is required.
 
 This README describes `evoparsec-next`, the foundation for
-EvoParseq's next evolution. The products on this branch are the **Windows client
-and host**. Earlier Parsec/Phaze clients and Linux/Android applications belong
+EvoParseq's next evolution. This preview includes a **Windows host** and clients for **Windows and [Linux](linux/README.md)**. Earlier Parsec/Phaze clients and Linux/Android applications belong
 to the previous product direction; they are being retired here as part of the
 [branch refactor](docs/BRANCH_REFACTOR.md). Reusable media and platform backends
 are retained for future ports. Other branches and published releases are
@@ -63,7 +62,7 @@ settings, confirmed applied state and unavailable measurements.
 
 ## Try the Windows client and host
 
-Download the matching client ZIP and host MSI from the [public preview](https://github.com/EvoParseq/EvoParseq/releases/tag/v1.0.0-pre-alpha.2). For development builds, download matching artifacts from successful [GitHub Actions runs](https://github.com/EvoParseq/EvoParseq/actions)
+Download the matching Windows client ZIP, host MSI or Linux Flatpak from the [public preview](https://github.com/EvoParseq/EvoParseq/releases/tag/v1.0.0-pre-alpha.3). For development builds, download matching artifacts from successful [GitHub Actions runs](https://github.com/EvoParseq/EvoParseq/actions)
 for this branch/PR:
 
 | Artifact | Executable | Guide |
@@ -243,7 +242,7 @@ The Windows client and host share the independent product version in [VERSION_NE
 
 A background, metadata-only GitHub check runs once when the client or ordinary-user tray starts; Check for updates retries manually. Checks never install, execute or replace files, and do not run in the service/media path. Downloads and release notes open in the browser. Close the client before replacing its ZIP installation. Run the new host MSI to upgrade while preserving identities, pairing, settings and logs; uninstall remains destructive as documented.
 
-Native previews use `v1.0.0-pre-alpha.2`-style tags and GitHub prerelease status. The first release-body line must be `<!-- evoparseq-native-release:1 -->`. Use **EvoParseq-Client-v<version>-win64.zip** and **EvoParseq-Host-v<version>-win64.msi**. Users of next.38 need a one-time manual upgrade.
+Native previews use `v1.0.0-pre-alpha.3`-style tags and GitHub prerelease status. The first release-body line must be `<!-- evoparseq-native-release:1 -->`. Use **EvoParseq-Client-v<version>-win64.zip**, **EvoParseq-Host-v<version>-win64.msi** and **EvoParseq-Linux-v<version>-x86_64.flatpak**. Users of next.38 need a one-time manual upgrade.
 
 For the same numeric version the updater orders Next, pre-alpha, alpha, beta, rc and stable in that sequence. Preview numbers are compared numerically. Stable installations ignore previews. Legacy releases remain separate. Failed requests, rate limits and truncated catalogs remain an unknown check result. HTTPS uses Windows WinHTTP with certificate validation, bounded metadata and no redirects. GitHub API calls are unauthenticated public requests.
 
