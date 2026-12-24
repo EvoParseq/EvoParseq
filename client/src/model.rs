@@ -71,10 +71,12 @@ impl Host {
             !key.trim().is_empty() && key.len() <= 512,
             "Enter a valid host public key"
         );
-        let public_key = if key.trim().starts_with(evoparseq_core::secure::KEY_PREFIX) {
-            evoparseq_core::secure::Peer::parse(key.trim())?.to_string()
+        let key = key.trim();
+        let text = evoparseq_core::pairing_qr::pairing_text(key);
+        let public_key = if text != key || text.starts_with(evoparseq_core::secure::KEY_PREFIX) {
+            evoparseq_core::secure::Peer::parse(text)?.to_string()
         } else {
-            PublicKey::parse(key.trim())
+            PublicKey::parse(key)
                 .context("Enter a valid host public key")?
                 .to_hex()
         };
@@ -344,6 +346,20 @@ mod tests {
         assert_eq!(key.len(), 459);
         let host = Host::new("Studio", &key).unwrap();
         assert_eq!(host.public_key, key);
+        let message = format!("EvoParseq public key: {key}");
+        assert_eq!(
+            Host::new("Studio", &format!(" {message}\r\n"))
+                .unwrap()
+                .public_key,
+            key
+        );
+        for invalid in [
+            format!("{message}!"),
+            format!("Other {key}"),
+            format!("EvoParseq public key: {}", "0".repeat(64)),
+        ] {
+            assert!(Host::new("Studio", &invalid).is_err());
+        }
         let mut book = Book::default();
         book.add(host).unwrap();
         book.validate().unwrap();

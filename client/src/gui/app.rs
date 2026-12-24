@@ -19,6 +19,7 @@ pub struct App {
     pub live_video: desktop::VideoDraft,
     pub live_slice_rows: u32,
     pub public: String,
+    pub pairing_qr: Option<evoparseq_core::pairing_qr::PairingQr>,
     pub log_path: PathBuf,
     logging_initialized: bool,
     identity: PathBuf,
@@ -86,6 +87,7 @@ pub enum Message {
     Save,
     Appearance(Appearance),
     CopyKey,
+    ToggleQr,
     CopyHost,
     Connect,
     ConnectTo(usize),
@@ -234,6 +236,7 @@ pub fn run() -> Result<()> {
             live_video: desktop::VideoDraft::new(&book),
             live_slice_rows: book.slice_rows,
             book: book.clone(),
+            pairing_qr: None,
             public: public.clone(),
             log_path: log_path.clone(),
             logging_initialized,
@@ -330,6 +333,7 @@ impl App {
             live_video: desktop::VideoDraft::new(&book),
             live_slice_rows: book.slice_rows,
             book,
+            pairing_qr: None,
             public: evoparseq_core::secure::Identity::generate()
                 .public
                 .to_string(),
@@ -991,6 +995,7 @@ impl App {
                 }
             }
             Message::Navigate(page) => {
+                self.pairing_qr = None;
                 if page == Page::Settings {
                     #[cfg(target_os = "linux")]
                     {
@@ -1082,6 +1087,18 @@ impl App {
                     self.edit.error = None;
                 } else {
                     self.error("Computer is no longer available");
+                }
+            }
+            Message::ToggleQr => {
+                if self.pairing_qr.take().is_none() {
+                    match evoparseq_core::pairing_qr::PairingQr::new(&self.public) {
+                        Ok(qr) => {
+                            let task = self.update(Message::Navigate(Page::Identity));
+                            self.pairing_qr = Some(qr);
+                            return task;
+                        }
+                        Err(error) => self.error(error),
+                    }
                 }
             }
             Message::CopyKey => return iced::clipboard::write(self.public.clone()),
@@ -1436,6 +1453,23 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let app = App::fixture(dir.clone(), Book::default(), window::Id::unique());
         (app, dir)
+    }
+    #[test]
+    fn sharing_public_key_is_explicit_and_dismissible() {
+        let (mut app, dir) = fixture();
+        let original = app.public.clone();
+        let compact = crate::desktop::compact_key(&original);
+        assert_eq!(compact.chars().count(), 11);
+        assert!(compact.ends_with(&original[original.len() - 5..]));
+        for visible in [true, false, true] {
+            assert_eq!(app.public, original);
+            let _ = app.update(Message::ToggleQr);
+            assert_eq!(app.pairing_qr.is_some(), visible);
+            let _ = view::view(&app, app.main);
+        }
+        let _ = app.update(Message::Navigate(Page::Identity));
+        assert!(app.pairing_qr.is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn restored_size_is_validated_debounced_and_flushed_on_close() {
