@@ -11,8 +11,8 @@ use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop,
     globals::{GlobalListContents, registry_queue_init},
     protocol::{
-        wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_registry, wl_seat, wl_subcompositor,
-        wl_subsurface, wl_surface,
+        wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm,
+        wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
     },
 };
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
@@ -244,7 +244,10 @@ fn feedback_late_visible_reply_and_unsampled_commit_break_coverage_independently
     assert_eq!((f.visible_intervals, f.visible_gaps), (2, 0));
     assert_eq!(f.pending(), 0);
 }
+#[path = "wayland/pointer.rs"]
+mod pointer;
 struct State {
+    cursor: pointer::Cursor,
     feedback: Feedback,
     target: wl_surface::WlSurface,
     layout: Option<crate::stream_layout::Layout>,
@@ -308,6 +311,12 @@ impl Native {
         let presentation = globals.bind(q, 1..=1, ()).ok();
         let idle = globals.bind(q, 1..=1, ()).ok();
         let mut state = State {
+            cursor: pointer::Cursor::new(
+                &connection,
+                &compositor,
+                globals.bind(q, 1..=1, ()).ok(),
+                q,
+            ),
             feedback: Default::default(),
             target,
             layout,
@@ -493,6 +502,7 @@ impl Native {
                 (),
             ));
         }
+        self.state.cursor.update(&self.state, &self.queue.handle());
         self.connection.flush()?;
         Ok(())
     }
@@ -532,6 +542,9 @@ impl Drop for Native {
         }
     }
 }
+delegate_noop!(State:ignore wl_shm::WlShm);
+delegate_noop!(State:ignore wl_shm_pool::WlShmPool);
+delegate_noop!(State:ignore wl_buffer::WlBuffer);
 delegate_noop!(State:ignore wp_viewporter::WpViewporter);
 delegate_noop!(State:ignore wp_viewport::WpViewport);
 delegate_noop!(State:ignore wl_subcompositor::WlSubcompositor);
@@ -637,6 +650,8 @@ events!(wl_seat, WlSeat, |s, seat, event, q| {
                 s.pointer = Some(pointer);
             }
         } else if let Some(pointer) = s.pointer.take() {
+            s.cursor.enter(None);
+            s.pointer_inside = false;
             if let Some(lock) = s.lock.take() {
                 lock.destroy();
             }
@@ -745,6 +760,7 @@ events!(wl_keyboard, WlKeyboard, |s, keyboard, event, _q| {
 events!(locked, ZwpLockedPointerV1, |s, lock, event, _q| {
     if s.lock.as_ref() == Some(lock) {
         s.locked = matches!(event, locked::Event::Locked);
+        s.cursor.invalidate();
         if !s.locked {
             s.window.panel.release();
         }
@@ -791,10 +807,16 @@ events!(wl_pointer, WlPointer, |s, pointer, event, _q| {
     }
     let panel = &s.window.panel;
     match &event {
-        wl_pointer::Event::Enter { surface, .. } => {
-            s.pointer_inside = surface.id().protocol_id() == s.target.id().protocol_id()
+        wl_pointer::Event::Enter {
+            surface, serial, ..
+        } => {
+            s.pointer_inside = surface.id().protocol_id() == s.target.id().protocol_id();
+            s.cursor.enter(s.pointer_inside.then_some(*serial));
         }
-        wl_pointer::Event::Leave { .. } => s.pointer_inside = false,
+        wl_pointer::Event::Leave { .. } => {
+            s.pointer_inside = false;
+            s.cursor.enter(None);
+        }
         _ => {}
     }
     if !s.pointer_inside {
@@ -981,6 +1003,31 @@ fn isolated_linux_wayland_session() {
             });
             assert_eq!(session.panel.state().buttons, expected);
         }
+        let cursor = &video.state.cursor;
+        cursor.update(&video.state, &q);
+        cursor.update(&video.state, &q);
+        session.panel.change(|s| s.input = RELATIVE);
+        cursor.update(&video.state, &q);
+        session.panel.change(|s| s.input = ABSOLUTE);
+        *session.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
+            cursor_revision: Some(9),
+            cursor_shape: Some(2),
+            ..Default::default()
+        });
+        cursor.update(&video.state, &q);
+        *session.panel.cursor_image.lock().unwrap() = Some((
+            9,
+            evoparseq_core::cursor_image::Image {
+                width: 1,
+                height: 1,
+                hotspot: (0, 0),
+                color: vec![0, 0, 0, 255],
+                mask: vec![0; 4],
+            },
+        ));
+        session.panel.cursor_ack.store(9, Ordering::Release);
+        cursor.update(&video.state, &q);
+        video.queue.roundtrip(&mut video.state).unwrap();
     }
     let desktop = window.panel.desktop.get().unwrap();
     crate::clipboard::attach(&window, &native.connection);
