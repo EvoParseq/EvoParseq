@@ -253,6 +253,7 @@ struct State {
     layout: Option<crate::stream_layout::Layout>,
     pointer_inside: bool,
     local: bool,
+    position: Option<(f64, f64)>,
     window: Arc<Window>,
     size: (u32, u32),
     source: (u32, u32),
@@ -322,6 +323,7 @@ impl Native {
             layout,
             pointer_inside: layout.is_none(),
             local: false,
+            position: None,
             window,
             size: layout.map_or((source.0.min(1280), source.1.min(720)), |l| l.video_size()),
             source,
@@ -652,6 +654,7 @@ events!(wl_seat, WlSeat, |s, seat, event, q| {
         } else if let Some(pointer) = s.pointer.take() {
             s.cursor.enter(None);
             s.pointer_inside = false;
+            s.position = None;
             if let Some(lock) = s.lock.take() {
                 lock.destroy();
             }
@@ -809,6 +812,27 @@ fn absolute(
         drag,
     )
 }
+// Re-evaluate the last surface position for clicks after a focus or mode reset.
+// A drag may finish at the boundary, but a new press in a bar stays local.
+fn pointer_target(s: &State, input: u8, buttons: u8) -> (bool, Option<(u16, u16)>) {
+    let Some((x, y)) = s.position else {
+        return (true, None);
+    };
+    if s.layout
+        .is_some_and(|l| l.local(iced::Point::new(x as f32, y as f32)))
+    {
+        return (true, None);
+    }
+    if input != ABSOLUTE {
+        return (false, None);
+    }
+    let y = y - s.layout.map_or(0., |l| l.caption() as f64);
+    match absolute(s.source, s.size, x, y, false) {
+        Some(point) => (false, Some(point)),
+        None if buttons != 0 => (true, absolute(s.source, s.size, x, y, true)),
+        None => (true, None),
+    }
+}
 events!(wl_pointer, WlPointer, |s, pointer, event, _q| {
     if s.pointer.as_ref() != Some(pointer) {
         return;
@@ -818,11 +842,13 @@ events!(wl_pointer, WlPointer, |s, pointer, event, _q| {
         wl_pointer::Event::Enter {
             surface, serial, ..
         } => {
+            s.position = None;
             s.pointer_inside = surface.id().protocol_id() == s.target.id().protocol_id();
             s.cursor.enter(s.pointer_inside.then_some(*serial));
         }
         wl_pointer::Event::Leave { .. } => {
             s.pointer_inside = false;
+            s.position = None;
             s.cursor.enter(None);
         }
         _ => {}
@@ -841,10 +867,11 @@ events!(wl_pointer, WlPointer, |s, pointer, event, _q| {
         ..
     } = &event
     {
-        s.local = s
-            .layout
-            .is_some_and(|l| l.local(iced::Point::new(*surface_x as f32, *surface_y as f32)));
+        s.position = Some((*surface_x, *surface_y));
     }
+    let current = panel.state();
+    let (local, point) = pointer_target(s, current.input, current.buttons);
+    s.local = local;
     let release = matches!(
         &event,
         wl_pointer::Event::Button {
@@ -852,33 +879,11 @@ events!(wl_pointer, WlPointer, |s, pointer, event, _q| {
             ..
         }
     );
-    let current = panel.state();
-    if !s.focused || current.input == 0 || (s.local && !s.locked && !release) {
+    if !s.focused || current.input == 0 {
         return;
     }
     match event {
-        wl_pointer::Event::Motion {
-            surface_x,
-            surface_y,
-            ..
-        }
-        | wl_pointer::Event::Enter {
-            surface_x,
-            surface_y,
-            ..
-        } if current.input == ABSOLUTE => {
-            let y = surface_y - s.layout.map_or(0., |l| l.caption() as f64);
-            let inside = absolute(s.source, s.size, surface_x, y, false);
-            s.local = inside.is_none();
-            // A held button can reach the last video pixel, but clicks
-            // starting in the bars stay local. Releases always pass through.
-            let point = inside.or_else(|| {
-                if current.buttons != 0 {
-                    absolute(s.source, s.size, surface_x, y, true)
-                } else {
-                    None
-                }
-            });
+        wl_pointer::Event::Motion { .. } | wl_pointer::Event::Enter { .. } => {
             if let Some((x, y)) = point {
                 panel.change(|v| {
                     if v.input == ABSOLUTE {
@@ -888,6 +893,7 @@ events!(wl_pointer, WlPointer, |s, pointer, event, _q| {
                 });
             }
         }
+        _ if local && !s.locked && !release => return,
         wl_pointer::Event::Button {
             button,
             state: WEnum::Value(state),
@@ -901,9 +907,14 @@ events!(wl_pointer, WlPointer, |s, pointer, event, _q| {
             };
             panel.change(|v| {
                 if state == wl_pointer::ButtonState::Pressed {
-                    if v.input != ABSOLUTE || (v.x != 0 && v.y != 0) {
-                        v.buttons |= bit;
+                    if v.input == ABSOLUTE {
+                        let Some((x, y)) = point else {
+                            return;
+                        };
+                        v.x = x;
+                        v.y = y;
                     }
+                    v.buttons |= bit;
                 } else {
                     v.buttons &= !bit
                 }
@@ -1277,6 +1288,7 @@ fn isolated_linux_wayland_session() {
             .expect("Mutter virtual pointer");
         native.state.focused = true;
         native.state.pointer_inside = true;
+        let (width, height) = native.state.size;
         window.panel.change(|s| s.input = ABSOLUTE);
         let mut dispatch = |event| {
             <State as Dispatch<wl_pointer::WlPointer, ()>>::event(
@@ -1290,10 +1302,11 @@ fn isolated_linux_wayland_session() {
         };
         dispatch(wl_pointer::Event::Motion {
             time: 0,
-            surface_x: 640.,
-            surface_y: 360.,
+            surface_x: f64::from(width) / 2.,
+            surface_y: f64::from(height) / 2.,
         });
         assert!(window.panel.state().x > 0);
+        window.panel.release();
         for (button, mask) in [(272, 1), (273, 2), (274, 4), (275, 0)] {
             for (state, expected) in [
                 (wl_pointer::ButtonState::Pressed, mask),
