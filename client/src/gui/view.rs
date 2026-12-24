@@ -491,6 +491,42 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
             ..Default::default()
         })
     ];
+    let main: Element<'_, Message> = if let Some(notice) = app.updates.notice() {
+        use evoparseq_core::updates;
+        let dialog = container(card(
+            column![
+                title("Update available", 22),
+                text(notice).size(16),
+                subtitle(updates::MANUAL, p),
+                row![
+                    action("Later", Some(Message::DismissUpdate), p, false),
+                    action(
+                        updates::CHANGELOG,
+                        Some(Message::OpenUpdate(false)),
+                        p,
+                        false
+                    ),
+                    action(updates::DOWNLOAD, Some(Message::OpenUpdate(true)), p, true)
+                ]
+                .spacing(8)
+            ]
+            .spacing(18),
+            p,
+        ))
+        .max_width(530);
+        iced::widget::stack![
+            main,
+            iced::widget::opaque(container(dialog).center(Length::Fill).style(|_| {
+                container::Style {
+                    background: Some(iced::Color::from_rgba(0., 0., 0., 0.46).into()),
+                    ..Default::default()
+                }
+            }))
+        ]
+        .into()
+    } else {
+        main.into()
+    };
     let body: Element<'_, Message> = container(
         column![
             container(caption).style(move |_| {
@@ -754,7 +790,7 @@ fn version_updates(app: &App, p: Palette) -> Element<'_, Message> {
                     .style(p.neutral_button())
                     .on_press_maybe(
                         (app.updates.phase != updates::Phase::Checking)
-                            .then_some(Message::CheckUpdates)
+                            .then_some(Message::CheckUpdates(false))
                     ),
             ]
             .spacing(18)

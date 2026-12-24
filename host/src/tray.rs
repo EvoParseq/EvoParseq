@@ -142,8 +142,8 @@ impl State {
             Ok(())
         }
     }
-    fn begin_update(&mut self) {
-        if self.updates.begin() {
+    fn begin_update(&mut self, startup: bool) {
+        if self.updates.begin(startup) {
             match std::thread::Builder::new()
                 .name("release-metadata".into())
                 .spawn(self.adapter.check_update)
@@ -284,7 +284,7 @@ impl State {
     fn action(&mut self, action: usize) -> Result<()> {
         match action {
             VDD => open_release(self.hwnd, VDD_URL)?,
-            CHECK_UPDATE => self.begin_update(),
+            CHECK_UPDATE => self.begin_update(false),
             DOWNLOAD_UPDATE | CHANGELOG => {
                 let url = match (&self.updates.release, action) {
                     (Some(release), DOWNLOAD_UPDATE) => release.download_url.as_str(),
@@ -521,7 +521,7 @@ unsafe extern "system" fn procedure(
             match message {
                 CALLBACK => match (lparam as u32) & 0xffff {
                     WM_CONTEXTMENU | WM_RBUTTONUP => state.menu(),
-                    NIN_SELECT | WM_LBUTTONDBLCLK => state.show(),
+                    NIN_BALLOONUSERCLICK | NIN_SELECT | WM_LBUTTONDBLCLK => state.show(),
                     _ => {}
                 },
                 WM_COMMAND if (wparam >> 16) == BN_CLICKED as usize => {
@@ -534,6 +534,31 @@ unsafe extern "system" fn procedure(
                         context.restore_icon.set(true);
                     }
                     state.refresh();
+                    if let Some(notice) = state.updates.notice() {
+                        state.updates.dismiss();
+                        let mut data = NOTIFYICONDATAW {
+                            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                            hWnd: hwnd,
+                            uID: 1,
+                            uFlags: NIF_INFO,
+                            dwInfoFlags: NIIF_INFO,
+                            ..Default::default()
+                        };
+                        for (to, from) in data
+                            .szInfoTitle
+                            .iter_mut()
+                            .zip("EvoParseq Host - Update available".encode_utf16())
+                        {
+                            *to = from;
+                        }
+                        for (to, from) in data.szInfo.iter_mut().take(255).zip(
+                            format!("{notice} Open Settings to review and download.")
+                                .encode_utf16(),
+                        ) {
+                            *to = from;
+                        }
+                        Shell_NotifyIconW(NIM_MODIFY, &data);
+                    }
                 }
                 _ => {}
             }
@@ -760,7 +785,7 @@ pub fn run(stop_event: Option<&str>) -> Result<()> {
     let hwnd = unsafe { form(&context, &class)? };
     let result: Result<()> = (|| {
         context.state.borrow_mut().refresh();
-        context.state.borrow_mut().begin_update();
+        context.state.borrow_mut().begin_update(true);
         if context.state.borrow_mut().notify(NIM_ADD).is_err() {
             context.restore_icon.set(true);
         }
@@ -926,6 +951,30 @@ mod tests {
             quit: Cell::new(false),
         };
         let hwnd = unsafe { form(&context, &class) }.unwrap();
+        // No icon is registered for this fixture, so the shell cannot display a real notification.
+        {
+            let mut state = context.state.borrow_mut();
+            assert!(state.updates.begin(true));
+            state
+                .updates
+                .finish(Ok(Outcome::Available(updates::Available {
+                    version: "2.0.0".into(),
+                    notes: "Fixture".into(),
+                    download_url: String::new(),
+                    release_url: String::new(),
+                })));
+            assert!(state.updates.notice().is_some());
+        }
+        unsafe {
+            SendMessageW(hwnd, WM_TIMER, TIMER, 0);
+        }
+        assert!(context.state.borrow().updates.notice().is_none());
+        assert!(context.state.borrow().updates.release.is_some());
+        unsafe {
+            SendMessageW(hwnd, CALLBACK, 0, NIN_BALLOONUSERCLICK as isize);
+            assert_ne!(IsWindowVisible(hwnd), 0);
+        }
+        context.state.borrow_mut().updates = Default::default();
         let mut state = context.state.borrow_mut();
         state.refresh();
         assert!(state.last.as_ref().unwrap().desired);
