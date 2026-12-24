@@ -78,7 +78,11 @@ impl Monitor {
         };
         if now < self.next {
             #[cfg(windows)]
-            if self.adapter.as_ref().is_some_and(os::Adapter::take_scan) {
+            // Drain stale notifications too, before checking their age.
+            if self.adapter.as_ref().is_some_and(os::Adapter::take_scan)
+                && self.recent(now)
+                && signal.medium == super::Medium::Wifi
+            {
                 signal.scan = true;
                 log::info!(target:crate::diagnostics::TARGET,"link_sample medium=Wifi scan_event=true");
             }
@@ -124,15 +128,18 @@ impl Monitor {
         signal
     }
 
+    fn recent(&self, now: u64) -> bool {
+        self.sampled_at
+            .and_then(|last| now.checked_sub(last))
+            .is_some_and(|age| age <= 1_500_000)
+    }
+
     fn fresh(&mut self, mut reading: Reading, now: u64) -> Reading {
-        if self
-            .sampled_at
-            .replace(now)
-            .is_none_or(|last| now.saturating_sub(last) > 1_500_000)
-        {
+        if !self.recent(now) {
             self.previous = Reading::default();
             reading.scanning = reading.scanning.map(|_| false);
         }
+        self.sampled_at = Some(now);
         reading
     }
 
@@ -210,6 +217,16 @@ mod tests {
         assert_eq!(unique([0, 5, 5].into_iter()), Some(5));
         assert_eq!(unique([2, 5].into_iter()), None);
         assert_eq!(unique([0].into_iter()), None);
+    }
+
+    #[test]
+    fn fast_and_periodic_observations_share_one_freshness_boundary() {
+        let mut m = Monitor::default();
+        assert!(!m.recent(0));
+        m.fresh(Reading::default(), 100);
+        assert!(!m.recent(99));
+        assert!(m.recent(1_500_100));
+        assert!(!m.recent(1_500_101));
     }
 
     #[test]
