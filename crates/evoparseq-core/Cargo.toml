@@ -11,8 +11,8 @@ linux-client = []
 default = []
 host-capture = ["windows/Win32_System_StationsAndDesktops", "windows/Win32_System_Threading", "windows/Win32_System_Power"]
 devices = ["host-capture","windows-sys/Win32_Devices_DeviceAndDriverInstallation","windows-sys/Win32_Storage_FileSystem","windows-sys/Win32_System_IO","windows-sys/Win32_System_Threading","dep:rubylight-vdisplay-proto","dep:rubylight-vgamepad-proto"]
-nvenc = ["host-capture", "dep:mini-nvcodec", "dep:libloading"]
-native-encoders = ["host-capture", "dep:evoparseq-native-encode-sys", "dep:libloading"]
+nvenc = ["host-capture", "dep:mini-nvcodec"]
+native-encoders = ["host-capture", "dep:evoparseq-native-encode-sys"]
 
 [dependencies]
 qrcode = { version = "0.14", default-features = false }
@@ -47,9 +47,12 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 [target.'cfg(windows)'.dependencies]
 evoparseq-native-encode-sys = { path = "../native-encode-sys", optional = true }
 mini-nvcodec = { version = "=0.2.0", optional = true }
-libloading = { version = "=0.9.1", optional = true }
+libloading = "=0.9.1"
 rubylight-vdisplay-proto = { git = "https://github.com/RamazanKara/Rubylight", rev = "0e4c6cef33a0766dc0a81ca4b2eb56b39c9fac3c", optional = true }
 rubylight-vgamepad-proto = { git = "https://github.com/RamazanKara/Rubylight", rev = "0e4c6cef33a0766dc0a81ca4b2eb56b39c9fac3c", optional = true }
-windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_Networking_WinHttp", "Win32_Foundation","Win32_System_Threading","Win32_System_Performance","Win32_System_DataExchange","Win32_System_Memory","Win32_System_StationsAndDesktops","Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi","Win32_Security"] }
+windows-sys = { version = "0.61", features = ["Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_WiFi", "Win32_Networking_WinSock", "Win32_Networking_WinHttp", "Win32_Foundation","Win32_System_Threading","Win32_System_Performance","Win32_System_DataExchange","Win32_System_Memory","Win32_System_StationsAndDesktops","Win32_UI_WindowsAndMessaging","Win32_Graphics_Gdi","Win32_Security"] }
 windows-core = "=0.62.2"
 windows = { version = "=0.62.2", features = ["Wdk_Graphics_Direct3D", "Graphics_Capture", "Graphics_DirectX_Direct3D11", "Win32_System_WinRT_Direct3D11", "Win32_System_WinRT_Graphics_Capture", "Win32_Devices_Display", "Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Direct3D10", "Win32_Graphics_Direct3D11", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Media_MediaFoundation", "Win32_Media_Audio", "Win32_Media_Multimedia", "Win32_System_Performance", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Ole", "Win32_System_Variant", "Win32_Security_Cryptography", "Win32_System_Memory"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

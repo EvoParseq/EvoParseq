@@ -1,5 +1,6 @@
 //! Experimental EvoParseq ACK/delay controller, not an implementation of QUIC
 //! or a claim of optimal latency/fairness. All clocks are sender-local.
+use crate::link::{Condition, Medium, Observation, Path, Position, Signal};
 use crate::{protocol::newer, recovery::Ack};
 use anyhow::{ensure, Result};
 use std::collections::VecDeque;
@@ -31,12 +32,20 @@ impl Feedback {
         Ok(())
     }
     pub fn encode(self) -> Result<Vec<u8>> {
+        self.encode_with(None)
+    }
+    pub(crate) fn encode_with(self, signal: Option<Signal>) -> Result<Vec<u8>> {
         self.validate()?;
         let sequence = self
             .ack
             .newest
             .ok_or_else(|| anyhow::anyhow!("empty ACK report"))?;
-        let mut bytes = vec![3, u8::from(self.request_idr)];
+        let mut bytes =
+            Vec::with_capacity(19 + self.nacks().len() * 4 + 2 * usize::from(signal.is_some()));
+        bytes.extend([
+            if signal.is_some() { 4 } else { 3 },
+            u8::from(self.request_idr),
+        ]);
         bytes.extend_from_slice(&sequence.to_be_bytes());
         bytes.extend_from_slice(&self.ack.previous.to_be_bytes());
         bytes.extend_from_slice(&self.delay_us.to_be_bytes());
@@ -44,12 +53,52 @@ impl Feedback {
         for sequence in self.nacks() {
             bytes.extend_from_slice(&sequence.to_be_bytes());
         }
+        if let Some(signal) = signal {
+            ensure!(
+                !signal.scan || signal.medium == Medium::Wifi,
+                "scan on non-wireless adapter"
+            );
+            bytes.extend([
+                signal.medium as u8
+                    | (u8::from(signal.scan) << 2)
+                    | (u8::from(signal.discards) << 3),
+                signal.recovered,
+            ]);
+        }
         Ok(bytes)
     }
     pub fn decode(bytes: &[u8]) -> Result<Self> {
+        Ok(Self::decode_with(bytes, false)?.0)
+    }
+    pub(crate) fn decode_with(bytes: &[u8], negotiated: bool) -> Result<(Self, Option<Signal>)> {
+        let (bytes, signal) = if negotiated && bytes.first() == Some(&4) {
+            let Some((payload, &[flags, recovered])) = bytes.split_last_chunk::<2>() else {
+                anyhow::bail!("short link report");
+            };
+            ensure!(flags & 0xf0 == 0, "reserved link flags");
+            let medium = match flags & 3 {
+                0 => Medium::Unknown,
+                1 => Medium::Wired,
+                2 => Medium::Wifi,
+                _ => Medium::Other,
+            };
+            let scan = flags & 4 != 0;
+            ensure!(!scan || medium == Medium::Wifi, "invalid scan report");
+            (
+                payload,
+                Some(Signal {
+                    medium,
+                    scan,
+                    discards: flags & 8 != 0,
+                    recovered,
+                }),
+            )
+        } else {
+            (bytes, None)
+        };
         ensure!(
             bytes.len() >= 19
-                && bytes[0] == 3
+                && (bytes[0] == 3 || signal.is_some())
                 && bytes[1] <= 1
                 && bytes[18] <= 8
                 && bytes.len() == 19 + usize::from(bytes[18]) * 4,
@@ -73,10 +122,11 @@ impl Feedback {
             *dst = u32::from_be_bytes(*bytes);
         }
         report.validate()?;
-        Ok(report)
+        Ok((report, signal))
     }
 }
 struct Sent {
+    position: Position,
     sequence: u32,
     at: u64,
     missing: bool,
@@ -125,6 +175,16 @@ struct Evidence {
 impl Evidence {
     // Includes FEC repairs and reordering. Neither is evidence that a
     // retransmission was needed. Require clean original delivery as well.
+    fn scan_burst(&self, sample: Option<u64>, baseline: Option<u64>) -> bool {
+        let aged = self.holes.saturating_add(self.expired_nacks);
+        self.reports >= 16
+            && self.unseen == 0
+            && (1..=5).contains(&aged)
+            && self.clean_bytes >= aged * 96_000
+            && sample
+                .zip(baseline)
+                .is_some_and(|(r, b)| r > 0 && r <= b.saturating_add(3_000))
+    }
     fn sparse_residual(&self, sample: Option<u64>) -> bool {
         let aged = self.holes.saturating_add(self.expired_nacks);
         self.short_burst(sample)
@@ -156,6 +216,8 @@ impl Evidence {
     }
 }
 pub struct Controller {
+    path: Path,
+    feedback_sequence: Option<u32>,
     cap: u32,
     rate: u32,
     min: u32,
@@ -207,6 +269,8 @@ impl Controller {
             "invalid congestion bitrate cap"
         );
         Ok(Self {
+            path: Path::default(),
+            feedback_sequence: None,
             cap,
             rate: cap.min(5_000_000),
             min: (cap / 20).max(100_000),
@@ -291,7 +355,7 @@ impl Controller {
     #[cfg(any(all(windows, feature = "host-capture"), test))]
     pub(crate) fn burst_credit_us(&self, now: u64) -> Option<u64> {
         let age = now.checked_sub(self.recurring_cluster?)?;
-        (age < 500_000).then_some(2_000 + age / 125)
+        (age < 500_000).then(|| self.path.credit(now, 2_000 + age / 125))
     }
 
     // Ease back from half an ACK bitmap to a full one over one second.
@@ -403,7 +467,10 @@ impl Controller {
                 .last_repair
                 .is_none_or(|last| now.saturating_sub(last) >= 400_000)
             && exercised
-            && clean
+            && (clean
+                || sample
+                    .zip(self.min_rtt)
+                    .is_some_and(|(r, b)| self.path.wan_clean(now, b, r, self.rtt)))
             && self
                 .last_loss_cut
                 .is_some_and(|last| (400_000..=4_000_000).contains(&now.saturating_sub(last)))
@@ -426,6 +493,15 @@ impl Controller {
         self.min_rtt.map(|_| self.variation)
     }
     pub fn sent(&mut self, sequence: u32, bytes: usize, now: u64) -> Result<()> {
+        self.sent_at_position(sequence, bytes, now, Position::Unknown)
+    }
+    pub(crate) fn sent_at_position(
+        &mut self,
+        sequence: u32,
+        bytes: usize,
+        now: u64,
+        position: Position,
+    ) -> Result<()> {
         ensure!(bytes > 0 && bytes <= 1500, "invalid accounted packet size");
         ensure!(
             self.last_sent.is_none_or(|last| newer(sequence, last)),
@@ -439,6 +515,7 @@ impl Controller {
             }
         }
         self.pending.push_back(Sent {
+            position,
             sequence,
             at: now,
             missing: false,
@@ -453,6 +530,15 @@ impl Controller {
         Ok(())
     }
     pub fn feedback(&mut self, report: Feedback, now: u64) -> Result<()> {
+        self.feedback_on(report, now, None, Observation::default())
+    }
+    pub(crate) fn feedback_on(
+        &mut self,
+        report: Feedback,
+        now: u64,
+        feedback_sequence: Option<u32>,
+        mut observation: Observation,
+    ) -> Result<()> {
         report.validate()?;
         let sequence = report
             .ack
@@ -469,6 +555,15 @@ impl Controller {
                 .all(|seq| self.last_sent.is_some_and(|last| !newer(*seq, last))),
             "NACK refers to unsent packet"
         );
+        if let Some(seq) = feedback_sequence {
+            if self.feedback_sequence.is_none_or(|last| newer(seq, last)) {
+                self.feedback_sequence = Some(seq);
+            } else {
+                // Older ACKs can still retire packets, never renew link evidence.
+                observation.remote = None;
+            }
+        }
+        self.path.observe(observation, now);
         let mut flight = Flight::default();
         let horizon = self.rtt.saturating_mul(3).max(100_000);
         let mut sample = None;
@@ -481,6 +576,7 @@ impl Controller {
             let age = now.saturating_sub(packet.at);
             if !acknowledged && !packet.nacked && report.nacks().contains(&packet.sequence) {
                 packet.nacked = true;
+                self.path.record(packet.position);
                 self.evidence.nacked += 1;
             }
             if (acknowledged || !behind)
@@ -562,7 +658,11 @@ impl Controller {
         let first_sent_at = flight.first.unwrap_or(now);
         let delivered_bytes = flight.delivered;
         self.evidence.clean_bytes = self.evidence.clean_bytes.saturating_add(delivered_bytes);
-        if !report.nacks().is_empty() || report.request_idr || pressure {
+        if !report.nacks().is_empty()
+            || report.request_idr
+            || pressure
+            || observation.remote.is_some_and(|s| s.recovered > 0)
+        {
             self.last_repair = Some(now);
             self.repair_activity = true;
         } else if self.recurring_cluster.is_some()
@@ -590,6 +690,9 @@ impl Controller {
                 self.parity_rows.max(1)
             };
             self.protection_until = now.saturating_add(2_000_000);
+        } else if self.parity_rows == 1 && now < self.path.fec_until {
+            // Confirmed FEC recovery keeps only the last existing row alive.
+            self.protection_until = self.protection_until.max(self.path.fec_until);
         } else if self.parity_rows > 0 && now >= self.protection_until {
             self.parity_rows -= 1;
             self.protection_until = now.saturating_add(2_000_000);
@@ -700,6 +803,14 @@ impl Controller {
                     .pacing_at
                     .is_some_and(|at| now.saturating_sub(at) <= 200_000);
             let constrained = standing_queue || send_pressure;
+            let condition = self.path.evaluate(
+                now,
+                observation.local.medium,
+                self.pressure,
+                constrained || queued,
+                self.last_cluster
+                    .is_some_and(|t| t >= self.last_update && now.saturating_sub(t) <= 200_000),
+            );
             if self.pressure || constrained {
                 self.ramp_until = 0;
             }
@@ -720,7 +831,10 @@ impl Controller {
                 && self
                     .last_loss_cut
                     .is_none_or(|last| now.saturating_sub(last) > 4_000_000)
-                && self.evidence.short_burst(sample);
+                && (self.evidence.short_burst(sample)
+                    || (condition == Condition::ScanOverlap
+                        && !saturated
+                        && self.evidence.scan_burst(sample, self.min_rtt)));
             self.rate = if repeat_loss {
                 self.rate
             } else if self.pressure {
@@ -808,6 +922,7 @@ impl Controller {
                 && !constrained
                 && !smoothed_queue
                 && !self.pressure
+                && now >= self.path.fec_until
                 && self.evidence.clean_interval(sample)
             {
                 self.protection_until = self.protection_until.min(now.saturating_add(300_000));
@@ -1899,5 +2014,223 @@ mod jitter_tests {
         }
         assert!(c.rate >= before);
         assert_eq!(c.queue_since, None);
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::{tests::report, *};
+    use crate::negotiation::{Hello, AV1, FEATURE_LINK, H264, HEVC};
+    fn observed(medium: Medium, scan: bool, discards: bool, recovered: u8) -> Observation {
+        Observation {
+            local: Signal::default(),
+            remote: Some(Signal {
+                medium,
+                scan,
+                discards,
+                recovered,
+            }),
+        }
+    }
+
+    #[test]
+    fn optional_reports_require_both_peers_and_exact_lengths() {
+        let new = Hello::implemented();
+        let mut old = new.clone();
+        old.features.retain(|f| f.id != FEATURE_LINK);
+        for codec in [AV1, H264, HEVC] {
+            for (sender, peer, wanted) in
+                [(&new, &new, true), (&new, &old, false), (&old, &new, false)]
+            {
+                assert_eq!(
+                    sender
+                        .negotiate(peer, codec)
+                        .unwrap()
+                        .features
+                        .contains(&FEATURE_LINK),
+                    wanted
+                );
+            }
+        }
+        let mut ack = report(123);
+        ack.ack.previous = 0;
+        ack.missing_count = 8;
+        ack.missing = [1, 2, 3, 4, 5, 6, 7, 8];
+        let legacy = ack.encode().unwrap();
+        assert_eq!(legacy.len(), 51);
+        assert!(Feedback::decode_with(&legacy, true).unwrap().1.is_none());
+        for medium in [Medium::Unknown, Medium::Wifi, Medium::Other, Medium::Wired] {
+            let info = observed(medium, medium == Medium::Wifi, true, 255).remote;
+            let wire = ack.encode_with(info).unwrap();
+            assert_eq!(wire.len(), 53);
+            assert!(Feedback::decode(&wire).is_err());
+            let (decoded, signal) = Feedback::decode_with(&wire, true).unwrap();
+            assert_eq!(signal, info);
+            assert_eq!(decoded.encode().unwrap(), legacy);
+            for n in 0..wire.len() {
+                assert!(Feedback::decode_with(&wire[..n], true).is_err());
+            }
+            let mut bad = wire;
+            for flags in [4, 5, 7, 16, 128] {
+                bad[51] = flags;
+                assert!(Feedback::decode_with(&bad, true).is_err());
+            }
+        }
+        assert!(ack
+            .encode_with(observed(Medium::Wired, true, false, 1).remote)
+            .is_err());
+    }
+
+    #[test]
+    fn clean_links_keep_the_same_rate_protection_and_burst_schedule() {
+        for delay in [650, 8_000, 48_000] {
+            let mut legacy = Controller::new(50_000_000, 0).unwrap();
+            let mut wifi = Controller::new(50_000_000, 0).unwrap();
+            let mut wired = Controller::new(50_000_000, 0).unwrap();
+            for seq in 1..=600 {
+                let sent = u64::from(seq) * 16_667;
+                let now = sent + delay;
+                for c in [&mut legacy, &mut wifi, &mut wired] {
+                    c.sent(seq, 1100, sent).unwrap();
+                }
+                legacy.feedback(report(seq), now).unwrap();
+                // Unrelated scans or other apps' drops cannot shape a clean path.
+                wifi.feedback_on(
+                    report(seq),
+                    now,
+                    Some(seq),
+                    observed(Medium::Wifi, seq % 60 == 0, seq % 90 == 0, 0),
+                )
+                .unwrap();
+                wired
+                    .feedback_on(
+                        report(seq),
+                        now,
+                        Some(seq),
+                        observed(Medium::Wired, false, false, 0),
+                    )
+                    .unwrap();
+                for c in [&wifi, &wired] {
+                    assert_eq!(
+                        (c.bitrate(), c.wire_budget(), c.rtt_us()),
+                        (legacy.bitrate(), legacy.wire_budget(), legacy.rtt_us())
+                    );
+                    assert_eq!(c.unit_rows(now, 60, false, 16_667), 0);
+                    assert_eq!(c.burst_credit_us(now), None);
+                    assert_eq!(c.burst_threshold(now), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repaired_packets_hold_only_existing_protection_and_expire_even_after_replay() {
+        let mut c = Controller::new(10_000_000, 0).unwrap();
+        let obs = observed(Medium::Wifi, false, false, 2);
+        assert!(c.feedback_on(report(9), 100, Some(0), obs).is_err());
+        assert_eq!(c.path.fec_until, 0);
+        c.sent(1, 1100, 0).unwrap();
+        c.feedback_on(report(1), 1000, Some(u32::MAX), obs).unwrap();
+        assert_eq!(c.parity_rows(), 0);
+        assert_eq!(c.path.recovered, 2);
+        c.parity_rows = 1;
+        c.protection_until = 2000;
+        c.sent(2, 1100, 2000).unwrap();
+        c.feedback_on(report(2), 3000, Some(0), obs).unwrap();
+        assert_eq!(c.protection_until, 503_000);
+        for seq in [u32::MAX, 0] {
+            c.feedback_on(report(2), 100_000, Some(seq), obs).unwrap();
+            assert_eq!(c.path.recovered, 4);
+        }
+        c.feedback(report(2), 503_000).unwrap();
+        assert_eq!(c.parity_rows(), 0);
+        assert!(!c.pressure);
+    }
+
+    #[test]
+    fn repeated_unique_edge_losses_only_redistribute_existing_splits() {
+        for (where_lost, credit) in [
+            (Position::Head, 1500),
+            (Position::Body, 2000),
+            (Position::Tail, 2500),
+        ] {
+            let mut c = Controller::new(50_000_000, 0).unwrap();
+            for (first, now) in [(1, 100_000), (4, 200_000)] {
+                for seq in first..first + 3 {
+                    c.sent_at_position(seq, 1100, now - 900, where_lost)
+                        .unwrap();
+                }
+                let mut f = report(first + 2);
+                f.ack.previous = 0;
+                f.missing[..2].copy_from_slice(&[first, first + 1]);
+                f.missing_count = 2;
+                c.feedback(f, now).unwrap();
+                c.feedback(f, now).unwrap();
+                if first == 1 {
+                    assert_eq!(c.burst_credit_us(now), None);
+                    assert_eq!(c.path.lost.iter().sum::<u32>(), 2);
+                }
+            }
+            assert_eq!(c.burst_credit_us(200_000), Some(credit));
+            assert_eq!(c.burst_credit_us(700_000), None);
+        }
+    }
+
+    #[test]
+    fn wan_growth_is_bounded_by_previous_rate_and_fresh_clean_delivery() {
+        let mut c = Controller::new(50_000_000, 0).unwrap();
+        c.min_rtt = Some(50_000);
+        c.rtt = 53_000;
+        c.last_loss_cut = Some(100_000);
+        c.recovery_ceiling = 5_800_000;
+        c.ramp_bytes = 100_000;
+        assert_eq!(c.growth(499_999, Some(54_000)), 500_000);
+        assert_eq!(c.growth(500_000, Some(54_000)), 800_000);
+        assert_eq!(c.growth(500_000, Some(56_000)), 500_000);
+        c.rtt = 60_000;
+        assert_eq!(c.growth(500_000, Some(54_000)), 500_000);
+        c.rtt = 51_000;
+        c.path
+            .observe(observed(Medium::Other, false, true, 0), 500_000);
+        assert_eq!(c.growth(500_000, Some(54_000)), 500_000);
+        assert_eq!(c.growth(1_500_000, Some(54_000)), 800_000);
+        assert_eq!(c.growth(5_000_000, Some(54_000)), 500_000);
+    }
+
+    #[test]
+    fn scan_overlap_needs_original_delivery_and_cannot_override_congestion() {
+        let mut ev = Evidence {
+            expired_nacks: 2,
+            reports: 20,
+            clean_bytes: 300_000,
+            ..Default::default()
+        };
+        assert!(ev.scan_burst(Some(12_000), Some(10_000)));
+        assert!(!ev.scan_burst(None, Some(10_000)));
+        assert!(!ev.scan_burst(Some(15_000), Some(10_000)));
+        ev.unseen = 1;
+        assert!(!ev.scan_burst(Some(12_000), Some(10_000)));
+        for (scan, pressure, percent) in [(false, false, 70), (true, false, 85), (true, true, 70)] {
+            let mut c = Controller::new(50_000_000, 0).unwrap();
+            c.pressure = true;
+            c.evidence = Evidence {
+                expired_nacks: 2,
+                reports: 20,
+                clean_bytes: 300_000,
+                ..Default::default()
+            };
+            if pressure {
+                c.queued(10_000, 199_000);
+            }
+            c.sent(1, 1100, 190_000).unwrap();
+            c.feedback_on(
+                report(1),
+                200_000,
+                Some(1),
+                observed(Medium::Wifi, scan, false, 0),
+            )
+            .unwrap();
+            assert_eq!(c.rate, 50_000 * percent);
+        }
     }
 }

@@ -1,0 +1,185 @@
+use super::{
+    monitor::{unique, Reading},
+    netlink, Medium,
+};
+use std::{
+    ffi::CStr,
+    fs,
+    net::IpAddr,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    path::PathBuf,
+    ptr::null_mut,
+};
+
+fn interface(ip: IpAddr) -> Option<(u32, PathBuf)> {
+    // SAFETY: getifaddrs owns the linked list until freeifaddrs. Read
+    // addresses only through the matching family and copy out the name.
+    unsafe {
+        let mut head = null_mut();
+        if libc::getifaddrs(&mut head) != 0 {
+            return None;
+        }
+        let mut path = PathBuf::new();
+        let indices =
+            std::iter::successors(head.as_ref(), |a| a.ifa_next.as_ref()).filter_map(|a| {
+                let addr = a.ifa_addr.as_ref()?;
+                let address = match i32::from(addr.sa_family) {
+                    libc::AF_INET => IpAddr::from(
+                        (*a.ifa_addr.cast::<libc::sockaddr_in>())
+                            .sin_addr
+                            .s_addr
+                            .to_ne_bytes(),
+                    ),
+                    libc::AF_INET6 => {
+                        IpAddr::from((*a.ifa_addr.cast::<libc::sockaddr_in6>()).sin6_addr.s6_addr)
+                    }
+                    _ => return None,
+                };
+                if address != ip || a.ifa_name.is_null() {
+                    return None;
+                }
+                let name = CStr::from_ptr(a.ifa_name).to_str().ok()?;
+                if name.contains('/') || matches!(name, "." | "..") {
+                    return None;
+                }
+                path = PathBuf::from("/sys/class/net").join(name);
+                Some(libc::if_nametoindex(a.ifa_name))
+            });
+        let index = unique(indices);
+        libc::freeifaddrs(head);
+        Some((index?, path))
+    }
+}
+
+struct Listener {
+    fd: OwnedFd,
+    family: u16,
+}
+fn receive(fd: &OwnedFd, bytes: &mut [u8]) -> std::io::Result<usize> {
+    // SAFETY: receive into bounded storage and verify kernel origin.
+    unsafe {
+        let mut src: libc::sockaddr_nl = std::mem::zeroed();
+        let mut len = size_of_val(&src) as libc::socklen_t;
+        let n = libc::recvfrom(
+            fd.as_raw_fd(),
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+            libc::MSG_DONTWAIT | libc::MSG_TRUNC,
+            (&raw mut src).cast(),
+            &mut len,
+        );
+        if n < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if len as usize != size_of_val(&src) || src.nl_pid != 0 || n as usize > bytes.len() {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        Ok(n as usize)
+    }
+}
+impl Listener {
+    fn open() -> Option<Self> {
+        // Only query Generic Netlink family metadata. Never trigger a scan.
+        // SAFETY: owned close-on-exec socket, lengths match the typed buffers.
+        unsafe {
+            let raw = libc::socket(
+                libc::AF_NETLINK,
+                libc::SOCK_RAW | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+                libc::NETLINK_GENERIC,
+            );
+            if raw < 0 {
+                return None;
+            }
+            let fd = OwnedFd::from_raw_fd(raw);
+            let request = netlink::lookup();
+            let mut kernel: libc::sockaddr_nl = std::mem::zeroed();
+            kernel.nl_family = libc::AF_NETLINK as _;
+            if libc::sendto(
+                raw,
+                request.as_ptr().cast(),
+                request.len(),
+                0,
+                (&raw const kernel).cast(),
+                size_of_val(&kernel) as _,
+            ) != request.len() as isize
+            {
+                return None;
+            }
+            let mut p = libc::pollfd {
+                fd: raw,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if libc::poll(&mut p, 1, 50) != 1 {
+                return None;
+            }
+            let mut bytes = [0; 8192];
+            let n = receive(&fd, &mut bytes).ok()?;
+            let (family, group) = netlink::scan_group(&bytes[..n])?;
+            if libc::setsockopt(
+                raw,
+                libc::SOL_NETLINK,
+                libc::NETLINK_ADD_MEMBERSHIP,
+                (&raw const group).cast(),
+                size_of_val(&group) as _,
+            ) != 0
+            {
+                return None;
+            }
+            Some(Self { fd, family })
+        }
+    }
+
+    fn sample(&self, index: u32) -> Option<bool> {
+        let mut bytes = [0; 4096];
+        let mut seen = false;
+        for _ in 0..16 {
+            match receive(&self.fd, &mut bytes) {
+                Ok(n) => seen |= netlink::event(&bytes[..n], self.family, index),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Some(seen),
+                Err(_) => return None,
+            }
+        }
+        seen.then_some(true)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Adapter {
+    listener: Option<Listener>,
+    attempted: Option<u32>,
+}
+impl Adapter {
+    pub fn read(&mut self, ip: IpAddr) -> Option<Reading> {
+        let (index, dir) = interface(ip)?;
+        let value = |name: &str| {
+            fs::read_to_string(dir.join(name))
+                .ok()?
+                .trim()
+                .parse::<u64>()
+                .ok()
+        };
+        let medium = if dir.join("phy80211").exists() || dir.join("wireless").exists() {
+            Medium::Wifi
+        } else if value("type") == Some(1) && dir.join("device").exists() {
+            Medium::Wired
+        } else {
+            Medium::Other
+        };
+        if medium != Medium::Wifi {
+            self.listener = None;
+            self.attempted = None;
+        } else if self.attempted != Some(index) {
+            self.listener = Listener::open();
+            self.attempted = Some(index);
+        }
+        let scanning = self.listener.as_ref().and_then(|l| l.sample(index));
+        let drops = value("statistics/rx_dropped").zip(value("statistics/tx_dropped"));
+        (value("ifindex") == Some(u64::from(index))).then_some(Reading {
+            index,
+            medium,
+            drops,
+            scanning,
+        })
+    }
+}

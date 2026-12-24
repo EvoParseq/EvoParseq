@@ -1186,6 +1186,8 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "hpke",
+ "libc",
+ "libloading 0.9.1",
  "log",
  "nostr",
  "qrcode",

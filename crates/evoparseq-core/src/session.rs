@@ -274,7 +274,8 @@ async fn receive_attempts(
             let path=endpoint.report_selection(attempt);
             if let Some(p)=sink.panel(){*p.ice.lock().unwrap()=path;*p.route.lock().unwrap()=format!("{} ({attempt:?})",endpoint.selected_route().unwrap_or("Unknown"));}
 
-            tokio::select! { biased; result=step("video_receive",receive_frames(active.as_ref().unwrap(),sink,datagram,settings.video.codec))=>result,_=&mut control=>bail!("candidate driver stopped") }
+            let link=crate::link::monitor::Monitor::new(endpoint.media_ip(),&agreed.features);
+            tokio::select! { biased; result=step("video_receive",receive_monitored(active.as_ref().unwrap(),sink,datagram,settings.video.codec,link))=>result,_=&mut control=>bail!("candidate driver stopped") }
         }=>result};
         if let Some(connection) = active {
             let _ = connection.close().await;
@@ -582,9 +583,10 @@ impl HostSession {
             video.codec == crate::config::VideoCodec::H264 || remote_hello.minor >= 1,
             "modern codecs require ordered chunk support"
         );
-        let datagram = crate::negotiation::Hello::implemented()
-            .negotiate(&remote_hello, video.codec as u16)?
-            .max_datagram;
+        let agreed = crate::negotiation::Hello::implemented()
+            .negotiate(&remote_hello, video.codec as u16)?;
+        let datagram = agreed.max_datagram;
+        let link = crate::link::monitor::Monitor::new(endpoint.media_ip(), &agreed.features);
         println!(
             "Authenticated EvoParseq {}; route={}; requested_client_carrier={attempt:?}",
             video.codec.label(),
@@ -599,7 +601,7 @@ impl HostSession {
         tokio::select! {
             biased;
             _=failed.notified()=>Err(anyhow!("ICE connection failed").context(crate::diagnostics::MediaStage("ice_failed"))),
-            result=send_worker(connection,video,datagram,worker)=>result.map_err(|e|if e.is::<crate::diagnostics::MediaStage>(){e}else{e.context(crate::diagnostics::MediaStage("media_send"))}),
+            result=send_monitored(connection,video,datagram,worker,link)=>result.map_err(|e|if e.is::<crate::diagnostics::MediaStage>(){e}else{e.context(crate::diagnostics::MediaStage("media_send"))}),
             _=&mut control=>Err(anyhow!("candidate driver stopped").context(crate::diagnostics::MediaStage("candidate_driver"))),
         }
     }
@@ -1395,12 +1397,23 @@ async fn media_wake_with(deadline: Instant, clock: impl Fn() -> Instant) -> Inst
     .await
 }
 
-#[cfg(any(all(windows, feature = "host-capture"), test))]
+#[cfg(test)]
 async fn send_worker(
+    connection: &DTLSConn,
+    video: Video,
+    datagram: u16,
+    worker: Worker,
+) -> Result<()> {
+    send_monitored(connection, video, datagram, worker, Default::default()).await
+}
+
+#[cfg(any(all(windows, feature = "host-capture"), test))]
+async fn send_monitored(
     connection: &DTLSConn,
     mut video: Video,
     datagram: u16,
     mut worker: Worker,
+    mut link: crate::link::monitor::Monitor,
 ) -> Result<()> {
     #[cfg(windows)]
     let _timer = MediaTimer::start();
@@ -1684,7 +1697,9 @@ async fn send_worker(
                 let sent_at=start.elapsed().as_micros() as u64;
                 let sent=crate::deadline::host_send(connection,&packet,start+Duration::from_micros(sending.expires())).await?;
                 controller.queued(began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,start.elapsed().as_micros() as u64);
-                if sent{controller.sent(sequence,packet.len()+64,sent_at).context(MediaStage("send_accounting"))?;outbox.original_sent(packet.len()+64,sent_at);}else{controller.abandoned(sequence)?;}
+                if sent{
+                    let position=crate::link::Position::of(sending.header.part,sending.header.parts,picture.parts==usize::from(sending.header.parts),picture.next.is_none());
+                    controller.sent_at_position(sequence,packet.len()+64,sent_at,position).context(MediaStage("send_accounting"))?;outbox.original_sent(packet.len()+64,sent_at);}else{controller.abandoned(sequence)?;}
                 sequence=sequence.wrapping_add(1);
                 if !sent{
                     if sent_at>=expiry_log_at{
@@ -1732,8 +1747,9 @@ async fn send_worker(
                     }else{key_requests.coalesced+=1;}
                     continue;
                 }
-                let report=Feedback::decode(payload).context(MediaStage("feedback_decode"))?;let old=controller.bitrate();let now=start.elapsed().as_micros() as u64;
-                controller.feedback(report,now).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=feedback_window"))?;repair.level(controller.parity_rows(),now);
+                let (report,remote)=Feedback::decode_with(payload,link.negotiated).context(MediaStage("feedback_decode"))?;let old=controller.bitrate();let now=start.elapsed().as_micros() as u64;
+                let observation=crate::link::Observation{local:link.sample(now),remote};
+                controller.feedback_on(report,now,Some(header.sequence),observation).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=feedback_window"))?;repair.level(controller.parity_rows(),now);
                 outbox.acknowledge(report.ack);
                 repair.observe_delivery(report.ack);
                 if !report.request_idr {
@@ -2235,11 +2251,21 @@ impl Drop for MediaTimer {
         }
     }
 }
+#[cfg(test)]
 async fn receive_frames(
     connection: &DTLSConn,
     sink: &mut impl VideoSink,
     datagram: u16,
     codec: crate::config::VideoCodec,
+) -> Result<()> {
+    receive_monitored(connection, sink, datagram, codec, Default::default()).await
+}
+async fn receive_monitored(
+    connection: &DTLSConn,
+    sink: &mut impl VideoSink,
+    datagram: u16,
+    codec: crate::config::VideoCodec,
+    mut link: crate::link::monitor::Monitor,
 ) -> Result<()> {
     let start = Instant::now();
     #[cfg(windows)]
@@ -2315,7 +2341,7 @@ async fn receive_frames(
                 assembly.observe_burst(now,services.repair_path());
             }
             if cadence.due().is_none() && !request && missing_count==0 {continue;}
-            let body=if request && recovery.request_full(){vec![AV1_FULL_IDR]}else if ack.newest.is_none(){vec![1]}else{Feedback{ack,delay_us:now.saturating_sub(newest_at).min(100_000) as u32,request_idr:request,missing,missing_count}.encode()?};
+            let body=if request && recovery.request_full(){vec![AV1_FULL_IDR]}else if ack.newest.is_none(){vec![1]}else{Feedback{ack,delay_us:now.saturating_sub(newest_at).min(100_000) as u32,request_idr:request,missing,missing_count}.encode_with(link.report(now))?};
             Header {
                 channel: Channel::Feedback,
                 keyframe: false,
@@ -2388,6 +2414,7 @@ async fn receive_frames(
         }).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=reassembly"))?;
         for sequence in assembly.take_recovered(){
             timing.repaired_by_fec+=1;
+            link.recovered=link.recovered.saturating_add(1);
             if ack.observe(sequence){if ack.newest==Some(sequence){newest_at=now;}cadence.force(now);}
             if let Some(panel)=&services.panel{panel.recovered.fetch_add(1,Ordering::Relaxed);}
         }

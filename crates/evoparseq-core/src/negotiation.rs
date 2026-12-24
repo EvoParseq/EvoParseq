@@ -16,6 +16,7 @@ pub const FEATURE_CURSOR: u16 = 6;
 pub const FEATURE_VIDEO_CONFIGURATION: u16 = 7;
 pub const FEATURE_CLIPBOARD: u16 = 9;
 pub const FEATURE_TIMED_AUDIO: u16 = 8;
+pub const FEATURE_LINK: u16 = 10;
 const MAX_ITEMS: usize = 32;
 const MAX_HELLO: usize = 1024;
 
@@ -78,6 +79,10 @@ impl Hello {
                 Feature {
                     id: FEATURE_CLIPBOARD,
                     required: true,
+                },
+                Feature {
+                    id: FEATURE_LINK,
+                    required: false,
                 },
             ],
             max_datagram: crate::protocol::MAX_DATAGRAM as u16,
@@ -268,7 +273,8 @@ mod tests {
                     FEATURE_CURSOR,
                     FEATURE_VIDEO_CONFIGURATION,
                     FEATURE_TIMED_AUDIO,
-                    FEATURE_CLIPBOARD
+                    FEATURE_CLIPBOARD,
+                    FEATURE_LINK
                 ],
                 max_datagram: 1100
             }
@@ -296,6 +302,7 @@ mod tests {
                 FEATURE_VIDEO_CONFIGURATION,
                 FEATURE_TIMED_AUDIO,
                 FEATURE_CLIPBOARD,
+                FEATURE_LINK,
                 700
             ]
         );
