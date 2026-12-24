@@ -189,7 +189,32 @@ impl Repair {
         row: u8,
         out: &mut Vec<u8>,
     ) -> Result<bool> {
-        let end = s.header.part;
+        self.scheduled_parity(s, limit, now, row, false, out)
+    }
+
+    // On shaped deltas separate Q from P with three *already available*
+    // originals. Derive the group from the send cursor, retaining neither
+    // a parity datagram nor any additional source bytes across sends.
+    pub(crate) fn scheduled_parity(
+        &self,
+        s: &Sending,
+        limit: usize,
+        now: u64,
+        row: u8,
+        spread: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
+        let sent = s.header.part;
+        let mut end = sent;
+        if row == 1 && spread && !s.header.keyframe {
+            const GAP: u16 = 3;
+            if sent.is_multiple_of(GROUP) && s.header.parts.saturating_sub(sent) > GAP {
+                return Ok(false);
+            }
+            if sent > GROUP && sent < s.header.parts && sent % GROUP == GAP {
+                end -= GAP;
+            }
+        }
         if self.awaiting_key
             || row >= self.rows(now).min(s.parity_rows)
             || now >= s.expires()
@@ -307,6 +332,7 @@ impl Repair {
             return Ok(false);
         };
         let repeated = origin == RetryOrigin::Repeat;
+        let completed = pos < self.history.len();
         let s = self.history.get_mut(pos).or(current).unwrap();
         let seq = s.sequence(i);
         let data = s.part(i, limit);
@@ -314,7 +340,10 @@ impl Repair {
             !q.admit(
                 (crate::protocol::HEADER + data.len()) as u16,
                 &request,
-                repeated,
+                origin,
+                completed
+                    && request.missing.first() == Some(&seq)
+                    && request.now.saturating_sub(s.queued_at_us) >= request.rtt,
             )
         }) {
             return Ok(false);
@@ -506,6 +535,8 @@ pub struct Outbox {
     // Byte counters only. No additional queued packet or media storage.
     surplus: usize,
     surplus_until: u64,
+    reserve_until: u64,
+    pub(crate) inferred_deferred: u64,
     pub surplus_used: u64,
     pub limited: u64,
     pub retry_wire: u64,
@@ -522,6 +553,8 @@ impl Default for Outbox {
             allowance: Self::BURST,
             surplus: 0,
             surplus_until: 0,
+            reserve_until: 0,
+            inferred_deferred: 0,
             surplus_used: 0,
             limited: 0,
             retry_wire: 0,
@@ -536,16 +569,33 @@ impl Outbox {
     const BURST: usize = 4 * (MAX_DATAGRAM + 64);
 
     // Charge the actual candidate size before marking it attempted.
-    // Only first repairs of explicitly reported clusters on short paths
-    // can use recent overflow. Admission, pacing and arrival checks still
+    // Only first repairs of explicitly reported clusters or the oldest
+    // completed dependency on short paths can use recent overflow.
+    // Admission, pacing and arrival checks still
     // apply, including the primary-video priority and the four-entry limit.
-    fn admit(&mut self, datagram: u16, request: &Request<'_>, repeated: bool) -> bool {
-        let needed = (usize::from(datagram) + 64).saturating_sub(self.allowance);
+    fn admit(
+        &mut self,
+        datagram: u16,
+        request: &Request<'_>,
+        origin: RetryOrigin,
+        head: bool,
+    ) -> bool {
+        let wire = usize::from(datagram) + 64;
+        let needed = wire.saturating_sub(self.allowance);
+        // After exhausting a selective burst, leave the next earned packet
+        // for its continuation. No new credit and no delay to primary data.
+        if origin == RetryOrigin::Inferred
+            && request.now < self.reserve_until
+            && self.allowance.saturating_sub(wire) < MAX_DATAGRAM + 64
+        {
+            self.inferred_deferred += 1;
+            return false;
+        }
+        let selective = origin == RetryOrigin::Explicit && (1..=25_000).contains(&request.rtt);
         if needed > 0
             && !self.is_full()
-            && !repeated
-            && request.missing.len() >= 2
-            && (1..=25_000).contains(&request.rtt)
+            && selective
+            && (request.missing.len() >= 2 || head)
             && request.now < self.surplus_until
             && self.surplus >= needed
         {
@@ -553,7 +603,11 @@ impl Outbox {
             self.surplus -= needed;
             self.surplus_used += needed as u64;
         }
-        self.can_plan(datagram)
+        let admitted = self.can_plan(datagram);
+        if !admitted && selective && request.missing.len() >= 2 && !self.is_full() {
+            self.reserve_until = request.now.saturating_add(request.rtt.clamp(4000, 10_000));
+        }
+        admitted
     }
     pub fn can_plan(&mut self, datagram: u16) -> bool {
         if self.is_full() {
@@ -574,6 +628,7 @@ impl Outbox {
     }
     pub fn clear(&mut self) {
         self.surplus = 0;
+        self.reserve_until = 0;
         self.queue.clear();
     }
     // The queued datagram itself reserves the sequence until successful
@@ -819,6 +874,52 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn spaced_parity_keeps_groups_wire_bytes_and_tail_across_sequence_wrap() {
+        let mut repair = Repair::default();
+        repair.level(2, 0);
+        for parts in [9, 10, 11, 12, 13, 14, 20, 23, 24, 30, 51] {
+            let mut s = sending(0, parts);
+            s.bytes
+                .iter_mut()
+                .enumerate()
+                .for_each(|(i, b)| *b = i as u8);
+            let mut bytes = vec![];
+            let mut collect = |spread, key| {
+                let mut packets = vec![];
+                s.header.keyframe = key;
+                for part in 1..=parts {
+                    s.header.part = part;
+                    s.header.sequence = (u32::MAX - 5).wrapping_add(u32::from(part - 1));
+                    for row in 0..2 {
+                        if repair
+                            .scheduled_parity(&s, 3, 100, row, spread, &mut bytes)
+                            .unwrap()
+                        {
+                            let (header, payload) = Header::decode(&bytes).unwrap();
+                            let (count, index) =
+                                crate::fec::validate(payload, header.part, parts).unwrap();
+                            let end = header.part + count;
+                            assert_eq!(index, usize::from(row));
+                            let shifted = spread && !key && row == 1 && parts - end > 3;
+                            assert_eq!(part, end + if shifted { 3 } else { 0 });
+                            packets.push(bytes.clone());
+                        }
+                    }
+                }
+                packets
+            };
+            for key in [false, true] {
+                let baseline = collect(false, key);
+                assert_eq!(collect(true, key), baseline);
+                assert_eq!(
+                    baseline.iter().map(|b| b.len() + 64).sum::<usize>(),
+                    crate::fec::wire_cost(parts, 2, |_| 3)
+                );
+            }
+        }
+    }
+
     #[test]
     fn short_path_repeat_precedes_later_units_but_never_outlives_the_deadline() {
         let mut repair = Repair::default();
@@ -1289,6 +1390,61 @@ mod tests {
     }
 
     #[test]
+    fn depleted_cluster_protects_one_earned_repair_without_expanding_credit() {
+        let mut q = Outbox {
+            allowance: 0,
+            ..Default::default()
+        };
+        let mut req = Request {
+            ack: Ack::default(),
+            missing: &[1, 2],
+            rtt: 5000,
+            now: 20,
+        };
+        assert!(!q.admit(1000, &req, RetryOrigin::Explicit, true));
+        assert_eq!(q.reserve_until, 5020);
+        q.original_sent(8 * 1064, 21);
+        req.missing = &[];
+        req.now = 5019;
+        assert!(!q.admit(1000, &req, RetryOrigin::Inferred, false));
+        assert_eq!((q.allowance, q.inferred_deferred), (1064, 1));
+        req.now = 5020;
+        assert!(q.admit(1000, &req, RetryOrigin::Inferred, false));
+        q.clear();
+        assert_eq!(q.reserve_until, 0);
+    }
+
+    #[test]
+    fn oldest_explicit_hole_can_use_earned_overflow_after_one_round_trip() {
+        let mut repair = Repair::default();
+        repair.finish(sending(0, 3));
+        let mut q = Outbox::default();
+        q.original_sent(1024, 1);
+        q.allowance = 0;
+        let mut bytes = vec![];
+        for now in [4999, 5000] {
+            let req = Request {
+                ack: Ack {
+                    newest: Some(2),
+                    previous: 0,
+                },
+                missing: &[0],
+                now,
+                rtt: 5000,
+            };
+            assert_eq!(
+                repair
+                    .plan_retry(None, req, 3, &mut bytes, Some(&mut q))
+                    .unwrap(),
+                now == 5000
+            );
+        }
+        assert_eq!(q.surplus_used as usize, crate::protocol::HEADER + 3 + 64);
+        assert_eq!(q.allowance, 0);
+        assert_eq!(q.queue.front().unwrap().sequence, 0);
+    }
+
+    #[test]
     fn burst_credit_is_earned_expires_and_cannot_fund_duplicates() {
         let mut q = Outbox::default();
         for _ in 0..64 {
@@ -1302,18 +1458,18 @@ mod tests {
             rtt: 4000,
             now: 20,
         };
-        assert!(!q.admit(1000, &req, true));
+        assert!(!q.admit(1000, &req, RetryOrigin::Repeat, true));
         req.missing = &[1];
-        assert!(!q.admit(1000, &req, false));
+        assert!(!q.admit(1000, &req, RetryOrigin::Explicit, false));
         req.missing = &[1, 2];
         req.rtt = 25_001;
-        assert!(!q.admit(1000, &req, false));
+        assert!(!q.admit(1000, &req, RetryOrigin::Explicit, true));
         req.rtt = 8000;
-        assert!(q.admit(1000, &req, false));
+        assert!(q.admit(1000, &req, RetryOrigin::Explicit, false));
         assert_eq!((q.allowance, q.surplus_used), (1064, 1064));
         q.allowance = 0;
         req.now = 50010;
-        assert!(!q.admit(1000, &req, false));
+        assert!(!q.admit(1000, &req, RetryOrigin::Explicit, true));
         q.original_sent(1024, 50010);
         assert_eq!((q.allowance, q.surplus), (128, 0));
         q.original_sent(100_000, 51000);

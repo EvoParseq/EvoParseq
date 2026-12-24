@@ -102,6 +102,10 @@ impl Path {
         }
     }
 
+    pub fn wifi(&self, now: u64, local: Medium) -> bool {
+        local == Medium::Wifi || (now < self.expires && self.peer == Medium::Wifi)
+    }
+
     pub fn record(&mut self, position: Position) {
         if position != Position::Unknown {
             let count = &mut self.lost[position as usize - 1];

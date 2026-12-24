@@ -173,6 +173,21 @@ struct Evidence {
 }
 
 impl Evidence {
+    // At 50 Mbps the ACK bitmap can roll over before a selective repair
+    // returns. Bound the exception by fresh original bytes and delay, not
+    // by the interface label alone. Never ignore the loss entirely.
+    fn radio_burst(&self, sample: Option<u64>, base: Option<u64>) -> bool {
+        let aged = self.holes.saturating_add(self.expired_nacks);
+        self.reports >= 24
+            && self.unseen == 0
+            && self.expired_nacks > 0
+            && aged <= 32
+            && self.clean_bytes >= (aged * 32_000).max(384_000)
+            && sample.zip(base).is_some_and(|(r, b)| {
+                (1..=6_000).contains(&r) && b > 0 && r <= b.saturating_add(3_000)
+            })
+    }
+
     // Includes FEC repairs and reordering. Neither is evidence that a
     // retransmission was needed. Require clean original delivery as well.
     fn scan_burst(&self, sample: Option<u64>, baseline: Option<u64>) -> bool {
@@ -832,6 +847,12 @@ impl Controller {
                     .last_loss_cut
                     .is_none_or(|last| now.saturating_sub(last) > 4_000_000)
                 && (self.evidence.short_burst(sample)
+                    || (condition == Condition::Burst
+                        && self.path.wifi(now, observation.local.medium)
+                        && self
+                            .last_cluster
+                            .is_some_and(|t| now.saturating_sub(t) <= 300_000)
+                        && self.evidence.radio_burst(sample, self.min_rtt))
                     || (condition == Condition::ScanOverlap
                         && !saturated
                         && self.evidence.scan_burst(sample, self.min_rtt)));
@@ -2195,6 +2216,72 @@ mod link_tests {
         assert_eq!(c.growth(500_000, Some(54_000)), 500_000);
         assert_eq!(c.growth(1_500_000, Some(54_000)), 800_000);
         assert_eq!(c.growth(5_000_000, Some(54_000)), 500_000);
+    }
+
+    #[test]
+    fn measured_wifi_cluster_eases_only_the_first_unqueued_cut() {
+        for (medium, recent, delay, previous, expected) in [
+            (Medium::Wifi, true, 0, None, 42_500_000),
+            (Medium::Wired, true, 0, None, 35_000_000),
+            (Medium::Wifi, false, 0, None, 35_000_000),
+            (Medium::Wifi, true, 6000, None, 35_000_000),
+            (Medium::Wifi, true, 0, Some(1_000_000), 35_000_000),
+        ] {
+            let mut c = Controller::new(50_000_000, 3_000_000).unwrap();
+            c.rate = c.cap;
+            c.min_rtt = Some(1815);
+            c.rtt = 3800;
+            c.pressure = true;
+            c.last_loss_cut = previous;
+            c.last_cluster = recent.then_some(3_100_000);
+            c.evidence = Evidence {
+                reports: 40,
+                holes: 4,
+                expired_nacks: 25,
+                clean_bytes: 1_266_307,
+                ..Default::default()
+            };
+            c.sent(1, 1100, 3_196_839).unwrap();
+            c.queued(delay, 3_199_000);
+            c.feedback_on(
+                report(1),
+                3_200_000,
+                Some(1),
+                observed(medium, false, false, 0),
+            )
+            .unwrap();
+            assert_eq!(c.rate, expected);
+            assert!(!c.path.wifi(5_700_000, Medium::Wired));
+            assert!(c.path.wifi(5_700_000, Medium::Wifi));
+        }
+    }
+
+    #[test]
+    fn radio_loss_exception_requires_fresh_bounded_evidence() {
+        let mut ev = Evidence {
+            expired_nacks: 32,
+            reports: 24,
+            clean_bytes: 1_024_000,
+            ..Default::default()
+        };
+        assert!(ev.radio_burst(Some(4800), Some(1800)));
+        for (r, base) in [
+            (None, Some(1800)),
+            (Some(0), Some(1800)),
+            (Some(4801), Some(1800)),
+            (Some(6100), Some(6000)),
+            (Some(2500), None),
+        ] {
+            assert!(!ev.radio_burst(r, base));
+        }
+        ev.clean_bytes -= 1;
+        assert!(!ev.radio_burst(Some(3000), Some(1800)));
+        ev.clean_bytes *= 2;
+        ev.holes = 1;
+        assert!(!ev.radio_burst(Some(3000), Some(1800)));
+        ev.holes = 0;
+        ev.unseen = 1;
+        assert!(!ev.radio_burst(Some(3000), Some(1800)));
     }
 
     #[test]
