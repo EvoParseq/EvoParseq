@@ -56,6 +56,7 @@ pub(crate) struct Monitor {
     task: Option<JoinHandle<(os::Adapter, Reading)>>,
     adapter: Option<os::Adapter>,
     previous: Reading,
+    sampled_at: Option<u64>,
     next_report: u64,
     pub recovered: u8,
 }
@@ -76,6 +77,11 @@ impl Monitor {
             ..Signal::default()
         };
         if now < self.next {
+            #[cfg(windows)]
+            if self.adapter.as_ref().is_some_and(os::Adapter::take_scan) {
+                signal.scan = true;
+                log::info!(target:crate::diagnostics::TARGET,"link_sample medium=Wifi scan_event=true");
+            }
             return signal;
         }
         let Some(ip) = self.ip else {
@@ -84,6 +90,9 @@ impl Monitor {
         if let Some(mut pending) = self.task.take() {
             match (&mut pending).now_or_never() {
                 Some(Ok((adapter, reading))) => {
+                    // After an idle interval there is no evidence that a
+                    // queued notification or a counter delta is recent.
+                    let reading = self.fresh(reading, now);
                     signal = reading.signal(self.previous);
                     self.previous = reading;
                     self.adapter = Some(adapter);
@@ -113,6 +122,18 @@ impl Monitor {
             (adapter, reading)
         }));
         signal
+    }
+
+    fn fresh(&mut self, mut reading: Reading, now: u64) -> Reading {
+        if self
+            .sampled_at
+            .replace(now)
+            .is_none_or(|last| now.saturating_sub(last) > 1_500_000)
+        {
+            self.previous = Reading::default();
+            reading.scanning = reading.scanning.map(|_| false);
+        }
+        reading
     }
 
     pub fn report(&mut self, now: u64) -> Option<Signal> {
@@ -189,6 +210,32 @@ mod tests {
         assert_eq!(unique([0, 5, 5].into_iter()), Some(5));
         assert_eq!(unique([2, 5].into_iter()), None);
         assert_eq!(unique([0].into_iter()), None);
+    }
+
+    #[test]
+    fn idle_gap_resets_old_events_without_losing_the_interface() {
+        let mut m = Monitor::default();
+        let event = Reading {
+            index: 3,
+            medium: Medium::Wifi,
+            drops: Some((10, 20)),
+            scanning: Some(true),
+        };
+        m.previous = m.fresh(event, 0);
+        let next = Reading {
+            drops: Some((14, 21)),
+            ..event
+        };
+        let signal = m.fresh(next, 1_000_000).signal(m.previous);
+        assert!(signal.scan && signal.discards);
+        let stale = m.fresh(next, 5_000_000).signal(m.previous);
+        assert_eq!(
+            stale,
+            Signal {
+                medium: Medium::Wifi,
+                ..Signal::default()
+            }
+        );
     }
 
     #[tokio::test]

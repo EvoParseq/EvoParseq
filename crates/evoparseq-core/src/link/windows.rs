@@ -65,7 +65,6 @@ fn interface(ip: IpAddr) -> Option<u32> {
 // WLAN AutoConfig is optional on Windows Server. Resolve only the documented
 // wlanapi.h entry points, from System32, and keep them alive during callbacks.
 struct Wlan {
-    _library: Library,
     open: unsafe extern "system" fn(u32, *const c_void, *mut u32, *mut HANDLE) -> u32,
     close: unsafe extern "system" fn(HANDLE, *const c_void) -> u32,
     register: unsafe extern "system" fn(
@@ -80,17 +79,20 @@ struct Wlan {
 }
 impl Wlan {
     fn get() -> Option<&'static Self> {
-        static API: OnceLock<Option<Wlan>> = OnceLock::new();
+        static API: OnceLock<Option<(Wlan, Library)>> = OnceLock::new();
         API.get_or_init(|| unsafe {
             let library = Library::load_with_flags("wlanapi.dll", 0x800).ok()?;
-            Some(Self {
-                open: *library.get(b"WlanOpenHandle\0").ok()?,
-                close: *library.get(b"WlanCloseHandle\0").ok()?,
-                register: *library.get(b"WlanRegisterNotification\0").ok()?,
-                _library: library,
-            })
+            Some((
+                Self {
+                    open: *library.get(b"WlanOpenHandle\0").ok()?,
+                    close: *library.get(b"WlanCloseHandle\0").ok()?,
+                    register: *library.get(b"WlanRegisterNotification\0").ok()?,
+                },
+                library,
+            ))
         })
         .as_ref()
+        .map(|(api, _)| api)
     }
 }
 
@@ -124,7 +126,9 @@ struct Listener {
 }
 impl Listener {
     fn start(guid: GUID) -> Option<Self> {
-        let api = Wlan::get()?;
+        Self::register(guid, Wlan::get()?)
+    }
+    fn register(guid: GUID, api: &'static Wlan) -> Option<Self> {
         let mut handle = null_mut();
         let mut version = 0;
         // SAFETY: owned session handle, no locks shared with the callback.
@@ -177,6 +181,13 @@ pub(super) struct Adapter {
     attempted: Option<GUID>,
 }
 impl Adapter {
+    // Read only a callback flag on the ACK path. Never make a WLAN call here.
+    pub fn take_scan(&self) -> bool {
+        self.listener.as_ref().is_some_and(|listener| {
+            let seen = &listener.events.seen;
+            seen.load(Ordering::Relaxed) && seen.swap(false, Ordering::Relaxed)
+        })
+    }
     pub fn read(&mut self, ip: IpAddr) -> Option<Reading> {
         let index = interface(ip)?;
         // SAFETY: zero LUID tells GetIfEntry2 to look up InterfaceIndex.
@@ -245,6 +256,63 @@ mod tests {
             notify(&mut data, ctx);
         }
         assert!(events.seen.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn registration_owns_callback_until_close_and_releases_on_error() {
+        use std::sync::atomic::AtomicU32;
+        static CLOSED: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "system" fn open(
+            _: u32,
+            _: *const c_void,
+            _: *mut u32,
+            h: *mut HANDLE,
+        ) -> u32 {
+            *h = std::ptr::dangling_mut();
+            0
+        }
+        unsafe extern "system" fn close(_: HANDLE, _: *const c_void) -> u32 {
+            CLOSED.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        unsafe extern "system" fn register(
+            _: HANDLE,
+            source: u32,
+            _: i32,
+            callback: WLAN_NOTIFICATION_CALLBACK,
+            ctx: *const c_void,
+            _: *const c_void,
+            _: *mut u32,
+        ) -> u32 {
+            let Some(callback) = callback else {
+                return 1;
+            };
+            let mut data: L2_NOTIFICATION_DATA = std::mem::zeroed();
+            data.NotificationSource = source;
+            data.NotificationCode = wlan_notification_acm_scan_complete as u32;
+            callback(&mut data, ctx.cast_mut());
+            u32::from(!(*ctx.cast::<Events>()).seen.load(Ordering::Relaxed))
+        }
+        static API: Wlan = Wlan {
+            open,
+            register,
+            close,
+        };
+        let mut id: GUID = unsafe { std::mem::zeroed() };
+        let listener = Listener::register(id, &API).unwrap();
+        let weak = Arc::downgrade(&listener.events);
+        assert!(listener.events.seen.load(Ordering::Relaxed));
+        let adapter = Adapter {
+            listener: Some(listener),
+            attempted: Some(id),
+        };
+        assert!(adapter.take_scan());
+        assert!(!adapter.take_scan());
+        drop(adapter);
+        assert!(weak.upgrade().is_none());
+        id.data1 = 1;
+        assert!(Listener::register(id, &API).is_none());
+        assert_eq!(CLOSED.load(Ordering::Relaxed), 2);
     }
 
     #[test]

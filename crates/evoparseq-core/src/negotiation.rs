@@ -314,7 +314,14 @@ mod tests {
         let wire = h.encode().unwrap();
         assert_eq!(Hello::decode(&wire).unwrap(), h);
         for length in 0..wire.len() {
-            if matches!(length, 18 | 25 | 32 | 39 | 46 | 53 | 60 | 67) {
+            if length == 74 {
+                // All mandatory fields are complete at the legacy boundary.
+                let legacy = Hello::decode(&wire[..length]).unwrap();
+                assert_eq!(legacy.encode().unwrap(), wire[..length]);
+                let agreed = h.negotiate(&legacy, H264).unwrap();
+                assert_eq!(agreed, legacy.negotiate(&h, H264).unwrap());
+                assert!(!agreed.features.contains(&FEATURE_LINK));
+            } else if matches!(length, 18 | 25 | 32 | 39 | 46 | 53 | 60 | 67) {
                 let prefix = Hello::decode(&wire[..length]).unwrap();
                 assert!(h.negotiate(&prefix, H264).is_err());
             } else {
