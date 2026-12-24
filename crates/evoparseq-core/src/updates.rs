@@ -76,11 +76,11 @@ pub struct State {
     pub release: Option<Available>,
 }
 impl State {
-    pub fn begin(&mut self) -> bool {
+    pub fn begin(&mut self, startup: bool) -> bool {
         if self.phase == Phase::Checking {
             return false;
         }
-        self.startup = self.phase == Phase::Idle;
+        self.startup = startup && self.phase == Phase::Idle;
         self.phase = Phase::Checking;
         self.release = None;
         true
@@ -542,8 +542,8 @@ mod tests {
         assert!(!state.status().is_empty());
         assert!(!state.summary().is_empty());
         assert_eq!(state.notes(), bundled_notes());
-        assert!(state.begin());
-        assert!(!state.begin());
+        assert!(state.begin(false));
+        assert!(!state.begin(false));
         assert!(!state.status().is_empty());
         for result in [
             Ok(Outcome::Current),
@@ -553,7 +553,7 @@ mod tests {
             state.finish(result);
             assert!(!state.status().is_empty());
             assert!(state.release.is_none());
-            assert!(state.begin());
+            assert!(state.begin(false));
         }
         let Outcome::Available(a) =
             run(vec![release("v1.0.0")], INSTALLED, Component::Client).unwrap()
@@ -561,8 +561,8 @@ mod tests {
             panic!("fixture")
         };
         let mut startup = State::default();
-        assert!(startup.begin());
-        assert!(!startup.begin());
+        assert!(startup.begin(true));
+        assert!(!startup.begin(true));
         assert!(startup.notice().is_none());
         startup.finish(Ok(Outcome::Available(a.clone())));
         assert!(startup.notice().unwrap().contains("1.0.0"));

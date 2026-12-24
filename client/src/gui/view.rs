@@ -790,7 +790,7 @@ fn version_updates(app: &App, p: Palette) -> Element<'_, Message> {
                     .style(p.neutral_button())
                     .on_press_maybe(
                         (app.updates.phase != updates::Phase::Checking)
-                            .then_some(Message::CheckUpdates)
+                            .then_some(Message::CheckUpdates(false))
                     ),
             ]
             .spacing(18)
