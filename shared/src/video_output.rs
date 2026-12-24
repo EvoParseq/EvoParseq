@@ -616,6 +616,22 @@ impl Queue {
     }
 
     pub(crate) fn decode_wait_for_display(&self, now: Instant, pending: bool) -> Option<Duration> {
+        let mut start = self.submission_time(now, pending)?;
+        let front = self.frames.front()?;
+        if !self.compute_playout && front.picture && !front.idr && start > now {
+            let deadline = front.present_at?;
+            // Only the native, bounded A/V target. Preserve long holds
+            // from other playout policies and the original display time.
+            if deadline <= front.queued_at + Duration::from_millis(8)
+                && self.irregular_arrival(front, deadline)
+            {
+                start = start.min(front.queued_at + Duration::from_millis(4));
+            }
+        }
+        start.checked_duration_since(now)
+    }
+
+    fn submission_time(&self, now: Instant, pending: bool) -> Option<Instant> {
         let front = self.frames.front()?;
         let deadline = front.present_at?;
         // A second picture already due must not sit behind a future
@@ -677,19 +693,7 @@ impl Queue {
         } else {
             Duration::ZERO
         };
-        let mut start = deadline.checked_sub(lead + overlap)?;
-        if !cfg!(target_os = "linux")
-            && !self.compute_playout
-            && front.picture
-            && !front.idr
-            && start > now
-            && self.irregular_arrival(front, deadline)
-        {
-            // Trim the native Windows hold, keeping the visible target.
-            // Linux caps the same wait after accounting for acquisition.
-            start = start.min(front.queued_at + Duration::from_millis(4));
-        }
-        start.checked_duration_since(now)
+        deadline.checked_sub(lead + overlap)
     }
 
     #[cfg(test)]
@@ -837,7 +841,7 @@ impl Queue {
     }
 
     /// Use the same timestamp for the wakeup decision and queue accounting.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", test))]
     pub fn pop_scheduled(
         &mut self,
         now: Instant,
@@ -846,7 +850,8 @@ impl Queue {
         // The surface acquire and compositor still have to run after decode.
         // Bound only the audio hold, never move the presentation timestamp
         // used for catch-up. Repeated wakeups cannot renew this budget.
-        let wait = self.decode_wait(now).and_then(|wait| {
+        let wait = self.submission_time(now, false).and_then(|start| {
+            let wait = start.checked_duration_since(now)?;
             let frame = self.frames.front()?;
             if !frame.picture || self.frames.len() > 1 {
                 return None;
@@ -888,7 +893,9 @@ impl Queue {
 
     fn pop_at(&mut self, now: Instant) -> Option<Frame> {
         let frame = self.frames.pop_front()?;
-        if frame.picture {
+        if self.compute_playout {
+            self.previous_schedule = None;
+        } else if frame.picture {
             self.previous_schedule = frame.present_at.map(|at| (frame.queued_at, at));
         }
         self.report.queue_bytes -= frame.bytes.len();
@@ -1142,17 +1149,10 @@ mod tests {
             assert!(q.submit(&[2], false, false, 1));
             q.frames[0].queued_at = at;
             q.schedule_last(Some(target));
-            #[cfg(target_os = "linux")]
-            {
-                let expected = ms(if trim { 3 } else { 5 });
-                assert_eq!(q.pop_scheduled(at, Duration::ZERO).1, Some(expected));
-                assert_eq!(q.pop_scheduled(at, ms(4)).1, Some(ms(2)));
-            }
-            let hold = ms(if trim && !cfg!(target_os = "linux") {
-                4
-            } else {
-                6
-            });
+            let expected = ms(if trim { 3 } else { 5 });
+            assert_eq!(q.pop_scheduled(at, Duration::ZERO).1, Some(expected));
+            assert_eq!(q.pop_scheduled(at, ms(4)).1, Some(ms(2)));
+            let hold = ms(if trim { 4 } else { 6 });
             assert_eq!(q.decode_wait(at), Some(hold));
             assert_eq!(q.decode_wait(at + ms(1)), Some(hold - ms(1)));
             assert_eq!(q.decode_wait(at + hold + ms(1)), None);
@@ -1308,6 +1308,7 @@ mod tests {
         assert!(q.decode_wait(start).is_none());
         assert!(!q.compute_display_backlog(start));
         let frame = q.pop_at(start).unwrap();
+        assert!(q.previous_schedule.is_none());
         assert!(frame.idr);
         assert_eq!(frame.present_at, Some(now + Duration::from_millis(32)));
         assert_eq!(q.decode_wait(start), Some(Duration::from_millis(15)));
@@ -1377,7 +1378,6 @@ mod tests {
         assert_eq!(queue.pop().unwrap().timestamp_100ns, 2);
     }
     use super::*;
-    #[cfg(target_os = "linux")]
     #[test]
     fn linux_audio_hold_expires_once_and_never_stalls_a_burst() {
         let mut q = Queue::default();
