@@ -401,15 +401,20 @@ impl Repair {
             } else {
                 s.header.part
             };
-            // Short measured paths can afford one more ACK observation, but never
+            // Short measured paths can require stronger evidence, but never
             // hold back a key frame or a repair close to its deadline.
             let guard = self.frame_period_us != 0
                 && !s.header.keyframe
                 && (1..=4_000).contains(&rtt)
                 && s.expires().saturating_sub(now) > rtt + 13_000;
-            // On fast links require a longer run of received successors to
-            // distinguish reordering within a burst. No extra timer or ACK.
-            const REQUIRED_PREVIOUS: u32 = 5;
+            // In addition to newest, require five successors on a 1ms
+            // path. Relax by one per ms as the retry flight grows.
+            let evidence = match rtt {
+                0..=1000 => 5,
+                1001..=2000 => 4,
+                2001..=3000 => 3,
+                _ => 2,
+            };
             let bitmap = (stop.saturating_sub(65)..stop).rev().filter(|i| {
                 let seq = base.wrapping_add(u32::from(*i));
                 let distance = latest.wrapping_sub(seq);
@@ -417,8 +422,7 @@ impl Repair {
                 (2..=64).contains(&distance)
                     && !ack.contains(seq)
                     && (!guard
-                        || (ack.previous & ((1u64 << (distance - 1)) - 1)).count_ones()
-                            >= REQUIRED_PREVIOUS)
+                        || (ack.previous & ((1u64 << (distance - 1)) - 1)).count_ones() >= evidence)
             });
             // Explicit assembly requests take precedence across all frames.
             // Avoid spending their budget on inferred gaps of a newer frame.
@@ -976,9 +980,18 @@ mod tests {
             r.plan_retry(None, request, 3, &mut Vec::new(), Some(&mut q))
                 .unwrap()
         };
-        for rtt in [1000, 2000, 2001, 4000] {
-            assert!(check(true, false, 1, rtt, 5, 0b11111, &[]));
-            assert!(!check(true, false, 1, rtt, 5, 0b11110, &[]));
+        for (rtt, bits) in [
+            (1000, 5),
+            (1001, 4),
+            (2000, 4),
+            (2001, 3),
+            (3000, 3),
+            (3001, 2),
+            (4000, 2),
+        ] {
+            let previous = (1u64 << bits) - 1;
+            assert!(check(true, false, 1, rtt, 5, previous, &[]));
+            assert!(!check(true, false, 1, rtt, 5, previous - 1, &[]));
         }
         let plan = |live, key, now, rtt, previous, missing: &[u32]| {
             check(live, key, now, rtt, 3, previous, missing)
@@ -988,7 +1001,7 @@ mod tests {
         assert!(!plan(true, false, 1, 1000, 0b111, &[]));
         assert!(!plan(true, false, 1, 1001, 0b101, &[]));
         assert!(!plan(true, false, 1, 2001, 0b101, &[]));
-        assert!(!plan(true, false, 1, 4000, 0b111, &[]));
+        assert!(plan(true, false, 1, 4000, 0b111, &[]));
         assert!(!plan(true, false, 1, 1000, 0b1111, &[]));
         assert!(plan(true, false, 1, 1000, 0, &[u32::MAX]));
         assert!(plan(false, false, 1, 1000, 0, &[]));

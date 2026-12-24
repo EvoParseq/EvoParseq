@@ -754,20 +754,29 @@ impl Encoder {
                 w!("HevcOutputBufferType")
             };
             let status = call!(data.0, GetProperty, name.as_ptr(), &mut kind);
-            if self.video.codec == VideoCodec::H264
-                && (status != AMF_OK
-                    || kind.type_ != AMF_VARIANT_INT64
+            let avc = self.video.codec == VideoCodec::H264;
+            // Absent slice metadata is a compatibility issue. Driver and
+            // device failures must propagate with their original status.
+            if avc
+                && matches!(
+                    status,
+                    AMF_NOT_SUPPORTED | AMF_NOT_FOUND | AMF_NOT_IMPLEMENTED
+                )
+            {
+                return Err(anyhow::anyhow!("AVC slice metadata unavailable: {status}")
+                    .context(AvcSliceFailure));
+            }
+            check(status, "chunk type")?;
+            if avc
+                && (kind.type_ != AMF_VARIANT_INT64
                     || !matches!(
                         (index, kind.__bindgen_anon_1.int64Value),
                         (0, 0..=2) | (1, 2)
                     ))
             {
-                return Err(anyhow::anyhow!(
-                    "invalid AVC output type at slice {index}, status {status}"
-                )
-                .context(AvcSliceFailure));
+                return Err(anyhow::anyhow!("invalid AVC output type at slice {index}")
+                    .context(AvcSliceFailure));
             }
-            check(status, "chunk type")?;
             ensure!(kind.type_ == AMF_VARIANT_INT64, "missing AMF output type");
             match kind.__bindgen_anon_1.int64Value {
                 0 if index == 0 => {
@@ -1058,6 +1067,12 @@ mod tests {
         out: *mut AMFVariantStruct,
     ) -> AMF_RESULT {
         if PCWSTR(name).to_string().unwrap_or_default() == "OutputBufferType" {
+            if failing("metadata") {
+                return AMF_NOT_FOUND;
+            }
+            if failing("device") {
+                return AMF_FAIL;
+            }
             *out = integer(TRACE.with(|t| t.borrow().avc_part));
             return AMF_OK;
         }
@@ -1219,6 +1234,17 @@ mod tests {
                         .encode(&sample, &texture, 900_420)
                         .unwrap_err()
                         .is::<AvcSliceFailure>());
+                    for (fault, fallback) in [("metadata", true), ("device", false)] {
+                        TRACE.with(|t| t.borrow_mut().fail = fault);
+                        assert_eq!(
+                            encoder
+                                .encode(&sample, &texture, 900_430)
+                                .unwrap_err()
+                                .is::<AvcSliceFailure>(),
+                            fallback
+                        );
+                    }
+                    TRACE.with(|t| t.borrow_mut().fail = "");
                     encoder.video.codec = VideoCodec::Av1;
                     encoder.split = true;
                     for failure in ["", "resilience"] {
