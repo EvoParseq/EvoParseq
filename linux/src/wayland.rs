@@ -1003,11 +1003,14 @@ fn isolated_linux_wayland_session() {
             });
             assert_eq!(session.panel.state().buttons, expected);
         }
+        video.state.local = false;
+        video.state.cursor.enter(Some(1));
         let cursor = &video.state.cursor;
         cursor.update(&video.state, &q);
         cursor.update(&video.state, &q);
         session.panel.change(|s| s.input = RELATIVE);
         cursor.update(&video.state, &q);
+        assert_eq!(cursor.applied.get(), Some(pointer::Shape::Hidden));
         session.panel.change(|s| s.input = ABSOLUTE);
         *session.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
             cursor_revision: Some(9),
@@ -1027,6 +1030,7 @@ fn isolated_linux_wayland_session() {
         ));
         session.panel.cursor_ack.store(9, Ordering::Release);
         cursor.update(&video.state, &q);
+        assert_eq!(cursor.applied.get(), Some(pointer::Shape::Bitmap(9)));
         video.queue.roundtrip(&mut video.state).unwrap();
     }
     let desktop = window.panel.desktop.get().unwrap();

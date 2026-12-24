@@ -9,7 +9,7 @@ use std::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Shape {
+pub(super) enum Shape {
     Hidden,
     Standard(u16),
     Bitmap(u32),
@@ -60,6 +60,7 @@ fn pixels(image: &Image) -> Option<Vec<u8>> {
     let w = usize::from(image.width);
     let h = usize::from(image.height);
     if image.color.chunks_exact(4).any(|p| p[3] != 0) {
+        // Image::color is already premultiplied by contract.
         return Some(image.color.clone());
     }
     let stride = w.div_ceil(32) * 4;
@@ -98,7 +99,7 @@ pub(super) struct Cursor {
     shm: Option<wl_shm::WlShm>,
     theme: RefCell<Option<wayland_cursor::CursorTheme>>,
     serial: Option<u32>,
-    applied: Cell<Option<Shape>>,
+    pub(super) applied: Cell<Option<Shape>>,
 }
 impl Cursor {
     pub(super) fn new(
@@ -151,9 +152,10 @@ impl Cursor {
         if self.applied.get() == Some(desired) {
             return;
         }
-        self.applied.set(Some(desired));
+        self.invalidate();
         if desired == Shape::Hidden {
             pointer.set_cursor(serial, None, 0, 0);
+            self.applied.set(Some(desired));
             return;
         }
         let show = |buf: &wl_buffer::WlBuffer, x: i32, y: i32| {
@@ -182,6 +184,7 @@ impl Cursor {
                 show(&buf, img.hotspot.0.into(), img.hotspot.1.into());
                 // Immutable one-shot storage is never reused or modified.
                 buf.destroy();
+                self.applied.set(Some(desired));
                 return;
             }
         }
@@ -196,6 +199,7 @@ impl Cursor {
                 {
                     let (x, y) = c[0].hotspot();
                     show(&c[0], x as i32, y as i32);
+                    self.applied.set(Some(Shape::Standard(id)));
                     break;
                 }
             }
@@ -257,7 +261,7 @@ fn pointer_alpha_and_masks() {
     i.mask.truncate(4);
     i.color = vec![0; 12];
     assert_eq!(pixels(&i).unwrap()[7], 255);
-    i.color[7] = 180;
+    i.color[4..8].copy_from_slice(&[80, 120, 160, 180]);
     assert_eq!(pixels(&i).unwrap(), i.color);
     i.hotspot.0 = 3;
     assert!(pixels(&i).is_none());
