@@ -303,9 +303,10 @@ impl State {
             }
             SETTINGS => self.show(),
             QR => unsafe {
-                let mut text = [0u16; 513];
+                let mut text = [0u16; 514];
                 let n = GetWindowTextW(self.public, text.as_mut_ptr(), text.len() as i32);
-                ensure!(n > 0 && n < 512, "Host public key unavailable");
+                ensure!(n > 0, "Host public key unavailable");
+                ensure!(n <= 512, "Host public key exceeds the pairing limit");
                 let qr = evoparseq_core::pairing_qr::PairingQr::new(&String::from_utf16(
                     &text[..n as usize],
                 )?)?;
@@ -581,7 +582,7 @@ unsafe extern "system" fn qr_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             QR_IMAGE.with_borrow(|image| {
                 if let Some(qr) = image {
                     let side = qr.side as i32;
-                    let unit = area.right.min(area.bottom) / side;
+                    let unit = (area.right.min(area.bottom) / side).max(1);
                     let ox = (area.right - side * unit) / 2;
                     let oy = (area.bottom - side * unit) / 2;
                     let black = GetStockObject(BLACK_BRUSH);

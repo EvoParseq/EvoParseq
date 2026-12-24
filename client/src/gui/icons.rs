@@ -254,7 +254,9 @@ impl<M> canvas::Program<M> for Qr<'_> {
         _: mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
-        let unit = (bounds.width.min(bounds.height) / self.0.side as f32).floor();
+        let unit = (bounds.width.min(bounds.height) / self.0.side as f32)
+            .floor()
+            .max(1.0);
         frame.fill_rectangle(Point::ORIGIN, bounds.size(), Color::WHITE);
         for &(x, y, w) in &self.0.runs {
             frame.fill_rectangle(

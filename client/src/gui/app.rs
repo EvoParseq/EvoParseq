@@ -1087,9 +1087,9 @@ impl App {
                 if self.pairing_qr.take().is_none() {
                     match evoparseq_core::pairing_qr::PairingQr::new(&self.public) {
                         Ok(qr) => {
-                            self.edit.page = Page::Identity;
-                            self.edit.error = None;
+                            let task = self.update(Message::Navigate(Page::Identity));
                             self.pairing_qr = Some(qr);
+                            return task;
                         }
                         Err(error) => self.error(error),
                     }
