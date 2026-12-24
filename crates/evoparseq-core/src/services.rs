@@ -324,6 +324,8 @@ pub struct Host {
     cursor_serial: u32,
     cursor_ack: u32,
     next_image: u64,
+    #[cfg(windows)]
+    standard_shape: Option<u8>,
     cursor_offset: usize,
     #[cfg(feature = "devices")]
     input: Option<crate::devices::InputWorker>,
@@ -476,18 +478,34 @@ impl Host {
         } else {
             worker.meters.cursor_composition.load(Ordering::Acquire)
         };
-        if now >= self.next_image {
+        #[cfg(windows)]
+        let standard = native
+            .is_none()
+            .then_some(cursor.shape)
+            .flatten()
+            .filter(|_| cursor.code != Some(0));
+        #[cfg(windows)]
+        let changed = self.standard_shape != standard;
+        #[cfg(not(windows))]
+        let changed = false;
+        if changed || now >= self.next_image {
             self.next_image = now.saturating_add(50_000);
             #[cfg(windows)]
             let image = if let Some((_, image)) = native {
                 image
-            } else if cursor.shape.is_none() {
+            } else if standard.is_some() && !changed {
+                self.custom.as_ref().map(|(_, image, _)| image.clone())
+            } else if cursor.code != Some(0) {
                 crate::cursor_image::platform::capture()
                     .ok()
                     .map(std::sync::Arc::new)
             } else {
                 None
             };
+            #[cfg(windows)]
+            {
+                self.standard_shape = standard;
+            }
             #[cfg(not(windows))]
             let image = None;
             if self.custom.as_ref().map(|(_, image, _)| image) != image.as_ref() {

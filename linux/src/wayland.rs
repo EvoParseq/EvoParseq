@@ -11,8 +11,8 @@ use wayland_client::{
     Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop,
     globals::{GlobalListContents, registry_queue_init},
     protocol::{
-        wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_registry, wl_seat, wl_subcompositor,
-        wl_subsurface, wl_surface,
+        wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm,
+        wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
     },
 };
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
@@ -244,12 +244,16 @@ fn feedback_late_visible_reply_and_unsampled_commit_break_coverage_independently
     assert_eq!((f.visible_intervals, f.visible_gaps), (2, 0));
     assert_eq!(f.pending(), 0);
 }
+#[path = "wayland/pointer.rs"]
+mod pointer;
 struct State {
+    cursor: pointer::Cursor,
     feedback: Feedback,
     target: wl_surface::WlSurface,
     layout: Option<crate::stream_layout::Layout>,
     pointer_inside: bool,
     local: bool,
+    position: Option<(f64, f64)>,
     window: Arc<Window>,
     size: (u32, u32),
     source: (u32, u32),
@@ -308,11 +312,18 @@ impl Native {
         let presentation = globals.bind(q, 1..=1, ()).ok();
         let idle = globals.bind(q, 1..=1, ()).ok();
         let mut state = State {
+            cursor: pointer::Cursor::new(
+                &connection,
+                &compositor,
+                globals.bind(q, 1..=1, ()).ok(),
+                q,
+            ),
             feedback: Default::default(),
             target,
             layout,
             pointer_inside: layout.is_none(),
             local: false,
+            position: None,
             window,
             size: layout.map_or((source.0.min(1280), source.1.min(720)), |l| l.video_size()),
             source,
@@ -493,6 +504,7 @@ impl Native {
                 (),
             ));
         }
+        self.state.cursor.update(&self.state, &self.queue.handle());
         self.connection.flush()?;
         Ok(())
     }
@@ -532,6 +544,9 @@ impl Drop for Native {
         }
     }
 }
+delegate_noop!(State:ignore wl_shm::WlShm);
+delegate_noop!(State:ignore wl_shm_pool::WlShmPool);
+delegate_noop!(State:ignore wl_buffer::WlBuffer);
 delegate_noop!(State:ignore wp_viewporter::WpViewporter);
 delegate_noop!(State:ignore wp_viewport::WpViewport);
 delegate_noop!(State:ignore wl_subcompositor::WlSubcompositor);
@@ -637,6 +652,9 @@ events!(wl_seat, WlSeat, |s, seat, event, q| {
                 s.pointer = Some(pointer);
             }
         } else if let Some(pointer) = s.pointer.take() {
+            s.cursor.enter(None);
+            s.pointer_inside = false;
+            s.position = None;
             if let Some(lock) = s.lock.take() {
                 lock.destroy();
             }
@@ -745,6 +763,7 @@ events!(wl_keyboard, WlKeyboard, |s, keyboard, event, _q| {
 events!(locked, ZwpLockedPointerV1, |s, lock, event, _q| {
     if s.lock.as_ref() == Some(lock) {
         s.locked = matches!(event, locked::Event::Locked);
+        s.cursor.invalidate();
         if !s.locked {
             s.window.panel.release();
         }
@@ -778,12 +797,41 @@ events!(relative, ZwpRelativePointerV1, |s, rel, event, _q| {
         });
     }
 });
-fn absolute(source: (u32, u32), client: (u32, u32), x: f64, y: f64) -> Option<(u16, u16)> {
-    let [l, t, r, b] = (crate::viewport::Viewport { source, client }).rect()?;
-    let scale = |v: f64, lo: i32, hi: i32| {
-        (((v - lo as f64) / (hi - lo - 1).max(1) as f64).clamp(0., 1.) * 65535.).round() as u16
+fn absolute(
+    source: (u32, u32),
+    client: (u32, u32),
+    x: f64,
+    y: f64,
+    drag: bool,
+) -> Option<(u16, u16)> {
+    // Wayland coordinates are fractional. Floor before testing the half-open
+    // video bounds so the last fraction of a pixel stays inside the video.
+    crate::presentation::absolute_pointer(
+        crate::viewport::Viewport { source, client },
+        (x.floor() as i16, y.floor() as i16),
+        drag,
+    )
+}
+// Re-evaluate the last surface position for clicks after a focus or mode reset.
+// A drag may finish at the boundary, but a new press in a bar stays local.
+fn pointer_target(s: &State, input: u8, buttons: u8) -> (bool, Option<(u16, u16)>) {
+    let Some((x, y)) = s.position else {
+        return (true, None);
     };
-    Some((scale(x, l, r), scale(y, t, b)))
+    if s.layout
+        .is_some_and(|l| l.local(iced::Point::new(x as f32, y as f32)))
+    {
+        return (true, None);
+    }
+    if input != ABSOLUTE {
+        return (false, None);
+    }
+    let y = y - s.layout.map_or(0., |l| l.caption() as f64);
+    match absolute(s.source, s.size, x, y, false) {
+        Some(point) => (false, Some(point)),
+        None if buttons != 0 => (true, absolute(s.source, s.size, x, y, true)),
+        None => (true, None),
+    }
 }
 events!(wl_pointer, WlPointer, |s, pointer, event, _q| {
     if s.pointer.as_ref() != Some(pointer) {
@@ -791,10 +839,18 @@ events!(wl_pointer, WlPointer, |s, pointer, event, _q| {
     }
     let panel = &s.window.panel;
     match &event {
-        wl_pointer::Event::Enter { surface, .. } => {
-            s.pointer_inside = surface.id().protocol_id() == s.target.id().protocol_id()
+        wl_pointer::Event::Enter {
+            surface, serial, ..
+        } => {
+            s.position = None;
+            s.pointer_inside = surface.id().protocol_id() == s.target.id().protocol_id();
+            s.cursor.enter(s.pointer_inside.then_some(*serial));
         }
-        wl_pointer::Event::Leave { .. } => s.pointer_inside = false,
+        wl_pointer::Event::Leave { .. } => {
+            s.pointer_inside = false;
+            s.position = None;
+            s.cursor.enter(None);
+        }
         _ => {}
     }
     if !s.pointer_inside {
@@ -811,10 +867,11 @@ events!(wl_pointer, WlPointer, |s, pointer, event, _q| {
         ..
     } = &event
     {
-        s.local = s
-            .layout
-            .is_some_and(|l| l.local(iced::Point::new(*surface_x as f32, *surface_y as f32)));
+        s.position = Some((*surface_x, *surface_y));
     }
+    let current = panel.state();
+    let (local, point) = pointer_target(s, current.input, current.buttons);
+    s.local = local;
     let release = matches!(
         &event,
         wl_pointer::Event::Button {
@@ -822,26 +879,12 @@ events!(wl_pointer, WlPointer, |s, pointer, event, _q| {
             ..
         }
     );
-    if !s.focused || panel.state().input == 0 || (s.local && !s.locked && !release) {
+    if !s.focused || current.input == 0 {
         return;
     }
     match event {
-        wl_pointer::Event::Motion {
-            surface_x,
-            surface_y,
-            ..
-        }
-        | wl_pointer::Event::Enter {
-            surface_x,
-            surface_y,
-            ..
-        } => {
-            if let Some((x, y)) = absolute(
-                s.source,
-                s.size,
-                surface_x,
-                surface_y - s.layout.map_or(0., |l| l.caption() as f64),
-            ) {
+        wl_pointer::Event::Motion { .. } | wl_pointer::Event::Enter { .. } => {
+            if let Some((x, y)) = point {
                 panel.change(|v| {
                     if v.input == ABSOLUTE {
                         v.x = x;
@@ -850,6 +893,7 @@ events!(wl_pointer, WlPointer, |s, pointer, event, _q| {
                 });
             }
         }
+        _ if local && !s.locked && !release => return,
         wl_pointer::Event::Button {
             button,
             state: WEnum::Value(state),
@@ -863,7 +907,14 @@ events!(wl_pointer, WlPointer, |s, pointer, event, _q| {
             };
             panel.change(|v| {
                 if state == wl_pointer::ButtonState::Pressed {
-                    v.buttons |= bit
+                    if v.input == ABSOLUTE {
+                        let Some((x, y)) = point else {
+                            return;
+                        };
+                        v.x = x;
+                        v.y = y;
+                    }
+                    v.buttons |= bit;
                 } else {
                     v.buttons &= !bit
                 }
@@ -881,13 +932,44 @@ events!(wl_pointer, WlPointer, |s, pointer, event, _q| {
 mod tests {
     use super::*;
     #[test]
+    fn letterbox_motion_roundtrips_through_the_host_control_decoder() {
+        use evoparseq_core::control::State as Controls;
+        let source = (1920, 1080);
+        for (client, x, y, inside, expected) in [
+            ((1920, 1013), 58.99, 500., false, 1),
+            ((1920, 1013), 59., 500., true, 1),
+            ((1920, 1013), 1859.99, 500., true, 65535),
+            ((1920, 1013), 1860., 500., false, 65535),
+            ((1920, 1200), 900., 59.99, false, 1),
+            ((1920, 1200), 900., 60., true, 1),
+            ((1920, 1200), 900., 1140., false, 65535),
+        ] {
+            assert_eq!(absolute(source, client, x, y, false).is_some(), inside);
+            let (x, y) = absolute(source, client, x, y, true).unwrap();
+            assert_eq!(if client.1 == 1013 { x } else { y }, expected);
+            for buttons in [1, 0] {
+                let state = Controls {
+                    input: ABSOLUTE,
+                    x,
+                    y,
+                    buttons,
+                    ..Default::default()
+                };
+                assert_eq!(Controls::decode(&state.encode()).unwrap(), state);
+            }
+        }
+    }
+    #[test]
     fn native_input_respects_letterboxing_and_relative_fractions() {
-        assert_eq!(absolute((100, 100), (200, 100), 50., 0.), Some((0, 0)));
         assert_eq!(
-            absolute((100, 100), (200, 100), 149., 99.),
+            absolute((100, 100), (200, 100), 50., 0., false),
+            Some((1, 1))
+        );
+        assert_eq!(
+            absolute((100, 100), (200, 100), 149., 99., false),
             Some((65535, 65535))
         );
-        assert_eq!(absolute((0, 100), (200, 100), 0., 0.), None);
+        assert_eq!(absolute((0, 100), (200, 100), 0., 0., false), None);
         let mut rem = 0.;
         assert_eq!(delta(-0.75, &mut rem), 0);
         assert_eq!(delta(-0.5, &mut rem), u16::MAX);
@@ -981,6 +1063,56 @@ fn isolated_linux_wayland_session() {
             });
             assert_eq!(session.panel.state().buttons, expected);
         }
+        // Fullscreen 1280x755 has horizontal bars. Drag from the video
+        // into the upper bar, release there, then try a fresh press.
+        let mouse_button = |state| wl_pointer::Event::Button {
+            serial: 2,
+            time: 1,
+            button: 272,
+            state: WEnum::Value(state),
+        };
+        let motion = |surface_y| wl_pointer::Event::Motion {
+            time: 1,
+            surface_x: 80.,
+            surface_y,
+        };
+        send(motion(10.));
+        assert_eq!(session.panel.state().y, 1);
+        assert_eq!(session.panel.state().buttons, 1);
+        send(mouse_button(wl_pointer::ButtonState::Released));
+        send(mouse_button(wl_pointer::ButtonState::Pressed));
+        assert_eq!(session.panel.state().buttons, 0);
+        send(motion(300.));
+        assert!(session.panel.state().y > 1);
+        assert!(!video.state.local);
+        video.state.cursor.enter(Some(1));
+        let cursor = &video.state.cursor;
+        cursor.update(&video.state, &q);
+        cursor.update(&video.state, &q);
+        session.panel.change(|s| s.input = RELATIVE);
+        cursor.update(&video.state, &q);
+        assert_eq!(cursor.applied.get(), Some(pointer::Shape::Hidden));
+        session.panel.change(|s| s.input = ABSOLUTE);
+        *session.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
+            cursor_revision: Some(9),
+            cursor_shape: Some(2),
+            ..Default::default()
+        });
+        cursor.update(&video.state, &q);
+        *session.panel.cursor_image.lock().unwrap() = Some((
+            9,
+            evoparseq_core::cursor_image::Image {
+                width: 1,
+                height: 1,
+                hotspot: (0, 0),
+                color: vec![0, 0, 0, 255],
+                mask: vec![0; 4],
+            },
+        ));
+        session.panel.cursor_ack.store(9, Ordering::Release);
+        cursor.update(&video.state, &q);
+        assert_eq!(cursor.applied.get(), Some(pointer::Shape::Bitmap(9)));
+        video.queue.roundtrip(&mut video.state).unwrap();
     }
     let desktop = window.panel.desktop.get().unwrap();
     crate::clipboard::attach(&window, &native.connection);
@@ -1156,6 +1288,7 @@ fn isolated_linux_wayland_session() {
             .expect("Mutter virtual pointer");
         native.state.focused = true;
         native.state.pointer_inside = true;
+        let (width, height) = native.state.size;
         window.panel.change(|s| s.input = ABSOLUTE);
         let mut dispatch = |event| {
             <State as Dispatch<wl_pointer::WlPointer, ()>>::event(
@@ -1169,10 +1302,11 @@ fn isolated_linux_wayland_session() {
         };
         dispatch(wl_pointer::Event::Motion {
             time: 0,
-            surface_x: 640.,
-            surface_y: 360.,
+            surface_x: f64::from(width) / 2.,
+            surface_y: f64::from(height) / 2.,
         });
         assert!(window.panel.state().x > 0);
+        window.panel.release();
         for (button, mask) in [(272, 1), (273, 2), (274, 4), (275, 0)] {
             for (state, expected) in [
                 (wl_pointer::ButtonState::Pressed, mask),
