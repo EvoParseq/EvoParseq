@@ -188,6 +188,8 @@ type RepairPage = (([u32; 8], u8), Option<(u32, u16)>);
 pub(crate) struct FecTiming {
     pub received: u64,
     pub past_unit: u64,
+    pub crossed_q: u64,
+    pub fixed_on_q: u64,
     pub arrival_peak_us: u64,
     pub recovery_peak_us: u64,
 }
@@ -501,11 +503,17 @@ impl Window {
     }
     fn insert(&mut self, index: usize, h: Header, payload: &[u8], now: u64) -> Result<()> {
         let slot = &mut self.slots[index];
+        let mut arrived_q = false;
         if h.channel == Channel::Video {
             slot.seen_end = slot.seen_end.max(h.part + 1);
             slot.append(h, payload, now)?;
         } else {
             let (count, row) = crate::fec::validate(payload, h.part, h.parts)?;
+            // Observed arrival order, including any network reordering.
+            arrived_q = row == 1;
+            if arrived_q && slot.seen_end.saturating_sub(h.part + count) >= crate::fec::GROUP {
+                self.fec.crossed_q += 1;
+            }
             self.fec.arrival_peak_us = self
                 .fec
                 .arrival_peak_us
@@ -534,6 +542,10 @@ impl Window {
             let before = self.recovered.len();
             slot.fix(now, &mut self.recovered)?;
             if self.recovered.len() > before {
+                // Count only repairs triggered by the arrival of Q itself.
+                if arrived_q {
+                    self.fec.fixed_on_q += (self.recovered.len() - before) as u64;
+                }
                 self.fec.recovery_peak_us = self
                     .fec
                     .recovery_peak_us
@@ -587,6 +599,26 @@ impl Window {
             return Some(due);
         }
         let measured = path();
+        // A long run has drained down to one observed hole. The previous
+        // page may not even have included it. Advance one feedback wake
+        // only after actual progress, never on a stationary or guessed gap.
+        if let Some((rtt @ 2_001..=12_000, jitter @ 0..=2_000)) = measured {
+            if let Some(head) = self.slots.front().filter(|s| {
+                Some(s.header.frame) == self.next
+                    && s.continued
+                    && s.single_due.is_some()
+                    && self
+                        .repair_cursor
+                        .is_some_and(|(frame, next)| frame == s.header.frame && s.cursor >= next)
+            }) {
+                let at = last_nack.saturating_add((rtt.div_ceil(2) + jitter).max(2_000));
+                if head.repair_at().is_some_and(|t| t <= at)
+                    && at.saturating_add(rtt + jitter * 2 + 3_000) < head.deadline
+                {
+                    return Some(due.max(at));
+                }
+            }
+        }
         let continuation = match measured {
             Some((rtt @ 1..=1500, jitter @ 0..=500)) => Some((rtt + 2 * jitter).max(1000)),
             // Only page two of an observed hole run. It requests new parts,
@@ -1114,6 +1146,40 @@ mod tests {
         w.require_keyframe();
         assert_eq!(w.repair_cursor, None);
     }
+    #[test]
+    fn final_hole_after_a_paged_burst_advances_once_without_extending_expiry() {
+        let mut w = Window::new(100_000).unwrap();
+        for i in 0..3 {
+            w.push(h(1, i, true), b"x", 0).unwrap();
+        }
+        w.ready().unwrap();
+        let part = |i| Header {
+            parts: 19,
+            sequence: 100 + u32::from(i),
+            ..h(2, i, false)
+        };
+        w.push(part(18), b"x", 10).unwrap();
+        let deadline = w.next_deadline_us();
+        let mut last = 0;
+        for now in [2100, 5100] {
+            assert_eq!(w.poll_repair(now, None, &mut last).1, 8);
+        }
+        let path = || Some((5000, 500));
+        assert_eq!(w.repair_wake(last, path), Some(11100));
+        for i in 0..17 {
+            w.push(part(i), b"x", 6200).unwrap();
+        }
+        assert_eq!(w.repair_wake(last, || None), Some(15100));
+        assert_eq!(w.repair_wake(last, path), Some(8100));
+        let (page, n) = w.poll_repair(8100, Some(8100), &mut last);
+        assert_eq!((page[0], n), (117, 1));
+        assert_eq!(w.repair_wake(last, path), Some(14100));
+        assert_eq!(w.next_deadline_us(), deadline);
+        w.push(part(17), b"x", 9000).unwrap();
+        assert!(w.ready().is_some());
+        assert_eq!(w.repair_wake(last, path), None);
+    }
+
     #[test]
     fn jitter_bounded_continuation_advances_only_the_observed_head_once() {
         let mut w = Window::new(100_000).unwrap();

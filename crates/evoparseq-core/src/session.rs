@@ -1722,7 +1722,7 @@ async fn send_monitored(
                     let began=Instant::now();
                     let sent=crate::deadline::host_send(connection,queued.bytes(),start+Duration::from_micros(queued.expires)).await?;
                     controller.queued(began.elapsed().as_micros().min(u128::from(u64::MAX)) as u64,start.elapsed().as_micros() as u64);
-                    if sent{match queued.kind{Kind::Parity=>repair.parity+=1,Kind::Retry=>{repair.retry_sent(pending.as_mut(),queued,start.elapsed().as_micros() as u64);outbox.retry_wire+=queued_wire as u64;}}}
+                    if sent{match queued.kind{Kind::Parity=>{repair.parity+=1;controller.parity_sent();},Kind::Retry=>{repair.retry_sent(pending.as_mut(),queued,start.elapsed().as_micros() as u64);outbox.retry_wire+=queued_wire as u64;}}}
                     outbox.pop_at(index);wake=Instant::now();continue;
                 }
                 if pending.is_none() && services.cursor_pending() {
@@ -2235,7 +2235,7 @@ impl ReceiveTiming {
         self.handling = self.handling.max(now.saturating_sub(at));
         if now >= self.report_at {
             if self.report_at != 0 {
-                log::info!(target:crate::diagnostics::TARGET,"video_receive_window intra_unit_read_gap_peak_us={} handler_peak_us={} fec_recovered={} fec_received={} fec_past_unit={} fec_arrival_peak_us={} fec_recovery_peak_us={} nack_reports={} full_nack_reports={} folded_nacks={} short_multi_nacks={} unit_assembly_peak_us={} long_at_source={} long_after_source={} outside_handler_peak_us={} intra_unit_pauses_2ms={} out_of_order={} stale_or_duplicate={}",self.gap,self.handling,self.repaired_by_fec,fec.received,fec.past_unit,fec.arrival_peak_us,fec.recovery_peak_us,self.nack_reports,self.full_reports,self.folded_nacks,self.short_reports,self.assembly_peak,self.source_long,self.assembly_only_long,self.outside_handler_peak,self.slow_reads,self.out_of_order,self.stale_or_duplicate);
+                log::info!(target:crate::diagnostics::TARGET,"video_receive_window intra_unit_read_gap_peak_us={} handler_peak_us={} fec_recovered={} fec_received={} fec_past_unit={} fec_crossed_q={} fec_fixed_on_q={} fec_arrival_peak_us={} fec_recovery_peak_us={} nack_reports={} full_nack_reports={} folded_nacks={} short_multi_nacks={} unit_assembly_peak_us={} long_at_source={} long_after_source={} outside_handler_peak_us={} intra_unit_pauses_2ms={} out_of_order={} stale_or_duplicate={}",self.gap,self.handling,self.repaired_by_fec,fec.received,fec.past_unit,fec.crossed_q,fec.fixed_on_q,fec.arrival_peak_us,fec.recovery_peak_us,self.nack_reports,self.full_reports,self.folded_nacks,self.short_reports,self.assembly_peak,self.source_long,self.assembly_only_long,self.outside_handler_peak,self.slow_reads,self.out_of_order,self.stale_or_duplicate);
                 self.outside_handler_peak = 0;
                 self.slow_reads = 0;
                 self.out_of_order = 0;

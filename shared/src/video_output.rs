@@ -407,6 +407,7 @@ pub struct Queue {
     pub mf_420_fallback: bool,
     pub(crate) compute_playout: bool,
     submission_lead_us: u32,
+    previous_schedule: Option<(Instant, Instant)>,
     native_call: Option<(NativeOperation, Instant)>,
     pub native_stalled: bool,
     display_catch_up: DisplayCatchUp,
@@ -434,6 +435,7 @@ impl Default for Queue {
             mf_420_fallback: false,
             compute_playout: false,
             submission_lead_us: 2000,
+            previous_schedule: None,
             native_call: None,
             native_stalled: false,
             display_catch_up: Default::default(),
@@ -597,6 +599,22 @@ impl Queue {
         self.decode_wait_for_display(now, false)
     }
 
+    // Compare successive local times only. Regularly spaced A/V targets
+    // delivered in a clump (or across a gap) need less pre-decode hold.
+    // Ignore low frame rates, clock jumps and missing audio targets.
+    fn irregular_arrival(&self, front: &Frame, target: Instant) -> bool {
+        let Some((arrival, previous)) = self.previous_schedule else {
+            return false;
+        };
+        let Some(gap) = front.queued_at.checked_duration_since(arrival) else {
+            return false;
+        };
+        let spacing = target.saturating_duration_since(previous);
+        (Duration::from_millis(8)..=Duration::from_millis(20)).contains(&spacing)
+            && (gap <= Duration::from_millis(4)
+                || (Duration::from_millis(25)..=Duration::from_millis(100)).contains(&gap))
+    }
+
     pub(crate) fn decode_wait_for_display(&self, now: Instant, pending: bool) -> Option<Duration> {
         let front = self.frames.front()?;
         let deadline = front.present_at?;
@@ -659,9 +677,19 @@ impl Queue {
         } else {
             Duration::ZERO
         };
-        deadline
-            .checked_sub(lead + overlap)?
-            .checked_duration_since(now)
+        let mut start = deadline.checked_sub(lead + overlap)?;
+        if !cfg!(target_os = "linux")
+            && !self.compute_playout
+            && front.picture
+            && !front.idr
+            && start > now
+            && self.irregular_arrival(front, deadline)
+        {
+            // Trim the native Windows hold, keeping the visible target.
+            // Linux caps the same wait after accounting for acquisition.
+            start = start.min(front.queued_at + Duration::from_millis(4));
+        }
+        start.checked_duration_since(now)
     }
 
     #[cfg(test)]
@@ -823,8 +851,16 @@ impl Queue {
             if !frame.picture || self.frames.len() > 1 {
                 return None;
             }
+            let cap = if !frame.idr
+                && !self.compute_playout
+                && self.irregular_arrival(frame, frame.present_at?)
+            {
+                3
+            } else {
+                5
+            };
             let remaining =
-                (frame.queued_at + Duration::from_millis(5)).checked_duration_since(now)?;
+                (frame.queued_at + Duration::from_millis(cap)).checked_duration_since(now)?;
             // Overlap a bounded part of the preceding surface wait with
             // playout slack. A slow compositor must never add a delay.
             Some(
@@ -852,6 +888,9 @@ impl Queue {
 
     fn pop_at(&mut self, now: Instant) -> Option<Frame> {
         let frame = self.frames.pop_front()?;
+        if frame.picture {
+            self.previous_schedule = frame.present_at.map(|at| (frame.queued_at, at));
+        }
         self.report.queue_bytes -= frame.bytes.len();
         self.report.queue_depth = self.frames.len();
         let waited = now.saturating_duration_since(frame.queued_at);
@@ -1058,6 +1097,7 @@ impl Queue {
     }
 
     pub fn clear(&mut self) {
+        self.previous_schedule = None;
         self.av1_deferred_refresh = false;
         self.display_catch_up.reset();
         self.submission_lead_us = 2000;
@@ -1079,6 +1119,48 @@ impl Queue {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn native_arrival_jitter_trims_only_the_existing_wait_and_preserves_targets() {
+        let base = Instant::now();
+        let ms = Duration::from_millis;
+        for (gap, spacing, trim) in [
+            (16, 16, false),
+            (30, 30, false),
+            (101, 16, false),
+            (4, 16, true),
+            (25, 16, true),
+            (4, 4, false),
+            (25, 0, false),
+        ] {
+            let mut q = Queue::default();
+            let at = base + ms(gap);
+            let target = at + ms(8);
+            assert!(q.submit(&[1], true, false, 0));
+            q.frames[0].queued_at = base;
+            q.schedule_last(Some(target - ms(spacing)));
+            q.pop_at(base).unwrap();
+            assert!(q.submit(&[2], false, false, 1));
+            q.frames[0].queued_at = at;
+            q.schedule_last(Some(target));
+            #[cfg(target_os = "linux")]
+            {
+                let expected = ms(if trim { 3 } else { 5 });
+                assert_eq!(q.pop_scheduled(at, Duration::ZERO).1, Some(expected));
+                assert_eq!(q.pop_scheduled(at, ms(4)).1, Some(ms(2)));
+            }
+            let hold = ms(if trim && !cfg!(target_os = "linux") {
+                4
+            } else {
+                6
+            });
+            assert_eq!(q.decode_wait(at), Some(hold));
+            assert_eq!(q.decode_wait(at + ms(1)), Some(hold - ms(1)));
+            assert_eq!(q.decode_wait(at + hold + ms(1)), None);
+            assert_eq!(q.pop_at(at + hold).unwrap().present_at, Some(target));
+            q.clear();
+            assert!(q.previous_schedule.is_none());
+        }
+    }
     #[test]
     fn av1_first_picture_starts_immediately_then_tracks_audio_and_arrival_gaps() {
         let mut q = Queue::default();

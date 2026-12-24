@@ -387,7 +387,26 @@ impl Controller {
             return 0;
         }
 
-        if self.parity_rows < 2 || reference || self.burst_threshold(now).is_some() {
+        if self.parity_rows < 2 || reference {
+            return self.parity_rows;
+        }
+        if let Some(at) = self
+            .last_cluster
+            .filter(|_| self.burst_threshold(now).is_some())
+        {
+            // Both rows during the loss itself. On a measured short path
+            // with little reported benefit, probe with P alone after two
+            // clean frame intervals. A new cluster or recovery restores Q.
+            let period = period_us.clamp(4_000, 25_000);
+            if self.path.fec_sample.low_yield(now)
+                && now.saturating_sub(at) >= 2 * period
+                && self
+                    .last_fresh_hole
+                    .is_none_or(|t| now.saturating_sub(t) >= 2 * period)
+                && self.repair_rtt() < period
+            {
+                return 1;
+            }
             return self.parity_rows;
         }
         // Two rows on two to four packets cost at least half the data.
@@ -413,6 +432,11 @@ impl Controller {
     }
     pub fn parity_rows(&self) -> u8 {
         self.parity_rows
+    }
+
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub(crate) fn parity_sent(&mut self) {
+        self.path.fec_sample.sent();
     }
     // A report repeating the same NACK cannot refresh last_cluster. A link
     // label alone never unlocks the extra part of the earned repair budget.
@@ -2080,6 +2104,34 @@ mod link_tests {
                 recovered,
             }),
         }
+    }
+
+    #[test]
+    fn parity_cost_only_relaxes_after_observed_quiet_and_returns_on_recovery() {
+        let mut c = Controller::new(50_000_000, 0).unwrap();
+        c.min_rtt = Some(3500);
+        c.rtt = 4500;
+        c.variation = 1000;
+        c.parity_rows = 2;
+        c.last_cluster = Some(500_000);
+        let sample = observed(Medium::Wifi, false, false, 0);
+        c.path.observe(sample, 0);
+        for _ in 0..64 {
+            c.parity_sent();
+        }
+        assert_eq!(c.unit_rows(540_000, 32, false, 16_666), 2);
+        c.path.observe(sample, 540_000);
+        assert_eq!(c.unit_rows(540_000, 32, false, 16_666), 1);
+        assert_eq!(c.unit_rows(540_000, 32, true, 16_666), 2);
+        assert_eq!(c.unit_rows(540_000, 32, false, 6000), 2);
+        c.last_cluster = Some(545_000);
+        assert_eq!(c.unit_rows(545_001, 32, false, 16_666), 2);
+        c.last_fresh_hole = Some(570_000);
+        assert_eq!(c.unit_rows(580_000, 32, false, 16_666), 2);
+        assert_eq!(c.unit_rows(610_000, 32, false, 16_666), 1);
+        c.path
+            .observe(observed(Medium::Wifi, false, false, 1), 610_001);
+        assert_eq!(c.unit_rows(610_001, 32, false, 16_666), 2);
     }
 
     #[test]

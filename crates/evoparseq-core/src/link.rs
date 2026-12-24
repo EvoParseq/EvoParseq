@@ -76,16 +76,59 @@ pub(crate) struct Path {
     scan_until: u64,
     discard_until: u64,
     pub fec_until: u64,
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub fec_sample: FecSample,
     pub recovered: u32,
     pub lost: [u32; 3],
     edge: Position,
     edge_until: u64,
 }
 
+// Receiver totals are positive evidence of recovery. No report is
+// unknown. Only compare actual transmissions between fresh reports.
+#[cfg(any(all(windows, feature = "host-capture"), test))]
+#[derive(Default)]
+pub(crate) struct FecSample {
+    start: Option<u64>,
+    sent: u16,
+    cautious_until: u64,
+}
+
+#[cfg(any(all(windows, feature = "host-capture"), test))]
+impl FecSample {
+    pub fn sent(&mut self) {
+        self.sent = self.sent.saturating_add(1);
+    }
+
+    fn observe(&mut self, now: u64, recovered: u8) {
+        if recovered != 0 {
+            *self = Self::default();
+            return;
+        }
+        if let Some(start) = self.start {
+            let age = now.saturating_sub(start);
+            if age < 250_000 {
+                return;
+            }
+            if age <= 1_500_000 && self.sent >= 64 {
+                self.cautious_until = now.saturating_add(1_000_000);
+            }
+        }
+        self.start = Some(now);
+        self.sent = 0;
+    }
+
+    pub fn low_yield(&self, now: u64) -> bool {
+        now < self.cautious_until
+    }
+}
+
 impl Path {
     pub fn observe(&mut self, observation: Observation, now: u64) {
         let local = observation.local;
         if let Some(remote) = observation.remote {
+            #[cfg(any(all(windows, feature = "host-capture"), test))]
+            self.fec_sample.observe(now, remote.recovered);
             self.peer = remote.medium;
             self.expires = now.saturating_add(2_500_000);
             if remote.recovered != 0 {
@@ -189,6 +232,32 @@ impl Path {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn fec_sample_needs_fresh_observations_and_stops_on_recovery() {
+        let mut sample = FecSample::default();
+        sample.observe(0, 0);
+        for _ in 0..63 {
+            sample.sent();
+        }
+        sample.observe(250_000, 0);
+        assert!(!sample.low_yield(250_000));
+        for _ in 0..64 {
+            sample.sent();
+        }
+        sample.observe(1_750_001, 0);
+        assert!(!sample.low_yield(1_750_001));
+        for _ in 0..64 {
+            sample.sent();
+        }
+        sample.observe(1_900_000, 0);
+        assert!(!sample.low_yield(1_900_000));
+        sample.observe(2_000_001, 0);
+        assert!(sample.low_yield(3_000_000));
+        assert!(!sample.low_yield(3_000_001));
+        sample.observe(2_000_002, 1);
+        assert!(!sample.low_yield(2_000_002));
+    }
+
     #[test]
     fn edges_require_enough_packets_and_the_correct_subframe() {
         assert_eq!(Position::of(0, 15, true, true), Position::Unknown);
