@@ -598,6 +598,165 @@ fn atomic_write(path: &std::path::Path, raw: &[u8]) -> Result<()> {
     result
 }
 
+/// Compound choices retain the existing settings schema and transport rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VideoFormat {
+    H264,
+    Hevc8,
+    Hevc10,
+}
+impl VideoFormat {
+    pub const ALL: [Self; 3] = [Self::H264, Self::Hevc8, Self::Hevc10];
+    pub const LABELS: [&'static str; 3] = [
+        "H.264",
+        "H.265 / HEVC (8-bit)",
+        "H.265 / HEVC (10-bit, experimental)",
+    ];
+    pub fn current(s: &Settings) -> Self {
+        if !s.prefer_hevc {
+            Self::H264
+        } else if s.experimental_ten_bit {
+            Self::Hevc10
+        } else {
+            Self::Hevc8
+        }
+    }
+    pub fn apply(self, s: &mut Settings) {
+        s.prefer_hevc = self != Self::H264;
+        // Keep a dormant preference when HEVC is disabled, as older settings do.
+        if self != Self::H264 {
+            s.experimental_ten_bit = self == Self::Hevc10;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteMode {
+    Automatic,
+    DirectOnly,
+    ForceRelay,
+}
+impl RouteMode {
+    pub const ALL: [Self; 3] = [Self::Automatic, Self::DirectOnly, Self::ForceRelay];
+    pub const LABELS: [&'static str; 3] = evoparseq_host_interop::route::Mode::LABELS;
+    pub fn current(s: &Settings) -> Self {
+        if s.stun_only {
+            Self::DirectOnly
+        } else if s.force_relay {
+            Self::ForceRelay
+        } else {
+            Self::Automatic
+        }
+    }
+    pub fn apply(self, s: &mut Settings) {
+        s.stun_only = self == Self::DirectOnly;
+        s.force_relay = self == Self::ForceRelay;
+    }
+}
+
+pub enum BinaryChoice {
+    TcpQos,
+    Chroma,
+    Rendering,
+    AudioBuffer,
+    AudioCodec,
+    Speakers,
+}
+impl BinaryChoice {
+    pub fn labels(self) -> [&'static str; 2] {
+        match self {
+            #[cfg(not(target_os = "linux"))]
+            Self::TcpQos => ["Off (default)", "Audio/video QoS (experimental)"],
+            #[cfg(target_os = "linux")]
+            Self::TcpQos => [
+                "Off (default)",
+                "DSCP AF21 + socket priority (experimental)",
+            ],
+            Self::Chroma => ["4:2:0", "Prefer 4:4:4 (experimental)"],
+            #[cfg(target_os = "linux")]
+            Self::Rendering => ["Normal GPU rendering", "Zero copy (experimental, HEVC)"],
+            #[cfg(not(target_os = "linux"))]
+            Self::Rendering => ["Normal GPU rendering", "Zero copy (HEVC)"],
+            Self::AudioBuffer => ["Default (core limits)", "Custom limits"],
+            Self::AudioCodec => ["Opus", "Allow raw PCM (LOWLAT)"],
+            Self::Speakers => ["Stereo", "Match output layout (experimental, LOWLAT)"],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InputMode {
+    #[default]
+    Standard,
+    HidMouse,
+    HidKeyboard,
+    HidBoth,
+}
+impl InputMode {
+    pub const ALL: [Self; 4] = [
+        Self::Standard,
+        Self::HidMouse,
+        Self::HidKeyboard,
+        Self::HidBoth,
+    ];
+    pub const LABELS: [&'static str; 4] = [
+        "Standard input",
+        "USB HID mouse",
+        "USB HID keyboard",
+        "USB HID mouse + keyboard",
+    ];
+    /// The Phaze USB transport uses the same device selection on every platform.
+    pub fn devices(self) -> (bool, bool) {
+        (
+            matches!(self, Self::HidMouse | Self::HidBoth),
+            matches!(self, Self::HidKeyboard | Self::HidBoth),
+        )
+    }
+    /// Parsec LOWLAT and Phaze have separate persisted input preferences.
+    pub fn for_service(s: &Settings, phaze: bool) -> Self {
+        if phaze {
+            s.phaze_input_mode
+        } else {
+            Self::current(s)
+        }
+    }
+    pub fn apply_for_service(self, s: &mut Settings, phaze: bool) {
+        if phaze {
+            s.phaze_input_mode = self;
+        } else {
+            self.apply(s);
+        }
+    }
+    pub fn current(s: &Settings) -> Self {
+        #[cfg(feature = "lowlat")]
+        {
+            match (s.hid_mouse, s.hid_keyboard) {
+                (false, false) => Self::Standard,
+                (true, false) => Self::HidMouse,
+                (false, true) => Self::HidKeyboard,
+                (true, true) => Self::HidBoth,
+            }
+        }
+        #[cfg(not(feature = "lowlat"))]
+        {
+            let _ = s;
+            Self::Standard
+        }
+    }
+    pub fn apply(self, s: &mut Settings) {
+        #[cfg(feature = "lowlat")]
+        {
+            s.hid_mouse = matches!(self, Self::HidMouse | Self::HidBoth);
+            s.hid_keyboard = matches!(self, Self::HidKeyboard | Self::HidBoth);
+        }
+        #[cfg(not(feature = "lowlat"))]
+        {
+            let _ = (self, s);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // Production portal credentials are never touched by shared policy tests.
@@ -1016,164 +1175,5 @@ mod tests {
             br#"{"iceServers":[{"urls":"turns:example.org","username":"fixture"}]}"#
         )
         .is_err());
-    }
-}
-
-/// Compound choices retain the existing settings schema and transport rules.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum VideoFormat {
-    H264,
-    Hevc8,
-    Hevc10,
-}
-impl VideoFormat {
-    pub const ALL: [Self; 3] = [Self::H264, Self::Hevc8, Self::Hevc10];
-    pub const LABELS: [&'static str; 3] = [
-        "H.264",
-        "H.265 / HEVC (8-bit)",
-        "H.265 / HEVC (10-bit, experimental)",
-    ];
-    pub fn current(s: &Settings) -> Self {
-        if !s.prefer_hevc {
-            Self::H264
-        } else if s.experimental_ten_bit {
-            Self::Hevc10
-        } else {
-            Self::Hevc8
-        }
-    }
-    pub fn apply(self, s: &mut Settings) {
-        s.prefer_hevc = self != Self::H264;
-        // Keep a dormant preference when HEVC is disabled, as older settings do.
-        if self != Self::H264 {
-            s.experimental_ten_bit = self == Self::Hevc10;
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RouteMode {
-    Automatic,
-    DirectOnly,
-    ForceRelay,
-}
-impl RouteMode {
-    pub const ALL: [Self; 3] = [Self::Automatic, Self::DirectOnly, Self::ForceRelay];
-    pub const LABELS: [&'static str; 3] = evoparseq_host_interop::route::Mode::LABELS;
-    pub fn current(s: &Settings) -> Self {
-        if s.stun_only {
-            Self::DirectOnly
-        } else if s.force_relay {
-            Self::ForceRelay
-        } else {
-            Self::Automatic
-        }
-    }
-    pub fn apply(self, s: &mut Settings) {
-        s.stun_only = self == Self::DirectOnly;
-        s.force_relay = self == Self::ForceRelay;
-    }
-}
-
-pub enum BinaryChoice {
-    TcpQos,
-    Chroma,
-    Rendering,
-    AudioBuffer,
-    AudioCodec,
-    Speakers,
-}
-impl BinaryChoice {
-    pub fn labels(self) -> [&'static str; 2] {
-        match self {
-            #[cfg(not(target_os = "linux"))]
-            Self::TcpQos => ["Off (default)", "Audio/video QoS (experimental)"],
-            #[cfg(target_os = "linux")]
-            Self::TcpQos => [
-                "Off (default)",
-                "DSCP AF21 + socket priority (experimental)",
-            ],
-            Self::Chroma => ["4:2:0", "Prefer 4:4:4 (experimental)"],
-            #[cfg(target_os = "linux")]
-            Self::Rendering => ["Normal GPU rendering", "Zero copy (experimental, HEVC)"],
-            #[cfg(not(target_os = "linux"))]
-            Self::Rendering => ["Normal GPU rendering", "Zero copy (HEVC)"],
-            Self::AudioBuffer => ["Default (core limits)", "Custom limits"],
-            Self::AudioCodec => ["Opus", "Allow raw PCM (LOWLAT)"],
-            Self::Speakers => ["Stereo", "Match output layout (experimental, LOWLAT)"],
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum InputMode {
-    #[default]
-    Standard,
-    HidMouse,
-    HidKeyboard,
-    HidBoth,
-}
-impl InputMode {
-    pub const ALL: [Self; 4] = [
-        Self::Standard,
-        Self::HidMouse,
-        Self::HidKeyboard,
-        Self::HidBoth,
-    ];
-    pub const LABELS: [&'static str; 4] = [
-        "Standard input",
-        "USB HID mouse",
-        "USB HID keyboard",
-        "USB HID mouse + keyboard",
-    ];
-    /// The Phaze USB transport uses the same device selection on every platform.
-    pub fn devices(self) -> (bool, bool) {
-        (
-            matches!(self, Self::HidMouse | Self::HidBoth),
-            matches!(self, Self::HidKeyboard | Self::HidBoth),
-        )
-    }
-    /// Parsec LOWLAT and Phaze have separate persisted input preferences.
-    pub fn for_service(s: &Settings, phaze: bool) -> Self {
-        if phaze {
-            s.phaze_input_mode
-        } else {
-            Self::current(s)
-        }
-    }
-    pub fn apply_for_service(self, s: &mut Settings, phaze: bool) {
-        if phaze {
-            s.phaze_input_mode = self;
-        } else {
-            self.apply(s);
-        }
-    }
-    pub fn current(s: &Settings) -> Self {
-        #[cfg(feature = "lowlat")]
-        {
-            match (s.hid_mouse, s.hid_keyboard) {
-                (false, false) => Self::Standard,
-                (true, false) => Self::HidMouse,
-                (false, true) => Self::HidKeyboard,
-                (true, true) => Self::HidBoth,
-            }
-        }
-        #[cfg(not(feature = "lowlat"))]
-        {
-            let _ = s;
-            Self::Standard
-        }
-    }
-    pub fn apply(self, s: &mut Settings) {
-        #[cfg(feature = "lowlat")]
-        {
-            s.hid_mouse = matches!(self, Self::HidMouse | Self::HidBoth);
-            s.hid_keyboard = matches!(self, Self::HidKeyboard | Self::HidBoth);
-        }
-        #[cfg(not(feature = "lowlat"))]
-        {
-            let _ = (self, s);
-        }
     }
 }
