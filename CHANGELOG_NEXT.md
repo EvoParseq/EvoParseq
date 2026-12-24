@@ -1,3 +1,44 @@
+EvoParseq 1.0.0-pre-alpha.3
+
+Third public pre-alpha of the native Windows host and desktop clients
+
+What changed since v1.0.0-pre-alpha.2
+
+This preview brings the native client to Linux and improves streaming on both desktop platforms. It also makes pairing easier and lets you know when a new release is available.
+
+Linux client
+
+• Connect to a Windows host from a Wayland desktop using the new x86_64 Flatpak. The Linux client shares the Windows interface, settings and session controls. Video decoding uses Vulkan Video and requires driver support for the selected codec.
+• Wayland presentation and decode scheduling now work together to reduce uneven motion. Relative mode hides the pointer during camera control. In Absolute mode, the local pointer can use the host cursor image, and moving into a black bar no longer sends invalid coordinates.
+• The client supports SDL gamepads, including vibration on compatible devices. Controller activity helps keep the display awake during play.
+
+Streaming and recovery
+
+• The host spaces video packets more evenly and adapts error correction to changing network conditions. Both clients can request missing packets again when there is time for them to arrive. Relay maintenance runs separately from media delivery.
+• The desktop clients reduce unnecessary waits before decoding and adjust audio and video timing. Windows also improves AV1 startup, UDP reception and audio recovery after a capture or playback device becomes unavailable.
+
+Pairing and updates
+
+• Open My identity on the client or Settings on the host to show a public key as a QR code. Scan it to prepare an email on your phone. Replace qr-test@example.com with the intended recipient before sending. Copy still gives you the full key.
+• The desktop clients and Windows host notify you at startup when a newer release is available. You choose when to download and install it.
+
+Installing and updating
+
+1. Keep the host and client on matching versions. If you use pre-alpha.2, check for updates in Settings or download the packages below.
+2. Run the Windows x64 host MSI over the existing installation to preserve keys, pairing, settings and logs. Uninstalling first deletes host data. Select the optional display and input drivers you need. Windows may require driver approval.
+3. On Windows, close the client before replacing its files. Extract the client ZIP and run EvoParseq.exe, or download the portable EXE.
+4. On Linux, install the Flatpak on a Wayland desktop with PipeWire, a Secret portal and Vulkan Video support. For gamepad access, use Flatpak 1.15.6 or newer.
+
+This release uses GPLv3 with an additional permission for GPU drivers. Earlier releases keep their original license terms.
+
+This is a testing release. Keep a second way to access the host while evaluating drivers, HDR and unattended sign-in. The previous stable release remains available.
+
+What’s next
+
+• Multiple virtual displays. Use more than one virtual monitor in a remote session.
+• Zero copy. Present original decoder surfaces directly on supported systems, without an extra application-side frame copy or separate conversion pass.
+• Wi-Fi and unstable networks. Reduce stalls during bursts of packet loss and changing latency while keeping input responsive.
+
 EvoParseq 1.0.0-pre-alpha.2
 
 Second public pre-alpha of the native Windows client and host

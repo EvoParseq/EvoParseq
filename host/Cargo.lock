@@ -833,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "evoparseq-host"
-version = "1.0.0-pre-alpha.2"
+version = "1.0.0-pre-alpha.3"
 dependencies = [
  "anyhow",
  "evoparseq-core",
