@@ -1,9 +1,10 @@
-//! Offline QR sharing. Lead with readable text so epq1: is not the URI scheme.
+//! Generate an addressed mail draft offline. Only the phone can send it.
 use qrcode::{Color, QrCode};
 pub const SHOW: &str = "Show QR code";
-pub const HINT: &str = "Scan and share the full text or just the public key.";
+pub const HINT: &str =
+    "Scan to draft an email. Replace qr-test@example.com with the recipient before sending.";
 
-// One line per peer, including when several shared messages are pasted together.
+// Keep accepting previously shared text when pasted into the pairing form.
 const LABEL: &str = "EvoParseq public key: ";
 
 /// Remove only our exact label. The caller still validates the entire pairing key.
@@ -20,7 +21,12 @@ pub struct PairingQr {
 impl PairingQr {
     pub fn new(public: &str) -> anyhow::Result<Self> {
         crate::secure::Peer::parse(public)?;
-        let message = format!("{LABEL}{public}");
+        // Peer::parse restricts the key to epq1, hexadecimal digits and colons.
+        // Match the tested phone URI, including the reserved example recipient.
+        let message = format!(
+            "mailto:qr-test@example.com?subject=EvoParseq%20public%20key&body={}",
+            public.replace(':', "%3A")
+        );
         let code = QrCode::new(message.as_bytes())?;
         let width = code.width();
         let mut runs = Vec::new();
@@ -52,7 +58,10 @@ fn public_key_modules_and_quiet_zone() {
     assert!(message.len() <= 512);
     assert_eq!(pairing_text(&message), key);
     assert_eq!(pairing_text(&key), key);
-    let code = QrCode::new(message.as_bytes()).unwrap();
+    let body = key.split(':').collect::<Vec<_>>().join("%3A");
+    let uri = format!("mailto:qr-test@example.com?subject=EvoParseq%20public%20key&body={body}");
+    assert!(PairingQr::new(&format!("{key}&cc=other@example.com")).is_err());
+    let code = QrCode::new(uri.as_bytes()).unwrap();
     let n = qr.side as usize;
     assert_eq!(n, code.width() + 8);
     let mut pixels = vec![Color::Light; n * n];

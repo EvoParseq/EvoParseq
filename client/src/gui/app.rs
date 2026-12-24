@@ -1437,7 +1437,12 @@ mod tests {
     #[test]
     fn sharing_public_key_is_explicit_and_dismissible() {
         let (mut app, dir) = fixture();
+        let original = app.public.clone();
+        let compact = crate::desktop::compact_key(&original);
+        assert_eq!(compact.chars().count(), 11);
+        assert!(compact.ends_with(&original[original.len() - 5..]));
         for visible in [true, false, true] {
+            assert_eq!(app.public, original);
             let _ = app.update(Message::ToggleQr);
             assert_eq!(app.pairing_qr.is_some(), visible);
             let _ = view::view(&app, app.main);

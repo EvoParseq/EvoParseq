@@ -14,8 +14,8 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::{
-        BeginPaint, EndPaint, FillRect, GetStockObject, InvalidateRect, BLACK_BRUSH, COLOR_WINDOW,
-        PAINTSTRUCT, WHITE_BRUSH,
+        BeginPaint, DrawTextW, EndPaint, FillRect, GetStockObject, InvalidateRect, BLACK_BRUSH,
+        COLOR_WINDOW, DT_CENTER, DT_WORDBREAK, PAINTSTRUCT, WHITE_BRUSH,
     },
     Storage::FileSystem::SYNCHRONIZE,
     System::{LibraryLoader::GetModuleHandleW, Threading::*},
@@ -579,6 +579,21 @@ unsafe extern "system" fn qr_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             let mut area = RECT::default();
             GetClientRect(hwnd, &mut area);
             FillRect(dc, &area, GetStockObject(WHITE_BRUSH) as _);
+            let mut caption = RECT {
+                left: 12,
+                right: area.right - 12,
+                top: area.bottom - 64,
+                bottom: area.bottom,
+            };
+            let mut hint = wide(evoparseq_core::pairing_qr::HINT);
+            DrawTextW(
+                dc,
+                hint.as_mut_ptr(),
+                -1,
+                &mut caption,
+                DT_CENTER | DT_WORDBREAK,
+            );
+            area.bottom = caption.top;
             QR_IMAGE.with_borrow(|image| {
                 if let Some(qr) = image {
                     let side = qr.side as i32;
@@ -699,12 +714,12 @@ unsafe fn form(context: &Context, class: &[u16]) -> Result<HWND> {
     state.qr_window = CreateWindowExW(
         0,
         qr_class.as_ptr(),
-        wide("EvoParseq Host - Scan and share the public key").as_ptr(),
+        wide("EvoParseq Host - Email public key").as_ptr(),
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         480,
-        520,
+        584,
         hwnd,
         null_mut(),
         instance,

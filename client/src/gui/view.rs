@@ -746,6 +746,7 @@ fn identity(app: &App, p: Palette) -> Element<'_, Message> {
     use evoparseq_core::pairing_qr;
     let mut panel = column![
         title("Your client public key", 20),
+        text(desktop::compact_key(&app.public)).size(15),
         row![
             action("Copy client key", Some(Message::CopyKey), p, true),
             action(
@@ -770,7 +771,17 @@ fn identity(app: &App, p: Palette) -> Element<'_, Message> {
                 .height(side),
         );
     }
-    column![title("My identity",desktop::HEADING),subtitle("Pair this client with your host.",p),card(panel.push(text(&app.public).size(15)).push(subtitle("Add this public key to the host's permitted client setting. Keep the identity file on this device.",p)),p)].spacing(24).into()
+    let help = subtitle(
+        "Add this public key to the host's permitted client setting. Keep the identity file on this device.",
+        p,
+    );
+    column![
+        title("My identity", desktop::HEADING),
+        subtitle("Pair this client with your host.", p),
+        card(panel.push(help), p)
+    ]
+    .spacing(24)
+    .into()
 }
 fn version_updates(app: &App, p: Palette) -> Element<'_, Message> {
     use evoparseq_core::updates;
