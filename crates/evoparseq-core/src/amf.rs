@@ -662,15 +662,7 @@ impl Encoder {
             result => result.map(|p| Some(p.0)),
         }
     }
-    unsafe fn output(&mut self, timestamp: u64, index: u8, key: bool) -> Result<(Vec<u8>, u64)> {
-        let result = self.read_output(timestamp, index, key);
-        if self.split && self.video.codec == VideoCodec::H264 {
-            result.context(AvcSliceFailure)
-        } else {
-            result
-        }
-    }
-    unsafe fn read_output(
+    unsafe fn output(
         &mut self,
         timestamp: u64,
         index: u8,
@@ -761,18 +753,22 @@ impl Encoder {
             } else {
                 w!("HevcOutputBufferType")
             };
-            check(
-                call!(data.0, GetProperty, name.as_ptr(), &mut kind),
-                "chunk type",
-            )?;
-            ensure!(kind.type_ == AMF_VARIANT_INT64, "missing AMF output type");
-            if self.video.codec == VideoCodec::H264 {
-                let part = kind.__bindgen_anon_1.int64Value;
-                ensure!(
-                    matches!((index, part), (0, 0..=2) | (1, 2)),
-                    "unexpected AVC slice layout"
-                );
+            let status = call!(data.0, GetProperty, name.as_ptr(), &mut kind);
+            if self.video.codec == VideoCodec::H264
+                && (status != AMF_OK
+                    || kind.type_ != AMF_VARIANT_INT64
+                    || !matches!(
+                        (index, kind.__bindgen_anon_1.int64Value),
+                        (0, 0..=2) | (1, 2)
+                    ))
+            {
+                return Err(anyhow::anyhow!(
+                    "invalid AVC output type at slice {index}, status {status}"
+                )
+                .context(AvcSliceFailure));
             }
+            check(status, "chunk type")?;
+            ensure!(kind.type_ == AMF_VARIANT_INT64, "missing AMF output type");
             match kind.__bindgen_anon_1.int64Value {
                 0 if index == 0 => {
                     if self.probe_av1 {

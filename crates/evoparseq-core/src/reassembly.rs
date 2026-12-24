@@ -912,12 +912,24 @@ mod tests {
             ..h(2, 0, false)
         };
         let row = |i| crate::fec::encode(3, i, 1, |_| b"x").unwrap();
-        w.push(parity, &row(0), 1000).unwrap();
-        w.push_with_path(h(2, 2, false), b"x", 5000, || Some((900, 200)))
+        w.push(h(2, 0, false), b"x", 1000).unwrap();
+        w.push_with_path(parity, &row(0), 5000, || Some((900, 200)))
             .unwrap();
         assert_eq!(w.next_repair_us(0), Some(6600));
         assert_eq!(w.missing(6000).1, 0);
         w.push(parity, &row(1), 6001).unwrap();
+        assert_eq!(w.ready().unwrap().bytes, b"xxx");
+        // Parity first already proves the gap. A late data packet cannot
+        // postpone an outstanding request.
+        let parity = Header {
+            channel: Channel::Parity,
+            ..h(3, 0, false)
+        };
+        w.push(parity, &row(0), 7000).unwrap();
+        w.push_with_path(h(3, 2, false), b"x", 11000, || Some((900, 200)))
+            .unwrap();
+        assert_eq!(w.next_repair_us(0), Some(9000));
+        w.push(parity, &row(1), 11001).unwrap();
         assert_eq!(w.ready().unwrap().bytes, b"xxx");
         assert_eq!(w.next_repair_us(0), None);
     }

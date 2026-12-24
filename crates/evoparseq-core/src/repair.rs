@@ -409,7 +409,7 @@ impl Repair {
                 && s.expires().saturating_sub(now) > rtt + 13_000;
             // On fast links require a longer run of received successors to
             // distinguish reordering within a burst. No extra timer or ACK.
-            let evidence = if rtt <= 2_000 { 5 } else { 2 };
+            const REQUIRED_PREVIOUS: u32 = 5;
             let bitmap = (stop.saturating_sub(65)..stop).rev().filter(|i| {
                 let seq = base.wrapping_add(u32::from(*i));
                 let distance = latest.wrapping_sub(seq);
@@ -417,7 +417,8 @@ impl Repair {
                 (2..=64).contains(&distance)
                     && !ack.contains(seq)
                     && (!guard
-                        || (ack.previous & ((1u64 << (distance - 1)) - 1)).count_ones() >= evidence)
+                        || (ack.previous & ((1u64 << (distance - 1)) - 1)).count_ones()
+                            >= REQUIRED_PREVIOUS)
             });
             // Explicit assembly requests take precedence across all frames.
             // Avoid spending their budget on inferred gaps of a newer frame.
@@ -953,7 +954,7 @@ mod tests {
 
     #[test]
     fn inferred_video_repair_requires_received_successors_only_with_slack() {
-        let plan = |live, key, now, rtt, previous, missing: &[u32]| {
+        let check = |live, key, now, rtt, newest, previous, missing: &[u32]| {
             let mut r = Repair {
                 frame_period_us: if live { 16_666 } else { 0 },
                 ..Default::default()
@@ -965,7 +966,7 @@ mod tests {
             let mut q = Outbox::default();
             let request = Request {
                 ack: Ack {
-                    newest: Some(3),
+                    newest: Some(newest),
                     previous,
                 },
                 missing,
@@ -975,11 +976,19 @@ mod tests {
             r.plan_retry(None, request, 3, &mut Vec::new(), Some(&mut q))
                 .unwrap()
         };
+        for rtt in [1000, 2000, 2001, 4000] {
+            assert!(check(true, false, 1, rtt, 5, 0b11111, &[]));
+            assert!(!check(true, false, 1, rtt, 5, 0b11110, &[]));
+        }
+        let plan = |live, key, now, rtt, previous, missing: &[u32]| {
+            check(live, key, now, rtt, 3, previous, missing)
+        };
         assert!(!plan(true, false, 1, 1000, 0b001, &[]));
         assert!(!plan(true, false, 1, 1000, 0b101, &[]));
         assert!(!plan(true, false, 1, 1000, 0b111, &[]));
         assert!(!plan(true, false, 1, 1001, 0b101, &[]));
-        assert!(plan(true, false, 1, 2001, 0b101, &[]));
+        assert!(!plan(true, false, 1, 2001, 0b101, &[]));
+        assert!(!plan(true, false, 1, 4000, 0b111, &[]));
         assert!(!plan(true, false, 1, 1000, 0b1111, &[]));
         assert!(plan(true, false, 1, 1000, 0, &[u32::MAX]));
         assert!(plan(false, false, 1, 1000, 0, &[]));
