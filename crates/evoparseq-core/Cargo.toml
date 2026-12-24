@@ -15,6 +15,7 @@ nvenc = ["host-capture", "dep:mini-nvcodec", "dep:libloading"]
 native-encoders = ["host-capture", "dep:evoparseq-native-encode-sys", "dep:libloading"]
 
 [dependencies]
+qrcode = { version = "0.14", default-features = false }
 semver = "1"
 anyhow = "1"
 log = "0.4"

@@ -403,7 +403,17 @@ pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
                     .on_press(Message::CopyKey)
             ]
             .spacing(8)
-            .align_y(Alignment::Center)
+            .align_y(Alignment::Center),
+            button(
+                text(if app.pairing_qr.is_some() {
+                    "Hide QR code"
+                } else {
+                    evoparseq_core::pairing_qr::SHOW
+                })
+                .size(13)
+            )
+            .style(p.neutral_button())
+            .on_press(Message::ToggleQr)
         ]
         .spacing(12),
     )
@@ -733,9 +743,34 @@ fn add_host(app: &App, p: Palette) -> Element<'_, Message> {
     .into()
 }
 fn identity(app: &App, p: Palette) -> Element<'_, Message> {
-    column![title("My identity",desktop::HEADING),subtitle("Pair this client with your host.",p),
-        card(column![title("Your client public key",20),text(&app.public).size(15),subtitle("Add this public key to the host's permitted client setting. Keep the identity file on this device.",p),action("Copy client key",Some(Message::CopyKey),p,true)].spacing(20),p)
-    ].spacing(24).into()
+    use evoparseq_core::pairing_qr;
+    let mut panel = column![
+        title("Your client public key", 20),
+        row![
+            action("Copy client key", Some(Message::CopyKey), p, true),
+            action(
+                if app.pairing_qr.is_some() {
+                    "Hide QR code"
+                } else {
+                    pairing_qr::SHOW
+                },
+                Some(Message::ToggleQr),
+                p,
+                false
+            )
+        ]
+        .spacing(10)
+    ]
+    .spacing(16);
+    if let Some(qr) = &app.pairing_qr {
+        let side = qr.side as f32 * 4.;
+        panel = panel.push(subtitle(pairing_qr::HINT, p)).push(
+            iced::widget::canvas(super::icons::Qr(qr))
+                .width(side)
+                .height(side),
+        );
+    }
+    column![title("My identity",desktop::HEADING),subtitle("Pair this client with your host.",p),card(panel.push(text(&app.public).size(15)).push(subtitle("Add this public key to the host's permitted client setting. Keep the identity file on this device.",p)),p)].spacing(24).into()
 }
 fn version_updates(app: &App, p: Palette) -> Element<'_, Message> {
     use evoparseq_core::updates;

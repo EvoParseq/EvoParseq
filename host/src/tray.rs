@@ -13,7 +13,10 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::Gdi::COLOR_WINDOW,
+    Graphics::Gdi::{
+        BeginPaint, EndPaint, FillRect, GetStockObject, InvalidateRect, BLACK_BRUSH, COLOR_WINDOW,
+        PAINTSTRUCT, WHITE_BRUSH,
+    },
     Storage::FileSystem::SYNCHRONIZE,
     System::{LibraryLoader::GetModuleHandleW, Threading::*},
     UI::{
@@ -26,6 +29,7 @@ use windows_sys::Win32::{
 const CALLBACK: u32 = WM_APP + 1;
 const TIMER: usize = 1;
 const SETTINGS: usize = 100;
+const QR: usize = 115;
 const COPY: usize = 101;
 const CONNECT: usize = 102;
 const DISCONNECT: usize = 103;
@@ -81,6 +85,7 @@ impl Drop for Menu {
 struct State {
     hwnd: HWND,
     public: HWND,
+    qr_window: HWND,
     peer: HWND,
     status: HWND,
     last: Option<Reply>,
@@ -98,6 +103,7 @@ impl State {
         Self {
             hwnd: null_mut(),
             public: null_mut(),
+            qr_window: null_mut(),
             peer: null_mut(),
             status: null_mut(),
             last: None,
@@ -217,6 +223,7 @@ impl State {
                 self.public,
                 self.peer,
                 GetDlgItem(self.hwnd, COPY as i32),
+                GetDlgItem(self.hwnd, QR as i32),
                 GetDlgItem(self.hwnd, SAVE as i32),
             ] {
                 EnableWindow(handle, self.last.is_some() as i32);
@@ -295,6 +302,18 @@ impl State {
                 open_release(self.hwnd, url)?;
             }
             SETTINGS => self.show(),
+            QR => unsafe {
+                let mut text = [0u16; 513];
+                let n = GetWindowTextW(self.public, text.as_mut_ptr(), text.len() as i32);
+                ensure!(n > 0 && n < 512, "Host public key unavailable");
+                let qr = evoparseq_core::pairing_qr::PairingQr::new(&String::from_utf16(
+                    &text[..n as usize],
+                )?)?;
+                QR_IMAGE.replace(Some(qr));
+                InvalidateRect(self.qr_window, null(), 1);
+                ShowWindow(self.qr_window, SW_SHOW);
+                SetForegroundWindow(self.qr_window);
+            },
             COPY => unsafe {
                 SendMessageW(self.public, EM_SETSEL, 0, -1);
                 SendMessageW(self.public, WM_COPY, 0, 0);
@@ -498,6 +517,9 @@ unsafe extern "system" fn procedure(
     }
     match message {
         WM_CLOSE => {
+            if let Ok(state) = context.state.try_borrow() {
+                ShowWindow(state.qr_window, SW_HIDE);
+            }
             ShowWindow(hwnd, SW_HIDE);
             0
         }
@@ -542,6 +564,50 @@ unsafe extern "system" fn procedure(
         _ => DefWindowProcW(hwnd, message, wparam, lparam),
     }
 }
+// One tray per UI thread. Painting never borrows the controller during a synchronous window message.
+thread_local! {static QR_IMAGE:RefCell<Option<evoparseq_core::pairing_qr::PairingQr>>=const{RefCell::new(None)};}
+unsafe extern "system" fn qr_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_CLOSE => {
+            ShowWindow(hwnd, SW_HIDE);
+            0
+        }
+        WM_PAINT => {
+            let mut paint = PAINTSTRUCT::default();
+            let dc = BeginPaint(hwnd, &mut paint);
+            let mut area = RECT::default();
+            GetClientRect(hwnd, &mut area);
+            FillRect(dc, &area, GetStockObject(WHITE_BRUSH) as _);
+            QR_IMAGE.with_borrow(|image| {
+                if let Some(qr) = image {
+                    let side = qr.side as i32;
+                    let unit = area.right.min(area.bottom) / side;
+                    let ox = (area.right - side * unit) / 2;
+                    let oy = (area.bottom - side * unit) / 2;
+                    let black = GetStockObject(BLACK_BRUSH);
+                    for &(x, y, len) in &qr.runs {
+                        let left = ox + x as i32 * unit;
+                        let top = oy + y as i32 * unit;
+                        FillRect(
+                            dc,
+                            &RECT {
+                                left,
+                                top,
+                                right: left + len as i32 * unit,
+                                bottom: top + unit,
+                            },
+                            black as _,
+                        );
+                    }
+                }
+            });
+            EndPaint(hwnd, &paint);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w, l),
+    }
+}
+
 unsafe fn form(context: &Context, class: &[u16]) -> Result<HWND> {
     let instance = GetModuleHandleW(null());
     let definition = WNDCLASSW {
@@ -618,6 +684,41 @@ unsafe fn form(context: &Context, class: &[u16]) -> Result<HWND> {
         140,
         28,
         COPY,
+    );
+    let qr_class = wide("EvoParseqHostPublicKeyQr");
+    let qr_def = WNDCLASSW {
+        lpfnWndProc: Some(qr_proc),
+        lpszClassName: qr_class.as_ptr(),
+        ..definition
+    };
+    ensure!(
+        RegisterClassW(&qr_def) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS,
+        "QR registration failed"
+    );
+    state.qr_window = CreateWindowExW(
+        0,
+        qr_class.as_ptr(),
+        wide("EvoParseq Host - Scan and share the public key").as_ptr(),
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        480,
+        520,
+        hwnd,
+        null_mut(),
+        instance,
+        null(),
+    );
+    ensure!(!state.qr_window.is_null(), "Cannot open QR window");
+    child(
+        "BUTTON",
+        evoparseq_core::pairing_qr::SHOW,
+        BS_PUSHBUTTON as u32,
+        175,
+        117,
+        155,
+        28,
+        QR,
     );
     child(
         "STATIC",
@@ -1011,6 +1112,11 @@ mod tests {
             .public
             .to_string();
         unsafe {
+            SetWindowTextW(state.public, wide(&peer).as_ptr());
+            state.action(QR).unwrap();
+            assert!(QR_IMAGE.with_borrow(Option::is_some));
+            SendMessageW(state.qr_window, WM_PAINT, 0, 0);
+            SendMessageW(state.qr_window, WM_CLOSE, 0, 0);
             SetWindowTextW(state.peer, wide(peer).as_ptr());
         }
         state.action(SAVE).unwrap();
