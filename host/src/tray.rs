@@ -15,7 +15,7 @@ use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::{
         BeginPaint, DrawTextW, EndPaint, FillRect, GetStockObject, InvalidateRect, BLACK_BRUSH,
-        COLOR_WINDOW, DT_CENTER, DT_WORDBREAK, PAINTSTRUCT, WHITE_BRUSH,
+        COLOR_WINDOW, DT_CALCRECT, DT_CENTER, DT_WORDBREAK, PAINTSTRUCT, WHITE_BRUSH,
     },
     Storage::FileSystem::SYNCHRONIZE,
     System::{LibraryLoader::GetModuleHandleW, Threading::*},
@@ -579,21 +579,21 @@ unsafe extern "system" fn qr_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             let mut area = RECT::default();
             GetClientRect(hwnd, &mut area);
             FillRect(dc, &area, GetStockObject(WHITE_BRUSH) as _);
+            let mut hint = wide(evoparseq_core::pairing_qr::HINT);
+            let flags = DT_CENTER | DT_WORDBREAK;
+            let mut measure = RECT {
+                right: (area.right - 24).max(1),
+                ..Default::default()
+            };
+            let height = DrawTextW(dc, hint.as_mut_ptr(), -1, &mut measure, flags | DT_CALCRECT);
             let mut caption = RECT {
                 left: 12,
                 right: area.right - 12,
-                top: area.bottom - 64,
+                top: (area.bottom - height - 12).max(0),
                 bottom: area.bottom,
             };
-            let mut hint = wide(evoparseq_core::pairing_qr::HINT);
-            DrawTextW(
-                dc,
-                hint.as_mut_ptr(),
-                -1,
-                &mut caption,
-                DT_CENTER | DT_WORDBREAK,
-            );
-            area.bottom = caption.top;
+            DrawTextW(dc, hint.as_mut_ptr(), -1, &mut caption, flags);
+            area.bottom = (caption.top - 8).max(0);
             QR_IMAGE.with_borrow(|image| {
                 if let Some(qr) = image {
                     let side = qr.side as i32;
