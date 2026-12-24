@@ -76,6 +76,18 @@ impl Slot {
                 .as_ref()
                 .is_some_and(|a| a.fragment(next).is_none())
     }
+    // Only an incomplete parity group covering the actual hole can
+    // justify extra reorder grace. Never wait for an unobserved suffix.
+    fn awaiting_parity(&self) -> bool {
+        self.parity.iter().any(|group| {
+            group.rows.iter().any(Option::is_none)
+                && group.rows.iter().flatten().next().is_some_and(|row| {
+                    self.cursor
+                        .checked_sub(group.header.part)
+                        .is_some_and(|offset| offset < u16::from(row[0]))
+                })
+        })
+    }
     fn repair_at(&self) -> Option<u64> {
         self.assembly.as_ref()?;
         let tail = self.tail_observed.map(|at| at.saturating_add(2_000));
@@ -438,7 +450,7 @@ impl Window {
         result?;
         let slot = &mut self.slots[index];
         // A late hole can appear after the unit's initial reorder grace.
-        // Give in-flight data/parity at most 1 ms on a measured fast path.
+        // Allow 1 ms for data or up to 2 ms for observed parity on fast paths.
         // Never restart the clock on duplicates or progress in an open gap.
         let single = slot.seen_end == slot.header.parts
             && slot.single_due.is_none()
@@ -459,8 +471,12 @@ impl Window {
         }
         if fresh {
             slot.gap_due = match measured {
-                Some((rtt @ 1..=2_000, 0..=1_000)) => now
-                    .saturating_add(rtt.min(1_000))
+                Some((rtt @ 1..=2_000, jitter @ 0..=1_000)) => now
+                    .saturating_add(if !slot.header.keyframe && slot.awaiting_parity() {
+                        (rtt + jitter + 500).min(2000)
+                    } else {
+                        rtt.min(1_000)
+                    })
                     .min(slot.deadline.saturating_sub(4_000)),
                 _ => 0,
             };
@@ -883,6 +899,27 @@ mod tests {
         w.push(h(1, 1, true), data[1], 1).unwrap();
         assert_eq!(w.take_recovered().collect::<Vec<_>>(), vec![3, 5]);
         assert_eq!(w.ready().unwrap().bytes, b"aaabcc");
+    }
+    #[test]
+    fn parity_can_close_a_late_gap_before_feedback_without_holding_output() {
+        let mut w = Window::new(100_000).unwrap();
+        for part in 0..3 {
+            w.push(h(1, part, true), b"x", 0).unwrap();
+        }
+        assert!(w.ready().is_some());
+        let parity = Header {
+            channel: Channel::Parity,
+            ..h(2, 0, false)
+        };
+        let row = |i| crate::fec::encode(3, i, 1, |_| b"x").unwrap();
+        w.push(parity, &row(0), 1000).unwrap();
+        w.push_with_path(h(2, 2, false), b"x", 5000, || Some((900, 200)))
+            .unwrap();
+        assert_eq!(w.next_repair_us(0), Some(6600));
+        assert_eq!(w.missing(6000).1, 0);
+        w.push(parity, &row(1), 6001).unwrap();
+        assert_eq!(w.ready().unwrap().bytes, b"xxx");
+        assert_eq!(w.next_repair_us(0), None);
     }
     #[test]
     fn measured_single_hole_repairs_early_but_never_guesses_tail() {

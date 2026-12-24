@@ -1736,6 +1736,11 @@ impl Av1Recovery {
 struct ReceiveTiming {
     last_video: Option<(u32, u32, u64)>,
     handling_since: Option<u64>,
+    last_finish: Option<u64>,
+    outside_handler_peak: u64,
+    slow_reads: u64,
+    out_of_order: u64,
+    stale_or_duplicate: u64,
     repaired_by_fec: u64,
     nack_reports: u64,
     full_reports: u64,
@@ -1787,7 +1792,9 @@ impl FlightNacks {
         let Some((rtt @ 1..=2000, jitter @ 0..=1000)) = path() else {
             return false;
         };
-        if now.saturating_sub(sent) >= (rtt + jitter).min(2000) {
+        // Allow one scheduler quantum for a late original or parity.
+        // Never postpone a due timer or a newly observed hole.
+        if now.saturating_sub(sent) >= (rtt + 2 * jitter + 500).min(3000) {
             return false;
         }
         self.last = Some((ids, len, sent));
@@ -1865,7 +1872,8 @@ fn partial_repair_does_not_postpone_or_repeat_pending_holes() {
     n.sent(&[u32::MAX, 0, 1], 1000);
     assert!(n.fold(&[1, 0], 1200, Some(5000), path));
     assert!(n.fold(&[0], 1800, Some(5000), path));
-    assert!(!n.fold(&[0], 1900, Some(5000), path));
+    assert!(n.fold(&[0], 1900, Some(5000), path));
+    assert!(!n.fold(&[0], 2500, Some(5000), path));
     n.sent(&[u32::MAX, 0], 2000);
     assert!(!n.fold(&[1], 2100, Some(5000), path));
     n.sent(&[1, 2], 2200);
@@ -1881,7 +1889,8 @@ fn ack_wakes_fold_only_in_flight_short_repairs() {
     n.sent(&[1], 1000);
     assert!(n.fold(&[1], 1200, due, path));
     assert!(n.fold(&[1], 1899, due, path));
-    assert!(!n.fold(&[1], 1900, due, path));
+    assert!(n.fold(&[1], 1900, due, path));
+    assert!(!n.fold(&[1], 2600, due, path));
     assert!(!n.fold(&[2], 2000, due, path));
     n.sent(&[2], 2000);
     assert!(!n.fold(&[2], 2100, Some(2100), path));
@@ -1924,10 +1933,23 @@ impl ReceiveTiming {
         self.gap_logs += 1;
         Some((interval, gap))
     }
+    // Only the decrypted datagram boundary is observable here. This
+    // includes DTLS, scheduler and feedback time, not just UDP transit.
+    fn observe_packet(&mut self, ack: &mut Ack, sequence: u32) -> bool {
+        if !ack.observe(sequence) {
+            self.stale_or_duplicate += 1;
+            return false;
+        }
+        self.out_of_order += u64::from(ack.newest != Some(sequence));
+        true
+    }
     fn video(&mut self, generation: u32, frame: u32, now: u64) {
         if let Some((g, f, at)) = self.last_video.replace((generation, frame, now)) {
             if g == generation && f == frame {
                 self.gap = self.gap.max(now.saturating_sub(at));
+                let idle = now.saturating_sub(self.last_finish.unwrap_or(at));
+                self.outside_handler_peak = self.outside_handler_peak.max(idle);
+                self.slow_reads += u64::from(idle >= 2000);
             }
         }
         self.handling_since = Some(now);
@@ -1937,10 +1959,15 @@ impl ReceiveTiming {
             return;
         };
         let now = clock();
+        self.last_finish = Some(now);
         self.handling = self.handling.max(now.saturating_sub(at));
         if now >= self.report_at {
             if self.report_at != 0 {
-                log::info!(target:crate::diagnostics::TARGET,"video_receive_window intra_unit_read_gap_peak_us={} handler_peak_us={} fec_recovered={} nack_reports={} full_nack_reports={} folded_nacks={} short_multi_nacks={} unit_assembly_peak_us={} long_at_source={} long_after_source={}",self.gap,self.handling,self.repaired_by_fec,self.nack_reports,self.full_reports,self.folded_nacks,self.short_reports,self.assembly_peak,self.source_long,self.assembly_only_long);
+                log::info!(target:crate::diagnostics::TARGET,"video_receive_window intra_unit_read_gap_peak_us={} handler_peak_us={} fec_recovered={} nack_reports={} full_nack_reports={} folded_nacks={} short_multi_nacks={} unit_assembly_peak_us={} long_at_source={} long_after_source={} outside_handler_peak_us={} intra_unit_pauses_2ms={} out_of_order={} stale_or_duplicate={}",self.gap,self.handling,self.repaired_by_fec,self.nack_reports,self.full_reports,self.folded_nacks,self.short_reports,self.assembly_peak,self.source_long,self.assembly_only_long,self.outside_handler_peak,self.slow_reads,self.out_of_order,self.stale_or_duplicate);
+                self.outside_handler_peak = 0;
+                self.slow_reads = 0;
+                self.out_of_order = 0;
+                self.stale_or_duplicate = 0;
                 self.source_long = 0;
                 self.assembly_only_long = 0;
                 self.short_reports = 0;
@@ -1972,6 +1999,12 @@ fn read_gaps_exclude_idle_between_frames_and_track_handler_separately() {
     assert_eq!(t.picture(2, 4, 230000), None);
     assert_eq!(t.picture(2, 25004, 260000), None);
     assert_eq!((t.source_long, t.assembly_only_long), (1, 5));
+    let mut ack = Ack::default();
+    for seq in [u32::MAX, 1, 0] {
+        assert!(t.observe_packet(&mut ack, seq));
+    }
+    assert!(!t.observe_packet(&mut ack, 0));
+    assert_eq!((t.out_of_order, t.stale_or_duplicate), (1, 1));
     t.video(1, 1, 1);
     t.finish(|| 4);
     t.video(1, 1, 40);
@@ -1981,6 +2014,10 @@ fn read_gaps_exclude_idle_between_frames_and_track_handler_separately() {
     t.video(2, 2, 2000);
     t.finish(|| 2001);
     assert_eq!((t.gap, t.handling), (39, 10));
+    assert_eq!((t.outside_handler_peak, t.slow_reads), (36, 0));
+    t.video(2, 2, 4001);
+    assert_eq!((t.outside_handler_peak, t.slow_reads), (2000, 1));
+    t.finish(|| 4002);
     t.video(2, 3, 2000000);
     t.finish(|| 2000010);
     assert_eq!((t.gap, t.handling), (0, 0));
@@ -2146,11 +2183,15 @@ async fn receive_frames(
         if first_packet && header.channel==Channel::Video {
             log::info!(target:crate::diagnostics::TARGET,"first_video_datagram parts={} keyframe={} budget_ms={}",header.parts,header.keyframe,u64::from(header.budget_10ms)*10);first_packet=false;
         }
-        if header.channel==Channel::Video && ack.observe(header.sequence){
+        if header.channel==Channel::Video && timing.observe_packet(&mut ack,header.sequence){
             timing.video(header.generation,header.frame,now);
             if ack.newest==Some(header.sequence){newest_at=now;}
             cadence.packet(now);
-            if ack.previous&3==1 && header.part>=2{cadence.force(now);}
+            if ack.previous&3==1 && header.part>=2 {
+                if cfg!(windows) && !header.keyframe && !picture.pending_key() && !assembly.assembling_key() {
+                    cadence.gap(now);
+                } else {cadence.force(now);}
+            }
         }
         assembly.push_with_path(header,payload,now,|| {
             services.repair_path()

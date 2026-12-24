@@ -18,6 +18,13 @@ mod tile;
 
 #[derive(Debug)]
 pub(crate) struct OutputStall;
+#[derive(Debug)]
+pub(crate) struct AvcSliceFailure;
+impl std::fmt::Display for AvcSliceFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AMF AVC slice output unavailable")
+    }
+}
 impl std::fmt::Display for OutputStall {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("AMF output deadline elapsed")
@@ -313,24 +320,22 @@ fn startup_settings(video: Video, rows: u32, tuned: bool) -> Vec<(PCWSTR, AMFVar
 
 fn negotiate<T>(
     codec: VideoCodec,
-    hevc_full: bool,
+    force_full: bool,
     mut open: impl FnMut(bool, bool) -> Result<T>,
 ) -> Result<T> {
-    if codec == VideoCodec::Hevc && hevc_full {
-        log::warn!(target:crate::diagnostics::TARGET,"amf_hevc_output=full_frame recovery=true");
+    if codec != VideoCodec::Av1 && force_full {
+        log::warn!(target:crate::diagnostics::TARGET,"amf_output=full_frame codec={codec:?}");
         return open(false, true);
     }
-    if codec != VideoCodec::H264 {
-        if let Ok(encoder) = open(true, true) {
+    if let Ok(encoder) = open(true, true) {
+        return Ok(encoder);
+    }
+    if codec == VideoCodec::Av1 {
+        if let Ok(encoder) = open(true, false) {
             return Ok(encoder);
         }
-        if codec == VideoCodec::Av1 {
-            if let Ok(encoder) = open(true, false) {
-                return Ok(encoder);
-            }
-        }
-        log::info!(target:crate::diagnostics::TARGET,"amf_subframe=unavailable");
     }
+    log::info!(target:crate::diagnostics::TARGET,"amf_subframe=unavailable");
     let full = open(false, true);
     if codec == VideoCodec::Av1 && full.is_err() {
         open(false, false)
@@ -358,9 +363,13 @@ pub(crate) struct Encoder {
     _library: Option<libloading::os::windows::Library>,
 }
 impl Encoder {
-    pub fn open(device: &ID3D11Device, video: Video, rows: u32, hevc_full: bool) -> Result<Self> {
+    pub fn open(device: &ID3D11Device, video: Video, rows: u32, force_full: bool) -> Result<Self> {
         video.validate()?;
-        negotiate(video.codec, hevc_full, |split, tuned| {
+        // Only choose two slices for automatic AVC layout. Preserve explicit
+        // slice-row requests including layouts beyond the wire chunk limit.
+        let full =
+            force_full || (video.codec == VideoCodec::H264 && (rows != 0 || video.height < 32));
+        negotiate(video.codec, full, |split, tuned| {
             log::info!(target:crate::diagnostics::TARGET,"amf_init codec={:?} split={split} tuned={tuned}",video.codec);
             Self::open_mode(device, video, rows, split, tuned)
         })
@@ -468,6 +477,9 @@ impl Encoder {
                     self.set(w!("Av1FillerData"), boolean(false))?;
                 }
                 self.set(w!("AV1OutputMode"), integer(1))?;
+            } else if self.video.codec == VideoCodec::H264 {
+                self.set(w!("SlicesPerFrame"), integer(2))?;
+                self.set(w!("OutputMode"), integer(1))?;
             } else {
                 self.set(w!("HevcSlicesPerFrame"), integer(2))?;
                 self.set(w!("HevcOutputMode"), integer(1))?;
@@ -651,6 +663,19 @@ impl Encoder {
         }
     }
     unsafe fn output(&mut self, timestamp: u64, index: u8, key: bool) -> Result<(Vec<u8>, u64)> {
+        let result = self.read_output(timestamp, index, key);
+        if self.split && self.video.codec == VideoCodec::H264 {
+            result.context(AvcSliceFailure)
+        } else {
+            result
+        }
+    }
+    unsafe fn read_output(
+        &mut self,
+        timestamp: u64,
+        index: u8,
+        mut key: bool,
+    ) -> Result<(Vec<u8>, u64)> {
         let deadline = Instant::now() + Duration::from_secs(2);
         let data = loop {
             let mut raw = null_mut();
@@ -695,6 +720,11 @@ impl Encoder {
                         != AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_B as i64,
                 "AMF returned a B-frame"
             );
+            if self.split {
+                key = index == 0
+                    && kind.__bindgen_anon_1.int64Value
+                        == AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_IDR as i64;
+            }
         }
         let iid = AMFGuid {
             data1: 0xb04b7248,
@@ -726,6 +756,8 @@ impl Encoder {
             let mut kind = AMFVariantStruct::default();
             let name = if self.video.codec == VideoCodec::Av1 {
                 w!("AV1OutputBufferType")
+            } else if self.video.codec == VideoCodec::H264 {
+                w!("OutputBufferType")
             } else {
                 w!("HevcOutputBufferType")
             };
@@ -734,6 +766,13 @@ impl Encoder {
                 "chunk type",
             )?;
             ensure!(kind.type_ == AMF_VARIANT_INT64, "missing AMF output type");
+            if self.video.codec == VideoCodec::H264 {
+                let part = kind.__bindgen_anon_1.int64Value;
+                ensure!(
+                    matches!((index, part), (0, 0..=2) | (1, 2)),
+                    "unexpected AVC slice layout"
+                );
+            }
             match kind.__bindgen_anon_1.int64Value {
                 0 if index == 0 => {
                     if self.probe_av1 {
@@ -835,6 +874,7 @@ mod tests {
         properties: Vec<String>,
         surface: *mut FakeSurface,
         pts: i64,
+        avc_part: i64,
         terminated: u32,
         released: u32,
     }
@@ -1018,9 +1058,13 @@ mod tests {
     }
     unsafe extern "C" fn frame_type(
         _: *mut AMFBuffer,
-        _: *const u16,
+        name: *const u16,
         out: *mut AMFVariantStruct,
     ) -> AMF_RESULT {
+        if PCWSTR(name).to_string().unwrap_or_default() == "OutputBufferType" {
+            *out = integer(TRACE.with(|t| t.borrow().avc_part));
+            return AMF_OK;
+        }
         *out = integer(if failing("b") {
             AMF_VIDEO_ENCODER_OUTPUT_DATA_TYPE_B
         } else {
@@ -1061,7 +1105,9 @@ mod tests {
             let mut t = t.borrow_mut();
             std::mem::replace(&mut t.surface, null_mut())
         });
-        release_surface(surface.cast());
+        if !surface.is_null() {
+            release_surface(surface.cast());
+        }
         *out = Box::into_raw(Box::new(FakeBuffer {
             base: AMFBuffer {
                 pVtbl: &*BUFFER_TABLE,
@@ -1151,6 +1197,32 @@ mod tests {
                     assert!(encoder.idr.get());
                     encoder.encode(&sample, &texture, 900_321).unwrap();
                     assert!(encoder.encode(&sample, &texture, u64::MAX).is_err());
+                    encoder.split = true;
+                    encoder.rows = 0;
+                    unsafe { encoder.initialize() }.unwrap();
+                    TRACE.with(|t| t.borrow_mut().avc_part = 1);
+                    let (first, _) = encoder.encode(&sample, &texture, 900_400).unwrap();
+                    assert_eq!(
+                        crate::subframe::flags(&first).unwrap(),
+                        Some((0, false, true))
+                    );
+                    TRACE.with(|t| t.borrow_mut().avc_part = 2);
+                    let last = encoder.drain_picture().unwrap().unwrap();
+                    assert_eq!(
+                        crate::subframe::flags(&last).unwrap(),
+                        Some((1, true, false))
+                    );
+                    assert!(encoder.drain_picture().unwrap().is_none());
+                    TRACE.with(|t| t.borrow_mut().avc_part = 0);
+                    assert_eq!(
+                        encoder.encode(&sample, &texture, 900_410).unwrap().0,
+                        vec![0, 0, 0, 1, 0x65]
+                    );
+                    TRACE.with(|t| t.borrow_mut().avc_part = 3);
+                    assert!(encoder
+                        .encode(&sample, &texture, 900_420)
+                        .unwrap_err()
+                        .is::<AvcSliceFailure>());
                     encoder.video.codec = VideoCodec::Av1;
                     encoder.split = true;
                     for failure in ["", "resilience"] {
@@ -1218,7 +1290,11 @@ mod tests {
     }
     #[test]
     fn always_prefer_working_split_output_over_full_frames() {
-        for (codec, split) in [(VideoCodec::Hevc, false), (VideoCodec::Av1, true)] {
+        for (codec, split) in [
+            (VideoCodec::Hevc, false),
+            (VideoCodec::H264, false),
+            (VideoCodec::Av1, true),
+        ] {
             assert_eq!(
                 negotiate(codec, true, |s, t| Ok((s, t))).unwrap(),
                 (split, true)
@@ -1230,7 +1306,7 @@ mod tests {
                 &[(true, true), (true, false), (false, true), (false, false)][..],
             ),
             (VideoCodec::Hevc, &[(true, true), (false, true)][..]),
-            (VideoCodec::H264, &[(false, true)][..]),
+            (VideoCodec::H264, &[(true, true), (false, true)][..]),
         ] {
             for success in 0..=attempts.len() {
                 let mut seen = Vec::new();

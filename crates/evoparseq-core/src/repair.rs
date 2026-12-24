@@ -407,13 +407,13 @@ impl Repair {
                 && !s.header.keyframe
                 && (1..=4_000).contains(&rtt)
                 && s.expires().saturating_sub(now) > rtt + 13_000;
-            // On sub-millisecond links one more received successor helps
+            // On fast links require a longer run of received successors to
             // distinguish reordering within a burst. No extra timer or ACK.
-            let evidence = if rtt <= 1_000 { 3 } else { 2 };
+            let evidence = if rtt <= 2_000 { 5 } else { 2 };
             let bitmap = (stop.saturating_sub(65)..stop).rev().filter(|i| {
                 let seq = base.wrapping_add(u32::from(*i));
                 let distance = latest.wrapping_sub(seq);
-                // The latest packet plus two real successors, even across wrap.
+                // Count only real successors, even across wrap.
                 (2..=64).contains(&distance)
                     && !ack.contains(seq)
                     && (!guard
@@ -977,8 +977,9 @@ mod tests {
         };
         assert!(!plan(true, false, 1, 1000, 0b001, &[]));
         assert!(!plan(true, false, 1, 1000, 0b101, &[]));
-        assert!(plan(true, false, 1, 1000, 0b111, &[]));
-        assert!(plan(true, false, 1, 1001, 0b101, &[]));
+        assert!(!plan(true, false, 1, 1000, 0b111, &[]));
+        assert!(!plan(true, false, 1, 1001, 0b101, &[]));
+        assert!(plan(true, false, 1, 2001, 0b101, &[]));
         assert!(!plan(true, false, 1, 1000, 0b1111, &[]));
         assert!(plan(true, false, 1, 1000, 0, &[u32::MAX]));
         assert!(plan(false, false, 1, 1000, 0, &[]));

@@ -577,6 +577,9 @@ impl StallBudget {
         codec: crate::config::VideoCodec,
         error: &anyhow::Error,
     ) -> Option<u8> {
+        if codec == crate::config::VideoCodec::H264 && error.is::<crate::amf::AvcSliceFailure>() {
+            return (!meters.amf_avc_full.swap(true, Ordering::AcqRel)).then_some(1);
+        }
         if !error.is::<crate::amf::OutputStall>() {
             return None;
         }
@@ -603,6 +606,10 @@ fn stall_budget_is_per_session_and_accepts_only_amf_av1_and_hevc_deadlines() {
     let meters = Meters::default();
     let timeout = anyhow::Error::new(crate::amf::OutputStall).context("capture");
     assert_eq!(budget.take(&meters, H264, &timeout), None);
+    let slice = anyhow::anyhow!("bad output").context(crate::amf::AvcSliceFailure);
+    assert_eq!(budget.take(&meters, H264, &slice), Some(1));
+    assert!(meters.amf_avc_full.load(Ordering::Acquire));
+    assert_eq!(budget.take(&meters, H264, &slice), None);
 
     assert_eq!(budget.take(&meters, Hevc, &timeout), Some(1));
     assert!(!meters.amf_hevc_full.load(Ordering::Acquire));
@@ -1173,7 +1180,7 @@ impl Desktop {
         #[cfg(feature = "native-encoders")]
         if let Err(error) = &result {
             if let Some(attempt) = self.stalls.take(&self.meters, self.video.codec, error) {
-                log::warn!(target:crate::diagnostics::TARGET,"amf_recovery=started reason=output_deadline attempt={attempt} codec={:?}",self.video.codec);
+                log::warn!(target:crate::diagnostics::TARGET,"amf_recovery=started reason=output_failure attempt={attempt} codec={:?}",self.video.codec);
                 // Reopen on the owning worker. Keep the display, transport and
                 // input session alive. The epoch boundary forces a new key.
                 self.reopen()?;

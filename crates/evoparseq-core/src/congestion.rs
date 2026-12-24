@@ -117,11 +117,32 @@ struct Evidence {
     nacked: u64,
     expired_nacks: u64,
     late: u64,
+    late_without_retry: u64,
     unseen: u64,
     reports: u64,
 }
 
 impl Evidence {
+    // Includes FEC repairs and reordering. Neither is evidence that a
+    // retransmission was needed. Require clean original delivery as well.
+    fn sparse_residual(&self, sample: Option<u64>) -> bool {
+        let aged = self.holes.saturating_add(self.expired_nacks);
+        self.short_burst(sample)
+            && aged <= 3
+            && self.clean_bytes >= aged * 192_000
+            && self.late_without_retry >= aged * 4
+    }
+
+    fn clean_interval(&self, sample: Option<u64>) -> bool {
+        matches!(sample, Some(1..=2000))
+            && self.reports >= 16
+            && self.clean_bytes >= 192_000
+            && self.nacked == 0
+            && self.expired_nacks == 0
+            && self.holes == 0
+            && self.unseen == 0
+            && self.late == 0
+    }
     // Aged holes are not proof of persistent loss. Only ease a first
     // reduction when fresh original ACKs substantially outweigh them.
     fn short_burst(&self, sample: Option<u64>) -> bool {
@@ -460,7 +481,10 @@ impl Controller {
             }
             if acknowledged {
                 delivered = true;
-                self.evidence.late += u64::from(packet.missing || packet.nacked);
+                if packet.missing || packet.nacked {
+                    self.evidence.late += 1;
+                    self.evidence.late_without_retry += u64::from(!packet.retried);
+                }
                 self.inflight = self.inflight.saturating_sub(u64::from(packet.bytes));
                 if packet.sequence == sequence && !packet.retried && now >= packet.at {
                     let raw = now - packet.at;
@@ -692,7 +716,15 @@ impl Controller {
                     && self.evidence.holes == 0
                     && self.burst_threshold(now).is_none()
                     && sample.is_some();
-                let percent = if isolated || (short_burst && bitmap_only) {
+                let percent = if !constrained
+                    && !smoothed_queue
+                    && !saturated
+                    && !repeated
+                    && now.saturating_sub(self.last_update) <= 300_000
+                    && self.evidence.sparse_residual(sample)
+                {
+                    95
+                } else if isolated || (short_burst && bitmap_only) {
                     90
                 } else if short_burst {
                     85
@@ -738,6 +770,17 @@ impl Controller {
             if self.rate < previous_rate {
                 log::info!(target:crate::diagnostics::TARGET,"congestion_rate_reduced previous_bps={} target_bps={} loss_pressure={} standing_queue={} send_delay_us={} window_send_delay_us={} fresh_send_pressure={} baseline_rtt_us={:?} sample_rtt_us={:?} measured_capacity_used={} short_burst={short_burst}",previous_rate,self.rate,self.pressure,standing_queue,self.pacing_delay,send_mean,send_pressure,self.min_rtt,sample,constrained&&saturated&&self.delivery_bps.is_some());
             }
+            // Shorten only an existing protection lease. A new loss
+            // renews it normally and the regular expiry drops one row.
+            if self.parity_rows > 0
+                && !self.repair_activity
+                && !constrained
+                && !smoothed_queue
+                && !self.pressure
+                && self.evidence.clean_interval(sample)
+            {
+                self.protection_until = self.protection_until.min(now.saturating_add(300_000));
+            }
             let ev = &self.evidence;
             if ev.holes > 0
                 || ev.late > 0
@@ -745,7 +788,7 @@ impl Controller {
                 || self.repair_activity
                 || self.rate < previous_rate
             {
-                log::info!(target:crate::diagnostics::TARGET,"video_loss_window elapsed_us={} ack_reports={} aged_ack_holes={} explicit_nacks={} aged_nacks={} late_acks={} outside_bitmap={} inflight_bytes={} fresh_flight_bytes={} saturated={} loss_cut_held={} rate_bps={} clean_bytes={}",now.saturating_sub(self.last_update),ev.reports,ev.holes,ev.nacked,ev.expired_nacks,ev.late,ev.unseen,self.inflight,flight.bytes,saturated,repeat_loss,self.rate,ev.clean_bytes);
+                log::info!(target:crate::diagnostics::TARGET,"video_loss_window elapsed_us={} ack_reports={} aged_ack_holes={} explicit_nacks={} aged_nacks={} late_acks={} outside_bitmap={} inflight_bytes={} fresh_flight_bytes={} saturated={} loss_cut_held={} rate_bps={} clean_bytes={} late_without_retry={}",now.saturating_sub(self.last_update),ev.reports,ev.holes,ev.nacked,ev.expired_nacks,ev.late,ev.unseen,self.inflight,flight.bytes,saturated,repeat_loss,self.rate,ev.clean_bytes,ev.late_without_retry);
             }
             self.evidence = Evidence::default();
             self.repair_activity = false;
@@ -1029,6 +1072,7 @@ mod tests {
         }
         c.feedback(report(35), 35_000).unwrap();
         assert_eq!(c.evidence.late, 2);
+        assert_eq!(c.evidence.late_without_retry, 2);
         assert_eq!(c.delivery_bps, None);
         assert_eq!(c.inflight, 0);
         assert!(!c.pressure);
@@ -1057,6 +1101,40 @@ mod tests {
         f.request_idr = true;
         c.feedback(f, 5000).unwrap();
         assert_eq!(c.parity_rows(), 2);
+    }
+    #[test]
+    fn clean_delivery_shortens_fec_lease_and_sparse_residual_still_reduces_rate() {
+        for pressure in [false, true] {
+            let mut c = Controller::new(50_000_000, 0).unwrap();
+            c.rate = c.cap;
+            c.parity_rows = 2;
+            c.protection_until = 2_000_000;
+            c.pressure = pressure;
+            c.evidence = Evidence {
+                reports: 40,
+                clean_bytes: 600_000,
+                ..Default::default()
+            };
+            assert!(!c.evidence.clean_interval(None));
+            if pressure {
+                c.evidence.expired_nacks = 2;
+                c.evidence.late = 12;
+                assert!(!c.evidence.sparse_residual(Some(900)));
+                c.evidence.late_without_retry = 10;
+                assert!(c.evidence.sparse_residual(Some(900)));
+            }
+            c.sent(1, 1000, 199_350).unwrap();
+            c.feedback(report(1), 200_000).unwrap();
+            if pressure {
+                assert_eq!(c.rate, 47_500_000);
+                assert_eq!(c.protection_until, 2_000_000);
+            } else {
+                assert_eq!(c.protection_until, 500_000);
+                c.sent(2, 1000, 499_350).unwrap();
+                c.feedback(report(2), 500_000).unwrap();
+                assert_eq!(c.parity_rows, 1);
+            }
+        }
     }
     #[test]
     fn short_burst_needs_fresh_original_delivery_and_bounded_loss() {

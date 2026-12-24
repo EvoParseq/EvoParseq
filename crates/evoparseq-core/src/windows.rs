@@ -1581,9 +1581,15 @@ impl Capture {
                     &device,
                     video,
                     rows,
-                    meters
-                        .amf_hevc_full
-                        .load(std::sync::atomic::Ordering::Acquire),
+                    if video.codec == crate::config::VideoCodec::H264 {
+                        meters
+                            .amf_avc_full
+                            .load(std::sync::atomic::Ordering::Acquire)
+                    } else {
+                        meters
+                            .amf_hevc_full
+                            .load(std::sync::atomic::Ordering::Acquire)
+                    },
                 )
                 .map(Box::new)
                 .map(Backend::Amd),
