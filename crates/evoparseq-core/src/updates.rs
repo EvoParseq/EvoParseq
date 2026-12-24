@@ -72,6 +72,7 @@ pub enum Phase {
 #[derive(Clone, Debug, Default)]
 pub struct State {
     pub phase: Phase,
+    startup: bool,
     pub release: Option<Available>,
 }
 impl State {
@@ -79,6 +80,7 @@ impl State {
         if self.phase == Phase::Checking {
             return false;
         }
+        self.startup = self.phase == Phase::Idle;
         self.phase = Phase::Checking;
         self.release = None;
         true
@@ -94,6 +96,21 @@ impl State {
             Ok(Outcome::NotPublished) => Phase::NotPublished,
             Err(_) => Phase::Failed,
         };
+    }
+    pub fn notice(&self) -> Option<String> {
+        self.release
+            .as_ref()
+            .filter(|_| self.startup)
+            .map(|release| {
+                format!(
+                    "EvoParseq {} is available. You have {}.",
+                    release.version,
+                    version()
+                )
+            })
+    }
+    pub fn dismiss(&mut self) {
+        self.startup = false;
     }
     pub fn status(&self) -> &'static str {
         match self.phase {
@@ -543,7 +560,17 @@ mod tests {
         else {
             panic!("fixture")
         };
+        let mut startup = State::default();
+        assert!(startup.begin());
+        assert!(!startup.begin());
+        assert!(startup.notice().is_none());
+        startup.finish(Ok(Outcome::Available(a.clone())));
+        assert!(startup.notice().unwrap().contains("1.0.0"));
+        startup.dismiss();
+        assert!(startup.notice().is_none());
+        assert!(startup.release.is_some());
         state.finish(Ok(Outcome::Available(a)));
+        assert!(state.notice().is_none());
         assert_eq!(state.phase, Phase::Available);
         assert_eq!(state.summary(), "EvoParseq 1.0.0 is available.");
         assert_eq!(state.notes(), "New native features");

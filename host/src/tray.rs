@@ -534,6 +534,20 @@ unsafe extern "system" fn procedure(
                         context.restore_icon.set(true);
                     }
                     state.refresh();
+                    if let Some(notice) = state.updates.notice() {
+                        state.updates.dismiss();
+                        let prompt=wide(format!("{notice}\n\nOpen Settings to review the release notes and download the host update?"));
+                        drop(state);
+                        if MessageBoxW(
+                            hwnd,
+                            prompt.as_ptr(),
+                            wide("EvoParseq Host - Update available").as_ptr(),
+                            MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2,
+                        ) == IDYES
+                        {
+                            PostMessageW(hwnd, WM_COMMAND, SETTINGS, 0);
+                        }
+                    }
                 }
                 _ => {}
             }

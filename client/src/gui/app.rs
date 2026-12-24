@@ -56,6 +56,7 @@ pub enum Message {
     Ignore,
     CheckUpdates,
     UpdatesChecked(Result<evoparseq_core::updates::Outcome, String>),
+    DismissUpdate,
     OpenUpdate(bool),
     Logging(bool),
     Presence(Vec<evoparseq_core::presence::Entry>),
@@ -859,7 +860,9 @@ impl App {
             Message::UpdatesChecked(result) => {
                 self.updates.finish(result.map_err(anyhow::Error::msg))
             }
+            Message::DismissUpdate => self.updates.dismiss(),
             Message::OpenUpdate(download) => {
+                self.updates.dismiss();
                 let url = if let Some(release) = &self.updates.release {
                     if download {
                         &release.download_url
@@ -1380,6 +1383,20 @@ mod tests {
             env!("CARGO_PKG_VERSION")
         );
         assert!(platform::open_release_url("https://untrusted.invalid").is_err());
+        app.updates.begin();
+        let _ = app.update(Message::UpdatesChecked(Ok(
+            evoparseq_core::updates::Outcome::Available(evoparseq_core::updates::Available {
+                version: "2.0.0".into(),
+                notes: "New".into(),
+                download_url: String::new(),
+                release_url: String::new(),
+            }),
+        )));
+        assert!(app.updates.notice().is_some());
+        let _ = view::view(&app, app.main);
+        let _ = app.update(Message::DismissUpdate);
+        assert!(app.updates.notice().is_none());
+        app.updates = Default::default();
         let _ = app.update(Message::OpenUpdate(true));
         app.updates.begin();
         let _ = app.update(Message::CheckUpdates);
