@@ -9,6 +9,7 @@ pub fn parse_peers(text: &str) -> Result<Vec<String>> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .take(evoparseq_core::config::MAX_PEERS + 1)
+        .map(evoparseq_core::pairing_qr::pairing_text)
         .map(|s| evoparseq_core::secure::Peer::parse(s).map(|p| p.to_string()))
         .collect::<Result<_>>()?;
     ensure!(
@@ -129,7 +130,14 @@ mod tests {
             parse_peers(&format!("\n{}\n", keys.join("\r\n"))).unwrap(),
             keys
         );
+        let message = format!("EvoParseq public key: {}", keys[0]);
+        assert_eq!(
+            parse_peers(&format!("{message}\r\n{}", keys[1])).unwrap(),
+            keys[..2]
+        );
         for value in [
+            format!("{message}\n{}", keys[0]),
+            format!("{message}!"),
             String::new(),
             "invalid".into(),
             format!("{}\n{}", keys[0], keys[0]),

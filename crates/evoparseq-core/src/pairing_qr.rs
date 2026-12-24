@@ -1,7 +1,17 @@
-//! Offline QR sharing. Scanners receive the exact public pairing text.
+//! Offline QR sharing. Lead with readable text so epq1: is not the URI scheme.
 use qrcode::{Color, QrCode};
 pub const SHOW: &str = "Show QR code";
-pub const HINT: &str = "Scan with your phone and share the public key with your pairing partner.";
+pub const HINT: &str = "Scan and share the full text or just the public key.";
+
+// One line per peer, including when several shared messages are pasted together.
+const LABEL: &str = "EvoParseq public key: ";
+
+/// Remove only our exact label. The caller still validates the entire pairing key.
+pub fn pairing_text(input: &str) -> &str {
+    let text = input.trim();
+    text.strip_prefix(LABEL).unwrap_or(text)
+}
+
 pub struct PairingQr {
     pub side: u32,
     /// Black runs (x, y, length) including the four-module quiet zone offset.
@@ -10,7 +20,8 @@ pub struct PairingQr {
 impl PairingQr {
     pub fn new(public: &str) -> anyhow::Result<Self> {
         crate::secure::Peer::parse(public)?;
-        let code = QrCode::new(public.as_bytes())?;
+        let message = format!("{LABEL}{public}");
+        let code = QrCode::new(message.as_bytes())?;
         let width = code.width();
         let mut runs = Vec::new();
         for (y, row) in code.to_colors().chunks_exact(width).enumerate() {
@@ -37,7 +48,11 @@ impl PairingQr {
 fn public_key_modules_and_quiet_zone() {
     let key = crate::secure::Identity::generate().public.to_string();
     let qr = PairingQr::new(&key).unwrap();
-    let code = QrCode::new(key.as_bytes()).unwrap();
+    let message = format!("EvoParseq public key: {key}");
+    assert!(message.len() <= 512);
+    assert_eq!(pairing_text(&message), key);
+    assert_eq!(pairing_text(&key), key);
+    let code = QrCode::new(message.as_bytes()).unwrap();
     let n = qr.side as usize;
     assert_eq!(n, code.width() + 8);
     let mut pixels = vec![Color::Light; n * n];
