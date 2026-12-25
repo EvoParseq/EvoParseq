@@ -624,7 +624,9 @@ impl Window {
                 if slot.parity.len() == PARITY_GROUPS {
                     // A late row for a complete lane must not displace
                     // the very parity needed to finish a blocked unit.
-                    let a = slot.assembly.as_ref().unwrap();
+                    let Some(a) = slot.assembly.as_ref() else {
+                        return Ok(());
+                    };
                     if (0..lane.count).all(|i| a.fragment(lane.start + i * lane.stride).is_some()) {
                         return Ok(());
                     }
@@ -906,6 +908,41 @@ mod tests {
     }
 
     #[test]
+    fn four_requested_originals_unlock_twelve_striped_losses() {
+        let mut w = Window::new(100_000).unwrap();
+        w.striped_fec = true;
+        let part = |i| Header {
+            parts: 40,
+            ..h(1, i, true)
+        };
+        let losses = [0, 4, 8, 9, 10, 11, 13, 14, 15, 17, 18, 19];
+        for i in 0..40 {
+            if !losses.contains(&i) {
+                w.push(part(i), b"x", 10).unwrap();
+            }
+        }
+        for row in 0..2 {
+            let mut symbol = crate::fec::encode(10, row, 1, |_| b"x").unwrap();
+            symbol[1] |= crate::fec::STRIPED;
+            for start in 0..4 {
+                let header = Header {
+                    channel: Channel::Parity,
+                    ..part(start)
+                };
+                w.push(header, &symbol, 20).unwrap();
+            }
+        }
+        let ((ids, count), next) = w.page(3000, None);
+        assert_eq!((count, next), (8, Some((1, 15))));
+        for (i, start) in [0, 9, 10, 11].into_iter().enumerate() {
+            assert_eq!(ids[i], part(start).sequence);
+            w.push(part(start), b"x", 3100).unwrap();
+        }
+        assert_eq!(w.fec.striped_fixed, 8);
+        assert_eq!(w.ready().unwrap().bytes, vec![b'x'; 40]);
+    }
+
+    #[test]
     fn full_parity_store_protects_the_blocking_lane_without_growing() {
         let mut w = Window::new(100_000).unwrap();
         let part = |i| Header {
@@ -934,6 +971,15 @@ mod tests {
         w.push(part(0), b"x", 6).unwrap();
         assert_eq!(w.take_recovered().count(), 2);
         assert_eq!(w.slots[0].cursor, 10);
+        for i in (10..80).chain(90..100) {
+            w.push(part(i), b"x", 7).unwrap();
+        }
+        // A late datagram cannot recreate or evict state after completion.
+        w.push(parity(90), &q, 8).unwrap();
+        assert!(w.slots[0].parity.is_empty());
+        assert_eq!(w.ready().unwrap().bytes, vec![b'x'; 100]);
+        w.push(parity(90), &q, 9).unwrap();
+        assert!(w.slots.is_empty());
     }
 
     #[test]
