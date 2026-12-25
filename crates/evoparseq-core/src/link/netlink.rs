@@ -3,8 +3,12 @@
 const CONTROL: u16 = 16;
 const GET_FAMILY: u8 = 3;
 const NEW_FAMILY: u8 = 1;
-const SCAN_RESULTS: u8 = 34;
-const SCAN_ABORTED: u8 = 35;
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub(super) enum Scan {
+    Started,
+    Completed,
+    Aborted,
+}
 
 pub fn lookup() -> [u8; 32] {
     let mut request = [0; 32];
@@ -62,11 +66,19 @@ pub fn scan_group(data: &[u8]) -> Option<(u16, u32)> {
     })
 }
 
-pub fn event(data: &[u8], family: u16, index: u32) -> bool {
-    message(data, family).is_some_and(|(cmd, payload)| {
-        matches!(cmd, SCAN_RESULTS | SCAN_ABORTED)
-            && attr(payload, 3) == Some(index.to_ne_bytes().as_slice())
-    })
+// nl80211 scan multicast notifications. TRIGGER_SCAN here is an incoming
+// kernel notification on the subscribed socket, never a scan request.
+pub(super) fn event(data: &[u8], family: u16, index: u32) -> Option<Scan> {
+    let (cmd, payload) = message(data, family)?;
+    if index == 0 || attr(payload, 3)? != index.to_ne_bytes() {
+        return None;
+    }
+    match cmd {
+        33 => Some(Scan::Started),
+        34 => Some(Scan::Completed),
+        35 => Some(Scan::Aborted),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -104,12 +116,26 @@ mod tests {
         for i in 0..reply.len() {
             assert_eq!(scan_group(&reply[..i]), None);
         }
-        for cmd in [33, 34, 35] {
+        for (cmd, expected) in [
+            (32, None),
+            (33, Some(Scan::Started)),
+            (34, Some(Scan::Completed)),
+            (35, Some(Scan::Aborted)),
+            (36, None),
+        ] {
             let p = packet(45, cmd, &[field(3, &5u32.to_ne_bytes())]);
-            assert_eq!(event(&p, 45, 5), cmd != 33);
-            assert!(!event(&p, 47, 5));
-            assert!(!event(&p, 45, 4));
+            assert_eq!(event(&p, 45, 5), expected);
+            assert_eq!(event(&p, 47, 5), None);
+            assert_eq!(event(&p, 45, 4), None);
+            for n in 0..p.len() {
+                assert_eq!(event(&p[..n], 45, 5), None);
+            }
         }
+        assert_eq!(event(&packet(45, 33, &[]), 45, 5), None);
+        assert_eq!(
+            event(&packet(45, 33, &[field(3, &0u32.to_ne_bytes())]), 45, 0),
+            None
+        );
         let mut broken = reply;
         broken[20..22].fill(0);
         assert!(scan_group(&broken).is_none());

@@ -33,6 +33,33 @@ pub(crate) struct Observation {
     pub remote: Option<Signal>,
 }
 
+// Relative times in one clock domain. A single stall, a normal WAN RTT,
+// or a scan notification on its own is never a series of interruptions.
+#[derive(Default)]
+pub(crate) struct Interruptions {
+    last: Option<u64>,
+    repeated: bool,
+}
+
+impl Interruptions {
+    pub(crate) fn record(&mut self, now: u64, gap: u64) {
+        if !(80_000..=180_000).contains(&gap) {
+            return;
+        }
+        let age = self.last.and_then(|t| now.checked_sub(t));
+        if age.is_some_and(|dt| dt < 80_000) {
+            return;
+        }
+        self.repeated = age.is_some_and(|dt| dt <= 800_000);
+        self.last = Some(now);
+    }
+
+    pub(crate) fn recent(&self, now: u64) -> Option<u64> {
+        self.last
+            .filter(|&t| self.repeated && now >= t && now - t <= 800_000)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Position {
     #[default]
@@ -232,6 +259,22 @@ impl Path {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn interruptions_require_two_distinct_bounded_stalls_and_expire() {
+        let mut i = Interruptions::default();
+        for gap in [79_999, 180_001, 0] {
+            i.record(95_000, gap);
+        }
+        i.record(200_000, 120_000);
+        i.record(205_000, 125_000);
+        assert_eq!(i.recent(205_000), None);
+        i.record(1_000_001, 80_000);
+        assert_eq!(i.recent(1_000_001), None);
+        i.record(1_200_001, 180_000);
+        assert_eq!(i.recent(1_200_000), None);
+        assert_eq!(i.recent(2_000_001), Some(1_200_001));
+        assert_eq!(i.recent(2_000_002), None);
+    }
     #[test]
     fn fec_sample_needs_fresh_observations_and_stops_on_recovery() {
         let mut sample = FecSample::default();

@@ -9,7 +9,13 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     path::PathBuf,
     ptr::null_mut,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Instant,
 };
+use tokio::io::{unix::AsyncFd, Interest};
 
 fn interface(ip: IpAddr) -> Option<(u32, PathBuf)> {
     // SAFETY: getifaddrs owns the linked list until freeifaddrs. Read
@@ -52,8 +58,13 @@ fn interface(ip: IpAddr) -> Option<(u32, PathBuf)> {
 }
 
 struct Listener {
-    fd: OwnedFd,
-    family: u16,
+    seen: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 fn receive(fd: &OwnedFd, bytes: &mut [u8]) -> std::io::Result<usize> {
     // SAFETY: receive into bounded storage and verify kernel origin.
@@ -78,7 +89,7 @@ fn receive(fd: &OwnedFd, bytes: &mut [u8]) -> std::io::Result<usize> {
     }
 }
 impl Listener {
-    fn open() -> Option<Self> {
+    fn open(index: u32) -> Option<Self> {
         // Only query Generic Netlink family metadata. Never trigger a scan.
         // SAFETY: owned close-on-exec socket, lengths match the typed buffers.
         unsafe {
@@ -126,21 +137,46 @@ impl Listener {
             {
                 return None;
             }
-            Some(Self { fd, family })
+            Self::watch(fd, family, index)
         }
     }
 
-    fn sample(&self, index: u32) -> Option<bool> {
-        let mut bytes = [0; 4096];
-        let mut seen = false;
-        for _ in 0..16 {
-            match receive(&self.fd, &mut bytes) {
-                Ok(n) => seen |= netlink::event(&bytes[..n], self.family, index),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return Some(seen),
-                Err(_) => return None,
+    // Timestamp notifications independently of video/ACK progress. No
+    // polling timer, additional thread, or event queue in the media loop.
+    fn watch(fd: OwnedFd, family: u16, index: u32) -> Option<Self> {
+        let socket = AsyncFd::with_interest(fd, Interest::READABLE).ok()?;
+        let seen = Arc::new(AtomicBool::new(false));
+        let flag = seen.clone();
+        let task = tokio::spawn(async move {
+            let mut started: Option<Instant> = None;
+            while let Ok(mut ready) = socket.readable().await {
+                let result = ready.try_io(|fd| {
+                    let mut bytes = [0; 4096];
+                    let n = receive(fd.get_ref(), &mut bytes)?;
+                    Ok(netlink::event(&bytes[..n], family, index))
+                });
+                match result {
+                    Ok(Ok(Some(phase))) => {
+                        let elapsed = if phase == netlink::Scan::Started {
+                            started = Some(Instant::now());
+                            None
+                        } else {
+                            started.take().map(|t| t.elapsed().as_micros())
+                        };
+                        flag.store(true, Ordering::Relaxed);
+                        log::info!(target:crate::diagnostics::TARGET,"wifi_scan phase={phase:?} observed_us={elapsed:?}");
+                    }
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => started = None,
+                    Ok(Err(_)) => break,
+                    _ => {}
+                }
             }
-        }
-        seen.then_some(true)
+        });
+        Some(Self { seen, task })
+    }
+
+    fn take(&self) -> bool {
+        self.seen.load(Ordering::Relaxed) && self.seen.swap(false, Ordering::Relaxed)
     }
 }
 
@@ -150,6 +186,10 @@ pub(super) struct Adapter {
     attempted: Option<u32>,
 }
 impl Adapter {
+    pub fn take_scan(&self) -> bool {
+        self.listener.as_ref().is_some_and(Listener::take)
+    }
+
     pub fn read(&mut self, ip: IpAddr) -> Option<Reading> {
         let (index, dir) = interface(ip)?;
         let value = |name: &str| {
@@ -170,10 +210,14 @@ impl Adapter {
             self.listener = None;
             self.attempted = None;
         } else if self.attempted != Some(index) {
-            self.listener = Listener::open();
+            self.listener = Listener::open(index);
             self.attempted = Some(index);
         }
-        let scanning = self.listener.as_ref().and_then(|l| l.sample(index));
+        let scanning = self
+            .listener
+            .as_ref()
+            .filter(|l| !l.task.is_finished())
+            .map(Listener::take);
         let drops = value("statistics/rx_dropped").zip(value("statistics/tx_dropped"));
         (value("ifindex") == Some(u64::from(index))).then_some(Reading {
             index,
@@ -181,5 +225,38 @@ impl Adapter {
             drops,
             scanning,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn passive_scan_watcher_is_bound_to_the_adapter_lifetime() {
+        let (reader, _writer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let listener = Listener::watch(reader.into(), 44, 3).unwrap();
+        let handle = listener.task.abort_handle();
+        let adapter = Adapter {
+            listener: Some(listener),
+            attempted: Some(3),
+        };
+        assert!(!adapter.take_scan());
+        adapter
+            .listener
+            .as_ref()
+            .unwrap()
+            .seen
+            .store(true, Ordering::Relaxed);
+        assert!(adapter.take_scan());
+        assert!(!adapter.take_scan());
+        drop(adapter);
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 }

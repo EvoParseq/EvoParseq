@@ -77,7 +77,6 @@ impl Monitor {
             ..Signal::default()
         };
         if now < self.next {
-            #[cfg(windows)]
             // Drain stale notifications too, before checking their age.
             if self.adapter.as_ref().is_some_and(os::Adapter::take_scan)
                 && self.recent(now)

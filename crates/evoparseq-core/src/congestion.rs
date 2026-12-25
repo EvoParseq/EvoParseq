@@ -230,8 +230,50 @@ impl Evidence {
             && (aged <= 5 || self.late >= aged.div_ceil(2))
     }
 }
+#[derive(Default)]
+struct DeliveryRecovery {
+    previous: Option<u64>,
+    stalls: crate::link::Interruptions,
+    clean_since: Option<u64>,
+}
+
+impl DeliveryRecovery {
+    // Measure gaps between fresh original deliveries. Repeated high RTT
+    // alone can be ordinary WAN latency. Require a short baseline and
+    // a delayed packet that was actually in flight across the silence.
+    fn sample(&mut self, now: u64, rtt: u64, baseline: Option<u64>) {
+        let previous = self.previous.replace(now);
+        let Some(base @ 1..=25_000) = baseline else {
+            self.clean_since = None;
+            return;
+        };
+        let gap = now.saturating_sub(previous.unwrap_or(now));
+        if rtt > base + 5_000 || gap > 50_000 {
+            self.clean_since = None;
+            if gap >= 80_000 && rtt >= gap.saturating_sub(20_000) {
+                self.stalls.record(now, gap);
+                if self.stalls.recent(now) == Some(now) {
+                    log::info!(target:crate::diagnostics::TARGET,"delivery_interruption gap_us={gap} rtt_us={rtt}");
+                }
+            }
+        } else if self.stalls.recent(now).is_some() {
+            self.clean_since.get_or_insert(now);
+        }
+    }
+
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    fn restored(&self, now: u64) -> Option<u64> {
+        let gap = self.stalls.recent(now)?;
+        let since = self.clean_since?;
+        let last = self.previous?;
+        (since > gap && last.saturating_sub(since) >= 16_000 && now.saturating_sub(last) <= 25_000)
+            .then_some(gap)
+    }
+}
+
 pub struct Controller {
     path: Path,
+    recovery: DeliveryRecovery,
     feedback_sequence: Option<u32>,
     cap: u32,
     rate: u32,
@@ -285,6 +327,7 @@ impl Controller {
         );
         Ok(Self {
             path: Path::default(),
+            recovery: DeliveryRecovery::default(),
             feedback_sequence: None,
             cap,
             rate: cap.min(5_000_000),
@@ -541,6 +584,10 @@ impl Controller {
     pub fn jitter_us(&self) -> Option<u64> {
         self.min_rtt.map(|_| self.variation)
     }
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub(crate) fn restored_delivery(&self, now: u64) -> Option<u64> {
+        self.recovery.restored(now)
+    }
     pub fn sent(&mut self, sequence: u32, bytes: usize, now: u64) -> Result<()> {
         self.sent_at_position(sequence, bytes, now, Position::Unknown)
     }
@@ -604,12 +651,14 @@ impl Controller {
                 .all(|seq| self.last_sent.is_some_and(|last| !newer(*seq, last))),
             "NACK refers to unsent packet"
         );
+        let mut ordered = true;
         if let Some(seq) = feedback_sequence {
             if self.feedback_sequence.is_none_or(|last| newer(seq, last)) {
                 self.feedback_sequence = Some(seq);
             } else {
                 // Older ACKs can still retire packets, never renew link evidence.
                 observation.remote = None;
+                ordered = false;
             }
         }
         self.path.observe(observation, now);
@@ -793,6 +842,11 @@ impl Controller {
             self.ramp_bytes = self.ramp_bytes.saturating_add(delivered_bytes);
         }
         if let Some(sample) = sample {
+            // Delayed originals may already be outside the throughput
+            // estimator's 100 ms horizon. Still count their measured RTT.
+            if ordered {
+                self.recovery.sample(now, sample, self.min_rtt);
+            }
             if self.min_rtt.is_none() || now.saturating_sub(self.baseline_at) > 10_000_000 {
                 self.min_rtt = Some(sample);
                 self.baseline_at = now;
@@ -1040,6 +1094,7 @@ impl Controller {
             // Only a new transmission can arm another timeout. Otherwise
             // an idle desktop would keep waking and halving the bitrate.
             self.feedback_deadline = None;
+            self.recovery = DeliveryRecovery::default();
             self.evidence = Evidence::default();
             self.pressure = false;
             self.repair_activity = false;
@@ -1418,6 +1473,32 @@ mod tests {
         c.rtt = 4000;
         c.parity_rows = 1;
         assert!(!c.clustered_repairs(3));
+    }
+
+    #[test]
+    fn recovery_needs_independent_stalls_then_sustained_fresh_progress() {
+        let mut c = Controller::new(50_000_000, 0).unwrap();
+        for (now, rtt) in [
+            (1, 4000),
+            (120_001, 119_000),
+            (130_001, 120_000),
+            (145_001, 3900),
+            (165_001, 4100),
+        ] {
+            c.recovery.sample(now, rtt, Some(3000));
+        }
+        assert_eq!(c.restored_delivery(165_001), None);
+        c.recovery.sample(290_001, 125_000, Some(3000));
+        c.recovery.sample(300_001, 4200, Some(3000));
+        assert_eq!(c.restored_delivery(310_001), None);
+        c.recovery.sample(325_001, 4100, Some(3000));
+        assert_eq!(c.restored_delivery(325_001), Some(290_001));
+        assert_eq!(c.restored_delivery(351_001), None);
+        c.recovery.sample(352_001, 12_000, Some(3000));
+        assert_eq!(c.restored_delivery(352_001), None);
+        c.recovery.sample(470_001, 120_000, Some(95_000));
+        c.recovery.sample(585_001, 115_000, None);
+        assert_eq!(c.restored_delivery(585_001), None);
     }
 
     #[test]

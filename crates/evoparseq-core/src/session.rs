@@ -773,6 +773,34 @@ impl KeyRequests {
         let fresh = self.sent_key.is_some_and(|seq| ack.contains(seq));
         self.admit(now, rtt, fresh)
     }
+    // A replacement completed before the last outage can no longer be
+    // assumed to be in flight once new originals have been acknowledged.
+    // Consume this exception once, without changing ordinary IDR backoff.
+    fn delivery_feedback(
+        &mut self,
+        now: u64,
+        rtt: Option<u64>,
+        recovering: bool,
+        ack: Ack,
+        resume: Option<u64>,
+    ) -> bool {
+        if !recovering
+            && self.next_chunk.is_none()
+            && self.burst_guard > 100_000
+            && self
+                .last_complete
+                .zip(resume)
+                .is_some_and(|(sent, gap)| sent <= gap && now.saturating_sub(sent) >= 100_000)
+            && self
+                .sent_key
+                .zip(ack.newest)
+                .is_some_and(|(last, seen)| crate::protocol::newer(seen, last))
+        {
+            log::info!(target:crate::diagnostics::TARGET,"video_recovery_action=resume_key previous_guard_us={}",self.burst_guard);
+            return self.admit(now, rtt, true);
+        }
+        self.fixed_feedback(now, rtt, recovering, ack)
+    }
     fn admit(&mut self, now: u64, rtt: Option<u64>, urgent: bool) -> bool {
         let gap = rtt.unwrap_or(0).saturating_add(100_000).min(250_000);
         if !urgent && self.last.is_some_and(|last| now.saturating_sub(last) < gap) {
@@ -783,6 +811,28 @@ impl KeyRequests {
         true
     }
 }
+#[test]
+fn restored_link_only_relaxes_backoff_for_an_old_complete_key_once() {
+    let mut keys = KeyRequests::default();
+    let mut ack = Ack::default();
+    keys.completed(100_000, 42);
+    keys.completed(200_000, u32::MAX);
+    let resume = Some(270_000);
+    ack.observe(u32::MAX);
+    assert!(!keys.delivery_feedback(310_000, Some(5000), false, ack, resume));
+    ack.observe(1);
+    assert!(!keys.delivery_feedback(310_000, Some(5000), true, ack, resume));
+    assert!(!keys.delivery_feedback(310_000, Some(5000), false, ack, None));
+    keys.next_chunk = Some(1);
+    assert!(!keys.delivery_feedback(310_000, Some(5000), false, ack, resume));
+    keys.next_chunk = None;
+    assert!(keys.delivery_feedback(310_000, Some(5000), false, ack, resume));
+    assert!(!keys.delivery_feedback(310_001, Some(5000), false, ack, resume));
+    keys.completed(312_000, 2);
+    ack.observe(3);
+    assert!(!keys.delivery_feedback(440_000, Some(5000), false, ack, resume));
+}
+
 #[test]
 fn repeated_completed_responses_back_off_but_silence_resets_the_guard() {
     let mut keys = KeyRequests::default();
@@ -1828,7 +1878,7 @@ async fn send_monitored(
                     }
                 }
                 if report.request_idr {
-                    let admitted=key_requests.fixed_feedback(now,controller.rtt_us(),need_idr || pending.as_ref().is_some_and(|s|s.header.keyframe),report.ack);
+                    let admitted=key_requests.delivery_feedback(now,controller.rtt_us(),need_idr || pending.as_ref().is_some_and(|s|s.header.keyframe),report.ack,controller.restored_delivery(now));
                     if admitted{
                         if video.codec!=crate::config::VideoCodec::Av1 {
                             key_requests.abandon(&mut repair,&mut outbox);
@@ -2007,6 +2057,7 @@ impl Av1Recovery {
 #[derive(Default)]
 struct ReceiveTiming {
     last_video: Option<(u32, u32, u64)>,
+    interruptions: crate::link::Interruptions,
     handling_since: Option<u64>,
     last_finish: Option<u64>,
     outside_handler_peak: u64,
@@ -2183,6 +2234,16 @@ fn ack_wakes_fold_only_in_flight_short_repairs() {
     assert!(!n.fold(&[2], 2501, due, path));
 }
 impl ReceiveTiming {
+    // Only coalesce a repeated request when no new video arrived since
+    // the previous one. As soon as progress resumes, reuse the normal
+    // 100 ms deadline, even when it is already in the past.
+    fn retry_at(&self, last: u64, newest_at: u64) -> u64 {
+        if last != 0 && newest_at <= last && self.interruptions.recent(last).is_some() {
+            last.saturating_add(200_000)
+        } else {
+            last.saturating_add(100_000)
+        }
+    }
     // Compare intervals within each clock domain. The sender's timestamp
     // and the local clock have independent origins.
     fn picture(&mut self, generation: u32, source: u64, now: u64) -> Option<(u64, u64)> {
@@ -2220,8 +2281,15 @@ impl ReceiveTiming {
             if g == generation && f == frame {
                 self.gap = self.gap.max(now.saturating_sub(at));
                 let idle = now.saturating_sub(self.last_finish.unwrap_or(at));
+                if idle >= 80_000 {
+                    self.interruptions.record(now, idle);
+                    let repeated = self.interruptions.recent(now).is_some();
+                    log::info!(target:crate::diagnostics::TARGET,"video_read_stall idle_us={idle} repeated={repeated}");
+                }
                 self.outside_handler_peak = self.outside_handler_peak.max(idle);
                 self.slow_reads += u64::from(idle >= 2000);
+            } else if g != generation {
+                self.interruptions = Default::default();
             }
         }
         self.handling_since = Some(now);
@@ -2257,6 +2325,22 @@ impl ReceiveTiming {
         }
     }
 }
+#[test]
+fn repeated_read_silence_coalesces_only_duplicates_until_progress() {
+    let mut t = ReceiveTiming::default();
+    t.video(1, 1, 1);
+    t.video(1, 1, 126_131);
+    assert_eq!(t.retry_at(130_000, 126_131), 230_000);
+    t.video(1, 2, 245_000);
+    assert_eq!(t.retry_at(245_100, 245_000), 345_100);
+    t.video(1, 2, 362_943);
+    assert_eq!(t.retry_at(370_000, 362_943), 570_000);
+    assert_eq!(t.retry_at(370_000, 370_001), 470_000);
+    assert_eq!(t.retry_at(1_200_000, 362_943), 1_300_000);
+    t.video(2, 2, 400_000);
+    assert_eq!(t.retry_at(410_000, 400_000), 510_000);
+}
+
 #[test]
 fn read_gaps_exclude_idle_between_frames_and_track_handler_separately() {
     let mut t = ReceiveTiming::default();
@@ -2372,16 +2456,15 @@ async fn receive_monitored(
             .newest
             .and_then(|_| assembly.repair_wake(last_repair_check, || services.repair_path()));
         let assembly_due = assembly.next_deadline_us();
+        let request_due = (want_idr && assembly.needs_keyframe())
+            .then(|| timing.retry_at(last_request, newest_at));
         let next = cadence
             .due()
             .into_iter()
             .chain(assembly_due)
             .chain(picture.deadline())
             .chain(repair_due)
-            .chain(
-                (want_idr && assembly.needs_keyframe())
-                    .then_some(last_request.saturating_add(100_000)),
-            )
+            .chain(request_due)
             .min();
         tokio::select! {
         biased;
@@ -2394,7 +2477,7 @@ async fn receive_monitored(
                 log::info!(target:crate::diagnostics::TARGET,"video_recovery cause={} deadline_late_us={}",if expired{"reassembly_deadline"}else{"subframe_deadline"},now.saturating_sub(due.unwrap_or(now)));
                 picture=Default::default();assembly.require_keyframe();want_idr=true;
             }
-            let request=want_idr && assembly.needs_keyframe() && (last_request==0 || now.saturating_sub(last_request)>=100_000);
+            let request=want_idr && assembly.needs_keyframe() && (last_request==0 || now>=timing.retry_at(last_request,newest_at));
             let previous_check=last_repair_check;
             let (mut missing,mut missing_count)=assembly.poll_repair(now,repair_due,&mut last_repair_check);
             let eligible=FlightNacks::eligible(&assembly,&picture,request,ack);
