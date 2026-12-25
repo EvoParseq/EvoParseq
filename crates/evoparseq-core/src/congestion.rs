@@ -639,6 +639,7 @@ impl Controller {
             .recent_scan(now)
             .then(|| self.recovery.scan_resume(now))
             .flatten()
+            .filter(|&gap| self.path.recent_scan(gap))
             .or_else(|| self.recovery.restored(now))
     }
     pub fn sent(&mut self, sequence: u32, bytes: usize, now: u64) -> Result<()> {
@@ -2271,6 +2272,12 @@ mod link_tests {
         let mut c = Controller::new(50_000_000, 0).unwrap();
         c.recovery.sample(0, 3_000, Some(2_000));
         c.recovery.sample(100_000, 100_000, Some(2_000));
+        c.path
+            .observe(observed(Medium::Wifi, true, false, 0), 102_000);
+        c.recovery.sample(103_000, 3_000, Some(2_000));
+        c.recovery.sample(107_000, 3_000, Some(2_000));
+        assert_eq!(c.recovery.scan_resume(107_000), Some(100_000));
+        assert_eq!(c.restored_delivery(107_000), None);
         assert_eq!(c.recovery.scan_gap(600_001), None);
         c.path
             .observe(observed(Medium::Wifi, true, false, 0), 610_000);

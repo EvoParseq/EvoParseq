@@ -226,7 +226,10 @@ impl Listener {
         let delay = match status {
             0 => 30,
             ERROR_ACCESS_DENIED | ERROR_NOT_SUPPORTED => 300,
-            ERROR_INVALID_HANDLE => return false,
+            ERROR_INVALID_HANDLE => {
+                self.requested = false;
+                return false;
+            }
             _ => 5,
         };
         self.next_refresh = now + Duration::from_secs(delay);
@@ -528,9 +531,15 @@ mod tests {
         assert_eq!(RELEASED.load(Ordering::Relaxed), 1);
         STATUS.store(0, Ordering::Relaxed);
         adapter.update(guid, at(347), Some(&API));
+        STATUS.store(ERROR_INVALID_HANDLE, Ordering::Relaxed);
+        adapter.update(guid, at(377), Some(&API));
+        assert!(adapter.listener.is_none());
+        assert_eq!(RELEASED.load(Ordering::Relaxed), 1);
+        STATUS.store(0, Ordering::Relaxed);
+        adapter.update(guid, at(382), Some(&API));
         drop(adapter);
         assert_eq!(RELEASED.load(Ordering::Relaxed), 2);
-        assert_eq!(CLOSED.load(Ordering::Relaxed), 3);
+        assert_eq!(CLOSED.load(Ordering::Relaxed), 4);
     }
 
     #[test]

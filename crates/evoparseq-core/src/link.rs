@@ -152,7 +152,7 @@ impl FecSample {
 
 impl Path {
     pub(crate) fn recent_scan(&self, now: u64) -> bool {
-        now < self.scan_until
+        now < self.scan_until && self.scan_until - now <= 500_000
     }
 
     pub fn observe(&mut self, observation: Observation, now: u64) {

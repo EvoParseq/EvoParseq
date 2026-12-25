@@ -815,6 +815,71 @@ impl KeyRequests {
     }
 }
 #[test]
+fn negotiated_scan_ack_can_replace_a_lost_key_without_overriding_an_inflight_key() {
+    use crate::link::{Medium, Observation, Signal};
+    for medium in [Medium::Wifi, Medium::Wired] {
+        let mut controller = Controller::new(50_000_000, 0).unwrap();
+        let mut keys = KeyRequests::default();
+        let mut ack = Ack::default();
+        let mut retry = ScanRetry::default();
+        let mut admitted = false;
+        // A delayed original straddles the pause. The following two fresh
+        // originals return before normal IDR backoff has expired.
+        for (seq, sent, received) in [
+            (1, 0, 4_000),
+            (2, 8_000, 124_000),
+            (3, 125_000, 129_000),
+            (4, 136_000, 140_000),
+        ] {
+            controller.sent(seq, 1000, sent).unwrap();
+            ack.observe(seq);
+            let signal = (seq == 1).then_some(Signal {
+                medium,
+                scan: medium == Medium::Wifi,
+                ..Default::default()
+            });
+            if let Some(signal) = signal {
+                retry.observe(received, signal);
+            }
+            if seq == 2 {
+                keys.completed(1_000, 1);
+                keys.completed(8_000, 2);
+                retry.stall(received);
+            }
+            let request_idr = seq == 4 && retry.take(received, 85_000, received);
+            let bytes = Feedback {
+                ack,
+                request_idr,
+                ..Default::default()
+            }
+            .encode_with(signal)
+            .unwrap();
+            let (feedback, remote) = Feedback::decode_with(&bytes, true).unwrap();
+            controller
+                .feedback_on(
+                    feedback,
+                    received,
+                    Some(seq),
+                    Observation {
+                        remote,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            if seq == 4 {
+                let resume = controller.restored_delivery(received);
+                assert_eq!(resume, (medium == Medium::Wifi).then_some(124_000));
+                assert!(!keys.delivery_feedback(received, controller.rtt_us(), true, ack, resume));
+                admitted = feedback.request_idr
+                    && keys.delivery_feedback(received, controller.rtt_us(), false, ack, resume);
+                assert!(!keys.delivery_feedback(received, controller.rtt_us(), false, ack, resume));
+            }
+        }
+        assert_eq!(admitted, medium == Medium::Wifi);
+    }
+}
+
+#[test]
 fn restored_link_only_relaxes_backoff_for_an_old_complete_key_once() {
     let mut keys = KeyRequests::default();
     let mut ack = Ack::default();
@@ -2101,8 +2166,17 @@ impl ScanRetry {
         if signal.medium != crate::link::Medium::Wifi {
             *self = Self::default();
         } else if signal.scan {
+            // A later scan must never claim an earlier, unrelated gap.
+            self.stalled = None;
             self.edge = Some(now);
         }
+    }
+
+    fn stall(&mut self, now: u64) {
+        self.stalled = self
+            .edge
+            .filter(|&edge| now >= edge && now - edge < 500_000)
+            .map(|_| now);
     }
 
     fn take(&mut self, now: u64, last_request: u64, newest: u64) -> bool {
@@ -2110,6 +2184,7 @@ impl ScanRetry {
             return false;
         };
         if last_request == 0
+            || stalled < edge
             || !(edge..edge.saturating_add(500_000)).contains(&now)
             || now.saturating_sub(stalled) > 250_000
             || !(32_000..80_000).contains(&now.saturating_sub(last_request))
@@ -2346,7 +2421,7 @@ impl ReceiveTiming {
                 self.gap = self.gap.max(now.saturating_sub(at));
                 let idle = now.saturating_sub(self.last_finish.unwrap_or(at));
                 if idle >= 80_000 {
-                    self.scan.stalled = Some(now);
+                    self.scan.stall(now);
                     self.interruptions.record(now, idle);
                     let repeated = self.interruptions.recent(now).is_some();
                     log::info!(target:crate::diagnostics::TARGET,"video_read_stall idle_us={idle} repeated={repeated}");
@@ -2420,8 +2495,10 @@ fn wifi_retry_needs_both_signals_and_fresh_progress_without_a_new_timer() {
     assert!(!t.scan.take(241_000, 200_000, 240_000));
     assert_eq!(t.retry_at(200_000, 239_000), 300_000);
     t.video(3, 6, 300_000);
+    assert!(t.scan.stalled.is_none());
     assert!(!t.scan.take(340_000, 300_000, 339_000));
     t.scan.observe(341_000, wifi);
+    assert!(!t.scan.take(341_000, 300_000, 340_000));
     t.video(4, 6, 342_000);
     assert!(!t.scan.take(345_000, 300_000, 344_000));
 }
@@ -2442,16 +2519,17 @@ fn wifi_retry_expires_on_time_or_adapter_change() {
             ..Default::default()
         },
     );
-    assert!(!s.take(710_001, 670_000, 710_000));
-    s.stalled = Some(700_000);
+    s.stall(710_000);
+    assert!(!s.take(960_001, 920_000, 960_000));
+    s.stall(970_000);
     s.observe(
-        720_000,
+        990_000,
         Signal {
             medium: Medium::Wired,
             ..Default::default()
         },
     );
-    assert!(!s.take(740_000, 700_000, 739_000));
+    assert!(!s.take(1_010_000, 970_000, 1_009_000));
 }
 
 #[test]
@@ -2629,7 +2707,8 @@ async fn receive_monitored(
                 if let Some(reading) = signal {
                     timing.scan.observe(now, reading);
                 }
-                let retry = !request && want_idr && assembly.needs_keyframe() && !picture.pending_key()
+                // eligible excludes both assembly.assembling_key() and picture.pending_key().
+                let retry = eligible && want_idr && assembly.needs_keyframe()
                     && !recovery.waiting && missing_count == 0 && timing.scan.take(now,last_request,newest_at);
                 Feedback{ack,delay_us:now.saturating_sub(newest_at).min(100_000) as u32,request_idr:request || retry,missing,missing_count}.encode_with(signal)?
             };
