@@ -100,7 +100,7 @@ pub(crate) enum Condition {
 pub(crate) struct Path {
     peer: Medium,
     expires: u64,
-    scan_until: u64,
+    scan_at: Option<u64>,
     discard_until: u64,
     pub fec_until: u64,
     #[cfg(any(all(windows, feature = "host-capture"), test))]
@@ -151,8 +151,12 @@ impl FecSample {
 }
 
 impl Path {
-    pub(crate) fn recent_scan(&self, now: u64) -> bool {
-        now < self.scan_until && self.scan_until - now <= 500_000
+    pub(crate) fn recent_scan(&self, at: u64) -> bool {
+        // Also queried at a historical delivery gap. A later notification
+        // cannot establish that the earlier gap overlapped a scan.
+        self.scan_at
+            .and_then(|start| at.checked_sub(start))
+            .is_some_and(|age| age < 500_000)
     }
 
     pub fn observe(&mut self, observation: Observation, now: u64) {
@@ -171,7 +175,9 @@ impl Path {
         if (local.scan && local.medium == Medium::Wifi)
             || (remote.scan && remote.medium == Medium::Wifi)
         {
-            self.scan_until = now.saturating_add(500_000);
+            self.scan_at = Some(now);
+            log::info!(target:crate::diagnostics::TARGET,
+                "wifi_scan hint_received local={} peer={}", local.scan, remote.scan);
         }
         if local.discards || remote.discards {
             self.discard_until = now.saturating_add(1_000_000);
@@ -235,7 +241,7 @@ impl Path {
             } else {
                 Medium::Unknown
             };
-            log::info!(target:crate::diagnostics::TARGET,"link_window condition={condition:?} burst_credit_delta_us={credit_delta} local={local:?} peer={peer:?} fec_recovered={} nack_head={head} nack_body={body} nack_tail={tail} scan_recent={} discards_recent={}",self.recovered,now<self.scan_until,now<self.discard_until);
+            log::info!(target:crate::diagnostics::TARGET,"link_window condition={condition:?} burst_credit_delta_us={credit_delta} local={local:?} peer={peer:?} fec_recovered={} nack_head={head} nack_body={body} nack_tail={tail} scan_recent={} discards_recent={}",self.recovered,self.recent_scan(now),now<self.discard_until);
         }
         self.recovered = 0;
         self.lost = [0; 3];
@@ -323,6 +329,28 @@ mod tests {
         assert_eq!(Position::of(0, 17, true, false), Position::Head);
         assert_eq!(Position::of(16, 17, false, true), Position::Tail);
     }
+    #[test]
+    fn scan_hint_only_covers_gaps_in_its_own_time_window() {
+        let mut path = Path::default();
+        assert!(!path.recent_scan(0));
+        let mut hint = Observation {
+            remote: Some(Signal {
+                medium: Medium::Wired,
+                scan: true,
+                ..Signal::default()
+            }),
+            ..Observation::default()
+        };
+        path.observe(hint, 100);
+        assert!(!path.recent_scan(101));
+        hint.remote.as_mut().unwrap().medium = Medium::Wifi;
+        path.observe(hint, 200);
+        assert!(!path.recent_scan(199));
+        assert!(path.recent_scan(200));
+        assert!(path.recent_scan(500_199));
+        assert!(!path.recent_scan(500_200));
+    }
+
     #[test]
     fn correlated_events_expire_and_sender_pressure_takes_precedence() {
         use Condition::*;

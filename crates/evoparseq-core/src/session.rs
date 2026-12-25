@@ -2674,6 +2674,7 @@ async fn receive_monitored(
             .chain(repair_due)
             .chain(request_due)
             .min();
+        let scan_wake = link.scan_wake();
         tokio::select! {
         biased;
         woke=media_wake(start+Duration::from_micros(next.unwrap_or(0))),if next.is_some()=>{
@@ -2736,6 +2737,15 @@ async fn receive_monitored(
                 flight_nacks.sent(&missing[..usize::from(missing_count)],start.elapsed().as_micros() as u64);
             }
             cadence.sent();if request {last_request=now;}
+        }
+        _=async { if let Some(wake) = scan_wake { wake.notified().await; } },if scan_wake.is_some()=>{
+            let now=start.elapsed().as_micros() as u64;
+            // Never fabricate an ACK, send stale timing or wake the encoder.
+            // Coalesce with any pending regular feedback on the same connection.
+            if link.pending_start(now, ack.newest.map(|_|newest_at)) {
+                cadence.force(now);
+                log::info!(target:crate::diagnostics::TARGET,"wifi_scan feedback=expedited");
+            }
         }
         _=async {if let Some(panel)=&damage_panel{panel.av1_resync.notified().await;}},if damage_panel.is_some()=>{
             picture=Default::default();

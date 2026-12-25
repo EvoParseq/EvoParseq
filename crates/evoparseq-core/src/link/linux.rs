@@ -62,6 +62,7 @@ fn interface(ip: IpAddr) -> Option<(u32, PathBuf)> {
 // The fast feedback path consumes just the edge, with no clock query.
 struct ScanState {
     edge: AtomicBool,
+    started: tokio::sync::Notify,
     origin: Instant,
     until_ms: AtomicU64,
 }
@@ -70,6 +71,7 @@ impl ScanState {
     fn new() -> Self {
         Self {
             edge: AtomicBool::new(false),
+            started: tokio::sync::Notify::new(),
             origin: Instant::now(),
             until_ms: AtomicU64::new(0),
         }
@@ -83,6 +85,11 @@ impl ScanState {
         };
         self.until_ms.store(until, Ordering::Relaxed);
         self.edge.store(true, Ordering::Release);
+        if phase == netlink::Scan::Started {
+            // Coalesce starts. Wake the existing feedback loop even if the
+            // radio goes quiet before the next video packet can arrive.
+            self.started.notify_one();
+        }
     }
 
     fn active(&self, now: Instant) -> bool {
@@ -220,8 +227,7 @@ impl Listener {
         phase: netlink::Scan,
     ) -> Option<u128> {
         // Both edges are advisory. A multi-channel scan can last several
-        // seconds. Report its start on the next existing feedback packet,
-        // without waiting for completion or retaining a sticky scan state.
+        // seconds. Wake feedback at the start without waiting for completion.
         let now = Instant::now();
         seen.update(phase, now);
         if phase == netlink::Scan::Started {
@@ -230,11 +236,34 @@ impl Listener {
         }
         started.take().map(|t| now.duration_since(t).as_micros())
     }
+}
 
-    // Monitor owns a single consumer. It moves the adapter into read()
-    // for a sample, using take_scan() only between those samples.
-    fn take(&self) -> bool {
-        !self.task.is_finished() && self.seen.edge.swap(false, Ordering::Acquire)
+// Keep the event flag accessible while the adapter is on the sampling worker.
+// Only Monitor consumes it. Dropping the adapter still stops the listener.
+pub(super) struct ScanEvents {
+    seen: Arc<ScanState>,
+    task: tokio::task::AbortHandle,
+}
+
+impl ScanEvents {
+    pub fn wake(&self) -> &tokio::sync::Notify {
+        &self.seen.started
+    }
+
+    pub fn pending_start(&self) -> bool {
+        self.seen.edge.load(Ordering::Acquire)
+            && !self.task.is_finished()
+            && self.seen.active(Instant::now())
+    }
+
+    pub fn take(&self) -> bool {
+        self.seen.edge.load(Ordering::Relaxed)
+            && !self.task.is_finished()
+            && self.seen.edge.swap(false, Ordering::Acquire)
+    }
+
+    pub fn sample(&self) -> Option<bool> {
+        (!self.task.is_finished()).then(|| self.take() || self.seen.active(Instant::now()))
     }
 }
 
@@ -244,12 +273,31 @@ pub(super) struct Adapter {
     attempted: Option<u32>,
 }
 impl Adapter {
+    #[cfg(test)]
+    pub(super) fn simulated() -> (Self, impl Fn()) {
+        let seen = Arc::new(ScanState::new());
+        let listener = Listener {
+            seen: seen.clone(),
+            task: tokio::spawn(std::future::pending()),
+        };
+        (
+            Self {
+                listener: Some(listener),
+                attempted: Some(3),
+            },
+            move || seen.update(netlink::Scan::Started, Instant::now()),
+        )
+    }
+
     fn needs_listener(&self, index: u32) -> bool {
         self.attempted != Some(index)
             || self.listener.as_ref().is_some_and(|l| l.task.is_finished())
     }
-    pub fn take_scan(&self) -> bool {
-        self.listener.as_ref().is_some_and(Listener::take)
+    pub fn scan_events(&self) -> Option<ScanEvents> {
+        self.listener.as_ref().map(|listener| ScanEvents {
+            seen: listener.seen.clone(),
+            task: listener.task.abort_handle(),
+        })
     }
 
     pub fn read(&mut self, ip: IpAddr) -> Option<Reading> {
@@ -275,17 +323,12 @@ impl Adapter {
             self.listener = Listener::open(index);
             self.attempted = Some(index);
         }
-        let scanning = self
-            .listener
-            .as_ref()
-            .filter(|l| !l.task.is_finished())
-            .map(|listener| listener.take() || listener.seen.active(Instant::now()));
         let drops = value("statistics/rx_dropped").zip(value("statistics/tx_dropped"));
         (value("ifindex") == Some(u64::from(index))).then_some(Reading {
             index,
             medium,
             drops,
-            scanning,
+            scanning: None, // read on the feedback path, after the worker returns
         })
     }
 }
@@ -332,16 +375,27 @@ mod tests {
             listener: Some(listener),
             attempted: Some(3),
         };
-        assert!(!adapter.take_scan());
+        let events = adapter.scan_events().unwrap();
+        assert!(!events.take());
+        assert_eq!(events.sample(), Some(false));
         assert!(!adapter.needs_listener(3));
         let flag = &adapter.listener.as_ref().unwrap().seen;
         let mut start = None;
+        let announced = events.wake().notified();
         Listener::record(flag, &mut start, netlink::Scan::Started);
-        assert!(adapter.take_scan());
-        assert!(!adapter.take_scan());
+        tokio::time::timeout(std::time::Duration::from_secs(1), announced)
+            .await
+            .unwrap();
+        assert!(events.pending_start());
+        assert!(events.take());
+        assert!(!events.pending_start());
+        assert!(!events.take());
+        assert_eq!(events.sample(), Some(true));
         assert!(Listener::record(flag, &mut start, netlink::Scan::Completed).is_some());
-        assert!(adapter.take_scan());
-        assert!(!adapter.take_scan());
+        assert!(!events.pending_start());
+        assert!(events.take());
+        assert!(!events.take());
+        assert_eq!(events.sample(), Some(false));
         assert!(Listener::record(flag, &mut start, netlink::Scan::Aborted).is_none());
         handle.abort();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -352,6 +406,7 @@ mod tests {
         .await
         .unwrap();
         assert!(adapter.needs_listener(3));
-        assert!(!adapter.take_scan());
+        assert_eq!(events.sample(), None);
+        assert!(!events.take());
     }
 }
