@@ -52,6 +52,7 @@ impl Reading {
 pub(crate) struct Monitor {
     ip: Option<IpAddr>,
     pub negotiated: bool,
+    pub striped_fec: bool,
     next: u64,
     task: Option<JoinHandle<(os::Adapter, Reading)>>,
     adapter: Option<os::Adapter>,
@@ -67,6 +68,7 @@ impl Monitor {
         Self {
             ip: ip.filter(|_| negotiated),
             negotiated,
+            striped_fec: negotiated && features.contains(&crate::negotiation::FEATURE_STRIPED_FEC),
             ..Self::default()
         }
     }
@@ -261,6 +263,10 @@ mod tests {
         assert!(old.report(0).is_none());
         assert!(old.task.is_none());
         let mut link = Monitor::new(ip, &[FEATURE_LINK]);
+        assert!(!link.striped_fec);
+        let stripes = crate::negotiation::FEATURE_STRIPED_FEC;
+        assert!(!Monitor::new(ip, &[stripes]).striped_fec);
+        assert!(Monitor::new(ip, &[FEATURE_LINK, stripes]).striped_fec);
         assert!(link.report(1).is_none());
         assert!(link.report(2).is_none());
         // Loopback is isolated. The adapter may not be visible in a sandbox.

@@ -25,6 +25,7 @@ impl std::fmt::Display for StorageFull {
 impl std::error::Error for StorageFull {}
 struct Parity {
     header: Header,
+    lane: crate::fec::Stripe,
     rows: [Option<Vec<u8>>; 2],
 }
 struct Slot {
@@ -38,6 +39,9 @@ struct Slot {
     burst_due: Option<u64>,
     burst_seen: bool,
     continued: bool,
+    striped: Option<bool>,
+    nacked: bool,
+    fec_helped: bool,
     cursor: u16,
     assembly: Option<Assembly>,
     complete: Option<Vec<u8>>,
@@ -81,11 +85,11 @@ impl Slot {
     fn awaiting_parity(&self) -> bool {
         self.parity.iter().any(|group| {
             group.rows.iter().any(Option::is_none)
-                && group.rows.iter().flatten().next().is_some_and(|row| {
-                    self.cursor
-                        .checked_sub(group.header.part)
-                        .is_some_and(|offset| offset < u16::from(row[0]))
-                })
+                && self.cursor < group.lane.end()
+                && self
+                    .cursor
+                    .checked_sub(group.lane.start)
+                    .is_some_and(|offset| offset.is_multiple_of(group.lane.stride))
         })
     }
     fn repair_at(&self) -> Option<u64> {
@@ -147,23 +151,27 @@ impl Slot {
         while at < self.parity.len() && self.assembly.is_some() {
             let group = &self.parity[at];
             let h = group.header;
-            let count = u16::from(group.rows.iter().flatten().next().unwrap()[0]);
+            let count = group.lane.count;
+            let stride = group.lane.stride;
             let a = self.assembly.as_ref().unwrap();
-            if (0..count).all(|i| a.fragment(h.part + i).is_some()) {
+            let source = |i| a.fragment(h.part + i * stride);
+            if (0..count).all(|i| source(i).is_some()) {
                 self.parity.remove(at);
                 continue;
             }
-            let fixed = crate::fec::recover(count, &group.rows, |i| a.fragment(h.part + i))?;
+            let fixed = crate::fec::recover(count, &group.rows, source)?;
             if fixed.is_empty() {
                 at += 1;
                 continue;
             }
             self.parity.remove(at);
+            self.fec_helped = true;
             for (i, bytes) in fixed {
+                let offset = i * stride;
                 let header = Header {
                     channel: Channel::Video,
-                    part: h.part + i,
-                    sequence: h.sequence.wrapping_add(u32::from(i)),
+                    part: h.part + offset,
+                    sequence: h.sequence.wrapping_add(u32::from(offset)),
                     ..h
                 };
                 // Use the ordinary insertion path so a parity repair inside
@@ -186,6 +194,10 @@ type RepairPage = (([u32; 8], u8), Option<(u32, u16)>);
 /// A retired unit may have completed normally or been abandoned.
 #[derive(Default)]
 pub(crate) struct FecTiming {
+    pub striped_received: u64,
+    pub striped_fixed: u64,
+    pub fixed_before_nack: u64,
+    pub units_without_nack: u64,
     pub received: u64,
     pub past_unit: u64,
     pub crossed_q: u64,
@@ -194,6 +206,7 @@ pub(crate) struct FecTiming {
     pub recovery_peak_us: u64,
 }
 pub struct Window {
+    pub(crate) striped_fec: bool,
     pub(crate) fec: FecTiming,
     generation: Option<u32>,
     next: Option<u32>,
@@ -208,6 +221,7 @@ impl Window {
     pub fn new(deadline: u64) -> Result<Self> {
         Assembly::new(deadline)?;
         Ok(Self {
+            striped_fec: false,
             fec: FecTiming::default(),
             generation: None,
             next: None,
@@ -218,6 +232,24 @@ impl Window {
             repair_cursor: None,
             deadline,
         })
+    }
+    // Count only successfully transmitted explicit requests. A speculative
+    // page or a folded ACK does not mean the unit needed a round trip.
+    #[cfg(any(windows, all(target_os = "linux", feature = "linux-client"), test))]
+    pub(crate) fn note_nack(&mut self, ids: &[u32]) {
+        for slot in &mut self.slots {
+            let base = slot
+                .header
+                .sequence
+                .wrapping_sub(u32::from(slot.header.part));
+            if !slot.nacked
+                && ids
+                    .iter()
+                    .any(|id| id.wrapping_sub(base) < u32::from(slot.header.parts))
+            {
+                slot.nacked = true;
+            }
+        }
     }
     pub(crate) fn assembling_key(&self) -> bool {
         self.slots.front().is_some_and(|s| s.header.keyframe)
@@ -425,6 +457,9 @@ impl Window {
                     burst_due: None,
                     burst_seen: false,
                     continued: false,
+                    striped: None,
+                    nacked: false,
+                    fec_helped: false,
                     cursor: 0,
                     assembly: Some(Assembly::continuation(self.deadline)?),
                     complete: None,
@@ -508,17 +543,27 @@ impl Window {
             slot.seen_end = slot.seen_end.max(h.part + 1);
             slot.append(h, payload, now)?;
         } else {
-            let (count, row) = crate::fec::validate(payload, h.part, h.parts)?;
+            let (lane, row) =
+                crate::fec::Stripe::parse(payload, h.part, h.parts, self.striped_fec)?;
+            let striped = payload[1] & crate::fec::STRIPED != 0;
+            ensure!(
+                *slot.striped.get_or_insert(striped) == striped,
+                "mixed FEC layouts"
+            );
+            self.fec.striped_received += u64::from(striped);
             // Observed arrival order, including any network reordering.
             arrived_q = row == 1;
-            if arrived_q && slot.seen_end.saturating_sub(h.part + count) >= crate::fec::GROUP {
+            if arrived_q && slot.seen_end.saturating_sub(lane.end()) >= crate::fec::GROUP {
                 self.fec.crossed_q += 1;
             }
             self.fec.arrival_peak_us = self
                 .fec
                 .arrival_peak_us
                 .max(now.saturating_sub(slot.started));
-            slot.seen_end = slot.seen_end.max(h.part + count);
+            slot.seen_end = slot.seen_end.max(lane.end());
+            if slot.cursor >= lane.end() {
+                return Ok(());
+            }
             let i = if let Some(i) = slot.parity.iter().position(|p| p.header.part == h.part) {
                 i
             } else {
@@ -527,21 +572,31 @@ impl Window {
                 }
                 slot.parity.push_back(Parity {
                     header: h,
+                    lane,
                     rows: [None, None],
                 });
                 slot.parity.len() - 1
             };
             let rows = &mut slot.parity[i].rows;
             if let Some(previous) = &rows[row] {
-                ensure!(previous.as_slice() == payload, "conflicting FEC duplicate");
+                ensure!(previous[2..] == payload[2..], "conflicting FEC duplicate");
             } else {
-                rows[row] = Some(payload.to_vec());
+                let mut symbol = payload.to_vec();
+                symbol[1] = row as u8;
+                rows[row] = Some(symbol);
             }
         }
         if !slot.parity.is_empty() {
             let before = self.recovered.len();
             slot.fix(now, &mut self.recovered)?;
             if self.recovered.len() > before {
+                let fixed = (self.recovered.len() - before) as u64;
+                if slot.striped == Some(true) {
+                    self.fec.striped_fixed += fixed;
+                }
+                if !slot.nacked {
+                    self.fec.fixed_before_nack += fixed;
+                }
                 // Count only repairs triggered by the arrival of Q itself.
                 if arrived_q {
                     self.fec.fixed_on_q += (self.recovered.len() - before) as u64;
@@ -563,6 +618,9 @@ impl Window {
             return None;
         }
         let mut slot = self.slots.pop_front().unwrap();
+        if slot.fec_helped && !slot.nacked {
+            self.fec.units_without_nack += 1;
+        }
         self.floor = Some(slot.header.frame);
         self.next = Some(slot.header.frame.wrapping_add(1));
         if slot.header.keyframe {
@@ -742,6 +800,40 @@ mod tests {
             generation: 1,
             budget_10ms: 0,
         }
+    }
+    #[test]
+    fn striped_parity_never_mixes_layouts_or_counts_a_late_fix_as_early() {
+        let mut w = Window::new(100_000).unwrap();
+        let packet = |part| Header {
+            parts: 20,
+            ..h(1, part, true)
+        };
+        let row = Header {
+            channel: Channel::Parity,
+            ..packet(0)
+        };
+        let mut p = crate::fec::encode(10, 0, 1, |_| b"x").unwrap();
+        p[1] |= crate::fec::STRIPED;
+        assert!(w.push(row, &p, 10).is_err());
+        w.striped_fec = true;
+        w.push(row, &p, 11).unwrap();
+        w.push(row, &p, 12).unwrap();
+        assert!(w.slots[0].awaiting_parity());
+        w.push(packet(0), b"x", 13).unwrap();
+        assert!(!w.slots[0].awaiting_parity());
+        p[4] ^= 1;
+        assert!(w.push(row, &p, 14).is_err());
+        p[1] = 0;
+        assert!(w.push(row, &p, 15).is_err());
+        w.note_nack(&[packet(2).sequence]);
+        for i in 1..20 {
+            if i != 2 {
+                w.push(packet(i), b"x", 100).unwrap();
+            }
+        }
+        assert_eq!(w.ready().unwrap().bytes, vec![b'x'; 20]);
+        assert_eq!(w.fec.striped_fixed, 1);
+        assert_eq!((w.fec.fixed_before_nack, w.fec.units_without_nack), (0, 0));
     }
     #[test]
     fn burst_expiry_is_bounded_and_cancelled_by_partial_progress() {

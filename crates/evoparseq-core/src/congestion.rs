@@ -261,7 +261,6 @@ impl DeliveryRecovery {
         }
     }
 
-    #[cfg(any(all(windows, feature = "host-capture"), test))]
     fn restored(&self, now: u64) -> Option<u64> {
         let gap = self.stalls.recent(now)?;
         let since = self.clean_since?;
@@ -491,6 +490,25 @@ impl Controller {
                 .is_some_and(|at| now.saturating_sub(at) < 100_000)
             && self.repair_rtt() <= 25_000
     }
+    // Parity for the first lane becomes available later than for ten
+    // adjacent packets. Bound that span by half a frame and six ms.
+    // No timer or pacing credit is added. Neither Wi-Fi nor a single
+    // missing packet is sufficient to opt a path in.
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub(crate) fn stripe_budget(&self, now: u64, period: u64, payload: usize, parts: u16) -> bool {
+        if self.burst_threshold(now).is_none()
+            || self.repair_rtt() > 25_000
+            || self.queue_since.is_some()
+        {
+            return false;
+        }
+        let wire = (payload + crate::protocol::HEADER + 64 + crate::fec::OVERHEAD) as u64;
+        let extra = parts
+            .min(crate::fec::BAND)
+            .saturating_sub(crate::fec::GROUP);
+        let span = (wire * u64::from(extra) * 8_000_000).div_ceil(self.wire_budget());
+        span <= (period / 2).min(6000)
+    }
     pub fn queued(&mut self, delay: u64, now: u64) {
         if self
             .pacing_at
@@ -567,7 +585,19 @@ impl Controller {
                 .last_loss_cut
                 .is_some_and(|last| (400_000..=4_000_000).contains(&now.saturating_sub(last)))
         {
-            return (self.rate / 5).min(self.recovery_ceiling - self.rate);
+            let resumed = clean
+                && self.recovery.restored(now).is_some()
+                && self.queue_since.is_none()
+                && self.variation <= 2_000
+                && self
+                    .min_rtt
+                    .is_some_and(|base| self.rtt <= base.saturating_add(3000));
+            let step = if resumed {
+                self.rate / 3
+            } else {
+                self.rate / 5
+            };
+            return step.min(self.recovery_ceiling - self.rate);
         }
         if now < self.ramp_until && exercised && clean {
             self.rate / 3
@@ -2187,6 +2217,59 @@ mod link_tests {
         }
     }
 
+    #[test]
+    fn interleaving_requires_a_recent_cluster_and_short_serialization() {
+        let mut c = Controller::new(50_000_000, 0).unwrap();
+        c.min_rtt = Some(3500);
+        c.rtt = 4000;
+        c.variation = 800;
+        c.rate = c.cap;
+        for medium in [Medium::Wifi, Medium::Wired] {
+            c.path.observe(observed(medium, true, false, 0), 100);
+            assert!(!c.stripe_budget(200, 16666, 1064, 57));
+        }
+        c.last_cluster = Some(210);
+        assert!(c.stripe_budget(220, 16666, 1064, 57));
+        assert!(!c.stripe_budget(220, 8333, 1064, 57));
+        assert!(!c.stripe_budget(1_000_210, 16666, 1064, 57));
+        c.rate = 12_000_000;
+        assert!(!c.stripe_budget(230, 16666, 1064, 57));
+        assert!(c.stripe_budget(230, 16666, 1064, 15));
+        c.queue_since = Some(235);
+        assert!(!c.stripe_budget(240, 16666, 1064, 15));
+    }
+
+    #[test]
+    fn faster_return_after_repeated_stalls_needs_a_clean_active_link_and_a_ceiling() {
+        let mut c = Controller::new(50_000_000, 0).unwrap();
+        c.min_rtt = Some(3200);
+        c.rtt = 4000;
+        c.rate = 30_000_000;
+        c.recovery_ceiling = 45_000_000;
+        c.ramp_bytes = 500_000;
+        c.last_loss_cut = Some(150_000);
+        c.last_repair = Some(200_000);
+        let now = 650_000;
+        assert_eq!(c.growth(now, Some(4100)), 6_000_000);
+        for (t, rtt) in [
+            (0, 4000),
+            (100_000, 100_000),
+            (200_000, 100_000),
+            (630_000, 4500),
+            (631_000, 4000),
+            (now, 4000),
+        ] {
+            c.recovery.sample(t, rtt, c.min_rtt);
+        }
+        assert_eq!(c.growth(now, Some(4100)), 10_000_000);
+        c.recovery_ceiling = 32_000_000;
+        assert_eq!(c.growth(now, Some(4100)), 2_000_000);
+        c.recovery_ceiling = 45_000_000;
+        c.variation = 2500;
+        assert_eq!(c.growth(now, Some(4100)), 6_000_000);
+        c.repair_activity = true;
+        assert_eq!(c.growth(now, Some(4100)), 3_000_000);
+    }
     #[test]
     fn parity_cost_only_relaxes_after_observed_quiet_and_returns_on_recovery() {
         let mut c = Controller::new(50_000_000, 0).unwrap();

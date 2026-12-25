@@ -144,10 +144,11 @@ impl Listener {
     // Timestamp notifications independently of video/ACK progress. No
     // polling timer, additional thread, or event queue in the media loop.
     fn watch(fd: OwnedFd, family: u16, index: u32) -> Option<Self> {
+        let runtime = tokio::runtime::Handle::try_current().ok()?;
         let socket = AsyncFd::with_interest(fd, Interest::READABLE).ok()?;
         let seen = Arc::new(AtomicBool::new(false));
         let flag = seen.clone();
-        let task = tokio::spawn(async move {
+        let task = runtime.spawn(async move {
             let mut started: Option<Instant> = None;
             while let Ok(mut ready) = socket.readable().await {
                 let result = ready.try_io(|fd| {
@@ -157,26 +158,37 @@ impl Listener {
                 });
                 match result {
                     Ok(Ok(Some(phase))) => {
-                        let elapsed = if phase == netlink::Scan::Started {
-                            started = Some(Instant::now());
-                            None
-                        } else {
-                            started.take().map(|t| t.elapsed().as_micros())
-                        };
-                        flag.store(true, Ordering::Relaxed);
+                        let elapsed = Self::record(&flag, &mut started, phase);
                         log::info!(target:crate::diagnostics::TARGET,"wifi_scan phase={phase:?} observed_us={elapsed:?}");
                     }
                     Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => started = None,
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Ok(Err(_)) => break,
                     _ => {}
                 }
             }
+            log::warn!(target:crate::diagnostics::TARGET,"wifi_scan listener=stopped");
         });
         Some(Self { seen, task })
     }
 
+    fn record(
+        seen: &AtomicBool,
+        started: &mut Option<Instant>,
+        phase: netlink::Scan,
+    ) -> Option<u128> {
+        if phase == netlink::Scan::Started {
+            *started = Some(Instant::now());
+            return None;
+        }
+        seen.store(true, Ordering::Relaxed);
+        started.take().map(|t| t.elapsed().as_micros())
+    }
+
+    // Monitor owns a single consumer. It moves the adapter into read()
+    // for a sample, using take_scan() only between those samples.
     fn take(&self) -> bool {
-        self.seen.load(Ordering::Relaxed) && self.seen.swap(false, Ordering::Relaxed)
+        !self.task.is_finished() && self.seen.swap(false, Ordering::Relaxed)
     }
 }
 
@@ -186,6 +198,10 @@ pub(super) struct Adapter {
     attempted: Option<u32>,
 }
 impl Adapter {
+    fn needs_listener(&self, index: u32) -> bool {
+        self.attempted != Some(index)
+            || self.listener.as_ref().is_some_and(|l| l.task.is_finished())
+    }
     pub fn take_scan(&self) -> bool {
         self.listener.as_ref().is_some_and(Listener::take)
     }
@@ -209,7 +225,7 @@ impl Adapter {
         if medium != Medium::Wifi {
             self.listener = None;
             self.attempted = None;
-        } else if self.attempted != Some(index) {
+        } else if self.needs_listener(index) {
             self.listener = Listener::open(index);
             self.attempted = Some(index);
         }
@@ -231,10 +247,18 @@ impl Adapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn no_runtime_leaves_scan_monitoring_optional() {
+        let (reader, _writer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        assert!(Listener::watch(reader.into(), 44, 3).is_none());
+    }
     #[tokio::test]
     async fn passive_scan_watcher_is_bound_to_the_adapter_lifetime() {
         let (reader, _writer) = std::os::unix::net::UnixDatagram::pair().unwrap();
         reader.set_nonblocking(true).unwrap();
+        let temporary = Listener::watch(reader.try_clone().unwrap().into(), 44, 3).unwrap();
+        let stopped = temporary.task.abort_handle();
+        drop(temporary);
         let listener = Listener::watch(reader.into(), 44, 3).unwrap();
         let handle = listener.task.abort_handle();
         let adapter = Adapter {
@@ -242,21 +266,24 @@ mod tests {
             attempted: Some(3),
         };
         assert!(!adapter.take_scan());
-        adapter
-            .listener
-            .as_ref()
-            .unwrap()
-            .seen
-            .store(true, Ordering::Relaxed);
+        assert!(!adapter.needs_listener(3));
+        let flag = &adapter.listener.as_ref().unwrap().seen;
+        let mut start = None;
+        Listener::record(flag, &mut start, netlink::Scan::Started);
+        assert!(!adapter.take_scan());
+        assert!(Listener::record(flag, &mut start, netlink::Scan::Completed).is_some());
         assert!(adapter.take_scan());
         assert!(!adapter.take_scan());
-        drop(adapter);
+        assert!(Listener::record(flag, &mut start, netlink::Scan::Aborted).is_none());
+        handle.abort();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while !handle.is_finished() {
+            while !handle.is_finished() || !stopped.is_finished() {
                 tokio::task::yield_now().await;
             }
         })
         .await
         .unwrap();
+        assert!(adapter.needs_listener(3));
+        assert!(!adapter.take_scan());
     }
 }

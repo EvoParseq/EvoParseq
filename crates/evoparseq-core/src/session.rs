@@ -653,6 +653,7 @@ struct KeyRequests {
     partial_at: u64,
     sent_key: Option<u32>,
     last_complete: Option<u64>,
+    resumed_after: Option<u64>,
     burst_guard: u64,
     coalesced: u64,
 }
@@ -786,6 +787,7 @@ impl KeyRequests {
     ) -> bool {
         if !recovering
             && self.next_chunk.is_none()
+            && self.resumed_after != resume
             && self.burst_guard > 100_000
             && self
                 .last_complete
@@ -797,6 +799,7 @@ impl KeyRequests {
                 .is_some_and(|(last, seen)| crate::protocol::newer(seen, last))
         {
             log::info!(target:crate::diagnostics::TARGET,"video_recovery_action=resume_key previous_guard_us={}",self.burst_guard);
+            self.resumed_after = resume;
             return self.admit(now, rtt, true);
         }
         self.fixed_feedback(now, rtt, recovering, ack)
@@ -827,6 +830,7 @@ fn restored_link_only_relaxes_backoff_for_an_old_complete_key_once() {
     assert!(!keys.delivery_feedback(310_000, Some(5000), false, ack, resume));
     keys.next_chunk = None;
     assert!(keys.delivery_feedback(310_000, Some(5000), false, ack, resume));
+    assert_eq!(keys.resumed_after, resume);
     assert!(!keys.delivery_feedback(310_001, Some(5000), false, ack, resume));
     keys.completed(312_000, 2);
     ack.observe(3);
@@ -1756,6 +1760,8 @@ async fn send_monitored(
                     gate_timing.tune_early(&mut gate);
                 }
                 repair.begin_picture(keyframe);
+                repair.striped=link.striped_fec && rows>0 && !picture.key && ends.is_empty() && parts>=12
+                    && controller.stripe_budget(queued_at_us,repair.frame_period_us,payload_limit,parts as u16);
                 pending=Some(Sending{queued_at_us,bytes,ends,retry_bits:Vec::new(),parity_rows:rows,header:Header{channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:encoded.generation,budget_10ms},offset:0});
                 wake=Instant::now();frame=frame.wrapping_add(1);
             }
@@ -2112,12 +2118,18 @@ impl FlightNacks {
         {
             return false;
         }
-        let Some((rtt @ 1..=2000, jitter @ 0..=1000)) = path() else {
-            return false;
+        let flight = match path() {
+            Some((rtt @ 1..=2000, jitter @ 0..=1000)) => (rtt + 2 * jitter + 500).min(3000),
+            // After partial progress on a measured short link, do not
+            // slide the repeat timer with each intervening ordinary ACK.
+            Some((rtt @ 2001..=12_000, jitter @ 0..=2000))
+                if len > missing.len() && missing.len() <= 2 =>
+            {
+                (rtt + 2 * jitter).min(10_000)
+            }
+            _ => return false,
         };
-        // Allow one scheduler quantum for a late original or parity.
-        // Never postpone a due timer or a newly observed hole.
-        if now.saturating_sub(sent) >= (rtt + 2 * jitter + 500).min(3000) {
+        if now.saturating_sub(sent) >= flight {
             return false;
         }
         self.last = Some((ids, len, sent));
@@ -2187,6 +2199,17 @@ fn shared_feedback_protects_key_slices_and_tiles_until_joined() {
         assert!(!FlightNacks::eligible(&assembly, &picture, true, ack));
         assert!(FlightNacks::eligible(&assembly, &picture, false, ack));
     }
+}
+#[test]
+fn draining_a_burst_keeps_the_first_repeat_deadline() {
+    let mut n = FlightNacks::default();
+    let path = || Some((4500, 500));
+    n.sent(&[7, 8, 9], 1000);
+    assert!(n.fold(&[7, 9], 2800, Some(6500), path));
+    assert!(n.fold(&[9], 6499, Some(6500), path));
+    assert!(!n.fold(&[9], 6500, Some(6500), path));
+    n.sent(&[7, 8, 9], 1000);
+    assert!(!n.fold(&[7, 10], 2800, Some(6500), path));
 }
 #[test]
 fn partial_repair_does_not_postpone_or_repeat_pending_holes() {
@@ -2303,7 +2326,7 @@ impl ReceiveTiming {
         self.handling = self.handling.max(now.saturating_sub(at));
         if now >= self.report_at {
             if self.report_at != 0 {
-                log::info!(target:crate::diagnostics::TARGET,"video_receive_window intra_unit_read_gap_peak_us={} handler_peak_us={} fec_recovered={} fec_received={} fec_past_unit={} fec_crossed_q={} fec_fixed_on_q={} fec_arrival_peak_us={} fec_recovery_peak_us={} nack_reports={} full_nack_reports={} folded_nacks={} short_multi_nacks={} unit_assembly_peak_us={} long_at_source={} long_after_source={} outside_handler_peak_us={} intra_unit_pauses_2ms={} out_of_order={} stale_or_duplicate={}",self.gap,self.handling,self.repaired_by_fec,fec.received,fec.past_unit,fec.crossed_q,fec.fixed_on_q,fec.arrival_peak_us,fec.recovery_peak_us,self.nack_reports,self.full_reports,self.folded_nacks,self.short_reports,self.assembly_peak,self.source_long,self.assembly_only_long,self.outside_handler_peak,self.slow_reads,self.out_of_order,self.stale_or_duplicate);
+                log::info!(target:crate::diagnostics::TARGET,"video_receive_window intra_unit_read_gap_peak_us={} handler_peak_us={} fec_recovered={} fec_received={} fec_striped_open={} fec_striped_fixed={} fec_before_nack={} fec_units_without_nack={} fec_past_unit={} fec_crossed_q={} fec_fixed_on_q={} fec_arrival_peak_us={} fec_recovery_peak_us={} nack_reports={} full_nack_reports={} folded_nacks={} short_multi_nacks={} unit_assembly_peak_us={} long_at_source={} long_after_source={} outside_handler_peak_us={} intra_unit_pauses_2ms={} out_of_order={} stale_or_duplicate={}",self.gap,self.handling,self.repaired_by_fec,fec.received,fec.striped_received,fec.striped_fixed,fec.fixed_before_nack,fec.units_without_nack,fec.past_unit,fec.crossed_q,fec.fixed_on_q,fec.arrival_peak_us,fec.recovery_peak_us,self.nack_reports,self.full_reports,self.folded_nacks,self.short_reports,self.assembly_peak,self.source_long,self.assembly_only_long,self.outside_handler_peak,self.slow_reads,self.out_of_order,self.stale_or_duplicate);
                 self.outside_handler_peak = 0;
                 self.slow_reads = 0;
                 self.out_of_order = 0;
@@ -2432,6 +2455,7 @@ async fn receive_monitored(
     let controls = crate::services::controls(connection, services.panel.clone());
     tokio::pin!(controls);
     let mut assembly = Window::new(100_000)?;
+    assembly.striped_fec = link.striped_fec;
     let av1 = codec == crate::config::VideoCodec::Av1;
     let mut picture = crate::subframe::Join::default();
     let mut packet = [0u8; 1100];
@@ -2510,6 +2534,7 @@ async fn receive_monitored(
             let sent=crate::deadline::send(connection,&feedback,Instant::now()+Duration::from_millis(20)).await?;
             sequence = sequence.wrapping_add(1);
             if sent && ack.newest.is_some() && !request && missing_count>0 {
+                assembly.note_nack(&missing[..usize::from(missing_count)]);
                 timing.nack_reports+=1;
                 timing.short_reports+=u64::from((2..8).contains(&missing_count));
                 timing.full_reports+=u64::from(missing_count==8);
