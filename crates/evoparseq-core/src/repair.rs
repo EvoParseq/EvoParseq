@@ -57,7 +57,8 @@ impl Sending {
             && request.ack.newest.is_some_and(|id| {
                 id == self.header.sequence || crate::protocol::newer(id, self.header.sequence)
             })
-            && rest.iter().filter(|&&id| within(id)).take(2).count() < 2
+            && rest.iter().filter(|&&id| within(id)).count()
+                < usize::from(crate::reassembly::CLOSING_PARTS)
     }
 }
 pub struct Request<'a> {
@@ -93,6 +94,15 @@ pub(crate) struct RetryPolicyCounts {
     pub late: u64,
     pub waiting: u64,
     pub exhausted: u64,
+    pub head_protected: u64,
+    pub repeat_limited: u64,
+    pub closing_limited: u64,
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub nack_unavailable: u64,
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub nack_pending: u64,
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub nack_full_reports: u64,
     #[cfg(any(all(windows, feature = "host-capture"), test))]
     pub repeated: u64,
     #[cfg(any(all(windows, feature = "host-capture"), test))]
@@ -105,6 +115,33 @@ pub(crate) struct RetryPolicyCounts {
     pub inferred_confirmed: u64,
 }
 impl Repair {
+    // Sample once per explicit feedback report, before this report can
+    // reserve any entries itself. No additional walk on ordinary ACKs.
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub(crate) fn note_nacks(
+        &mut self,
+        ids: &[u32],
+        now: u64,
+        current: Option<&Sending>,
+        queue: &Outbox,
+    ) {
+        let mut blocked = false;
+        for &id in ids {
+            if queue.reserved(id) {
+                self.policy.nack_pending += 1;
+            } else if !self.history.iter().chain(current).any(|s| {
+                s.header.part > 0
+                    && s.expires() > now
+                    && id.wrapping_sub(s.sequence(0)) < u32::from(s.header.part)
+            }) {
+                self.policy.nack_unavailable += 1;
+            } else if queue.is_full() {
+                blocked = true;
+            }
+        }
+        self.policy.nack_full_reports += u64::from(blocked);
+    }
+
     // A later ACK proves delivery, not which copy arrived. Reuse the
     // existing retry history; eviction or bitmap rollover leaves it unknown.
     #[cfg(any(all(windows, feature = "host-capture"), test))]
@@ -427,6 +464,8 @@ impl Repair {
                 closing,
             )
         }) {
+            self.policy.repeat_limited += u64::from(repeated);
+            self.policy.closing_limited += u64::from(closing);
             return Ok(false);
         }
         Header {
@@ -441,6 +480,13 @@ impl Repair {
                 return Ok(false);
             }
             q.closing_plans += u64::from(closing);
+            if closing && !repeated {
+                // Give a fresh explicit follow-up priority over bitmap guesses
+                // for at most one short flight. No additional credit is minted.
+                q.reserve_until = q
+                    .reserve_until
+                    .max(request.now.saturating_add(request.rtt.clamp(2_000, 10_000)));
+            }
             self.repeat_plans += u64::from(repeated);
         } else {
             s.mark_retry(i);
@@ -488,6 +534,9 @@ impl Repair {
             10_000
         });
         let mut repeat = None;
+        // Applies only within this explicit report. A later report which
+        // drops the old holes immediately frees the entire ordinary allowance.
+        let mut protected = 0;
         for (pos, s) in self.history.iter().chain(current).enumerate() {
             if s.header.part == 0 {
                 continue;
@@ -539,6 +588,7 @@ impl Repair {
             // Explicit assembly requests take precedence across all frames.
             // Avoid spending their budget on inferred gaps of a newer frame.
             let inferred = bitmap.take(if missing.is_empty() { 65 } else { 0 });
+            let mut in_flight = 0;
             for (i, origin) in explicit
                 .map(|i| (i, RetryOrigin::Explicit))
                 .chain(inferred.map(|i| (i, RetryOrigin::Inferred)))
@@ -550,6 +600,15 @@ impl Repair {
                 let index = usize::from(i) / 64;
                 let bit = 1u64 << (i % 64);
                 if s.retry_bits.get(index).is_none_or(|bits| bits & bit == 0) {
+                    if protected != 0
+                        && queue.is_some_and(|q| {
+                            q.closing_funds(now)
+                                < protected + crate::protocol::HEADER + 64 + s.part(i, limit).len()
+                        })
+                    {
+                        self.policy.head_protected += 1;
+                        continue;
+                    }
                     return Ok(Some((pos, i, origin)));
                 }
                 // Bitmap holes can be reordered packets. Repeat only on
@@ -557,20 +616,15 @@ impl Repair {
                 if queue.is_none() || origin == RetryOrigin::Inferred || repeat.is_some() {
                     continue;
                 }
-                // After a burst the ordinary allowance can be below one
-                // datagram while a full packet is already earned. Respect
-                // the entire measured flight including the jitter margin.
-                let interval = if retry_interval > 4_000.max(rtt)
-                    && pos < self.history.len()
-                    && queue.is_some_and(|q| {
-                        q.clustered
-                            && now < q.surplus_until
-                            && q.allowance + q.surplus + q.completion_credit
-                                >= crate::protocol::HEADER + 64 + s.part(i, limit).len()
-                    })
-                    && s.closing(request)
-                {
-                    4_000.max(rtt)
+                // The actual fragment may fit even when a maximum datagram
+                // would not. Respect a full measured flight including jitter.
+                let closing = pos < self.history.len()
+                    && (1..=25_000).contains(&rtt)
+                    && queue.is_some_and(|q| q.clustered)
+                    && s.closing(request);
+                let wire = crate::protocol::HEADER + 64 + s.part(i, limit).len();
+                let interval = if closing && queue.is_some_and(|q| q.closing_funds(now) >= wire) {
+                    rtt.max(2_000)
                 } else {
                     retry_interval
                 };
@@ -582,9 +636,16 @@ impl Repair {
                 {
                     None => self.policy.exhausted += 1,
                     Some(&(_, sent, _)) if now.saturating_sub(sent) < interval => {
-                        self.policy.waiting += 1
+                        self.policy.waiting += 1;
+                        if closing
+                            && sent.saturating_add(rtt.max(2_000) + rtt.div_ceil(2) + 3_000)
+                                < s.expires()
+                        {
+                            in_flight += wire;
+                        }
                     }
-                    Some(_) => repeat = Some((pos, i, RetryOrigin::Repeat)),
+                    Some(_) if protected == 0 => repeat = Some((pos, i, RetryOrigin::Repeat)),
+                    Some(_) => self.policy.head_protected += 1,
                 }
             }
             // New holes in this dependency have priority over its repeats.
@@ -592,6 +653,7 @@ impl Repair {
             if repeat.is_some() {
                 break;
             }
+            protected += in_flight;
         }
         Ok(repeat)
     }
@@ -677,6 +739,15 @@ impl Default for Outbox {
 impl Outbox {
     const BURST: usize = 4 * (MAX_DATAGRAM + 64);
     const EXTRA: usize = Self::BURST / 2;
+
+    fn closing_funds(&self, now: u64) -> usize {
+        self.allowance
+            + if now < self.surplus_until {
+                self.surplus + self.completion_credit
+            } else {
+                0
+            }
+    }
 
     pub(crate) fn set_clustered(&mut self, enabled: bool) {
         self.clustered = enabled;
@@ -1296,6 +1367,129 @@ mod tests {
     }
 
     #[test]
+    fn nack_diagnostics_distinguish_queued_expired_and_full_without_reserving() {
+        let mut r = Repair::default();
+        let mut q = Outbox::default();
+        let mut unit = sending(0, 5);
+        r.finish(sending(1, 4));
+        let mut packet = vec![];
+        for i in 0..4 {
+            unit.header.part = i;
+            unit.header.sequence = u32::from(i);
+            unit.header.encode(b"abc", &mut packet).unwrap();
+            assert!(q.push(&packet, 100_000, Kind::Retry).unwrap());
+        }
+        unit.header.part = 4;
+        r.note_nacks(&[0, 1, 100, 101, 4], 20, Some(&unit), &q);
+        assert_eq!(
+            (
+                r.policy.nack_pending,
+                r.policy.nack_unavailable,
+                r.policy.nack_full_reports
+            ),
+            (2, 1, 1)
+        );
+        assert!(q.is_full());
+        q.clear();
+        r.note_nacks(&[100, 0], 200_000, Some(&unit), &q);
+        assert_eq!(
+            (
+                r.policy.nack_pending,
+                r.policy.nack_unavailable,
+                r.policy.nack_full_reports
+            ),
+            (2, 3, 1)
+        );
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn clustered_finish_protects_the_pending_flight_then_retries_only_the_reported_hole() {
+        let mut r = Repair::default();
+        r.finish(sending(0, 4));
+        r.finish(sending(1, 4));
+        let mut q = Outbox::default();
+        q.set_clustered(true);
+        let wire = crate::protocol::HEADER + 64 + 3;
+        q.allowance = 4 * wire;
+        let mut bytes = vec![];
+        let mut plan = |r: &mut Repair, q: &mut Outbox, now, missing: &[u32]| {
+            r.plan_retry(
+                None,
+                Request {
+                    ack: Ack {
+                        newest: Some(103),
+                        previous: 0,
+                    },
+                    missing,
+                    now,
+                    rtt: 3200,
+                },
+                3,
+                &mut bytes,
+                Some(q),
+            )
+            .unwrap()
+        };
+        for seq in 0..3 {
+            assert!(plan(&mut r, &mut q, 100, &[0, 1, 2, 100]));
+            let packet = q.next(110).unwrap();
+            assert_eq!(packet.sequence, seq);
+            r.retry_sent(None, packet, 110);
+            q.pop();
+        }
+        assert_eq!((q.allowance, q.closing_plans), (wire, 3));
+        assert!(!plan(&mut r, &mut q, 3309, &[1, 100]));
+        assert_eq!(r.policy.head_protected, 1);
+        assert_eq!(q.allowance, wire);
+        assert!(plan(&mut r, &mut q, 3310, &[1, 100]));
+        let packet = q.next(3311).unwrap();
+        assert_eq!(packet.sequence, 1);
+        r.retry_sent(None, packet, 3311);
+        q.pop();
+        assert_eq!((r.policy.repeated, q.allowance), (1, 0));
+        q.original_sent(8 * wire, 3312);
+        assert!(!plan(&mut r, &mut q, 15000, &[1]));
+        assert!(plan(&mut r, &mut q, 15000, &[100]));
+        assert_eq!(q.next(15001).unwrap().sequence, 100);
+    }
+
+    #[test]
+    fn expired_credit_cannot_fund_a_repeat_and_unclustered_timing_is_unchanged() {
+        let mut r = Repair::default();
+        r.finish(sending(0, 4));
+        let mut q = Outbox::default();
+        let plan = |r: &mut Repair, q: &mut Outbox, now| {
+            r.plan_retry(
+                None,
+                Request {
+                    ack: Ack {
+                        newest: Some(3),
+                        previous: 0,
+                    },
+                    missing: &[0],
+                    now,
+                    rtt: 3000,
+                },
+                3,
+                &mut vec![],
+                Some(q),
+            )
+            .unwrap()
+        };
+        assert!(plan(&mut r, &mut q, 100));
+        r.retry_sent(None, q.next(110).unwrap(), 110);
+        q.pop();
+        assert!(!plan(&mut r, &mut q, 3110));
+        q.set_clustered(true);
+        q.original_sent(100_000, 120);
+        q.allowance = 0;
+        assert!(!plan(&mut r, &mut q, 50_120));
+        assert_eq!((r.policy.repeat_limited, r.policy.closing_limited), (1, 1));
+        assert_eq!(q.allowance, 0);
+    }
+
+    #[test]
     fn funded_final_repeat_waits_a_full_flight_and_cannot_repeat_again() {
         let mut r = Repair::default();
         r.finish(sending(0, 4));
@@ -1802,13 +1996,13 @@ mod tests {
             .unwrap()
         };
         assert!(!plan(&mut q, 1, &[u32::MAX]));
-        assert!(!plan(&mut q, 2, &[u32::MAX, 0, 1]));
+        assert!(!plan(&mut q, 2, &[u32::MAX - 1, u32::MAX, 0, 1]));
         assert!(!plan(
             &mut q,
             110,
             &[u32::MAX, 100, 101, 102, 103, 104, 105, 106]
         ));
-        assert!(plan(&mut q, 110, &[u32::MAX, 0, 100]));
+        assert!(plan(&mut q, 110, &[u32::MAX, 0, 1, 100]));
         assert_eq!(q.queue[0].sequence, u32::MAX);
         assert!(q.queue[1].kind == Kind::Parity);
         assert_eq!(
