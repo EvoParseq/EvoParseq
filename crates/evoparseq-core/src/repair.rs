@@ -42,6 +42,23 @@ impl Sending {
             .sequence
             .wrapping_sub(u32::from(self.header.part - 1 - i))
     }
+
+    // An untruncated report about a completed unit, with ACK evidence
+    // through its end. These are the last *reported* holes, not proof
+    // that every other original arrived. Never infer a missing suffix.
+    fn closing(&self, request: &Request<'_>) -> bool {
+        let Some((&first, rest)) = request.missing.split_first() else {
+            return false;
+        };
+        let start = self.sequence(0);
+        let within = |id: u32| id.wrapping_sub(start) < u32::from(self.header.parts);
+        rest.len() < 7
+            && within(first)
+            && request.ack.newest.is_some_and(|id| {
+                id == self.header.sequence || crate::protocol::newer(id, self.header.sequence)
+            })
+            && rest.iter().filter(|&&id| within(id)).take(2).count() < 2
+    }
 }
 pub struct Request<'a> {
     pub ack: Ack,
@@ -51,6 +68,9 @@ pub struct Request<'a> {
 }
 #[derive(Default)]
 pub struct Repair {
+    // Frozen at admission for the only active unit. History retransmits
+    // original fragments only, never parity.
+    pub(crate) striped: bool,
     history: VecDeque<Sending>,
     until: u64,
     rows: u8,
@@ -189,13 +209,60 @@ impl Repair {
         row: u8,
         out: &mut Vec<u8>,
     ) -> Result<bool> {
-        let end = s.header.part;
+        self.scheduled_parity(s, limit, now, row, false, out)
+    }
+
+    // Keep P immediate. In pairs of full groups, put the first Q just
+    // after the next group's P, leaving room for its own Q and the tail.
+    // No original changes order, and no wait crosses a slice boundary.
+    fn q_end(sent: u16, parts: u16) -> Option<u16> {
+        const SHORT: u16 = 3;
+        const CROSS: u16 = GROUP + 1;
+        let paired =
+            |end: u16| end % (GROUP * 2) == GROUP && parts.saturating_sub(end) > GROUP + SHORT;
+        if sent.is_multiple_of(GROUP) || sent == parts {
+            return (parts.saturating_sub(sent) <= SHORT).then_some(sent);
+        }
+        if sent > CROSS && sent % GROUP == 1 && paired(sent - CROSS) {
+            return Some(sent - CROSS);
+        }
+        if sent > GROUP && sent % GROUP == SHORT && !paired(sent - SHORT) {
+            return Some(sent - SHORT);
+        }
+        None
+    }
+
+    pub(crate) fn scheduled_parity(
+        &self,
+        s: &Sending,
+        limit: usize,
+        now: u64,
+        row: u8,
+        spread: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
+        let sent = s.header.part;
         if self.awaiting_key
             || row >= self.rows(now).min(s.parity_rows)
             || now >= s.expires()
-            || end == 0
-            || (!end.is_multiple_of(GROUP) && end != s.header.parts)
+            || sent == 0
         {
+            return Ok(false);
+        }
+        if self.striped {
+            let Some(lane) = crate::fec::Stripe::finishing(sent, s.header.parts) else {
+                return Ok(false);
+            };
+            return Self::write_row(s, limit, row, lane, true, out);
+        }
+        let mut end = sent;
+        if row == 1 && spread && !s.header.keyframe {
+            let Some(group_end) = Self::q_end(sent, s.header.parts) else {
+                return Ok(false);
+            };
+            end = group_end;
+        }
+        if !end.is_multiple_of(GROUP) && end != s.header.parts {
             return Ok(false);
         }
         let start = (end - 1) / GROUP * GROUP;
@@ -203,15 +270,40 @@ impl Repair {
         if count < 2 {
             return Ok(false);
         }
-        let width = (start..end).map(|i| s.part(i, limit).len()).max().unwrap();
-        let mut payload = [0; MAX_PAYLOAD];
-        crate::fec::encode_into(
-            count,
+        Self::write_row(
+            s,
+            limit,
             row,
-            width,
-            |i| s.part(start + i, limit),
-            &mut payload[..width + OVERHEAD],
-        )?;
+            crate::fec::Stripe {
+                start,
+                stride: 1,
+                count,
+            },
+            false,
+            out,
+        )
+    }
+
+    fn write_row(
+        s: &Sending,
+        limit: usize,
+        row: u8,
+        lane: crate::fec::Stripe,
+        striped: bool,
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
+        let crate::fec::Stripe {
+            start,
+            stride,
+            count,
+        } = lane;
+        let source = |i| s.part(start + i * stride, limit);
+        let width = (0..count).map(|i| source(i).len()).max().unwrap();
+        let mut payload = [0; MAX_PAYLOAD];
+        crate::fec::encode_into(count, row, width, source, &mut payload[..width + OVERHEAD])?;
+        if striped {
+            payload[1] |= crate::fec::STRIPED;
+        }
         Header {
             channel: Channel::Parity,
             part: start,
@@ -278,8 +370,19 @@ impl Repair {
             }
             return;
         }
-        self.attempts[self.next_attempt] = Some((queued.sequence, now, queued.origin));
-        self.next_attempt = (self.next_attempt + 1) % self.attempts.len();
+        // After a large loss, reuse a confirmed slot before evicting an
+        // outstanding first write. Evict the oldest when all 32 are live.
+        let index = if self.attempts[self.next_attempt].is_none() {
+            self.next_attempt
+        } else {
+            self.attempts
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.map(|(_, sent, _)| sent))
+                .map_or(self.next_attempt, |(i, _)| i)
+        };
+        self.attempts[index] = Some((queued.sequence, now, queued.origin));
+        self.next_attempt = (index + 1) % self.attempts.len();
         if let Some(s) = current
             .filter(|s| s.header.frame == queued.frame)
             .or_else(|| {
@@ -302,19 +405,26 @@ impl Repair {
     ) -> Result<bool> {
         self.history.retain(|s| s.expires() > request.now);
         let Some((pos, i, origin)) =
-            self.candidate(current.as_deref(), &request, queue.as_deref())?
+            self.candidate(current.as_deref(), &request, queue.as_deref(), limit)?
         else {
             return Ok(false);
         };
         let repeated = origin == RetryOrigin::Repeat;
+        let completed = pos < self.history.len();
         let s = self.history.get_mut(pos).or(current).unwrap();
         let seq = s.sequence(i);
         let data = s.part(i, limit);
+        let closing =
+            completed && queue.as_ref().is_some_and(|q| q.clustered) && s.closing(&request);
         if queue.as_mut().is_some_and(|q| {
-            !q.admit(
+            !q.admit_repair(
                 (crate::protocol::HEADER + data.len()) as u16,
                 &request,
-                repeated,
+                origin,
+                completed
+                    && request.missing.first() == Some(&seq)
+                    && request.now.saturating_sub(s.queued_at_us) >= request.rtt,
+                closing,
             )
         }) {
             return Ok(false);
@@ -327,9 +437,10 @@ impl Repair {
         }
         .encode(data, out)?;
         if let Some(q) = queue {
-            if !q.enqueue(out, s.expires(), Kind::Retry, origin)? {
+            if !q.enqueue(out, s.expires(), Kind::Retry, origin, closing)? {
                 return Ok(false);
             }
+            q.closing_plans += u64::from(closing);
             self.repeat_plans += u64::from(repeated);
         } else {
             s.mark_retry(i);
@@ -345,6 +456,7 @@ impl Repair {
         current: Option<&Sending>,
         request: &Request<'_>,
         queue: Option<&Outbox>,
+        limit: usize,
     ) -> Result<Option<(usize, u16, RetryOrigin)>> {
         let Request {
             ack,
@@ -445,6 +557,23 @@ impl Repair {
                 if queue.is_none() || origin == RetryOrigin::Inferred || repeat.is_some() {
                     continue;
                 }
+                // After a burst the ordinary allowance can be below one
+                // datagram while a full packet is already earned. Respect
+                // the entire measured flight including the jitter margin.
+                let interval = if retry_interval > 4_000.max(rtt)
+                    && pos < self.history.len()
+                    && queue.is_some_and(|q| {
+                        q.clustered
+                            && now < q.surplus_until
+                            && q.allowance + q.surplus + q.completion_credit
+                                >= crate::protocol::HEADER + 64 + s.part(i, limit).len()
+                    })
+                    && s.closing(request)
+                {
+                    4_000.max(rtt)
+                } else {
+                    retry_interval
+                };
                 match self
                     .attempts
                     .iter()
@@ -452,7 +581,7 @@ impl Repair {
                     .find(|&&(id, _, _)| id == seq)
                 {
                     None => self.policy.exhausted += 1,
-                    Some(&(_, sent, _)) if now.saturating_sub(sent) < retry_interval => {
+                    Some(&(_, sent, _)) if now.saturating_sub(sent) < interval => {
                         self.policy.waiting += 1
                     }
                     Some(_) => repeat = Some((pos, i, RetryOrigin::Repeat)),
@@ -479,6 +608,7 @@ pub struct Queued {
     pub kind: Kind,
     pub sequence: u32,
     frame: u32,
+    closing: bool,
     #[cfg(any(all(windows, feature = "host-capture"), test))]
     part: u16,
     #[cfg(any(all(windows, feature = "host-capture"), test))]
@@ -506,6 +636,12 @@ pub struct Outbox {
     // Byte counters only. No additional queued packet or media storage.
     surplus: usize,
     surplus_until: u64,
+    clustered: bool,
+    completion_credit: usize,
+    pub(crate) completion_used: u64,
+    pub(crate) closing_plans: u64,
+    reserve_until: u64,
+    pub(crate) inferred_deferred: u64,
     pub surplus_used: u64,
     pub limited: u64,
     pub retry_wire: u64,
@@ -522,6 +658,12 @@ impl Default for Outbox {
             allowance: Self::BURST,
             surplus: 0,
             surplus_until: 0,
+            clustered: false,
+            completion_credit: 0,
+            completion_used: 0,
+            closing_plans: 0,
+            reserve_until: 0,
+            inferred_deferred: 0,
             surplus_used: 0,
             limited: 0,
             retry_wire: 0,
@@ -534,26 +676,68 @@ impl Default for Outbox {
 }
 impl Outbox {
     const BURST: usize = 4 * (MAX_DATAGRAM + 64);
+    const EXTRA: usize = Self::BURST / 2;
+
+    pub(crate) fn set_clustered(&mut self, enabled: bool) {
+        self.clustered = enabled;
+        if !enabled {
+            self.completion_credit = 0;
+        }
+    }
 
     // Charge the actual candidate size before marking it attempted.
-    // Only first repairs of explicitly reported clusters on short paths
-    // can use recent overflow. Admission, pacing and arrival checks still
+    // Recent overflow funds selective first attempts and at most one
+    // explicitly requested repeat on a closing dependency.
+    // Admission, pacing and arrival checks still
     // apply, including the primary-video priority and the four-entry limit.
-    fn admit(&mut self, datagram: u16, request: &Request<'_>, repeated: bool) -> bool {
-        let needed = (usize::from(datagram) + 64).saturating_sub(self.allowance);
+    fn admit_repair(
+        &mut self,
+        datagram: u16,
+        request: &Request<'_>,
+        origin: RetryOrigin,
+        head: bool,
+        closing: bool,
+    ) -> bool {
+        let wire = usize::from(datagram) + 64;
+        let needed = wire.saturating_sub(self.allowance);
+        // After exhausting a selective burst, leave the next earned packet
+        // for its continuation. No new credit and no delay to primary data.
+        if origin == RetryOrigin::Inferred
+            && request.now < self.reserve_until
+            && self.allowance.saturating_sub(wire) < MAX_DATAGRAM + 64
+        {
+            self.inferred_deferred += 1;
+            return false;
+        }
+        let short = (1..=25_000).contains(&request.rtt);
+        let selective = origin == RetryOrigin::Explicit && short;
+        // Keep one packet of the extension for a short final report.
+        let completion = if closing {
+            self.completion_credit
+        } else if head && request.missing.len() >= 2 {
+            self.completion_credit.saturating_sub(MAX_DATAGRAM + 64)
+        } else {
+            0
+        };
         if needed > 0
             && !self.is_full()
-            && !repeated
-            && request.missing.len() >= 2
-            && (1..=25_000).contains(&request.rtt)
+            && (selective && (request.missing.len() >= 2 || head || closing)
+                || (closing && origin == RetryOrigin::Repeat && short))
             && request.now < self.surplus_until
-            && self.surplus >= needed
+            && self.surplus + completion >= needed
         {
+            let extra = needed.saturating_sub(self.surplus);
             self.allowance += needed;
-            self.surplus -= needed;
+            self.surplus -= needed - extra;
+            self.completion_credit -= extra;
+            self.completion_used += extra as u64;
             self.surplus_used += needed as u64;
         }
-        self.can_plan(datagram)
+        let admitted = self.can_plan(datagram);
+        if !admitted && selective && request.missing.len() >= 2 && !self.is_full() {
+            self.reserve_until = request.now.saturating_add(request.rtt.clamp(4000, 10_000));
+        }
+        admitted
     }
     pub fn can_plan(&mut self, datagram: u16) -> bool {
         if self.is_full() {
@@ -573,7 +757,9 @@ impl Outbox {
         self.queue.is_empty()
     }
     pub fn clear(&mut self) {
+        self.set_clustered(false);
         self.surplus = 0;
+        self.reserve_until = 0;
         self.queue.clear();
     }
     // The queued datagram itself reserves the sequence until successful
@@ -584,7 +770,7 @@ impl Outbox {
             .any(|p| p.kind == Kind::Retry && p.sequence == sequence)
     }
     pub fn push(&mut self, bytes: &[u8], expires: u64, kind: Kind) -> Result<bool> {
-        self.enqueue(bytes, expires, kind, RetryOrigin::Explicit)
+        self.enqueue(bytes, expires, kind, RetryOrigin::Explicit, false)
     }
     fn enqueue(
         &mut self,
@@ -592,6 +778,7 @@ impl Outbox {
         expires: u64,
         kind: Kind,
         origin: RetryOrigin,
+        closing: bool,
     ) -> Result<bool> {
         debug_assert!(origin == RetryOrigin::Explicit || kind == Kind::Retry);
         let (header, _) = Header::decode(bytes)?;
@@ -611,6 +798,9 @@ impl Outbox {
             .queue
             .iter()
             .position(|p| {
+                if (closing || p.closing) && p.frame != header.frame {
+                    return crate::protocol::newer(p.frame, header.frame);
+                }
                 p.expires > expires
                     || (p.expires == expires && kind == Kind::Retry && p.kind == Kind::Parity)
             })
@@ -624,6 +814,7 @@ impl Outbox {
                 kind,
                 sequence: header.sequence,
                 frame: header.frame,
+                closing,
                 #[cfg(any(all(windows, feature = "host-capture"), test))]
                 part: header.part,
                 #[cfg(any(all(windows, feature = "host-capture"), test))]
@@ -645,12 +836,19 @@ impl Outbox {
         self.allowance = earned.min(Self::BURST);
         if now >= self.surplus_until {
             self.surplus = 0;
+            self.completion_credit = 0;
             self.surplus_until = now.saturating_add(50_000);
         }
-        self.surplus = self
-            .surplus
-            .saturating_add(earned - self.allowance)
-            .min(2 * (MAX_DATAGRAM + 64));
+        let overflow = self.surplus.saturating_add(earned - self.allowance);
+        self.surplus = overflow.min(Self::EXTRA);
+        // Only previously discarded 1/8 earnings. The ordinary surplus
+        // fills first, and both accounts expire on the same fixed tick.
+        if self.clustered {
+            self.completion_credit = self
+                .completion_credit
+                .saturating_add(overflow - self.surplus)
+                .min(Self::EXTRA);
+        }
         self.retry_credit = self
             .retry_credit
             .saturating_add(wire / 4)
@@ -707,6 +905,11 @@ impl Outbox {
                     && (1..=2).contains(&parts)
                     && p.kind == Kind::Parity
                     && p.frame == frame.header.frame
+                    // A striped band closes several lanes in sequence.
+                    // Use the ordinary pacing slot if deferring this row
+                    // would evict the last lane from the four-slot outbox.
+                    && (p.data[crate::protocol::HEADER+1] & crate::fec::STRIPED == 0
+                        || self.queue.len()+parts*usize::from(frame.parity_rows)<=4)
                     && arrival.saturating_add(pacer.serialization_us(now, remaining)) < p.expires)
                     || (p.kind == Kind::Retry && self.retry_credit < wire)
                     || now.saturating_add(pacer.serialization_us(now, remaining + wire))
@@ -820,6 +1023,213 @@ mod tests {
         }
     }
     #[test]
+    fn adjacent_losses_are_recovered_in_place_with_the_same_wire_budget() {
+        use crate::reassembly::Window;
+        // Use the real packet writer and receiver, including wrap, a short
+        // final fragment, and loss of either the first or the last original.
+        for rows in 1..=2u8 {
+            let length = u16::from(rows) * 4;
+            for start in 0..=40 - length {
+                for striped in [false, true] {
+                    let mut r = Repair {
+                        striped,
+                        ..Default::default()
+                    };
+                    r.level(rows, 0);
+                    let mut s = sending(1, 40);
+                    s.bytes = (0..119).collect();
+                    let base = u32::MAX - 19;
+                    let mut w = Window::new(100_000).unwrap();
+                    w.striped_fec = true;
+                    let mut packet = Vec::new();
+                    let mut wire = 0;
+                    for part in 0..40 {
+                        s.header.sequence = base.wrapping_add(u32::from(part));
+                        s.header.part = part;
+                        if !(start..start + length).contains(&part) {
+                            w.push(s.header, s.part(part, 3), 100).unwrap();
+                        }
+                        s.header.part += 1;
+                        for row in 0..rows {
+                            if r.scheduled_parity(&s, 3, 100, row, false, &mut packet)
+                                .unwrap()
+                            {
+                                wire += packet.len() + 64;
+                                let (h, payload) = Header::decode(&packet).unwrap();
+                                w.push(h, payload, 101).unwrap();
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        wire,
+                        crate::fec::wire_cost(40, rows, |i| s.part(i, 3).len())
+                    );
+                    if striped {
+                        assert_eq!(w.ready().unwrap().bytes, s.bytes);
+                        assert_eq!(w.fec.striped_fixed, u64::from(length));
+                        assert_eq!(w.fec.fixed_before_nack, u64::from(length));
+                        assert_eq!(w.fec.units_without_nack, 1);
+                        let mut parts = w
+                            .take_recovered()
+                            .map(|seq| seq.wrapping_sub(base) as u16)
+                            .collect::<Vec<_>>();
+                        parts.sort_unstable();
+                        assert_eq!(parts, (start..start + length).collect::<Vec<_>>());
+                        assert!(w.next_repair_us(0).is_none());
+                    } else {
+                        assert!(w.ready().is_none());
+                        assert!(w.next_repair_us(0).is_some());
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn four_outbox_entries_are_enough_for_dual_stripe_tail() {
+        let r = Repair {
+            striped: true,
+            rows: 2,
+            until: 100_000,
+            ..Default::default()
+        };
+        let mut s = sending(1, 40);
+        let mut q = Outbox::default();
+        let mut packet = Vec::new();
+        let pacer = crate::recovery::Pacer::new(50_000_000).unwrap();
+        let mut emitted = 0;
+        for sent in 1..=40 {
+            s.header.part = sent;
+            s.header.sequence = u32::from(sent) - 1;
+            s.offset = usize::from(sent) * 3;
+            for row in 0..2 {
+                if r.scheduled_parity(&s, 3, 100, row, true, &mut packet)
+                    .unwrap()
+                {
+                    assert!(q.push(&packet, s.expires(), Kind::Parity).unwrap());
+                }
+            }
+            while let Some((index, _)) = q.ready_for_picture(100, 4000, &pacer, Some(&s), true) {
+                emitted += 1;
+                q.pop_at(index);
+            }
+        }
+        assert_eq!(emitted, 8);
+    }
+
+    #[test]
+    fn spaced_parity_keeps_groups_wire_bytes_and_tail_across_sequence_wrap() {
+        let mut repair = Repair::default();
+        repair.level(2, 0);
+        for parts in 2..=64 {
+            let mut s = sending(0, parts);
+            s.bytes
+                .iter_mut()
+                .enumerate()
+                .for_each(|(i, b)| *b = i as u8);
+            let mut bytes = vec![];
+            let mut collect = |spread, key| {
+                let mut packets = vec![];
+                s.header.keyframe = key;
+                for part in 1..=parts {
+                    s.header.part = part;
+                    s.header.sequence = (u32::MAX - 5).wrapping_add(u32::from(part - 1));
+                    for row in 0..2 {
+                        if repair
+                            .scheduled_parity(&s, 3, 100, row, spread, &mut bytes)
+                            .unwrap()
+                        {
+                            let (header, payload) = Header::decode(&bytes).unwrap();
+                            let (count, index) =
+                                crate::fec::validate(payload, header.part, parts).unwrap();
+                            let end = header.part + count;
+                            assert_eq!(index, usize::from(row));
+                            let gap = if !spread || key || row == 0 || parts - end <= 3 {
+                                0
+                            } else if (end / 10) % 2 == 1 && parts - end >= 14 {
+                                11
+                            } else {
+                                3
+                            };
+                            assert_eq!(part, end + gap);
+                            packets.push(bytes.clone());
+                        }
+                    }
+                }
+                // Transmission order may differ, every byte on the wire
+                // including the wrapping group sequence must still match.
+                packets.sort_unstable();
+                packets
+            };
+            for key in [false, true] {
+                let baseline = collect(false, key);
+                assert_eq!(collect(true, key), baseline);
+                assert_eq!(
+                    baseline.iter().map(|b| b.len() + 64).sum::<usize>(),
+                    crate::fec::wire_cost(parts, 2, |_| 3)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn interleaved_second_equation_repairs_two_holes_after_the_next_group() {
+        let mut repair = Repair::default();
+        repair.level(2, 0);
+        let mut window = crate::reassembly::Window::new(100_000).unwrap();
+        let mut s = sending(1, 24);
+        let key = Header {
+            frame: 0,
+            part: 0,
+            parts: 1,
+            sequence: 99,
+            ..s.header
+        };
+        window.push(key, b"k", 0).unwrap();
+        window.ready().unwrap();
+        s.header.keyframe = false;
+        s.bytes
+            .iter_mut()
+            .enumerate()
+            .for_each(|(i, b)| *b = i as u8);
+        let mut packet = Vec::new();
+        for i in 0..24 {
+            let now = 100 * u64::from(i);
+            s.header.sequence = 100 + u32::from(i);
+            if !matches!(i, 2 | 7) {
+                window
+                    .push(
+                        Header {
+                            part: i,
+                            ..s.header
+                        },
+                        s.part(i, 3),
+                        now,
+                    )
+                    .unwrap();
+            }
+            s.header.part = i + 1;
+            for row in 0..2 {
+                if repair
+                    .scheduled_parity(&s, 3, now, row, true, &mut packet)
+                    .unwrap()
+                {
+                    let (h, payload) = Header::decode(&packet).unwrap();
+                    window.push(h, payload, now).unwrap();
+                }
+            }
+            if i == 19 {
+                assert_eq!(window.take_recovered().count(), 0);
+            }
+            if i == 20 {
+                assert_eq!(window.take_recovered().collect::<Vec<_>>(), [102, 107]);
+            }
+        }
+        assert_eq!(window.ready().unwrap().bytes, s.bytes);
+        assert_eq!((window.fec.crossed_q, window.fec.fixed_on_q), (1, 2));
+        assert!(window.next_repair_us(0).is_none());
+    }
+
+    #[test]
     fn short_path_repeat_precedes_later_units_but_never_outlives_the_deadline() {
         let mut repair = Repair::default();
         repair.finish(sending(0, 4));
@@ -864,6 +1274,68 @@ mod tests {
         assert!(!plan(&mut repair, &mut q, 199000, &[101]));
         assert_eq!(repair.policy.late, 1);
     }
+    #[test]
+    fn a_freed_history_slot_preserves_a_pending_final_retry() {
+        let mut r = Repair::default();
+        for (i, entry) in r.attempts.iter_mut().enumerate() {
+            *entry = Some((i as u32, 100 + i as u64, RetryOrigin::Explicit));
+        }
+        r.observe_delivery(Ack {
+            newest: Some(9),
+            previous: 0,
+        });
+        let mut q = Outbox::default();
+        let mut packet = Vec::new();
+        let mut frame = sending(1, 2);
+        frame.header.part = 0;
+        frame.header.encode(b"abc", &mut packet).unwrap();
+        assert!(q.push(&packet, 10_000, Kind::Retry).unwrap());
+        r.retry_sent(None, q.next(200).unwrap(), 200);
+        assert_eq!(r.attempts[0].unwrap().0, 0);
+        assert_eq!(r.attempts[9].unwrap().0, 101);
+    }
+
+    #[test]
+    fn funded_final_repeat_waits_a_full_flight_and_cannot_repeat_again() {
+        let mut r = Repair::default();
+        r.finish(sending(0, 4));
+        let mut q = Outbox::default();
+        let mut bytes = vec![];
+        let mut plan = |r: &mut Repair, q: &mut Outbox, now| {
+            r.plan_retry(
+                None,
+                Request {
+                    ack: Ack {
+                        newest: Some(3),
+                        previous: 0,
+                    },
+                    missing: &[1],
+                    now,
+                    rtt: 6300,
+                },
+                3,
+                &mut bytes,
+                Some(q),
+            )
+            .unwrap()
+        };
+        assert!(plan(&mut r, &mut q, 10));
+        r.retry_sent(None, q.next(20).unwrap(), 20);
+        q.pop();
+        q.set_clustered(true);
+        q.original_sent(100_000, 21);
+        q.surplus = 0;
+        q.completion_credit = crate::protocol::HEADER + 64 + 3;
+        q.allowance = 0;
+        assert!(!plan(&mut r, &mut q, 6319));
+        assert!(plan(&mut r, &mut q, 6320));
+        assert!(!plan(&mut r, &mut q, 6321));
+        r.retry_sent(None, q.next(6322).unwrap(), 6322);
+        q.pop();
+        assert!(!plan(&mut r, &mut q, 20_000));
+        assert_eq!((r.policy.repeated, r.policy.exhausted), (1, 1));
+    }
+
     #[test]
     fn explicit_repeat_waits_for_send_and_rtt_and_yields_to_new_holes() {
         let mut repair = Repair::default();
@@ -1289,6 +1761,147 @@ mod tests {
     }
 
     #[test]
+    fn completion_budget_only_spends_overflow_for_the_oldest_observed_dependency() {
+        let mut r = Repair::default();
+        let mut unit = sending(0, 5);
+        unit.header.sequence = 2; // The unit straddles sequence wrap.
+        r.finish(unit);
+        let mut q = Outbox::default();
+        q.set_clustered(true);
+        let mut packet = vec![];
+        let wire = crate::protocol::HEADER + 3 + 64;
+        // Fill both surplus accounts using only 1/8 earnings.
+        q.original_sent(8 * (Outbox::EXTRA + wire), 10);
+        assert_eq!((q.surplus, q.completion_credit), (Outbox::EXTRA, wire));
+        q.allowance = 0;
+        q.surplus = 0;
+        let later = sending(1, 4);
+        Header {
+            part: 0,
+            ..later.header
+        }
+        .encode(b"fec", &mut packet)
+        .unwrap();
+        assert!(q.push(&packet, 180_000, Kind::Parity).unwrap());
+        let mut plan = |q: &mut Outbox, newest, missing: &[u32]| {
+            r.plan_retry(
+                None,
+                Request {
+                    ack: Ack {
+                        newest: Some(newest),
+                        previous: 0,
+                    },
+                    missing,
+                    now: 10_000,
+                    rtt: 5_000,
+                },
+                3,
+                &mut packet,
+                Some(q),
+            )
+            .unwrap()
+        };
+        assert!(!plan(&mut q, 1, &[u32::MAX]));
+        assert!(!plan(&mut q, 2, &[u32::MAX, 0, 1]));
+        assert!(!plan(
+            &mut q,
+            110,
+            &[u32::MAX, 100, 101, 102, 103, 104, 105, 106]
+        ));
+        assert!(plan(&mut q, 110, &[u32::MAX, 0, 100]));
+        assert_eq!(q.queue[0].sequence, u32::MAX);
+        assert!(q.queue[1].kind == Kind::Parity);
+        assert_eq!(
+            (q.allowance, q.completion_credit, q.closing_plans),
+            (0, 0, 1)
+        );
+        assert_eq!(q.completion_used, wire as u64);
+        assert!(!plan(&mut q, 110, &[0]));
+    }
+
+    #[test]
+    fn overflow_cannot_renew_itself_or_escape_the_fixed_epoch() {
+        let mut q = Outbox::default();
+        q.set_clustered(true);
+        q.original_sent(100_000, 1);
+        assert_eq!(q.completion_credit, Outbox::EXTRA);
+        q.allowance = 0;
+        q.surplus = 0;
+        let req = Request {
+            ack: Ack::default(),
+            missing: &[1, 2],
+            now: 49_999,
+            rtt: 5_000,
+        };
+        assert!(!q.admit_repair(1100, &req, RetryOrigin::Explicit, false, false));
+        assert!(q.admit_repair(1100, &req, RetryOrigin::Explicit, true, false));
+        q.allowance = 0;
+        assert!(!q.admit_repair(1100, &req, RetryOrigin::Explicit, true, false));
+        let expired = Request { now: 50_001, ..req };
+        assert!(!q.admit_repair(1100, &expired, RetryOrigin::Explicit, true, true));
+        q.original_sent(8, 50_001);
+        assert_eq!((q.allowance, q.completion_credit), (1, 0));
+        q.original_sent(100_000, 50_002);
+        q.set_clustered(false);
+        assert_eq!(q.completion_credit, 0);
+    }
+
+    #[test]
+    fn depleted_cluster_protects_one_earned_repair_without_expanding_credit() {
+        let mut q = Outbox {
+            allowance: 0,
+            ..Default::default()
+        };
+        let mut req = Request {
+            ack: Ack::default(),
+            missing: &[1, 2],
+            rtt: 5000,
+            now: 20,
+        };
+        assert!(!q.admit_repair(1000, &req, RetryOrigin::Explicit, true, false));
+        assert_eq!(q.reserve_until, 5020);
+        q.original_sent(8 * 1064, 21);
+        req.missing = &[];
+        req.now = 5019;
+        assert!(!q.admit_repair(1000, &req, RetryOrigin::Inferred, false, false));
+        assert_eq!((q.allowance, q.inferred_deferred), (1064, 1));
+        req.now = 5020;
+        assert!(q.admit_repair(1000, &req, RetryOrigin::Inferred, false, false));
+        q.clear();
+        assert_eq!(q.reserve_until, 0);
+    }
+
+    #[test]
+    fn oldest_explicit_hole_can_use_earned_overflow_after_one_round_trip() {
+        let mut repair = Repair::default();
+        repair.finish(sending(0, 3));
+        let mut q = Outbox::default();
+        q.original_sent(1024, 1);
+        q.allowance = 0;
+        let mut bytes = vec![];
+        for now in [4999, 5000] {
+            let req = Request {
+                ack: Ack {
+                    newest: Some(2),
+                    previous: 0,
+                },
+                missing: &[0],
+                now,
+                rtt: 5000,
+            };
+            assert_eq!(
+                repair
+                    .plan_retry(None, req, 3, &mut bytes, Some(&mut q))
+                    .unwrap(),
+                now == 5000
+            );
+        }
+        assert_eq!(q.surplus_used as usize, crate::protocol::HEADER + 3 + 64);
+        assert_eq!(q.allowance, 0);
+        assert_eq!(q.queue.front().unwrap().sequence, 0);
+    }
+
+    #[test]
     fn burst_credit_is_earned_expires_and_cannot_fund_duplicates() {
         let mut q = Outbox::default();
         for _ in 0..64 {
@@ -1302,18 +1915,18 @@ mod tests {
             rtt: 4000,
             now: 20,
         };
-        assert!(!q.admit(1000, &req, true));
+        assert!(!q.admit_repair(1000, &req, RetryOrigin::Repeat, true, false));
         req.missing = &[1];
-        assert!(!q.admit(1000, &req, false));
+        assert!(!q.admit_repair(1000, &req, RetryOrigin::Explicit, false, false));
         req.missing = &[1, 2];
         req.rtt = 25_001;
-        assert!(!q.admit(1000, &req, false));
+        assert!(!q.admit_repair(1000, &req, RetryOrigin::Explicit, true, false));
         req.rtt = 8000;
-        assert!(q.admit(1000, &req, false));
+        assert!(q.admit_repair(1000, &req, RetryOrigin::Explicit, false, false));
         assert_eq!((q.allowance, q.surplus_used), (1064, 1064));
         q.allowance = 0;
         req.now = 50010;
-        assert!(!q.admit(1000, &req, false));
+        assert!(!q.admit_repair(1000, &req, RetryOrigin::Explicit, true, false));
         q.original_sent(1024, 50010);
         assert_eq!((q.allowance, q.surplus), (128, 0));
         q.original_sent(100_000, 51000);

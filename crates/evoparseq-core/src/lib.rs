@@ -51,6 +51,7 @@ pub mod h264;
 pub mod host_status;
 #[cfg(windows)]
 pub mod identity;
+mod link;
 pub mod load;
 #[cfg(windows)]
 pub mod load_windows;

@@ -25,6 +25,7 @@ impl std::fmt::Display for StorageFull {
 impl std::error::Error for StorageFull {}
 struct Parity {
     header: Header,
+    lane: crate::fec::Stripe,
     rows: [Option<Vec<u8>>; 2],
 }
 struct Slot {
@@ -38,6 +39,9 @@ struct Slot {
     burst_due: Option<u64>,
     burst_seen: bool,
     continued: bool,
+    striped: Option<bool>,
+    nacked: bool,
+    fec_helped: bool,
     cursor: u16,
     assembly: Option<Assembly>,
     complete: Option<Vec<u8>>,
@@ -81,11 +85,11 @@ impl Slot {
     fn awaiting_parity(&self) -> bool {
         self.parity.iter().any(|group| {
             group.rows.iter().any(Option::is_none)
-                && group.rows.iter().flatten().next().is_some_and(|row| {
-                    self.cursor
-                        .checked_sub(group.header.part)
-                        .is_some_and(|offset| offset < u16::from(row[0]))
-                })
+                && self.cursor < group.lane.end()
+                && self
+                    .cursor
+                    .checked_sub(group.lane.start)
+                    .is_some_and(|offset| offset.is_multiple_of(group.lane.stride))
         })
     }
     fn repair_at(&self) -> Option<u64> {
@@ -147,23 +151,27 @@ impl Slot {
         while at < self.parity.len() && self.assembly.is_some() {
             let group = &self.parity[at];
             let h = group.header;
-            let count = u16::from(group.rows.iter().flatten().next().unwrap()[0]);
+            let count = group.lane.count;
+            let stride = group.lane.stride;
             let a = self.assembly.as_ref().unwrap();
-            if (0..count).all(|i| a.fragment(h.part + i).is_some()) {
+            let source = |i| a.fragment(h.part + i * stride);
+            if (0..count).all(|i| source(i).is_some()) {
                 self.parity.remove(at);
                 continue;
             }
-            let fixed = crate::fec::recover(count, &group.rows, |i| a.fragment(h.part + i))?;
+            let fixed = crate::fec::recover(count, &group.rows, source)?;
             if fixed.is_empty() {
                 at += 1;
                 continue;
             }
             self.parity.remove(at);
+            self.fec_helped = true;
             for (i, bytes) in fixed {
+                let offset = i * stride;
                 let header = Header {
                     channel: Channel::Video,
-                    part: h.part + i,
-                    sequence: h.sequence.wrapping_add(u32::from(i)),
+                    part: h.part + offset,
+                    sequence: h.sequence.wrapping_add(u32::from(offset)),
                     ..h
                 };
                 // Use the ordinary insertion path so a parity repair inside
@@ -182,7 +190,24 @@ pub struct Complete {
     pub bytes: Vec<u8>,
 }
 type RepairPage = (([u32; 8], u8), Option<(u32, u16)>);
+/// Relative to the first datagram observed for a unit on the receiver.
+/// A retired unit may have completed normally or been abandoned.
+#[derive(Default)]
+pub(crate) struct FecTiming {
+    pub striped_received: u64,
+    pub striped_fixed: u64,
+    pub fixed_before_nack: u64,
+    pub units_without_nack: u64,
+    pub received: u64,
+    pub past_unit: u64,
+    pub crossed_q: u64,
+    pub fixed_on_q: u64,
+    pub arrival_peak_us: u64,
+    pub recovery_peak_us: u64,
+}
 pub struct Window {
+    pub(crate) striped_fec: bool,
+    pub(crate) fec: FecTiming,
     generation: Option<u32>,
     next: Option<u32>,
     floor: Option<u32>,
@@ -196,6 +221,8 @@ impl Window {
     pub fn new(deadline: u64) -> Result<Self> {
         Assembly::new(deadline)?;
         Ok(Self {
+            striped_fec: false,
+            fec: FecTiming::default(),
             generation: None,
             next: None,
             floor: None,
@@ -205,6 +232,24 @@ impl Window {
             repair_cursor: None,
             deadline,
         })
+    }
+    // Count only successfully transmitted explicit requests. A speculative
+    // page or a folded ACK does not mean the unit needed a round trip.
+    #[cfg(any(windows, all(target_os = "linux", feature = "linux-client"), test))]
+    pub(crate) fn note_nack(&mut self, ids: &[u32]) {
+        for slot in &mut self.slots {
+            let base = slot
+                .header
+                .sequence
+                .wrapping_sub(u32::from(slot.header.part));
+            if !slot.nacked
+                && ids
+                    .iter()
+                    .any(|id| id.wrapping_sub(base) < u32::from(slot.header.parts))
+            {
+                slot.nacked = true;
+            }
+        }
     }
     pub(crate) fn assembling_key(&self) -> bool {
         self.slots.front().is_some_and(|s| s.header.keyframe)
@@ -352,7 +397,11 @@ impl Window {
             self.generation = Some(h.generation);
         }
         self.expire(now);
+        if h.channel == Channel::Parity {
+            self.fec.received += 1;
+        }
         if self.floor.is_some_and(|f| !newer(h.frame, f)) {
+            self.fec.past_unit += u64::from(h.channel == Channel::Parity);
             return Ok(());
         }
         if self.next.is_none() {
@@ -408,6 +457,9 @@ impl Window {
                     burst_due: None,
                     burst_seen: false,
                     continued: false,
+                    striped: None,
+                    nacked: false,
+                    fec_helped: false,
                     cursor: 0,
                     assembly: Some(Assembly::continuation(self.deadline)?),
                     complete: None,
@@ -432,6 +484,7 @@ impl Window {
                 .min(now.saturating_add(u64::from(h.budget_10ms) * 10_000));
         }
         if self.slots[index].complete.is_some() {
+            self.fec.past_unit += u64::from(h.channel == Channel::Parity);
             return Ok(());
         }
         let other = self.storage() - self.slots[index].storage();
@@ -485,12 +538,32 @@ impl Window {
     }
     fn insert(&mut self, index: usize, h: Header, payload: &[u8], now: u64) -> Result<()> {
         let slot = &mut self.slots[index];
+        let mut arrived_q = false;
         if h.channel == Channel::Video {
             slot.seen_end = slot.seen_end.max(h.part + 1);
             slot.append(h, payload, now)?;
         } else {
-            let (count, row) = crate::fec::validate(payload, h.part, h.parts)?;
-            slot.seen_end = slot.seen_end.max(h.part + count);
+            let (lane, row) =
+                crate::fec::Stripe::parse(payload, h.part, h.parts, self.striped_fec)?;
+            let striped = payload[1] & crate::fec::STRIPED != 0;
+            ensure!(
+                *slot.striped.get_or_insert(striped) == striped,
+                "mixed FEC layouts"
+            );
+            self.fec.striped_received += u64::from(striped);
+            // Observed arrival order, including any network reordering.
+            arrived_q = row == 1;
+            if arrived_q && slot.seen_end.saturating_sub(lane.end()) >= crate::fec::GROUP {
+                self.fec.crossed_q += 1;
+            }
+            self.fec.arrival_peak_us = self
+                .fec
+                .arrival_peak_us
+                .max(now.saturating_sub(slot.started));
+            slot.seen_end = slot.seen_end.max(lane.end());
+            if slot.cursor >= lane.end() {
+                return Ok(());
+            }
             let i = if let Some(i) = slot.parity.iter().position(|p| p.header.part == h.part) {
                 i
             } else {
@@ -499,18 +572,42 @@ impl Window {
                 }
                 slot.parity.push_back(Parity {
                     header: h,
+                    lane,
                     rows: [None, None],
                 });
                 slot.parity.len() - 1
             };
             let rows = &mut slot.parity[i].rows;
             if let Some(previous) = &rows[row] {
-                ensure!(previous.as_slice() == payload, "conflicting FEC duplicate");
+                ensure!(previous[2..] == payload[2..], "conflicting FEC duplicate");
             } else {
-                rows[row] = Some(payload.to_vec());
+                let mut symbol = payload.to_vec();
+                symbol[1] = row as u8;
+                rows[row] = Some(symbol);
             }
         }
-        slot.fix(now, &mut self.recovered)
+        if !slot.parity.is_empty() {
+            let before = self.recovered.len();
+            slot.fix(now, &mut self.recovered)?;
+            if self.recovered.len() > before {
+                let fixed = (self.recovered.len() - before) as u64;
+                if slot.striped == Some(true) {
+                    self.fec.striped_fixed += fixed;
+                }
+                if !slot.nacked {
+                    self.fec.fixed_before_nack += fixed;
+                }
+                // Count only repairs triggered by the arrival of Q itself.
+                if arrived_q {
+                    self.fec.fixed_on_q += (self.recovered.len() - before) as u64;
+                }
+                self.fec.recovery_peak_us = self
+                    .fec
+                    .recovery_peak_us
+                    .max(now.saturating_sub(slot.started));
+            }
+        }
+        Ok(())
     }
     pub fn ready(&mut self) -> Option<Complete> {
         self.ready_timed().map(|(unit, _)| unit)
@@ -521,6 +618,9 @@ impl Window {
             return None;
         }
         let mut slot = self.slots.pop_front().unwrap();
+        if slot.fec_helped && !slot.nacked {
+            self.fec.units_without_nack += 1;
+        }
         self.floor = Some(slot.header.frame);
         self.next = Some(slot.header.frame.wrapping_add(1));
         if slot.header.keyframe {
@@ -557,13 +657,42 @@ impl Window {
             return Some(due);
         }
         let measured = path();
-        if let Some((rtt @ 1..=1500, jitter @ 0..=500)) = measured {
+        // A long run has drained down to one observed hole. The previous
+        // page may not even have included it. Advance one feedback wake
+        // only after actual progress, never on a stationary or guessed gap.
+        if let Some((rtt @ 2_001..=12_000, jitter @ 0..=2_000)) = measured {
+            if let Some(head) = self.slots.front().filter(|s| {
+                Some(s.header.frame) == self.next
+                    && s.continued
+                    && s.single_due.is_some()
+                    && self
+                        .repair_cursor
+                        .is_some_and(|(frame, next)| frame == s.header.frame && s.cursor >= next)
+            }) {
+                let at = last_nack.saturating_add((rtt.div_ceil(2) + jitter).max(2_000));
+                if head.repair_at().is_some_and(|t| t <= at)
+                    && at.saturating_add(rtt + jitter * 2 + 3_000) < head.deadline
+                {
+                    return Some(due.max(at));
+                }
+            }
+        }
+        let continuation = match measured {
+            Some((rtt @ 1..=1500, jitter @ 0..=500)) => Some((rtt + 2 * jitter).max(1000)),
+            // Only page two of an observed hole run. It requests new parts,
+            // so it need not wait for the full first repair round trip.
+            Some((rtt @ 1501..=6000, jitter @ 0..=1000)) => {
+                Some((rtt.div_ceil(2) + jitter).max(2000))
+            }
+            _ => None,
+        };
+        if let Some(interval) = continuation {
             if let Some(head) = self
                 .slots
                 .front()
                 .filter(|s| s.has_continuation(self.repair_cursor))
             {
-                let earliest = last_nack.saturating_add((rtt + 2 * jitter).max(1000));
+                let earliest = last_nack.saturating_add(interval);
                 if head.repair_at().is_some_and(|at| at <= earliest) {
                     return Some(due.max(earliest));
                 }
@@ -671,6 +800,40 @@ mod tests {
             generation: 1,
             budget_10ms: 0,
         }
+    }
+    #[test]
+    fn striped_parity_never_mixes_layouts_or_counts_a_late_fix_as_early() {
+        let mut w = Window::new(100_000).unwrap();
+        let packet = |part| Header {
+            parts: 20,
+            ..h(1, part, true)
+        };
+        let row = Header {
+            channel: Channel::Parity,
+            ..packet(0)
+        };
+        let mut p = crate::fec::encode(10, 0, 1, |_| b"x").unwrap();
+        p[1] |= crate::fec::STRIPED;
+        assert!(w.push(row, &p, 10).is_err());
+        w.striped_fec = true;
+        w.push(row, &p, 11).unwrap();
+        w.push(row, &p, 12).unwrap();
+        assert!(w.slots[0].awaiting_parity());
+        w.push(packet(0), b"x", 13).unwrap();
+        assert!(!w.slots[0].awaiting_parity());
+        p[4] ^= 1;
+        assert!(w.push(row, &p, 14).is_err());
+        p[1] = 0;
+        assert!(w.push(row, &p, 15).is_err());
+        w.note_nack(&[packet(2).sequence]);
+        for i in 1..20 {
+            if i != 2 {
+                w.push(packet(i), b"x", 100).unwrap();
+            }
+        }
+        assert_eq!(w.ready().unwrap().bytes, vec![b'x'; 20]);
+        assert_eq!(w.fec.striped_fixed, 1);
+        assert_eq!((w.fec.fixed_before_nack, w.fec.units_without_nack), (0, 0));
     }
     #[test]
     fn burst_expiry_is_bounded_and_cancelled_by_partial_progress() {
@@ -883,6 +1046,24 @@ mod tests {
             .is_err());
     }
     #[test]
+    fn fec_timing_distinguishes_open_and_retired_units() {
+        let mut w = Window::new(100_000).unwrap();
+        let p = Header {
+            channel: Channel::Parity,
+            ..h(1, 0, true)
+        };
+        let row = crate::fec::encode(3, 0, 1, |_| b"x").unwrap();
+        w.push(h(1, 0, true), b"x", 10).unwrap();
+        w.push(h(1, 2, true), b"x", 20).unwrap();
+        w.push(p, &row, 710).unwrap();
+        w.push(p, &row, 810).unwrap();
+        assert_eq!(w.ready().unwrap().bytes, b"xxx");
+        w.push(p, &row, 2010).unwrap();
+        assert_eq!((w.fec.received, w.fec.past_unit), (3, 2));
+        assert_eq!((w.fec.arrival_peak_us, w.fec.recovery_peak_us), (700, 700));
+    }
+
+    #[test]
     fn parity_before_data_repairs_two_losses_and_records_only_real_recovered_sequences() {
         let mut w = Window::new(10_000).unwrap();
         let key = h(1, 0, true);
@@ -1057,6 +1238,75 @@ mod tests {
         w.require_keyframe();
         assert_eq!(w.repair_cursor, None);
     }
+    #[test]
+    fn final_hole_after_a_paged_burst_advances_once_without_extending_expiry() {
+        let mut w = Window::new(100_000).unwrap();
+        for i in 0..3 {
+            w.push(h(1, i, true), b"x", 0).unwrap();
+        }
+        w.ready().unwrap();
+        let part = |i| Header {
+            parts: 19,
+            sequence: 100 + u32::from(i),
+            ..h(2, i, false)
+        };
+        w.push(part(18), b"x", 10).unwrap();
+        let deadline = w.next_deadline_us();
+        let mut last = 0;
+        for now in [2100, 5100] {
+            assert_eq!(w.poll_repair(now, None, &mut last).1, 8);
+        }
+        let path = || Some((5000, 500));
+        assert_eq!(w.repair_wake(last, path), Some(11100));
+        for i in 0..17 {
+            w.push(part(i), b"x", 6200).unwrap();
+        }
+        assert_eq!(w.repair_wake(last, || None), Some(15100));
+        assert_eq!(w.repair_wake(last, path), Some(8100));
+        let (page, n) = w.poll_repair(8100, Some(8100), &mut last);
+        assert_eq!((page[0], n), (117, 1));
+        assert_eq!(w.repair_wake(last, path), Some(14100));
+        assert_eq!(w.next_deadline_us(), deadline);
+        w.push(part(17), b"x", 9000).unwrap();
+        assert!(w.ready().is_some());
+        assert_eq!(w.repair_wake(last, path), None);
+    }
+
+    #[test]
+    fn jitter_bounded_continuation_advances_only_the_observed_head_once() {
+        let mut w = Window::new(100_000).unwrap();
+        for i in 0..3 {
+            w.push(h(1, i, true), b"x", 0).unwrap();
+        }
+        w.ready().unwrap();
+        w.push(
+            Header {
+                parts: 30,
+                sequence: 118,
+                ..h(2, 18, false)
+            },
+            b"x",
+            10,
+        )
+        .unwrap();
+        let mut last = 0;
+        assert_eq!(w.poll_repair(2100, None, &mut last).1, 8);
+        let deadline = w.next_deadline_us();
+        assert_eq!(w.repair_wake(last, || Some((6001, 500))), Some(last + 7001));
+        assert_eq!(
+            w.repair_wake(last, || Some((3800, 1001))),
+            Some(last + 5802)
+        );
+        let path = || Some((3800, 600));
+        assert_eq!(w.repair_wake(last, path), Some(4600));
+        assert_eq!(
+            w.poll_repair(4600, Some(4600), &mut last).0,
+            [100, 108, 109, 110, 111, 112, 113, 114]
+        );
+        assert_eq!(w.repair_wake(last, path), Some(9600));
+        assert_eq!(w.next_deadline_us(), deadline);
+    }
+
     #[test]
     fn fast_continuation_is_once_per_head_and_requires_an_observed_ninth_hole() {
         let mut w = Window::new(100_000).unwrap();

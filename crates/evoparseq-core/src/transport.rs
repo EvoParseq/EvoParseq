@@ -241,6 +241,20 @@ impl std::fmt::Display for Unreachable {
 }
 impl std::error::Error for Unreachable {}
 impl Endpoint {
+    // Match only the actual selected socket. A wildcard or a relay's public
+    // address cannot identify the adapter carrying this media session.
+    #[cfg(any(windows, all(target_os = "linux", feature = "linux-client")))]
+    pub(crate) fn media_ip(&self) -> Option<std::net::IpAddr> {
+        let pair = self.agent.get_selected_candidate_pair()?;
+        let local = &pair.local;
+        let ip = if local.candidate_type() == CandidateType::Relay {
+            local.related_address()?.address.parse().ok()?
+        } else {
+            local.get_conn()?.local_addr().ok()?.ip()
+        };
+        (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
+    }
+
     pub(crate) fn secure(
         &mut self,
         protection: Option<&Arc<crate::signaling::Protection>>,

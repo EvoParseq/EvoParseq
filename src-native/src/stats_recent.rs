@@ -75,7 +75,11 @@ impl Recent {
         std::array::from_fn(|i| {
             let count = points[i].0.checked_sub(old.points[i].0)?;
             let total = points[i].1.checked_sub(old.points[i].1)?;
-            (count > 0).then(|| total as f64 / count as f64 / 1e6)
+            if count == 0 {
+                None
+            } else {
+                Some(total as f64 / count as f64 / 1e6)
+            }
         })
     }
 }

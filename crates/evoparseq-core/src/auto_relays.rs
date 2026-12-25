@@ -489,65 +489,6 @@ impl Inbox {
     }
 }
 
-#[cfg(test)]
-mod permitted_client_tests {
-    use super::*;
-    #[test]
-    fn authenticated_clients_share_one_admission_and_preserve_distinct_pins() {
-        let host = crate::secure::Identity::generate();
-        let first = crate::secure::Identity::generate();
-        let second = crate::secure::Identity::generate();
-        let stranger = crate::secure::Identity::generate();
-        let host_peer = host.public.clone();
-        let mut mailbox = Mailbox::empty(host.keys.clone(), first.public.nostr, false);
-        mailbox.protection = Some(Arc::new(super::super::Protection {
-            identity: host.into(),
-            peer: first.public.clone(),
-        }));
-        let mut inbox = Inbox::Manual(Box::new(mailbox));
-        inbox.permit_clients(&[second.public.to_string()]).unwrap();
-        let signal = Signal::new(session_id().unwrap(), Body::Discover).unwrap();
-        let unseal = |inbox: &mut Inbox, identity: &crate::secure::Identity| {
-            let event = super::super::protected_seal(identity, &host_peer, &signal).unwrap();
-            inbox
-                .mailbox_mut()
-                .unseal_signal(&event, unix_seconds().unwrap())
-        };
-        assert!(unseal(&mut inbox, &stranger).is_err());
-        let accepted = unseal(&mut inbox, &first).unwrap();
-        inbox.select_sender(&accepted).unwrap();
-        inbox.lock_client(true);
-        let other = unseal(&mut inbox, &second).unwrap();
-        assert!(inbox.select_sender(&other).is_err());
-        assert_eq!(
-            inbox.protection().unwrap().peer.to_string(),
-            first.public.to_string()
-        );
-        inbox.lock_client(false);
-        inbox.select_sender(&other).unwrap();
-        assert_eq!(
-            inbox.protection().unwrap().peer.to_string(),
-            second.public.to_string()
-        );
-        inbox.lock_client(true);
-        assert!(inbox.select_sender(&accepted).is_err());
-        let serialized = serde_json::to_string(&other).unwrap();
-        assert!(!serialized.contains("authenticated_peer"));
-        assert!(serde_json::from_str::<Signal>(&serialized)
-            .unwrap()
-            .authenticated_peer
-            .is_none());
-        let mut duplicates = vec![first.public.to_string(); crate::config::MAX_PEERS];
-        assert!(crate::config::validate_peers(&second.public.to_string(), &duplicates).is_err());
-        duplicates.truncate(1);
-        assert!(crate::config::validate_peers(&first.public.to_string(), &duplicates).is_err());
-        assert!(crate::config::validate_peers("invalid", &duplicates).is_err());
-        assert!(
-            crate::config::validate_peers(&first.public.to_string(), &["invalid".into()]).is_err()
-        );
-    }
-}
-
 #[derive(Clone, Default)]
 struct Network {
     #[cfg(test)]
@@ -2150,4 +2091,63 @@ impl AutoMailbox {
 struct FixtureNetwork {
     addresses: BTreeMap<String, std::net::SocketAddr>,
     connector: tokio_tungstenite::Connector,
+}
+
+#[cfg(test)]
+mod permitted_client_tests {
+    use super::*;
+    #[test]
+    fn authenticated_clients_share_one_admission_and_preserve_distinct_pins() {
+        let host = crate::secure::Identity::generate();
+        let first = crate::secure::Identity::generate();
+        let second = crate::secure::Identity::generate();
+        let stranger = crate::secure::Identity::generate();
+        let host_peer = host.public.clone();
+        let mut mailbox = Mailbox::empty(host.keys.clone(), first.public.nostr, false);
+        mailbox.protection = Some(Arc::new(super::super::Protection {
+            identity: host.into(),
+            peer: first.public.clone(),
+        }));
+        let mut inbox = Inbox::Manual(Box::new(mailbox));
+        inbox.permit_clients(&[second.public.to_string()]).unwrap();
+        let signal = Signal::new(session_id().unwrap(), Body::Discover).unwrap();
+        let unseal = |inbox: &mut Inbox, identity: &crate::secure::Identity| {
+            let event = super::super::protected_seal(identity, &host_peer, &signal).unwrap();
+            inbox
+                .mailbox_mut()
+                .unseal_signal(&event, unix_seconds().unwrap())
+        };
+        assert!(unseal(&mut inbox, &stranger).is_err());
+        let accepted = unseal(&mut inbox, &first).unwrap();
+        inbox.select_sender(&accepted).unwrap();
+        inbox.lock_client(true);
+        let other = unseal(&mut inbox, &second).unwrap();
+        assert!(inbox.select_sender(&other).is_err());
+        assert_eq!(
+            inbox.protection().unwrap().peer.to_string(),
+            first.public.to_string()
+        );
+        inbox.lock_client(false);
+        inbox.select_sender(&other).unwrap();
+        assert_eq!(
+            inbox.protection().unwrap().peer.to_string(),
+            second.public.to_string()
+        );
+        inbox.lock_client(true);
+        assert!(inbox.select_sender(&accepted).is_err());
+        let serialized = serde_json::to_string(&other).unwrap();
+        assert!(!serialized.contains("authenticated_peer"));
+        assert!(serde_json::from_str::<Signal>(&serialized)
+            .unwrap()
+            .authenticated_peer
+            .is_none());
+        let mut duplicates = vec![first.public.to_string(); crate::config::MAX_PEERS];
+        assert!(crate::config::validate_peers(&second.public.to_string(), &duplicates).is_err());
+        duplicates.truncate(1);
+        assert!(crate::config::validate_peers(&first.public.to_string(), &duplicates).is_err());
+        assert!(crate::config::validate_peers("invalid", &duplicates).is_err());
+        assert!(
+            crate::config::validate_peers(&first.public.to_string(), &["invalid".into()]).is_err()
+        );
+    }
 }

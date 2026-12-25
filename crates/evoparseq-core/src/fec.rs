@@ -4,6 +4,87 @@
 use anyhow::{ensure, Result};
 pub const GROUP: u16 = 10;
 pub const OVERHEAD: usize = 4;
+// Optional extension. The original packets stay in sequence order. Only
+// the mapping of parity symbols changes, within a single transport unit.
+pub(crate) const STRIPED: u8 = 0x80;
+pub(crate) const BAND: u16 = 4 * GROUP;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stripe {
+    pub start: u16,
+    pub stride: u16,
+    pub count: u16,
+}
+
+impl Stripe {
+    // Keep the existing single unprotected remainder, so neither the
+    // number of parity datagrams nor their maximum width increases.
+    fn band(part: u16, parts: u16) -> Option<(u16, u16, u16)> {
+        let start = part / BAND * BAND;
+        let end = start
+            .saturating_add(BAND)
+            .min(parts - u16::from(parts % GROUP == 1));
+        if part >= end {
+            return None;
+        }
+        Some((start, end, (end - start).div_ceil(GROUP)))
+    }
+
+    fn lane(first: u16, end: u16, stride: u16) -> Self {
+        Self {
+            start: first,
+            stride,
+            count: (end - first).div_ceil(stride),
+        }
+    }
+
+    pub fn end(self) -> u16 {
+        self.start + (self.count - 1) * self.stride + 1
+    }
+
+    // Generate a row immediately after its last original was sent.
+    pub fn finishing(sent: u16, parts: u16) -> Option<Self> {
+        let last = sent.checked_sub(1)?;
+        let (base, end, stride) = Self::band(last, parts)?;
+        if sent <= end - stride {
+            return None;
+        }
+        Some(Self::lane(base + (last - base) % stride, end, stride))
+    }
+
+    pub fn parse(payload: &[u8], start: u16, parts: u16, enabled: bool) -> Result<(Self, usize)> {
+        if payload.get(1).is_none_or(|b| b & STRIPED == 0) {
+            let (count, row) = validate(payload, start, parts)?;
+            return Ok((
+                Self {
+                    start,
+                    stride: 1,
+                    count,
+                },
+                row,
+            ));
+        }
+        ensure!(
+            enabled
+                && parts >= 12
+                && payload.len() > OVERHEAD
+                && payload.len() <= crate::protocol::MAX_PAYLOAD,
+            "invalid striped FEC payload"
+        );
+        let (base, end, stride) =
+            Self::band(start, parts).ok_or_else(|| anyhow::anyhow!("invalid FEC band"))?;
+        let lane = Self::lane(start, end, stride);
+        let row = payload[1] ^ STRIPED;
+        ensure!(
+            row < 2
+                && start - base < stride
+                && (2..=GROUP).contains(&lane.count)
+                && lane.count == u16::from(payload[0]),
+            "invalid FEC lane"
+        );
+        Ok((lane, usize::from(row)))
+    }
+}
 const fn tables() -> ([u8; 512], [u8; 256]) {
     let mut exp = [0; 512];
     let mut log = [0; 256];
@@ -205,6 +286,48 @@ pub fn recover<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stripe_partition_preserves_the_parity_budget_for_every_tail() {
+        for parts in 12..=161u16 {
+            let mut visits = vec![0; usize::from(parts)];
+            let mut rows = 0;
+            for sent in 1..=parts {
+                let Some(lane) = Stripe::finishing(sent, parts) else {
+                    continue;
+                };
+                assert_eq!(sent, lane.end());
+                for i in 0..lane.count {
+                    visits[usize::from(lane.start + i * lane.stride)] += 1;
+                }
+                for row in 0..2 {
+                    let payload = [lane.count as u8, STRIPED | row, 0, 1, 7];
+                    assert_eq!(
+                        Stripe::parse(&payload, lane.start, parts, true).unwrap(),
+                        (lane, row as usize)
+                    );
+                    assert!(Stripe::parse(&payload, lane.start, parts, false).is_err());
+                }
+                rows += 1;
+            }
+            if parts % GROUP == 1 {
+                assert_eq!(visits.pop(), Some(0));
+            }
+            assert!(visits.iter().all(|&n| n == 1));
+            let row_bytes = crate::protocol::HEADER + 64 + OVERHEAD + 1064;
+            assert_eq!(wire_cost(parts, 2, |_| 1064), rows * 2 * row_bytes);
+        }
+        assert!(Stripe::finishing(0, 40).is_none());
+        for (start, parts, count, row) in [
+            (0, 40, 9, 0),
+            (0, 40, 10, 2),
+            (4, 40, 9, 1),
+            (40, 41, 2, 0),
+            (0, 11, 10, 0),
+            (1, 12, 7, 0),
+        ] {
+            assert!(Stripe::parse(&[count, STRIPED | row, 0, 0, 1], start, parts, true).is_err());
+        }
+    }
     #[test]
     fn field_tables_match_polynomial_arithmetic() {
         for a in 0..=255u8 {
