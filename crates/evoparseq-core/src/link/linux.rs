@@ -58,7 +58,7 @@ fn interface(ip: IpAddr) -> Option<(u32, PathBuf)> {
 }
 
 // A scan can span multiple one-second adapter samples. Refresh the hint
-// only from those existing samples, with a bound if the end event is lost.
+// on existing ACKs only, with a bound if the end event is lost.
 // The fast feedback path consumes just the edge, with no clock query.
 struct ScanState {
     edge: AtomicBool,

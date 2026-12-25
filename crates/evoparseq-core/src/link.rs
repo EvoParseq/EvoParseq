@@ -96,11 +96,39 @@ pub(crate) enum Condition {
     Congested,
 }
 
+// The wire bit represents start, progress and end. Merge overlapping hints
+// so the closing edge cannot discard a stall from the same interval.
+#[derive(Default)]
+pub(crate) struct ScanWindow {
+    from: u64,
+    until: u64,
+}
+
+impl ScanWindow {
+    pub fn covers(&self, at: u64) -> bool {
+        (self.from..self.until).contains(&at)
+    }
+
+    pub fn note(&mut self, now: u64, feedback_rtt: Option<u64>) {
+        // A remote hint may trail a returning ACK. Allow one measured
+        // short baseline RTT, never the inflated RTT across the outage.
+        // Local events and unknown paths have no look-back allowance.
+        let allowance = feedback_rtt.filter(|&us| us <= 25_000).unwrap_or_default();
+        let start = now.saturating_sub(allowance);
+        self.from = if self.covers(now) {
+            self.from.min(start)
+        } else {
+            start
+        };
+        self.until = now.saturating_add(500_000);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Path {
     peer: Medium,
     expires: u64,
-    scan_at: Option<u64>,
+    scan: ScanWindow,
     discard_until: u64,
     pub fec_until: u64,
     #[cfg(any(all(windows, feature = "host-capture"), test))]
@@ -152,14 +180,10 @@ impl FecSample {
 
 impl Path {
     pub(crate) fn recent_scan(&self, at: u64) -> bool {
-        // Also queried at a historical delivery gap. A later notification
-        // cannot establish that the earlier gap overlapped a scan.
-        self.scan_at
-            .and_then(|start| at.checked_sub(start))
-            .is_some_and(|age| age < 500_000)
+        self.scan.covers(at)
     }
 
-    pub fn observe(&mut self, observation: Observation, now: u64) {
+    pub fn observe(&mut self, observation: Observation, now: u64, baseline: Option<u64>) {
         let local = observation.local;
         if let Some(remote) = observation.remote {
             #[cfg(any(all(windows, feature = "host-capture"), test))]
@@ -172,12 +196,13 @@ impl Path {
             }
         }
         let remote = observation.remote.unwrap_or_default();
-        if (local.scan && local.medium == Medium::Wifi)
-            || (remote.scan && remote.medium == Medium::Wifi)
-        {
-            self.scan_at = Some(now);
+        let peer_scan = remote.scan && remote.medium == Medium::Wifi;
+        if (local.scan && local.medium == Medium::Wifi) || peer_scan {
+            self.scan.note(now, if peer_scan { baseline } else { None });
             log::info!(target:crate::diagnostics::TARGET,
                 "wifi_scan hint_received local={} peer={}", local.scan, remote.scan);
+        } else if remote.medium == Medium::Wired && local.medium != Medium::Wifi {
+            self.scan = ScanWindow::default();
         }
         if local.discards || remote.discards {
             self.discard_until = now.saturating_add(1_000_000);
@@ -341,14 +366,27 @@ mod tests {
             }),
             ..Observation::default()
         };
-        path.observe(hint, 100);
+        path.observe(hint, 100, Some(10));
         assert!(!path.recent_scan(101));
         hint.remote.as_mut().unwrap().medium = Medium::Wifi;
-        path.observe(hint, 200);
+        path.observe(hint, 200, None);
         assert!(!path.recent_scan(199));
         assert!(path.recent_scan(200));
         assert!(path.recent_scan(500_199));
         assert!(!path.recent_scan(500_200));
+        path.observe(hint, 900_000, Some(3_000));
+        path.observe(hint, 950_000, Some(3_000));
+        assert!(!path.recent_scan(896_999));
+        assert!(path.recent_scan(897_000));
+        assert!(path.recent_scan(1_449_999));
+        assert!(!path.recent_scan(1_450_000));
+        path.observe(hint, 2_000_000, Some(100_000));
+        assert!(!path.recent_scan(1_999_999));
+        assert!(!path.recent_scan(900_000));
+        assert!(path.recent_scan(2_000_000));
+        hint.remote.as_mut().unwrap().medium = Medium::Wired;
+        path.observe(hint, 2_000_001, Some(3_000));
+        assert!(!path.recent_scan(2_000_001));
     }
 
     #[test]
@@ -366,7 +404,9 @@ mod tests {
                 remote: None,
             },
             1,
+            Some(3_000),
         );
+        assert!(!path.recent_scan(0));
         assert_eq!(
             path.evaluate(10, Medium::Wifi, false, false, false),
             Unremarkable
@@ -385,6 +425,7 @@ mod tests {
                 }),
             },
             30,
+            None,
         );
         assert_eq!(
             path.evaluate(40, Medium::Wired, false, false, false),

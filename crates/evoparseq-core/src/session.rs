@@ -833,7 +833,8 @@ fn negotiated_scan_ack_can_replace_a_lost_key_without_overriding_an_inflight_key
         ] {
             controller.sent(seq, 1000, sent).unwrap();
             ack.observe(seq);
-            let signal = (seq == 1).then_some(Signal {
+            // The closing edge arrives after the stall and before the retry.
+            let signal = (seq == 1 || seq == 3).then_some(Signal {
                 medium,
                 scan: medium == Medium::Wifi,
                 ..Default::default()
@@ -2157,7 +2158,7 @@ struct ReceiveTiming {
 // slide the normal retry deadline or consume AV1's full-picture retry budget.
 #[derive(Default)]
 struct ScanRetry {
-    edge: Option<u64>,
+    window: crate::link::ScanWindow,
     stalled: Option<u64>,
 }
 
@@ -2166,26 +2167,23 @@ impl ScanRetry {
         if signal.medium != crate::link::Medium::Wifi {
             *self = Self::default();
         } else if signal.scan {
-            // A later scan must never claim an earlier, unrelated gap.
-            self.stalled = None;
-            self.edge = Some(now);
+            self.window.note(now, None);
+            // A progress or completion report must not erase a measured
+            // interruption. A disjoint scan cannot inherit it.
+            self.stalled = self.stalled.filter(|&t| self.window.covers(t));
         }
     }
 
     fn stall(&mut self, now: u64) {
-        self.stalled = self
-            .edge
-            .filter(|&edge| now >= edge && now - edge < 500_000)
-            .map(|_| now);
+        self.stalled = self.window.covers(now).then_some(now);
     }
 
     fn take(&mut self, now: u64, last_request: u64, newest: u64) -> bool {
-        let Some((edge, stalled)) = self.edge.zip(self.stalled) else {
+        let Some(stalled) = self.stalled else {
             return false;
         };
         if last_request == 0
-            || stalled < edge
-            || !(edge..edge.saturating_add(500_000)).contains(&now)
+            || !self.window.covers(now)
             || now.saturating_sub(stalled) > 250_000
             || !(32_000..80_000).contains(&now.saturating_sub(last_request))
             || newest <= last_request
@@ -2504,12 +2502,41 @@ fn wifi_retry_needs_both_signals_and_fresh_progress_without_a_new_timer() {
 }
 
 #[test]
+fn scan_progress_and_completion_preserve_one_pending_retry() {
+    let wifi = crate::link::Signal {
+        medium: crate::link::Medium::Wifi,
+        scan: true,
+        ..Default::default()
+    };
+    let mut retry = ScanRetry::default();
+    retry.observe(1, wifi);
+    retry.stall(460_000);
+    retry.observe(470_000, wifi); // progress
+    retry.observe(490_000, wifi); // completion
+    assert_eq!(retry.stalled, Some(460_000));
+    assert!(retry.take(501_000, 460_000, 501_000));
+    retry.observe(502_000, wifi);
+    assert!(!retry.take(503_000, 460_000, 503_000));
+
+    retry.stall(990_000);
+    retry.observe(1_002_000, wifi); // no overlap, old gap still under 250 ms
+    assert!(retry.stalled.is_none());
+    assert!(!retry.take(1_030_000, 990_000, 1_030_000));
+}
+
+#[test]
 fn wifi_retry_expires_on_time_or_adapter_change() {
     use crate::link::{Medium, Signal};
-    let mut s = ScanRetry {
-        edge: Some(1),
-        stalled: Some(460_000),
-    };
+    let mut s = ScanRetry::default();
+    s.observe(
+        1,
+        Signal {
+            medium: Medium::Wifi,
+            scan: true,
+            ..Default::default()
+        },
+    );
+    s.stall(460_000);
     assert!(!s.take(500_001, 460_000, 500_000));
     s.observe(
         705_000,

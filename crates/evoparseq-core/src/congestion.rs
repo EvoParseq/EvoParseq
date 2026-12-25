@@ -715,7 +715,7 @@ impl Controller {
                 ordered = false;
             }
         }
-        self.path.observe(observation, now);
+        self.path.observe(observation, now, self.min_rtt);
         let mut flight = Flight::default();
         let horizon = self.rtt.saturating_mul(3).max(100_000);
         let mut sample = None;
@@ -2245,7 +2245,7 @@ mod link_tests {
     fn scan_resumption_only_shortens_idr_backoff_after_verified_delivery() {
         for medium in [Medium::Wifi, Medium::Wired, Medium::Unknown] {
             let mut c = Controller::new(50_000_000, 0).unwrap();
-            c.path.observe(observed(medium, true, false, 0), 1);
+            c.path.observe(observed(medium, true, false, 0), 1, None);
             c.recovery.sample(1, 4_000, Some(3_000));
             assert_eq!(c.restored_delivery(1), None);
             c.recovery.sample(120_001, 116_000, Some(3_000));
@@ -2268,19 +2268,35 @@ mod link_tests {
     }
 
     #[test]
+    fn late_remote_hint_preserves_a_gap_only_within_a_measured_feedback_rtt() {
+        for (lag, expected) in [(0, true), (2_000, true), (2_001, false)] {
+            let mut c = Controller::new(50_000_000, 0).unwrap();
+            let base = Some(2_000);
+            c.recovery.sample(0, 3_000, base);
+            c.recovery.sample(100_000, 100_000, base);
+            let hint = observed(Medium::Wifi, true, false, 0);
+            c.path.observe(hint, 100_000 + lag, base);
+            c.recovery.sample(103_000, 3_000, base);
+            c.path.observe(hint, 105_000, base);
+            c.recovery.sample(107_000, 3_000, base);
+            assert_eq!(c.restored_delivery(107_000), expected.then_some(100_000));
+        }
+    }
+
+    #[test]
     fn scan_late_notification_never_revives_old_gaps_or_idle_sources() {
         let mut c = Controller::new(50_000_000, 0).unwrap();
         c.recovery.sample(0, 3_000, Some(2_000));
         c.recovery.sample(100_000, 100_000, Some(2_000));
         c.path
-            .observe(observed(Medium::Wifi, true, false, 0), 102_000);
+            .observe(observed(Medium::Wifi, true, false, 0), 102_000, None);
         c.recovery.sample(103_000, 3_000, Some(2_000));
         c.recovery.sample(107_000, 3_000, Some(2_000));
         assert_eq!(c.recovery.scan_resume(107_000), Some(100_000));
         assert_eq!(c.restored_delivery(107_000), None);
         assert_eq!(c.recovery.scan_gap(600_001), None);
         c.path
-            .observe(observed(Medium::Wifi, true, false, 0), 610_000);
+            .observe(observed(Medium::Wifi, true, false, 0), 610_000, Some(2_000));
         for now in [615_000, 620_000, 625_000] {
             c.recovery.sample(now, 3_000, Some(2_000));
             assert_eq!(c.restored_delivery(now), None);
@@ -2295,7 +2311,8 @@ mod link_tests {
         c.variation = 800;
         c.rate = c.cap;
         for medium in [Medium::Wifi, Medium::Wired] {
-            c.path.observe(observed(medium, true, false, 0), 100);
+            c.path
+                .observe(observed(medium, true, false, 0), 100, c.min_rtt);
             assert!(!c.stripe_budget(200, 16666, 1064, 57));
         }
         c.last_cluster = Some(210);
@@ -2349,12 +2366,12 @@ mod link_tests {
         c.parity_rows = 2;
         c.last_cluster = Some(500_000);
         let sample = observed(Medium::Wifi, false, false, 0);
-        c.path.observe(sample, 0);
+        c.path.observe(sample, 0, c.min_rtt);
         for _ in 0..64 {
             c.parity_sent();
         }
         assert_eq!(c.unit_rows(540_000, 32, false, 16_666), 2);
-        c.path.observe(sample, 540_000);
+        c.path.observe(sample, 540_000, c.min_rtt);
         assert_eq!(c.unit_rows(540_000, 32, false, 16_666), 1);
         assert_eq!(c.unit_rows(540_000, 32, true, 16_666), 2);
         assert_eq!(c.unit_rows(540_000, 32, false, 6000), 2);
@@ -2364,7 +2381,7 @@ mod link_tests {
         assert_eq!(c.unit_rows(580_000, 32, false, 16_666), 2);
         assert_eq!(c.unit_rows(610_000, 32, false, 16_666), 1);
         c.path
-            .observe(observed(Medium::Wifi, false, false, 1), 610_001);
+            .observe(observed(Medium::Wifi, false, false, 1), 610_001, c.min_rtt);
         assert_eq!(c.unit_rows(610_001, 32, false, 16_666), 2);
     }
 
@@ -2526,7 +2543,7 @@ mod link_tests {
         assert_eq!(c.growth(500_000, Some(54_000)), 500_000);
         c.rtt = 51_000;
         c.path
-            .observe(observed(Medium::Other, false, true, 0), 500_000);
+            .observe(observed(Medium::Other, false, true, 0), 500_000, c.min_rtt);
         assert_eq!(c.growth(500_000, Some(54_000)), 500_000);
         assert_eq!(c.growth(1_500_000, Some(54_000)), 800_000);
         assert_eq!(c.growth(5_000_000, Some(54_000)), 500_000);

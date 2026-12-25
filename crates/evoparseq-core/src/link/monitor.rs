@@ -58,6 +58,8 @@ pub(crate) struct Monitor {
     adapter: Option<os::Adapter>,
     #[cfg(target_os = "linux")]
     scans: Option<os::ScanEvents>,
+    #[cfg(target_os = "linux")]
+    refresh_scan_at: Option<u64>,
     previous: Reading,
     sampled_at: Option<u64>,
     next_report: u64,
@@ -113,6 +115,20 @@ impl Monitor {
         if edge && self.recent(now) && signal.medium == super::Medium::Wifi {
             signal.scan = true;
             log::info!(target:crate::diagnostics::TARGET,"link_sample medium=Wifi scan_event=true");
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // The one-second adapter sample is slower than the 500 ms hint.
+            // Refresh only on an ACK already going out, with no extra wakeup.
+            if self.refresh_scan_at.is_some_and(|at| now >= at) {
+                self.refresh_scan_at = None;
+                signal.scan |= signal.medium == super::Medium::Wifi
+                    && self.recent(now)
+                    && self.scans.as_ref().and_then(os::ScanEvents::sample) == Some(true);
+            }
+            if signal.scan {
+                self.refresh_scan_at = Some(now.saturating_add(400_000));
+            }
         }
         signal
     }
@@ -342,6 +358,10 @@ mod tests {
         start();
         assert!(link.report(300_000).unwrap().scan);
         assert!(!link.pending_start(300_001, Some(300_001)));
+        assert!(link.report(699_999).is_none());
+        assert!(link.report(700_000).unwrap().scan);
+        assert!(link.report(700_001).is_none());
+        assert!(!link.pending_start(700_001, Some(700_001)));
     }
 
     #[tokio::test]
