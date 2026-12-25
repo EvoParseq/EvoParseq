@@ -234,6 +234,7 @@ impl Evidence {
 struct DeliveryRecovery {
     previous: Option<u64>,
     stalls: crate::link::Interruptions,
+    delayed_at: Option<u64>,
     clean_since: Option<u64>,
 }
 
@@ -245,20 +246,38 @@ impl DeliveryRecovery {
         let previous = self.previous.replace(now);
         let Some(base @ 1..=25_000) = baseline else {
             self.clean_since = None;
+            self.delayed_at = None;
             return;
         };
         let gap = now.saturating_sub(previous.unwrap_or(now));
         if rtt > base + 5_000 || gap > 50_000 {
             self.clean_since = None;
             if gap >= 80_000 && rtt >= gap.saturating_sub(20_000) {
+                self.delayed_at = Some(now);
                 self.stalls.record(now, gap);
                 if self.stalls.recent(now) == Some(now) {
                     log::info!(target:crate::diagnostics::TARGET,"delivery_interruption gap_us={gap} rtt_us={rtt}");
                 }
             }
-        } else if self.stalls.recent(now).is_some() {
+        } else if self.stalls.recent(now).is_some() || self.scan_gap(now).is_some() {
             self.clean_since.get_or_insert(now);
         }
+    }
+
+    fn scan_gap(&self, now: u64) -> Option<u64> {
+        self.delayed_at.filter(|&t| now >= t && now - t <= 500_000)
+    }
+
+    // Only for an explicit decoder request. Confirm progress across distinct
+    // low-delay original ACKs, never by the scan notification alone. Do not
+    // use this shorter window for rate increases or FEC decisions.
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    fn scan_resume(&self, now: u64) -> Option<u64> {
+        let gap = self.scan_gap(now)?;
+        let since = self.clean_since?;
+        let last = self.previous?;
+        (since > gap && last.saturating_sub(since) >= 4_000 && now.saturating_sub(last) <= 10_000)
+            .then_some(gap)
     }
 
     fn restored(&self, now: u64) -> Option<u64> {
@@ -616,7 +635,11 @@ impl Controller {
     }
     #[cfg(any(all(windows, feature = "host-capture"), test))]
     pub(crate) fn restored_delivery(&self, now: u64) -> Option<u64> {
-        self.recovery.restored(now)
+        self.path
+            .recent_scan(now)
+            .then(|| self.recovery.scan_resume(now))
+            .flatten()
+            .or_else(|| self.recovery.restored(now))
     }
     pub fn sent(&mut self, sequence: u32, bytes: usize, now: u64) -> Result<()> {
         self.sent_at_position(sequence, bytes, now, Position::Unknown)
@@ -2214,6 +2237,46 @@ mod link_tests {
                 discards,
                 recovered,
             }),
+        }
+    }
+
+    #[test]
+    fn scan_resumption_only_shortens_idr_backoff_after_verified_delivery() {
+        for medium in [Medium::Wifi, Medium::Wired, Medium::Unknown] {
+            let mut c = Controller::new(50_000_000, 0).unwrap();
+            c.path.observe(observed(medium, true, false, 0), 1);
+            c.recovery.sample(1, 4_000, Some(3_000));
+            assert_eq!(c.restored_delivery(1), None);
+            c.recovery.sample(120_001, 116_000, Some(3_000));
+            c.recovery.sample(125_001, 4_000, Some(3_000));
+            assert_eq!(c.restored_delivery(129_001), None);
+            c.recovery.sample(129_000, 4_000, Some(3_000));
+            assert_eq!(c.restored_delivery(129_000), None);
+            c.recovery.sample(129_001, 4_000, Some(3_000));
+            assert_eq!(
+                c.restored_delivery(129_001),
+                (medium == Medium::Wifi).then_some(120_001)
+            );
+            assert_eq!(c.recovery.restored(129_001), None);
+            assert_eq!(c.restored_delivery(139_002), None);
+            c.recovery.sample(140_000, 23_000, Some(3_000));
+            assert_eq!(c.restored_delivery(140_000), None);
+            c.recovery.sample(142_000, 4_000, None);
+            assert_eq!(c.recovery.scan_gap(142_000), None);
+        }
+    }
+
+    #[test]
+    fn scan_late_notification_never_revives_old_gaps_or_idle_sources() {
+        let mut c = Controller::new(50_000_000, 0).unwrap();
+        c.recovery.sample(0, 3_000, Some(2_000));
+        c.recovery.sample(100_000, 100_000, Some(2_000));
+        assert_eq!(c.recovery.scan_gap(600_001), None);
+        c.path
+            .observe(observed(Medium::Wifi, true, false, 0), 610_000);
+        for now in [615_000, 620_000, 625_000] {
+            c.recovery.sample(now, 3_000, Some(2_000));
+            assert_eq!(c.restored_delivery(now), None);
         }
     }
 

@@ -151,6 +151,10 @@ impl FecSample {
 }
 
 impl Path {
+    pub(crate) fn recent_scan(&self, now: u64) -> bool {
+        now < self.scan_until
+    }
+
     pub fn observe(&mut self, observation: Observation, now: u64) {
         let local = observation.local;
         if let Some(remote) = observation.remote {
@@ -164,7 +168,9 @@ impl Path {
             }
         }
         let remote = observation.remote.unwrap_or_default();
-        if local.scan || remote.scan {
+        if (local.scan && local.medium == Medium::Wifi)
+            || (remote.scan && remote.medium == Medium::Wifi)
+        {
             self.scan_until = now.saturating_add(500_000);
         }
         if local.discards || remote.discards {
@@ -197,7 +203,7 @@ impl Path {
         } else if pressure || burst {
             if now < self.discard_until {
                 Discards
-            } else if now < self.scan_until {
+            } else if self.recent_scan(now) {
                 ScanOverlap
             } else {
                 Burst

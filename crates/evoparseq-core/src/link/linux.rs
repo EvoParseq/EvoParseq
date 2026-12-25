@@ -177,11 +177,14 @@ impl Listener {
         started: &mut Option<Instant>,
         phase: netlink::Scan,
     ) -> Option<u128> {
+        // Both edges are advisory. A multi-channel scan can last several
+        // seconds. Report its start on the next existing feedback packet,
+        // without waiting for completion or retaining a sticky scan state.
+        seen.store(true, Ordering::Relaxed);
         if phase == netlink::Scan::Started {
             *started = Some(Instant::now());
             return None;
         }
-        seen.store(true, Ordering::Relaxed);
         started.take().map(|t| t.elapsed().as_micros())
     }
 
@@ -270,6 +273,7 @@ mod tests {
         let flag = &adapter.listener.as_ref().unwrap().seen;
         let mut start = None;
         Listener::record(flag, &mut start, netlink::Scan::Started);
+        assert!(adapter.take_scan());
         assert!(!adapter.take_scan());
         assert!(Listener::record(flag, &mut start, netlink::Scan::Completed).is_some());
         assert!(adapter.take_scan());

@@ -2064,6 +2064,7 @@ impl Av1Recovery {
 struct ReceiveTiming {
     last_video: Option<(u32, u32, u64)>,
     interruptions: crate::link::Interruptions,
+    scan: ScanRetry,
     handling_since: Option<u64>,
     last_finish: Option<u64>,
     outside_handler_peak: u64,
@@ -2083,6 +2084,46 @@ struct ReceiveTiming {
     gap: u64,
     handling: u64,
     report_at: u64,
+}
+
+// Use a feedback packet that is already going out. A scan notification only
+// arms the opportunity. An actual intra-unit read stall, new video and an
+// outstanding, unanswered key request are all necessary. This hint must not
+// slide the normal retry deadline or consume AV1's full-picture retry budget.
+#[derive(Default)]
+struct ScanRetry {
+    edge: Option<u64>,
+    stalled: Option<u64>,
+}
+
+impl ScanRetry {
+    fn observe(&mut self, now: u64, signal: crate::link::Signal) {
+        if signal.medium != crate::link::Medium::Wifi {
+            *self = Self::default();
+        } else if signal.scan {
+            self.edge = Some(now);
+        }
+    }
+
+    fn take(&mut self, now: u64, last_request: u64, newest: u64) -> bool {
+        let Some((edge, stalled)) = self.edge.zip(self.stalled) else {
+            return false;
+        };
+        if last_request == 0
+            || !(edge..edge.saturating_add(500_000)).contains(&now)
+            || now.saturating_sub(stalled) > 250_000
+            || !(32_000..80_000).contains(&now.saturating_sub(last_request))
+            || newest <= last_request
+            || newest.saturating_sub(stalled) < 16_000
+            || now.saturating_sub(newest) > 10_000
+        {
+            return false;
+        }
+        *self = Self::default();
+        log::info!(target:crate::diagnostics::TARGET,
+            "wifi_recovery action=ack_retry since_stall_us={} request_age_us={}",now-stalled,now-last_request);
+        true
+    }
 }
 // A regular ACK can wake us before the repair timer. Do not repeat the
 // same or shrinking short NACK list during its measured flight, or slide the original timer.
@@ -2305,6 +2346,7 @@ impl ReceiveTiming {
                 self.gap = self.gap.max(now.saturating_sub(at));
                 let idle = now.saturating_sub(self.last_finish.unwrap_or(at));
                 if idle >= 80_000 {
+                    self.scan.stalled = Some(now);
                     self.interruptions.record(now, idle);
                     let repeated = self.interruptions.recent(now).is_some();
                     log::info!(target:crate::diagnostics::TARGET,"video_read_stall idle_us={idle} repeated={repeated}");
@@ -2312,6 +2354,7 @@ impl ReceiveTiming {
                 self.outside_handler_peak = self.outside_handler_peak.max(idle);
                 self.slow_reads += u64::from(idle >= 2000);
             } else if g != generation {
+                self.scan = ScanRetry::default();
                 self.interruptions = Default::default();
             }
         }
@@ -2348,6 +2391,69 @@ impl ReceiveTiming {
         }
     }
 }
+#[test]
+fn wifi_retry_needs_both_signals_and_fresh_progress_without_a_new_timer() {
+    use crate::link::{Medium, Signal};
+    let wifi = Signal {
+        medium: Medium::Wifi,
+        scan: true,
+        ..Default::default()
+    };
+    let mut t = ReceiveTiming::default();
+    t.scan.observe(1, wifi);
+    t.video(3, 5, 1);
+    // A long gap between pictures (an idle desktop) is not evidence.
+    t.video(3, 6, 100_000);
+    assert!(!t.scan.take(100_000, 60_000, 99_000));
+    t.video(3, 6, 200_000);
+    assert!(!t.scan.take(202_000, 160_000, 202_000));
+    for (last, newest) in [
+        (0, 239_000),
+        (160_000, 239_000),
+        (209_000, 239_000),
+        (200_000, 200_000),
+        (200_000, 229_999),
+    ] {
+        assert!(!t.scan.take(240_000, last, newest));
+    }
+    assert!(t.scan.take(240_000, 200_000, 239_000));
+    assert!(!t.scan.take(241_000, 200_000, 240_000));
+    assert_eq!(t.retry_at(200_000, 239_000), 300_000);
+    t.video(3, 6, 300_000);
+    assert!(!t.scan.take(340_000, 300_000, 339_000));
+    t.scan.observe(341_000, wifi);
+    t.video(4, 6, 342_000);
+    assert!(!t.scan.take(345_000, 300_000, 344_000));
+}
+
+#[test]
+fn wifi_retry_expires_on_time_or_adapter_change() {
+    use crate::link::{Medium, Signal};
+    let mut s = ScanRetry {
+        edge: Some(1),
+        stalled: Some(460_000),
+    };
+    assert!(!s.take(500_001, 460_000, 500_000));
+    s.observe(
+        705_000,
+        Signal {
+            medium: Medium::Wifi,
+            scan: true,
+            ..Default::default()
+        },
+    );
+    assert!(!s.take(710_001, 670_000, 710_000));
+    s.stalled = Some(700_000);
+    s.observe(
+        720_000,
+        Signal {
+            medium: Medium::Wired,
+            ..Default::default()
+        },
+    );
+    assert!(!s.take(740_000, 700_000, 739_000));
+}
+
 #[test]
 fn repeated_read_silence_coalesces_only_duplicates_until_progress() {
     let mut t = ReceiveTiming::default();
@@ -2518,7 +2624,15 @@ async fn receive_monitored(
                 assembly.observe_burst(now,services.repair_path());
             }
             if cadence.due().is_none() && !request && missing_count==0 {continue;}
-            let body=if request && recovery.request_full(){vec![AV1_FULL_IDR]}else if ack.newest.is_none(){vec![1]}else{Feedback{ack,delay_us:now.saturating_sub(newest_at).min(100_000) as u32,request_idr:request,missing,missing_count}.encode_with(link.report(now))?};
+            let body=if request && recovery.request_full(){vec![AV1_FULL_IDR]}else if ack.newest.is_none(){vec![1]}else{
+                let signal = link.report(now);
+                if let Some(reading) = signal {
+                    timing.scan.observe(now, reading);
+                }
+                let retry = !request && want_idr && assembly.needs_keyframe() && !picture.pending_key()
+                    && !recovery.waiting && missing_count == 0 && timing.scan.take(now,last_request,newest_at);
+                Feedback{ack,delay_us:now.saturating_sub(newest_at).min(100_000) as u32,request_idr:request || retry,missing,missing_count}.encode_with(signal)?
+            };
             Header {
                 channel: Channel::Feedback,
                 keyframe: false,
@@ -2614,7 +2728,7 @@ async fn receive_monitored(
                 recovery.accept(sink.frame_timed(&complete.bytes,header.timestamp_us).await,split,header.keyframe).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=video_sink"))?
             };
             if first_frame{log::info!(target:crate::diagnostics::TARGET,"first_assembled_frame bytes={} keyframe={} sink_accepted={accepted}",complete.bytes.len(),header.keyframe);first_frame=false;}
-            if accepted && header.keyframe{want_idr=false;}
+            if accepted && header.keyframe{want_idr=false;timing.scan.stalled=None;}
             if !accepted || sink.request_idr(){
                 log::info!(target:crate::diagnostics::TARGET,"video_recovery cause={}",if accepted{"decoder_request"}else{"sink_rejected"});
                 assembly.require_keyframe();want_idr=true;cadence.force(now);break;
