@@ -995,6 +995,25 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
         .spacing(18),
     ]
     .spacing(18);
+    #[cfg(target_os = "linux")]
+    let network = network
+        .push(
+            toggler(draft.pause_bgscan)
+                .label(crate::network::BGSCAN_LABEL)
+                .on_toggle_maybe(
+                    (enabled
+                        && (draft.pause_bgscan
+                            || app.scan_support == crate::network::ScanSupport::Compatible))
+                        .then_some(Message::PauseBgscan),
+                ),
+        )
+        .push(
+            column![
+                subtitle(crate::network::BGSCAN_HELP, p),
+                subtitle(app.scan_support.label(), p)
+            ]
+            .spacing(4),
+        );
     column![
         title("Settings", desktop::HEADING),
         subtitle(

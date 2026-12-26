@@ -66,6 +66,8 @@ pub struct Settings {
     pub route: Route,
     pub enabled: bool,
     pub port_mapping: bool,
+    #[cfg(target_os = "linux")]
+    pub pause_bgscan: bool,
     pub turn_key_id: String,
     pub protected_api_token: Vec<u8>,
     pub ttl: u32,
@@ -77,6 +79,8 @@ impl Default for Settings {
             route: Route::Automatic,
             enabled: false,
             port_mapping: false,
+            #[cfg(target_os = "linux")]
+            pause_bgscan: false,
             turn_key_id: String::new(),
             protected_api_token: Vec::new(),
             ttl: 3600,
@@ -129,6 +133,8 @@ impl Settings {
             route: draft.route,
             enabled: draft.enabled,
             port_mapping: draft.port_mapping,
+            #[cfg(target_os = "linux")]
+            pause_bgscan: draft.pause_bgscan,
             turn_key_id: draft.key_id.trim().into(),
             ttl: draft
                 .ttl
@@ -158,6 +164,8 @@ pub struct Draft {
     pub route: Route,
     pub enabled: bool,
     pub port_mapping: bool,
+    #[cfg(target_os = "linux")]
+    pub pause_bgscan: bool,
     pub key_id: String,
     pub token: Zeroizing<String>,
     pub ttl: String,
@@ -170,6 +178,8 @@ impl Draft {
             route: settings.route,
             enabled: settings.enabled,
             port_mapping: settings.port_mapping,
+            #[cfg(target_os = "linux")]
+            pause_bgscan: settings.pause_bgscan,
             key_id: settings.turn_key_id.clone(),
             token: Zeroizing::new(String::new()),
             ttl: settings.ttl.to_string(),
@@ -183,6 +193,34 @@ pub const TOKEN_LABEL: &str = "TURN key API token";
 pub const TOKEN_HELP: &str = "The secret for this TURN key. Leave blank to keep your saved token.";
 pub const TTL_LABEL: &str = "Credential lifetime (seconds, 120–86400)";
 pub const MAP_LABEL: &str = "Allow temporary UDP port mapping (PCP / NAT-PMP)";
+#[cfg(target_os = "linux")]
+pub const BGSCAN_LABEL: &str = "Pause background Wi-Fi scans during streaming";
+#[cfg(target_os = "linux")]
+pub const BGSCAN_HELP: &str = "May delay roaming between access points. Restores the previous setting when the stream ends. Manual scans can still run.";
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum ScanSupport {
+    #[default]
+    Checking,
+    Compatible,
+    Denied,
+    Unavailable,
+}
+#[cfg(target_os = "linux")]
+impl ScanSupport {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Checking => "Checking Wi-Fi support…",
+            Self::Compatible => {
+                "Compatible Wi-Fi detected. Write access is checked when streaming starts."
+            }
+            Self::Denied => "Access denied by the system Wi-Fi service.",
+            Self::Unavailable => {
+                "Requires an active Wi-Fi connection with a supported wpa_supplicant scan policy."
+            }
+        }
+    }
+}
 pub const MAP_HELP:&str="Direct connections only. Requests a temporary opening on this router and, if allowed locally, on the host router.";
 pub const ENABLE_LABEL: &str = "Use Cloudflare TURN fallback";
 pub const CACHE_LABEL: &str = "Reuse unexpired credentials until EvoParseq closes";
@@ -375,6 +413,20 @@ mod tests {
         assert!(!service.provider(next).port_mapping());
     }
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scan_pause_is_an_independent_local_opt_in() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        let mut draft = Draft::new(&old);
+        assert!(!draft.pause_bgscan);
+        draft.pause_bgscan = true;
+        let next = old.updated(draft, |_| unreachable!()).unwrap();
+        let saved: Settings = serde_json::from_slice(&serde_json::to_vec(&next).unwrap()).unwrap();
+        assert!(Draft::new(&saved).pause_bgscan);
+        assert!(!saved.invalidates_cache(&old));
+        assert!(!saved.port_mapping);
+        assert!(!saved.enabled);
+    }
     #[cfg(windows)]
     #[tokio::test]
     async fn local_credential_exchange_caches_all_carriers_and_invalidates_changed_credentials() {

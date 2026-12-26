@@ -1,0 +1,261 @@
+//! Linux-only wpa_supplicant guard. The independent watcher owns both the
+//! D-Bus write and its undo. EOF on its private socket covers client crashes.
+mod bus;
+mod lease;
+#[cfg(test)]
+mod tests;
+
+use crate::{gui::platform, network::ScanSupport};
+use anyhow::{Result, ensure};
+use bus::Bus;
+use iced::futures::StreamExt;
+use lease::Journal;
+use std::{
+    io::{Read, Write},
+    net::{IpAddr, Ipv6Addr},
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::net::UnixStream,
+    },
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream as Socket,
+    time::timeout,
+};
+
+pub const COMMAND: &str = "--wifi-scan-guard";
+const LIMIT: Duration = Duration::from_secs(3);
+
+fn path() -> Result<PathBuf> {
+    Ok(platform::data_directory()?.join("wifi-scan-undo.json"))
+}
+
+fn log(status: &'static str) {
+    if crate::event_log::enabled() {
+        crate::event_log::record(
+            "INFO",
+            "linux_wifi_guard",
+            serde_json::json!({"status":status}),
+        );
+    }
+}
+
+pub async fn probe() -> ScanSupport {
+    match timeout(LIMIT, async { Bus::connect().await?.probe().await }).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => bus::failure(&e),
+        Err(_) => ScanSupport::Unavailable,
+    }
+}
+
+fn command(flatpak: bool, exe: &Path) -> Command {
+    if flatpak {
+        // A sibling sandbox survives teardown of the UI sandbox. Never use
+        // --host, --latest-version or --watch-bus.
+        let mut cmd = Command::new("/usr/bin/flatpak-spawn");
+        cmd.arg("/app/bin/evoparseq-linux");
+        cmd
+    } else {
+        Command::new(exe)
+    }
+}
+
+pub struct Guard {
+    pending: bool,
+    worker: Option<(Child, UnixStream)>,
+    confirmed: bool,
+}
+
+impl Guard {
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            pending: enabled,
+            worker: None,
+            confirmed: false,
+        }
+    }
+
+    // Only on the existing GUI tick. No D-Bus calls in the UI or media loops.
+    pub fn update(&mut self, local: Option<IpAddr>) {
+        if self.pending
+            && let Some(ip) = local
+        {
+            self.pending = false;
+            if evoparseq_core::wifi_interface(ip).is_none() {
+                log("no_wifi_route");
+                return;
+            }
+            let started = std::env::current_exe()
+                .and_then(|exe| spawn(command(Path::new("/.flatpak-info").exists(), &exe), ip));
+            match started {
+                Ok(pair) => self.worker = Some(pair),
+                Err(_) => log("helper_unavailable"),
+            }
+        }
+        if let Some((child, channel)) = &mut self.worker {
+            if !self.confirmed {
+                let mut status = [0];
+                if let Ok(1) = channel.read(&mut status) {
+                    self.confirmed = true;
+                    log(if status[0] == 1 {
+                        "paused"
+                    } else {
+                        "access_denied"
+                    });
+                }
+            }
+            if let Ok(Some(exit)) = child.try_wait() {
+                self.worker = None;
+                log(if exit.success() {
+                    "inactive"
+                } else {
+                    "unavailable"
+                });
+                if !exit.success() {
+                    recover_pending();
+                }
+            }
+        }
+    }
+}
+
+fn spawn(mut cmd: Command, ip: IpAddr) -> std::io::Result<(Child, UnixStream)> {
+    let (mut owner, peer) = UnixStream::pair()?;
+    let address = match ip {
+        IpAddr::V4(a) => a.to_ipv6_mapped(),
+        IpAddr::V6(a) => a,
+    };
+    owner.write_all(&address.octets())?;
+    owner.set_nonblocking(true)?;
+    let child = cmd
+        .arg(COMMAND)
+        .stdin(Stdio::from(OwnedFd::from(peer)))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok((child, owner))
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        if let Some((mut child, channel)) = self.worker.take() {
+            drop(channel);
+            let _ = std::thread::Builder::new()
+                .name("wifi-restore".into())
+                .spawn(move || {
+                    if child.wait().is_ok_and(|s| s.success()) {
+                        log("finished");
+                    } else {
+                        log("check_restore");
+                        recover_pending();
+                    }
+                });
+        }
+    }
+}
+
+fn run(f: impl Future<Output = Result<()>>) -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(f)
+}
+
+pub fn helper() -> Result<()> {
+    let input = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    input.set_nonblocking(true)?;
+    run(async {
+        let mut channel = Socket::from_std(input)?;
+        let mut bytes = [0; 16];
+        timeout(LIMIT, channel.read_exact(&mut bytes)).await??;
+        let ip = Ipv6Addr::from(bytes).to_canonical();
+        let name =
+            evoparseq_core::wifi_interface(ip).ok_or_else(|| anyhow::anyhow!("No Wi-Fi route"))?;
+        let mut journal = Journal::lock(&path()?)?;
+        let bus = timeout(LIMIT, Bus::connect()).await??;
+        let result = supervise(&bus, &mut journal, &name, &mut channel).await;
+        if result.is_err() && journal.pending()? {
+            let fresh = timeout(LIMIT, Bus::connect()).await??;
+            timeout(LIMIT, journal.restore(&fresh)).await??;
+        }
+        result
+    })
+}
+
+// A simultaneous loss of both processes can leave a pending undo. Only the
+// owner of the file lock may recover it, including on the next launch.
+pub fn recover_pending() {
+    let Ok(file) = path() else { return };
+    if !file.metadata().is_ok_and(|m| m.len() > 0) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("wifi-recovery".into())
+        .spawn(move || {
+            let Ok(mut journal) = Journal::lock(&file) else {
+                return;
+            };
+            let result = run(async {
+                let bus = timeout(LIMIT, Bus::connect()).await??;
+                timeout(LIMIT, journal.restore(&bus)).await??;
+                Ok(())
+            });
+            log(if result.is_ok() {
+                "recovered"
+            } else {
+                "recovery_pending"
+            });
+        });
+}
+
+async fn supervise(
+    bus: &Bus,
+    journal: &mut Journal,
+    name: &str,
+    channel: &mut Socket,
+) -> Result<()> {
+    timeout(LIMIT, journal.restore(bus)).await??;
+    let result = hold(bus, journal, name, channel).await;
+    if let Err(e) = &result
+        && bus::failure(e) == ScanSupport::Denied
+    {
+        let _ = channel.try_write(&[0]);
+    }
+    // Even a lost Set reply can mean that the change took effect.
+    timeout(LIMIT, journal.restore(bus)).await??;
+    result
+}
+
+async fn hold(bus: &Bus, journal: &mut Journal, name: &str, channel: &mut Socket) -> Result<()> {
+    let (interface, network, mut changes) = timeout(LIMIT, async {
+        let interface = bus.interface(name).await?;
+        let changes = bus.watch(interface.as_str()).await?;
+        let network = bus.current(interface.as_str()).await?;
+        ensure!(
+            matches!(channel.try_read(&mut [0]),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock),
+            "Session already ended"
+        );
+        journal
+            .pause(bus, interface.as_str(), network.as_str())
+            .await?;
+        Ok::<_, anyhow::Error>((interface, network, changes))
+    })
+    .await??;
+    channel.write_all(&[1]).await?;
+    let mut eof = [0];
+    loop {
+        tokio::select! {
+            _ = channel.read(&mut eof) => break,
+            change = changes.next() => {
+                if change.is_none() || timeout(LIMIT,bus.current(interface.as_str())).await?? != network {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}

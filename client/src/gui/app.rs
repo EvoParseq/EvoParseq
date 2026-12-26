@@ -13,6 +13,8 @@ use iced::{window, Subscription, Task, Theme};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use zeroize::Zeroizing;
 pub struct App {
+    #[cfg(target_os = "linux")]
+    pub scan_support: network::ScanSupport,
     pub updates: evoparseq_core::updates::State,
     pub book: Book,
     pub edit: Editor,
@@ -102,6 +104,10 @@ pub enum Message {
     Display(String),
     Route(String),
     PortMapping(bool),
+    #[cfg(target_os = "linux")]
+    ScanSupport(network::ScanSupport),
+    #[cfg(target_os = "linux")]
+    PauseBgscan(bool),
     Turn(bool),
     KeyId(String),
     Token(Zeroizing<String>),
@@ -175,6 +181,8 @@ fn overlay_settings(w: f32, h: f32) -> window::Settings {
 }
 pub fn run() -> Result<()> {
     platform::configure_renderer();
+    #[cfg(target_os = "linux")]
+    crate::bgscan::recover_pending();
     let options = Options::parse(std::env::args_os().skip(1))?;
     #[cfg(windows)]
     let directory =
@@ -231,6 +239,8 @@ pub fn run() -> Result<()> {
             ..Default::default()
         });
         let app = App {
+            #[cfg(target_os = "linux")]
+            scan_support: Default::default(),
             updates: Default::default(),
             edit: Editor::new(&book),
             live_video: desktop::VideoDraft::new(&book),
@@ -328,6 +338,8 @@ impl App {
     #[cfg(any(test, all(windows, feature = "ui-preview")))]
     pub(super) fn fixture(directory: PathBuf, book: Book, main: window::Id) -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            scan_support: Default::default(),
             updates: Default::default(),
             edit: Editor::new(&book),
             live_video: desktop::VideoDraft::new(&book),
@@ -1011,7 +1023,12 @@ impl App {
                     }
                 }
                 self.edit.page = page;
-                self.edit.error = None
+                self.edit.error = None;
+                #[cfg(target_os = "linux")]
+                if page == Page::Settings {
+                    self.scan_support = network::ScanSupport::Checking;
+                    return Task::perform(crate::bgscan::probe(), Message::ScanSupport);
+                }
             }
             Message::Select(index) => self.edit.selected = Some(index),
             Message::Name(value) => self.edit.name = value,
@@ -1248,6 +1265,16 @@ impl App {
                     if let Some(i) = desktop::ROUTES.iter().position(|s| *s == label) {
                         self.edit.network.route = network::Route::from_index(i).unwrap()
                     }
+                }
+            }
+            #[cfg(target_os = "linux")]
+            Message::ScanSupport(support) => self.scan_support = support,
+            #[cfg(target_os = "linux")]
+            Message::PauseBgscan(value) => {
+                if !self.busy() && (!value || self.scan_support == network::ScanSupport::Compatible)
+                {
+                    self.edit.network.pause_bgscan = value;
+                    self.edit.settings_saved = false;
                 }
             }
             Message::PortMapping(value) => {
@@ -1688,6 +1715,18 @@ mod tests {
         );
         assert!(app.edit.network.enabled);
         assert!(app.edit.network.port_mapping);
+        #[cfg(target_os = "linux")]
+        {
+            use network::ScanSupport;
+            let _ = app.update(Message::PauseBgscan(true));
+            assert!(!app.edit.network.pause_bgscan);
+            let _ = app.update(Message::ScanSupport(ScanSupport::Compatible));
+            let _ = app.update(Message::PauseBgscan(true));
+            assert!(app.edit.network.pause_bgscan);
+            let _ = app.update(Message::ScanSupport(ScanSupport::Denied));
+            let _ = app.update(Message::PauseBgscan(false));
+            assert!(!app.edit.network.pause_bgscan);
+        }
         assert!(!app.edit.network.cache);
         assert!(app.edit.network.forget);
         let _ = app.update(Message::Turn(false));

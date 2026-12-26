@@ -232,6 +232,7 @@ impl Window {
     }
 }
 pub struct Session {
+    scan_guard: crate::bgscan::Guard,
     pub load: crate::process_load::Sampler,
     pub window: Arc<Window>,
     owner: Option<std::thread::JoinHandle<Result<()>>>,
@@ -240,6 +241,7 @@ impl Session {
     #[cfg(test)]
     pub fn fixture() -> Self {
         Self {
+            scan_guard: crate::bgscan::Guard::new(false),
             window: Arc::new(Window::new(Default::default())),
             load: Default::default(),
             owner: None,
@@ -259,6 +261,7 @@ impl Session {
             slice_rows: settings.slice_rows,
         })?;
         let window = Arc::new(Window::new(panel));
+        let scan_guard = crate::bgscan::Guard::new(network.pause_bgscan);
         let owner = std::thread::Builder::new()
             .name("evoparseq-wayland".into())
             .spawn({
@@ -266,6 +269,7 @@ impl Session {
                 move || crate::stream::run(window, settings, network, turn, decoder)
             })?;
         Ok(Self {
+            scan_guard,
             window,
             load: Default::default(),
             owner: Some(owner),
@@ -273,6 +277,10 @@ impl Session {
     }
     pub fn finished(&mut self) -> Option<Result<(), String>> {
         if !self.owner.as_ref()?.is_finished() {
+            if !self.window.closing.load(Ordering::Acquire) {
+                self.scan_guard
+                    .update(self.window.panel.media_ip.get().copied());
+            }
             return None;
         }
         Some(
@@ -286,6 +294,7 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        self.scan_guard = crate::bgscan::Guard::new(false);
         self.window.request_stop();
         if let Some(worker) = self.owner.take() {
             let _ = worker.join();
