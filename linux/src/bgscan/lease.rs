@@ -22,6 +22,11 @@ pub(super) fn original(value: Option<&str>) -> Option<&str> {
     fields.next()?.parse::<u32>().ok()?;
     fields.next()?.parse::<i32>().ok()?;
     fields.next()?.parse::<u32>().ok()?;
+    // Newer simple policies can specify a BTM query count. Keep the original
+    // string intact, including this optional field, for a lossless restore.
+    if let Some(queries) = fields.next() {
+        queries.parse::<u32>().ok()?;
+    }
     fields.next().is_none().then_some(value)
 }
 
@@ -158,13 +163,18 @@ mod tests {
             original(Some("\"simple:30:-65:300\"")),
             Some("simple:30:-65:300")
         );
+        assert_eq!(
+            original(Some("\"simple:30:-45:300:3\"")),
+            Some("simple:30:-45:300:3")
+        );
         for value in [
             None,
             Some(""),
             Some("\"\""),
             Some("learn:10:-70:80"),
             Some("simple:30:Bad:30"),
-            Some("simple:10:-60:30:5"),
+            Some("simple:10:-60:30:bad"),
+            Some("simple:10:-60:30:5:6"),
             Some("simple:10:-60:300\""),
         ] {
             assert!(original(value).is_none());

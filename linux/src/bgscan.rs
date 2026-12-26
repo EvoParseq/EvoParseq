@@ -62,7 +62,7 @@ fn command(flatpak: bool, exe: &Path) -> Command {
     } else {
         Command::new(exe)
     };
-    cmd.arg(COMMAND);
+    cmd.arg(COMMAND).stdout(Stdio::null()).stderr(Stdio::null());
     cmd
 }
 
@@ -133,11 +133,7 @@ fn spawn(mut cmd: Command, ip: IpAddr) -> std::io::Result<(Child, UnixStream)> {
     };
     owner.write_all(&address.octets())?;
     owner.set_nonblocking(true)?;
-    let child = cmd
-        .stdin(Stdio::from(OwnedFd::from(peer)))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
+    let child = cmd.stdin(Stdio::from(OwnedFd::from(peer))).spawn()?;
     Ok((child, owner))
 }
 
@@ -197,7 +193,11 @@ pub fn recover_pending() {
     if !file.metadata().is_ok_and(|m| m.len() > 0) {
         return;
     }
-    let _ = std::thread::Builder::new()
+    let _ = start_recovery(file);
+}
+
+fn start_recovery(file: PathBuf) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
         .name("wifi-recovery".into())
         .spawn(move || {
             let Ok(mut journal) = Journal::lock(&file) else {
@@ -213,7 +213,7 @@ pub fn recover_pending() {
             } else {
                 "recovery_pending"
             });
-        });
+        })
 }
 
 async fn supervise(

@@ -155,13 +155,11 @@ fn guard_child() {
         Ok(())
     })
     .unwrap();
-    recover_pending();
-    for _ in 0..300 {
-        if Journal::lock(&path().unwrap()).is_ok_and(|j| !j.pending().unwrap()) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
+    // Join only in this test. Polling by taking the lock could shut out
+    // the recovery worker while the old undo record is still pending.
+    let file = path().unwrap();
+    start_recovery(file.clone()).unwrap().join().unwrap();
+    assert_eq!(file.metadata().unwrap().len(), 0);
     run(async {
         assert!(matches!(probe().await, ScanSupport::Compatible));
         Ok(())
@@ -184,13 +182,18 @@ async fn check_child_process(bus: &Bus, policy: &Mutex<String>) {
     stale.pause(bus, INTERFACE, NETWORK).await.unwrap();
     drop(stale);
     let mut cmd = Command::new(std::env::current_exe().unwrap());
-    cmd.args(["--exact", "bgscan::tests::guard_child", "--ignored"])
-        .env("XDG_DATA_HOME", &dir)
-        .env("EVOPARSEQ_FIXTURE_OWNER", &bus.owner)
-        .env(
-            "DBUS_SYSTEM_BUS_ADDRESS",
-            std::env::var_os("DBUS_SESSION_BUS_ADDRESS").unwrap(),
-        );
+    cmd.args([
+        "--exact",
+        "bgscan::tests::guard_child",
+        "--ignored",
+        "--nocapture",
+    ])
+    .env("XDG_DATA_HOME", &dir)
+    .env("EVOPARSEQ_FIXTURE_OWNER", &bus.owner)
+    .env(
+        "DBUS_SYSTEM_BUS_ADDRESS",
+        std::env::var_os("DBUS_SESSION_BUS_ADDRESS").unwrap(),
+    );
     let mut guard = Guard::new(false);
     guard.worker = Some(spawn(cmd, std::net::Ipv4Addr::LOCALHOST.into()).unwrap());
     timeout(Duration::from_secs(8), async {

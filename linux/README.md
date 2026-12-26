@@ -8,6 +8,14 @@ The Flatpak is a Wayland client for a paired EvoParseq host. The executable uses
 - A Vulkan Video driver that exposes the selected codec and image formats. Choose H.264 or HEVC on GPUs without AV1 Main decoding. For HDR, enable HDR on the desktop and use a 10-bit HEVC or AV1 stream with an HDR10-capable display and compositor. The client requires an HDR10 swapchain and offers no software decoder or EvoHEVC mode.
 - Pointer constraints and the relative pointer protocol for relative mouse mode. The compositor controls shortcut inhibition and top-level placement.
 
+## Wi-Fi background scans
+
+In **Settings → Network**, enable **Pause background Wi-Fi scans during streaming** and save before connecting. The option is off by default. It requires a running wpa_supplicant with a per-network `simple` policy and permission to read and update it over D-Bus. Flatpak requests access to that service only. EvoParseq never prompts for root, changes system permissions or reconnects Wi-Fi.
+
+The client uses the authenticated stream's local address to select a Wi-Fi adapter. With Ethernet, an ambiguous route, an unsupported policy or denied access, streaming continues without changing the radio settings. Pausing background scans may delay roaming. Manual scans, other applications and firmware can still initiate scans.
+
+An unprivileged helper restores the previous value on disconnect, network change or client crash. If both processes stop, the next launch checks the saved undo record against the same bus, service and network object. Recovery requires continued D-Bus access and leaves externally changed policies alone. With logging enabled, look for `linux_wifi_guard` and `paused` to confirm that the service accepted the change.
+
 ## Gamepads
 
 Connect the USB receiver before opening a session. For a controller with multiple modes, use its PC gamepad mode. Enable input on the host and focus the stream window. Check **Connection stats → Gamepads** to see how many controllers the client is forwarding.
