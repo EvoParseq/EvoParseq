@@ -2,6 +2,7 @@
 //! D-Bus write and its undo. EOF on its private socket covers client crashes.
 mod bus;
 mod lease;
+mod location;
 mod manager;
 #[cfg(test)]
 mod tests;
@@ -168,6 +169,7 @@ impl Guard {
                 }
             }
             if let Ok(Some(exit)) = child.try_wait() {
+                location::report(child);
                 self.worker = None;
                 log(if exit.success() {
                     "inactive"
@@ -192,7 +194,7 @@ fn spawn(mut cmd: Command, ip: IpAddr) -> std::io::Result<(Child, UnixStream)> {
     owner.set_nonblocking(true)?;
     let child = cmd
         .stdin(Stdio::from(OwnedFd::from(peer)))
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()?;
     Ok((child, owner))
@@ -228,6 +230,7 @@ impl Drop for Guard {
                 .name("wifi-restore".into())
                 .spawn(move || {
                     let exit = child.wait();
+                    location::report(&mut child);
                     let outcome = report.and_then(read_report);
                     match exit {
                         Ok(status) if managed && status.success() => {
@@ -296,6 +299,7 @@ fn serve(resolve: impl FnOnce(IpAddr) -> Option<String>) -> Result<()> {
 // owner of the file lock may recover it, including on the next launch.
 pub fn recover_pending() {
     let Ok(file) = path() else { return };
+    location::recover_pending(&file);
     if !file.metadata().is_ok_and(|m| m.len() > 0) {
         return;
     }
@@ -356,6 +360,7 @@ async fn hold(bus: &Bus, journal: &mut Journal, name: &str, channel: &mut Socket
     })
     .await??;
     channel.write_all(&[1]).await?;
+    let _location = location::pause();
     let mut eof = [0];
     loop {
         tokio::select! {

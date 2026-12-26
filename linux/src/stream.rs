@@ -230,7 +230,7 @@ fn receive(
     turn: network::Service,
 ) -> Result<()> {
     let keys = crate::identity::load_secure(&settings.identity)?;
-    let reconnect = network.pause_bgscan && network.wifi_reconnect;
+    let reconnect = network.wifi_guard_enabled() && network.wifi_reconnect;
     let mut provider = turn.provider(network);
     let mut video = sink(window, settings.video.codec);
     let stop = async {

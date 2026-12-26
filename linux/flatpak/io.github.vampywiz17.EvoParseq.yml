@@ -11,6 +11,10 @@ finish-args:
   # Optional, session-scoped Wi-Fi background scanning. System policy still applies.
   - --system-talk-name=fi.w1.wpa_supplicant1
   - --system-talk-name=org.freedesktop.NetworkManager
+  # Optional GNOME location pause. Only the private CLI gets the host config path.
+  - --filesystem=xdg-run/dconf
+  - --filesystem=~/.config/dconf:ro
+  - --talk-name=ca.desrt.dconf
   - --socket=wayland
   - --filesystem=xdg-run/pipewire-0
   - --device=dri
@@ -23,6 +27,21 @@ build-options:
   env:
     LIBCLANG_PATH: /usr/lib/sdk/llvm21/lib
 modules:
+  - name: dconf-client
+    buildsystem: simple
+    build-commands:
+      - meson setup build --prefix=/app -Dman=false -Dvapi=false -Dbash_completion=false
+      - ninja -C build bin/dconf
+      - install -Dm755 build/client/libdconf.so.1.0.0 /app/lib/libdconf.so.1
+      - install -Dm755 build/bin/dconf /app/libexec/evoparseq-dconf
+      - install -Dm644 COPYING /app/share/licenses/evoparseq/dconf-LGPL-2.1
+      - echo 'user-db:user' > /app/libexec/evoparseq-dconf-profile
+      - LD_LIBRARY_PATH=/app/lib ldd /app/libexec/evoparseq-dconf | grep -F 'libdconf.so.1 => /app/lib/'
+      - test -x /usr/bin/timeout
+    sources:
+      - type: archive
+        url: https://download.gnome.org/sources/dconf/0.40/dconf-0.40.0.tar.xz
+        sha256: cf7f22a4c9200421d8d3325c5c1b8b93a36843650c9f95d6451e20f0bcb24533
   - name: adwaita-cursors
     buildsystem: simple
     build-commands:

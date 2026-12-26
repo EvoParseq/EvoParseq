@@ -264,7 +264,7 @@ impl Session {
             slice_rows: settings.slice_rows,
         })?;
         let window = Arc::new(Window::new(panel));
-        let scan_guard = crate::bgscan::Guard::new(network.pause_bgscan);
+        let scan_guard = crate::bgscan::Guard::new(network.wifi_guard_enabled());
         let owner = std::thread::Builder::new()
             .name("evoparseq-wayland".into())
             .spawn({

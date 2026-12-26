@@ -383,6 +383,7 @@ async fn supervise_on(channel: &mut Socket, conn: Connection) -> Result<()> {
                 result??;
                 timeout(LIMIT,channel.write_all(&[1])).await??;
                 confirmed=true;
+                let _location = super::location::pause();
                 channel.read(&mut eof).await?;
                 Ok::<_,anyhow::Error>(())
             }.await

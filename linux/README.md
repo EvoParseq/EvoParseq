@@ -20,6 +20,8 @@ When direct access is unavailable, the switch can offer a NetworkManager reconne
 
 For NetworkManager, `linux_wifi_guard` logs `network_manager_pinned` after activation. On exit, `network_manager_restored` confirms the original profile is active on that device after the helper requested restoration. `network_manager_original_already_active` means it was already back. Other outcomes distinguish a different selection, no active connection, missing confirmation and restoration errors. The helper can still restore after a client crash, but a stopped client cannot record the result.
 
+The single **Reduce Wi-Fi scans during streaming** switch requires a new opt-in after upgrading from Wi-Fi-only builds. On GNOME/Zorin the Flatpak helper also temporarily disables location services for the user, including other applications. It uses the bundled dconf client only for `/org/gnome/system/location/enabled`. Flatpak's dconf permissions cover more settings than this key. No host command execution, administrator rights or separate installation are required. The helper restores an explicit value or resets the key to inherit its default and leaves a changed value alone. If both processes exit unexpectedly, the next launch checks for pending restoration. The Wi-Fi guard can still work without GNOME. Other scan sources can remain active.
+
 ## Gamepads
 
 Connect the USB receiver before opening a session. For a controller with multiple modes, use its PC gamepad mode. Enable input on the host and focus the stream window. Check **Connection stats → Gamepads** to see how many controllers the client is forwarding.

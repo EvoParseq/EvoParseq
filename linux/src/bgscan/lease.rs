@@ -43,6 +43,10 @@ pub(super) struct Journal(File);
 
 impl Journal {
     pub fn lock(path: &Path) -> Result<Self> {
+        Self::lock_file(path).map(Self)
+    }
+
+    pub(super) fn lock_file(path: &Path) -> Result<File> {
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -53,7 +57,7 @@ impl Journal {
             .open(path)?;
         ensure!(file.metadata()?.is_file(), "Invalid recovery file");
         file.try_lock()?;
-        Ok(Self(file))
+        Ok(file)
     }
 
     pub fn pending(&self) -> Result<bool> {

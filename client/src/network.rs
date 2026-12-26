@@ -68,6 +68,9 @@ pub struct Settings {
     pub port_mapping: bool,
     #[cfg(target_os = "linux")]
     pub pause_bgscan: bool,
+    // Older builds only asked about Wi-Fi. Require a fresh opt-in for location.
+    #[cfg(target_os = "linux")]
+    pub pause_location: bool,
     #[cfg(target_os = "linux")]
     pub wifi_reconnect: bool,
     pub turn_key_id: String,
@@ -83,6 +86,8 @@ impl Default for Settings {
             port_mapping: false,
             #[cfg(target_os = "linux")]
             pause_bgscan: false,
+            #[cfg(target_os = "linux")]
+            pause_location: false,
             #[cfg(target_os = "linux")]
             wifi_reconnect: false,
             turn_key_id: String::new(),
@@ -140,6 +145,8 @@ impl Settings {
             #[cfg(target_os = "linux")]
             pause_bgscan: draft.pause_bgscan,
             #[cfg(target_os = "linux")]
+            pause_location: draft.pause_bgscan,
+            #[cfg(target_os = "linux")]
             wifi_reconnect: draft.pause_bgscan && draft.wifi_reconnect,
             turn_key_id: draft.key_id.trim().into(),
             ttl: draft
@@ -187,7 +194,7 @@ impl Draft {
             enabled: settings.enabled,
             port_mapping: settings.port_mapping,
             #[cfg(target_os = "linux")]
-            pause_bgscan: settings.pause_bgscan,
+            pause_bgscan: settings.wifi_guard_enabled(),
             #[cfg(target_os = "linux")]
             wifi_reconnect: settings.wifi_reconnect,
             key_id: settings.turn_key_id.clone(),
@@ -204,9 +211,15 @@ pub const TOKEN_HELP: &str = "The secret for this TURN key. Leave blank to keep 
 pub const TTL_LABEL: &str = "Credential lifetime (seconds, 120–86400)";
 pub const MAP_LABEL: &str = "Allow temporary UDP port mapping (PCP / NAT-PMP)";
 #[cfg(target_os = "linux")]
-pub const BGSCAN_LABEL: &str = "Pause background Wi-Fi scans during streaming";
+impl Settings {
+    pub fn wifi_guard_enabled(&self) -> bool {
+        self.pause_bgscan && self.pause_location
+    }
+}
 #[cfg(target_os = "linux")]
-pub const BGSCAN_HELP: &str = "May delay roaming between access points. Restores the previous setting when the stream ends. Manual scans can still run.";
+pub const BGSCAN_LABEL: &str = "Reduce Wi-Fi scans during streaming";
+#[cfg(target_os = "linux")]
+pub const BGSCAN_HELP: &str = "May delay roaming. On supported GNOME desktops, also pauses location services for all your apps. Previous settings are restored when streaming ends. Manual scans can still run.";
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum ScanSupport {
@@ -440,6 +453,11 @@ mod tests {
         let next = old.updated(draft, |_| unreachable!()).unwrap();
         let saved: Settings = serde_json::from_slice(&serde_json::to_vec(&next).unwrap()).unwrap();
         assert!(Draft::new(&saved).pause_bgscan);
+        assert!(saved.wifi_guard_enabled());
+        let legacy: Settings =
+            serde_json::from_str(r#"{"pause_bgscan":true,"wifi_reconnect":true}"#).unwrap();
+        assert!(!legacy.wifi_guard_enabled());
+        assert!(!Draft::new(&legacy).pause_bgscan);
         assert!(Draft::new(&saved).wifi_reconnect);
         assert!(!saved.invalidates_cache(&old));
         assert!(!saved.port_mapping);
