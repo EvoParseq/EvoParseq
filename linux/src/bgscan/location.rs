@@ -35,7 +35,10 @@ fn desktop(names: &str) -> bool {
         .any(|s| s.eq_ignore_ascii_case("gnome") || s.eq_ignore_ascii_case("zorin"))
 }
 
-struct Dconf(PathBuf);
+struct Dconf {
+    config: PathBuf,
+    cli: PathBuf,
+}
 
 async fn present(conn: zbus::Connection, name: &str) -> Result<bool> {
     let proxy = zbus::fdo::DBusProxy::new(&conn).await?;
@@ -89,14 +92,18 @@ impl Dconf {
         }
         let config = PathBuf::from(std::env::var_os("HOME")?).join(".config");
         File::open(config.join("dconf/user")).ok()?;
-        Some(Self(config))
+        Some(Self {
+            config,
+            cli: CLI.into(),
+        })
     }
 
     fn run(&self, args: &[&str]) -> Result<Vec<u8>> {
         let result = Command::new("/usr/bin/timeout")
-            .args(["-k", "1", "2", CLI])
+            .args(["-k", "1", "2"])
+            .arg(&self.cli)
             .args(args)
-            .env("XDG_CONFIG_HOME", &self.0)
+            .env("XDG_CONFIG_HOME", &self.config)
             .env("DCONF_PROFILE", "/app/libexec/evoparseq-dconf-profile")
             .stdin(Stdio::null())
             .output()?;
@@ -116,7 +123,7 @@ trait Preference {
 
 impl Preference for Dconf {
     fn revision(&self) -> Result<[u8; 16]> {
-        let db = self.0.join("dconf/user").metadata()?;
+        let db = self.config.join("dconf/user").metadata()?;
         let mut stamp = [0; 16];
         stamp[..8].copy_from_slice(&db.ctime().to_le_bytes());
         stamp[8..].copy_from_slice(&db.ctime_nsec().to_le_bytes());
@@ -407,6 +414,44 @@ mod tests {
             Ok(())
         })
         .unwrap();
+    }
+
+    #[test]
+    fn private_cli_uses_only_the_location_key_and_checks_the_reply() {
+        use std::os::unix::fs::PermissionsExt;
+        let config = super::super::tests::scratch("dconf");
+        let dir = config.join("dconf");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cli = config.join("stub");
+        std::fs::write(
+            &cli,
+            r#"#!/bin/sh
+set -eu
+test "$2" = /org/gnome/system/location/enabled
+db="$XDG_CONFIG_HOME/dconf/user"
+case "$1" in
+    read) cat "$db" ;;
+    write) echo "$3" > "$db" ;;
+    *) exit 1 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let pref = Dconf {
+            config: config.clone(),
+            cli,
+        };
+        assert!(pref.revision().is_err());
+        assert!(pref.read().is_err());
+        assert!(pref.set(Value::Default).is_err());
+        pref.set(Value::Enabled).unwrap();
+        let mut lease = Lease::open(&config.join(UNDO), pref).unwrap();
+        assert!(lease.begin().unwrap());
+        assert_eq!(lease.pref.read().unwrap(), Value::Disabled);
+        assert_eq!(lease.restore().unwrap(), b'R');
+        assert_eq!(lease.pref.read().unwrap(), Value::Enabled);
+        std::fs::remove_dir_all(config).unwrap();
     }
 
     #[test]
