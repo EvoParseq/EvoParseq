@@ -391,10 +391,12 @@ async fn supervise_on(channel: &mut Socket, conn: Connection) -> Result<()> {
     .await;
     if let Some(uuid) = issued {
         let restored = timeout(WAIT, route.restore(&bus, active.as_ref(), &uuid)).await;
-        if confirmed && let Ok(Ok(outcome)) = &restored {
+        if let Ok(Ok(outcome)) = &restored {
             // A crashed UI cannot receive the report. Restoration remains
             // independent of whether the reader is still present.
-            let _ = timeout(LIMIT, channel.write_all(&[*outcome])).await;
+            // Reserve byte zero for the readiness result, even if preparation failed.
+            let reply = [0, *outcome];
+            let _ = timeout(LIMIT, channel.write_all(&reply[usize::from(confirmed)..])).await;
         }
         return finish(result, restored.map(|r| r.map(|_| ())));
     }

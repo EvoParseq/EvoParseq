@@ -198,6 +198,20 @@ fn spawn(mut cmd: Command, ip: IpAddr) -> std::io::Result<(Child, UnixStream)> {
     Ok((child, owner))
 }
 
+fn read_report(mut socket: UnixStream) -> Option<u8> {
+    socket
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .ok()?;
+    socket.set_nonblocking(false).ok()?;
+    let mut byte = [0];
+    socket.read_exact(&mut byte).ok()?;
+    // Cancellation may leave the initial readiness byte unread.
+    if byte[0] <= 1 {
+        socket.read_exact(&mut byte).ok()?;
+    }
+    Some(byte[0])
+}
+
 impl Drop for Guard {
     fn drop(&mut self) {
         if let Some((mut child, channel)) = self.worker.take() {
@@ -212,27 +226,31 @@ impl Drop for Guard {
             let managed = self.managed;
             let _ = std::thread::Builder::new()
                 .name("wifi-restore".into())
-                .spawn(move || match child.wait() {
-                    Ok(status) if status.success() && managed => {
-                        let code = report.and_then(|mut socket| {
-                            let mut byte = [0];
-                            socket.read_exact(&mut byte).ok().map(|_| byte[0])
-                        });
-                        log(manager::status(code));
-                    }
-                    Ok(status) if status.success() => log("finished"),
-                    Ok(status) if status.code() == Some(RESTORE_ERROR) => {
-                        log("network_manager_restore_failed")
-                    }
-                    Ok(status) if status.code() == Some(RESTORE_TIMEOUT) => {
-                        log("network_manager_restore_timeout")
-                    }
-                    Ok(status) if status.code() == Some(BOTH_FAILED) => {
-                        log("network_manager_session_and_restore_failed")
-                    }
-                    _ => {
-                        log("check_restore");
-                        recover_pending();
+                .spawn(move || {
+                    let exit = child.wait();
+                    let outcome = report.and_then(read_report);
+                    match exit {
+                        Ok(status) if managed && status.success() => {
+                            log(manager::status(outcome));
+                        }
+                        Ok(status) if status.code() == Some(1) && outcome.is_some() => {
+                            log("network_manager_session_failed");
+                            log(manager::status(outcome));
+                        }
+                        Ok(status) if status.success() => log("finished"),
+                        Ok(status) if status.code() == Some(RESTORE_ERROR) => {
+                            log("network_manager_restore_failed")
+                        }
+                        Ok(status) if status.code() == Some(RESTORE_TIMEOUT) => {
+                            log("network_manager_restore_timeout")
+                        }
+                        Ok(status) if status.code() == Some(BOTH_FAILED) => {
+                            log("network_manager_session_and_restore_failed")
+                        }
+                        _ => {
+                            log("check_restore");
+                            recover_pending();
+                        }
                     }
                 });
         }

@@ -241,12 +241,15 @@ async fn isolated_linux_network_manager_restores_only_owned_association() {
         .await
         .unwrap();
     state.2.store(true, std::sync::atomic::Ordering::Release);
-    let (_client, mut child) = Socket::pair().unwrap();
+    let (mut client, mut child) = Socket::pair().unwrap();
     assert!(
         supervise_on(&mut child, Connection::session().await.unwrap())
             .await
             .is_err()
     );
+    drop(child);
+    assert_eq!(client.read_u8().await.unwrap(), 0);
+    assert_eq!(client.read_u8().await.unwrap(), RESTORED);
     assert!(!state.1.lock().unwrap().is_empty());
     assert_eq!(state.active().as_str(), "/initial");
     state.2.store(false, std::sync::atomic::Ordering::Release);

@@ -3,6 +3,25 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Str};
 
+#[test]
+fn restore_report_handles_unread_readiness_and_eof() {
+    for (bytes, expected) in [
+        (&[10][..], Some(10)),
+        (&[0, 10], Some(10)),
+        (&[1, 11], Some(11)),
+        (&[1], None),
+        (&[], None),
+    ] {
+        let (owner, mut peer) = UnixStream::pair().unwrap();
+        owner.set_nonblocking(true).unwrap();
+        owner.shutdown(std::net::Shutdown::Write).unwrap();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        peer.write_all(bytes).unwrap();
+        drop(peer);
+        assert_eq!(read_report(owner), expected);
+    }
+}
+
 pub(super) fn scratch(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!("evoparseq-{label}-{}", getrandom::u64().unwrap()))
 }
