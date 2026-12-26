@@ -999,14 +999,15 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
     let network = network
         .push(
             toggler(
-                draft.pause_bgscan
+                app.scan_support.available()
+                    && draft.pause_bgscan
+                    && draft.location_consent
                     && (app.scan_support != crate::network::ScanSupport::Managed
                         || draft.wifi_reconnect),
             )
             .label(crate::network::BGSCAN_LABEL)
             .on_toggle_maybe(
-                (enabled && (draft.pause_bgscan || app.scan_support.available()))
-                    .then_some(Message::PauseBgscan),
+                (enabled && app.scan_support.available()).then_some(Message::PauseBgscan),
             ),
         )
         .push(

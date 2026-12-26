@@ -133,14 +133,7 @@ async fn inspect(bus: &Bus) -> Result<(Route, Settings)> {
     let original = object(bus, active.as_str(), ACTIVE, "Connection").await?;
     let ap = object(bus, device.as_str(), WIFI, "ActiveAccessPoint").await?;
     let address = String::try_from(bus.get(ap.as_str(), AP, "HwAddress").await?)?;
-    let mac = address
-        .split(':')
-        .map(|v| u8::from_str_radix(v, 16))
-        .collect::<Result<Vec<_>, _>>()?;
-    ensure!(
-        mac.len() == 6 && mac[0] & 1 == 0 && mac.iter().any(|b| *b != 0),
-        "Invalid AP"
-    );
+    let mac = decode_mac(&address)?;
     let settings: Settings = bus
         .conn
         .call_method(
@@ -164,6 +157,18 @@ async fn inspect(bus: &Bus) -> Result<(Route, Settings)> {
         },
         settings,
     ))
+}
+
+fn decode_mac(address: &str) -> Result<Vec<u8>> {
+    let mac = address
+        .split(':')
+        .map(|v| u8::from_str_radix(v, 16))
+        .collect::<Result<Vec<_>, _>>()?;
+    ensure!(
+        mac.len() == 6 && mac[0] & 1 == 0 && mac.iter().any(|b| *b != 0),
+        "Invalid AP"
+    );
+    Ok(mac)
 }
 
 pub async fn available() -> Result<()> {
@@ -276,6 +281,37 @@ impl Route {
         }
     }
 
+    async fn verify_pin(&self, bus: &Bus, selected: &Path) -> Result<()> {
+        let profile = object(bus, selected.as_str(), ACTIVE, "Connection").await?;
+        let mut settings: Settings = bus
+            .conn
+            .call_method(
+                Some(bus.owner.as_str()),
+                profile.as_str(),
+                Some(PROFILE),
+                "GetSettings",
+                &(),
+            )
+            .await?
+            .body()
+            .deserialize()?;
+        let pin = settings
+            .get_mut(RADIO)
+            .and_then(|radio| radio.remove("bssid"))
+            .context("Missing active Wi-Fi pin")?;
+        ensure!(
+            Vec::<u8>::try_from(pin)? == self.mac,
+            "Unexpected Wi-Fi pin"
+        );
+        let ap = object(bus, self.device.as_str(), WIFI, "ActiveAccessPoint").await?;
+        let address = String::try_from(bus.get(ap.as_str(), AP, "HwAddress").await?)?;
+        ensure!(
+            decode_mac(&address)? == self.mac && self.selected(bus).await? == *selected,
+            "Access point changed"
+        );
+        Ok(())
+    }
+
     async fn verify(&self, bus: &Bus, selected: &Path, requested: bool) -> Result<u8> {
         if selected.as_str() == "/" {
             return Ok(DISCONNECTED);
@@ -381,9 +417,10 @@ async fn supervise_on(channel: &mut Socket, conn: Connection) -> Result<()> {
             _=channel.read(&mut eof)=> Ok(()),
             result=timeout(WAIT,route.ready(&bus,selected,true))=>async {
                 result??;
+                timeout(LIMIT,route.verify_pin(&bus, selected)).await??;
+                let _location = super::location::pause().await?;
                 timeout(LIMIT,channel.write_all(&[1])).await??;
                 confirmed=true;
-                let _location = super::location::pause();
                 channel.read(&mut eof).await?;
                 Ok::<_,anyhow::Error>(())
             }.await

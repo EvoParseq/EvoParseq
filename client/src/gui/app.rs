@@ -1273,6 +1273,7 @@ impl App {
             Message::PauseBgscan(value) => {
                 if !self.busy() && (!value || self.scan_support.available()) {
                     self.edit.network.pause_bgscan = value;
+                    self.edit.network.location_consent = value;
                     self.edit.network.wifi_reconnect =
                         value && self.scan_support == network::ScanSupport::Managed;
                     self.edit.settings_saved = false;
@@ -1724,6 +1725,7 @@ mod tests {
             let _ = app.update(Message::ScanSupport(ScanSupport::Compatible));
             let _ = app.update(Message::PauseBgscan(true));
             assert!(app.edit.network.pause_bgscan);
+            assert!(app.edit.network.location_consent);
             let _ = app.update(Message::ScanSupport(ScanSupport::Denied));
             let _ = app.update(Message::PauseBgscan(false));
             let _ = app.update(Message::ScanSupport(ScanSupport::Managed));
@@ -1732,6 +1734,7 @@ mod tests {
             let _ = app.update(Message::PauseBgscan(false));
             assert!(!app.edit.network.wifi_reconnect);
             assert!(!app.edit.network.pause_bgscan);
+            assert!(!app.edit.network.location_consent);
         }
         assert!(!app.edit.network.cache);
         assert!(app.edit.network.forget);

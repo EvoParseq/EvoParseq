@@ -180,7 +180,7 @@ fn guard_child() {
     start_recovery(file.clone()).unwrap().join().unwrap();
     assert_eq!(file.metadata().unwrap().len(), 0);
     run(async {
-        assert!(matches!(probe().await, ScanSupport::Compatible));
+        assert!(matches!(probe_wifi().await, ScanSupport::Compatible));
         Ok(())
     })
     .unwrap();

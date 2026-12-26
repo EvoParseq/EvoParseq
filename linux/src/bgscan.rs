@@ -71,6 +71,15 @@ fn log(status: &'static str) {
 }
 
 pub async fn probe() -> ScanSupport {
+    let wifi = probe_wifi().await;
+    if wifi.available() {
+        location::support(wifi).await
+    } else {
+        wifi
+    }
+}
+
+async fn probe_wifi() -> ScanSupport {
     let direct = match timeout(LIMIT, async { Bus::connect().await?.probe().await }).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => bus::failure(&e),
@@ -268,6 +277,10 @@ fn run(f: impl Future<Output = Result<()>>) -> Result<()> {
 }
 
 pub fn helper() -> Result<()> {
+    ensure!(
+        run(async { Ok(location::support(ScanSupport::Compatible).await.available()) })?,
+        "Location control unavailable"
+    );
     serve(evoparseq_core::wifi_interface)
 }
 
@@ -359,8 +372,8 @@ async fn hold(bus: &Bus, journal: &mut Journal, name: &str, channel: &mut Socket
         Ok::<_, anyhow::Error>((interface, network, changes))
     })
     .await??;
+    let _location = location::pause().await?;
     channel.write_all(&[1]).await?;
-    let _location = location::pause();
     let mut eof = [0];
     loop {
         tokio::select! {

@@ -15,6 +15,8 @@ finish-args:
   - --filesystem=xdg-run/dconf
   - --filesystem=~/.config/dconf:ro
   - --talk-name=ca.desrt.dconf
+  # Resolve the running service only. Never request a location.
+  - --system-talk-name=org.freedesktop.GeoClue2
   - --socket=wayland
   - --filesystem=xdg-run/pipewire-0
   - --device=dri

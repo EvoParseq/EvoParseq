@@ -145,7 +145,7 @@ impl Settings {
             #[cfg(target_os = "linux")]
             pause_bgscan: draft.pause_bgscan,
             #[cfg(target_os = "linux")]
-            pause_location: draft.pause_bgscan,
+            pause_location: draft.pause_bgscan && draft.location_consent,
             #[cfg(target_os = "linux")]
             wifi_reconnect: draft.pause_bgscan && draft.wifi_reconnect,
             turn_key_id: draft.key_id.trim().into(),
@@ -180,6 +180,8 @@ pub struct Draft {
     #[cfg(target_os = "linux")]
     pub pause_bgscan: bool,
     #[cfg(target_os = "linux")]
+    pub location_consent: bool,
+    #[cfg(target_os = "linux")]
     pub wifi_reconnect: bool,
     pub key_id: String,
     pub token: Zeroizing<String>,
@@ -196,7 +198,9 @@ impl Draft {
             #[cfg(target_os = "linux")]
             pause_bgscan: settings.wifi_guard_enabled(),
             #[cfg(target_os = "linux")]
-            wifi_reconnect: settings.wifi_reconnect,
+            location_consent: settings.wifi_guard_enabled(),
+            #[cfg(target_os = "linux")]
+            wifi_reconnect: settings.wifi_guard_enabled() && settings.wifi_reconnect,
             key_id: settings.turn_key_id.clone(),
             token: Zeroizing::new(String::new()),
             ttl: settings.ttl.to_string(),
@@ -217,9 +221,9 @@ impl Settings {
     }
 }
 #[cfg(target_os = "linux")]
-pub const BGSCAN_LABEL: &str = "Reduce Wi-Fi scans during streaming";
+pub const BGSCAN_LABEL: &str = "Reduce Wi-Fi scans and pause location services";
 #[cfg(target_os = "linux")]
-pub const BGSCAN_HELP: &str = "May delay roaming. On supported GNOME desktops, also pauses location services for all your apps. Previous settings are restored when streaming ends. Manual scans can still run.";
+pub const BGSCAN_HELP: &str = "During streaming, this may delay roaming and turns off GNOME location services for all your apps. Previous settings are restored on exit. Other scans can still run.";
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum ScanSupport {
@@ -227,6 +231,8 @@ pub enum ScanSupport {
     Checking,
     Compatible,
     Managed,
+    NoGeoClue,
+    NoLocationSetting,
     Denied,
     Unavailable,
 }
@@ -238,6 +244,8 @@ impl ScanSupport {
     pub fn label(self) -> &'static str {
         match self {
             Self::Checking => "Checking Wi-Fi support…",
+            Self::NoGeoClue => "GeoClue is not running or cannot be reached.",
+            Self::NoLocationSetting => "Cannot verify the GNOME location setting or its settings service.",
             Self::Managed => "NetworkManager will reconnect Wi-Fi before streaming and on exit. This interrupts other apps and disables roaming. The current Wi-Fi key is reused in memory only.",
             Self::Compatible => {
                 "Compatible Wi-Fi detected. Write access is checked when streaming starts."
@@ -448,6 +456,8 @@ mod tests {
         let mut draft = Draft::new(&old);
         assert!(!draft.pause_bgscan);
         draft.pause_bgscan = true;
+        assert!(!draft.location_consent);
+        draft.location_consent = true;
         assert!(!draft.wifi_reconnect);
         draft.wifi_reconnect = true;
         let next = old.updated(draft, |_| unreachable!()).unwrap();
@@ -458,6 +468,15 @@ mod tests {
             serde_json::from_str(r#"{"pause_bgscan":true,"wifi_reconnect":true}"#).unwrap();
         assert!(!legacy.wifi_guard_enabled());
         assert!(!Draft::new(&legacy).pause_bgscan);
+        assert!(!Draft::new(&legacy).wifi_reconnect);
+        let resaved = legacy
+            .updated(Draft::new(&legacy), |_| unreachable!())
+            .unwrap();
+        assert!(!resaved.pause_location && !resaved.pause_bgscan && !resaved.wifi_reconnect);
+        for state in [ScanSupport::NoGeoClue, ScanSupport::NoLocationSetting] {
+            assert!(!state.available());
+            assert!(!state.label().is_empty());
+        }
         assert!(Draft::new(&saved).wifi_reconnect);
         assert!(!saved.invalidates_cache(&old));
         assert!(!saved.port_mapping);

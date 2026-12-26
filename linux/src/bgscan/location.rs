@@ -1,10 +1,10 @@
-//! A single user preference. Only the Wi-Fi helper runs dconf, after it has
-//! acknowledged a Wi-Fi session. Never delay signaling or the media loop.
-use super::{Journal, log};
+//! Read-only capability probe. Only the Wi-Fi helper can pause location.
+use super::{Journal, LIMIT, ScanSupport, log};
 use anyhow::{Result, ensure};
 use std::{
     fs::File,
     io::{Read, Seek, Write},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
 };
@@ -36,6 +36,48 @@ fn desktop(names: &str) -> bool {
 }
 
 struct Dconf(PathBuf);
+
+async fn present(conn: zbus::Connection, name: &str) -> Result<bool> {
+    let proxy = zbus::fdo::DBusProxy::new(&conn).await?;
+    if proxy.name_has_owner(name.try_into()?).await? {
+        return Ok(true);
+    }
+    Ok(proxy
+        .list_activatable_names()
+        .await?
+        .iter()
+        .any(|entry| entry.as_str() == name))
+}
+
+fn verified(wifi: ScanSupport, value: Option<Value>) -> ScanSupport {
+    match value {
+        Some(Value::Enabled | Value::Disabled) => wifi,
+        _ => ScanSupport::NoLocationSetting,
+    }
+}
+
+pub(super) async fn support(wifi: ScanSupport) -> ScanSupport {
+    // Neither check starts the services or requests coordinates.
+    let geo = async {
+        present(
+            zbus::Connection::system().await?,
+            "org.freedesktop.GeoClue2",
+        )
+        .await
+    };
+    if !matches!(tokio::time::timeout(LIMIT, geo).await, Ok(Ok(true))) {
+        return ScanSupport::NoGeoClue;
+    }
+    let writer = async { present(zbus::Connection::session().await?, "ca.desrt.dconf").await };
+    if !matches!(tokio::time::timeout(LIMIT, writer).await, Ok(Ok(true))) {
+        return ScanSupport::NoLocationSetting;
+    }
+    let setting = tokio::task::spawn_blocking(|| Dconf::detect()?.read().ok())
+        .await
+        .ok()
+        .flatten();
+    verified(wifi, setting)
+}
 
 impl Dconf {
     fn detect() -> Option<Self> {
@@ -69,16 +111,24 @@ impl Dconf {
 trait Preference {
     fn read(&self) -> Result<Value>;
     fn set(&self, value: Value) -> Result<()>;
+    fn revision(&self) -> Result<[u8; 16]>;
 }
 
 impl Preference for Dconf {
+    fn revision(&self) -> Result<[u8; 16]> {
+        let db = self.0.join("dconf/user").metadata()?;
+        let mut stamp = [0; 16];
+        stamp[..8].copy_from_slice(&db.ctime().to_le_bytes());
+        stamp[8..].copy_from_slice(&db.ctime_nsec().to_le_bytes());
+        Ok(stamp)
+    }
     fn read(&self) -> Result<Value> {
         parse(&self.run(&["read", KEY])?)
     }
 
     fn set(&self, value: Value) -> Result<()> {
         match value {
-            Value::Default => self.run(&["reset", KEY])?,
+            Value::Default => anyhow::bail!("Cannot write an unverified key"),
             Value::Enabled => self.run(&["write", KEY, "true"])?,
             Value::Disabled => self.run(&["write", KEY, "false"])?,
         };
@@ -101,23 +151,25 @@ impl<P: Preference> Lease<P> {
 
     fn restore(&mut self) -> Result<u8> {
         self.file.rewind()?;
-        let mut record = [0; 2];
-        let previous = match self.file.read(&mut record)? {
-            0 => return Ok(b'-'),
-            1 if record[0] == b'T' => Value::Enabled,
-            1 if record[0] == b'D' => Value::Default,
-            _ => anyhow::bail!("Invalid location undo"),
-        };
-        let outcome = if self.pref.read()? == Value::Disabled {
-            self.pref.set(previous)?;
-            ensure!(
-                self.pref.read()? == previous,
-                "Location restore unconfirmed"
-            );
-            b'R'
-        } else {
-            b'P'
-        };
+        let mut record = [0; 17];
+        let len = self.file.metadata()?.len();
+        if len == 0 {
+            return Ok(b'-');
+        }
+        ensure!(len == 17, "Incomplete location undo");
+        self.file.read_exact(&mut record)?;
+        ensure!(record[0] == b'T', "Invalid location undo");
+        let outcome =
+            if self.pref.read()? == Value::Disabled && self.pref.revision()? == record[1..] {
+                self.pref.set(Value::Enabled)?;
+                ensure!(
+                    self.pref.read()? == Value::Enabled,
+                    "Location restore unconfirmed"
+                );
+                b'R'
+            } else {
+                b'P'
+            };
         self.file.set_len(0)?;
         self.file.sync_data()?;
         Ok(outcome)
@@ -126,20 +178,35 @@ impl<P: Preference> Lease<P> {
     fn begin(&mut self) -> Result<bool> {
         self.restore()?;
         let previous = self.pref.read()?;
-        let byte = match previous {
+        match previous {
             Value::Disabled => return Ok(false),
-            Value::Default => b'D',
-            Value::Enabled => b'T',
-        };
+            Value::Default => anyhow::bail!("Unverified location key"),
+            Value::Enabled => (),
+        }
         if self.pref.read()? != previous {
             anyhow::bail!("Location changed during preparation");
         }
-        self.file.rewind()?;
-        self.file.write_all(&[byte])?;
-        self.file.sync_data()?;
-        self.pref.set(Value::Disabled)?;
+        let write = self.pref.set(Value::Disabled);
+        let stamp = self.pref.revision()?;
         ensure!(self.pref.read()? == Value::Disabled, "Pause unconfirmed");
-        Ok(true)
+        // Only a confirmed override may re-enable location after a crash.
+        // If dconf was rewritten again, preserve the newer user choice.
+        if let Err(error) = self.record(stamp) {
+            if self.pref.revision()? == stamp && self.pref.read()? == Value::Disabled {
+                self.pref.set(previous)?;
+            }
+            return Err(error);
+        }
+        write.map(|()| true)
+    }
+
+    fn record(&mut self, stamp: [u8; 16]) -> Result<()> {
+        self.file.rewind()?;
+        let mut data = [b'T'; 17];
+        data[1..].copy_from_slice(&stamp);
+        self.file.write_all(&data)?;
+        self.file.sync_data()?;
+        Ok(())
     }
 }
 
@@ -152,19 +219,23 @@ impl Drop for Pause {
     }
 }
 
-pub(super) fn pause() -> Option<Pause> {
+pub(super) async fn pause() -> Result<Option<Pause>> {
     // The test harness calls the wireless backends directly with isolated
     // buses. Only the separate Flatpak guard command may change the desktop.
     if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new(super::COMMAND)) {
-        return None;
+        return Ok(None);
     }
+    tokio::task::spawn_blocking(start).await?
+}
+
+fn start() -> Result<Option<Pause>> {
     let open = || {
         let path = super::path().ok()?.with_file_name(UNDO);
         Lease::open(&path, Dconf::detect()?).ok()
     };
     let result = if let Some(mut lease) = open() {
         match lease.begin() {
-            Ok(true) => return Some(Pause(lease)),
+            Ok(true) => return Ok(Some(Pause(lease))),
             Ok(false) => b'D',
             Err(_) if lease.restore().is_err() => b'E',
             Err(_) => b'F',
@@ -173,7 +244,8 @@ pub(super) fn pause() -> Option<Pause> {
         b'U'
     };
     let _ = std::io::stdout().write_all(&[result]);
-    None
+    ensure!(result == b'D', "Could not verify location pause");
+    Ok(None)
 }
 
 fn label(code: u8) -> &'static str {
@@ -205,7 +277,13 @@ pub(super) fn recover_pending(wifi: &Path) {
                 if let Some(pref) = Dconf::detect()
                     && let Ok(mut lease) = Lease::open(&path, pref)
                 {
-                    log(label(lease.restore().unwrap_or(b'E')));
+                    if let Ok(b'R') = lease.restore() {
+                        log("location_recovered");
+                    } else {
+                        log("location_recovery_unconfirmed");
+                    }
+                } else {
+                    log("location_restore_pending");
                 }
             });
     }
@@ -223,6 +301,9 @@ mod tests {
     }
 
     impl Preference for &Mock {
+        fn revision(&self) -> Result<[u8; 16]> {
+            Ok((self.writes.get() as u128).to_le_bytes())
+        }
         fn read(&self) -> Result<Value> {
             Ok(self.value.get())
         }
@@ -244,8 +325,8 @@ mod tests {
     }
 
     #[test]
-    fn exact_user_override_or_inherited_default_survives_helper_loss() {
-        for original in [Value::Default, Value::Enabled, Value::Disabled] {
+    fn exact_user_override_survives_helper_loss() {
+        for original in [Value::Enabled, Value::Disabled] {
             let path = super::super::tests::scratch("location");
             let pref = mock(original);
             let mut first = Lease::open(&path, &pref).unwrap();
@@ -292,6 +373,40 @@ mod tests {
         assert!(lease.begin().is_err());
         assert_eq!(pref.writes.get(), 3);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn unverified_or_rewritten_settings_cannot_enable_location() {
+        let path = super::super::tests::scratch("location-changed");
+        let pref = mock(Value::Default);
+        let mut lease = Lease::open(&path, &pref).unwrap();
+        assert!(lease.begin().is_err());
+        assert_eq!(pref.writes.get(), 0);
+        pref.value.set(Value::Enabled);
+        assert!(lease.begin().unwrap());
+        lease.pref.set(Value::Enabled).unwrap();
+        lease.pref.set(Value::Disabled).unwrap();
+        assert_eq!(lease.restore().unwrap(), b'P');
+        assert_eq!(pref.value.get(), Value::Disabled);
+        for wifi in [ScanSupport::Managed, ScanSupport::Compatible] {
+            assert!(!verified(wifi, None).available());
+            assert!(!verified(wifi, Some(Value::Default)).available());
+            assert!(verified(wifi, Some(Value::Enabled)) == wifi);
+            assert!(verified(wifi, Some(Value::Disabled)) == wifi);
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a private session bus"]
+    fn isolated_linux_location_probe_does_not_activate_missing_services() {
+        super::super::run(async {
+            let conn = zbus::Connection::session().await?;
+            assert!(present(conn.clone(), "org.freedesktop.DBus").await?);
+            assert!(!present(conn, "org.example.MissingLocationService").await?);
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

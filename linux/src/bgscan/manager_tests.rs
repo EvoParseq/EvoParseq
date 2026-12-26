@@ -192,6 +192,13 @@ impl Active {
         2
     }
 }
+struct Pinned;
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Settings.Connection")]
+impl Pinned {
+    fn get_settings(&self) -> Settings {
+        temporary(profile("wpa-psk"), vec![2; 6], text("test")).unwrap()
+    }
+}
 struct Saved;
 #[zbus::interface(name = "org.freedesktop.NetworkManager.Settings.Connection")]
 impl Saved {
@@ -230,6 +237,8 @@ async fn isolated_linux_network_manager_restores_only_owned_association() {
         .serve_at("/initial", Active(state.clone(), "/original"))
         .unwrap()
         .serve_at("/tmp1", Active(state.clone(), "/volatile1"))
+        .unwrap()
+        .serve_at("/volatile1", Pinned)
         .unwrap()
         .serve_at("/manual", Active(state.clone(), "/other"))
         .unwrap()
