@@ -234,6 +234,7 @@ impl Evidence {
 struct DeliveryRecovery {
     previous: Option<u64>,
     stalls: crate::link::Interruptions,
+    delayed_at: Option<u64>,
     clean_since: Option<u64>,
 }
 
@@ -245,20 +246,38 @@ impl DeliveryRecovery {
         let previous = self.previous.replace(now);
         let Some(base @ 1..=25_000) = baseline else {
             self.clean_since = None;
+            self.delayed_at = None;
             return;
         };
         let gap = now.saturating_sub(previous.unwrap_or(now));
         if rtt > base + 5_000 || gap > 50_000 {
             self.clean_since = None;
             if gap >= 80_000 && rtt >= gap.saturating_sub(20_000) {
+                self.delayed_at = Some(now);
                 self.stalls.record(now, gap);
                 if self.stalls.recent(now) == Some(now) {
                     log::info!(target:crate::diagnostics::TARGET,"delivery_interruption gap_us={gap} rtt_us={rtt}");
                 }
             }
-        } else if self.stalls.recent(now).is_some() {
+        } else if self.stalls.recent(now).is_some() || self.scan_gap(now).is_some() {
             self.clean_since.get_or_insert(now);
         }
+    }
+
+    fn scan_gap(&self, now: u64) -> Option<u64> {
+        self.delayed_at.filter(|&t| now >= t && now - t <= 500_000)
+    }
+
+    // Only for an explicit decoder request. Confirm progress across distinct
+    // low-delay original ACKs, never by the scan notification alone. Do not
+    // use this shorter window for rate increases or FEC decisions.
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    fn scan_resume(&self, now: u64) -> Option<u64> {
+        let gap = self.scan_gap(now)?;
+        let since = self.clean_since?;
+        let last = self.previous?;
+        (since > gap && last.saturating_sub(since) >= 4_000 && now.saturating_sub(last) <= 10_000)
+            .then_some(gap)
     }
 
     fn restored(&self, now: u64) -> Option<u64> {
@@ -616,7 +635,12 @@ impl Controller {
     }
     #[cfg(any(all(windows, feature = "host-capture"), test))]
     pub(crate) fn restored_delivery(&self, now: u64) -> Option<u64> {
-        self.recovery.restored(now)
+        self.path
+            .recent_scan(now)
+            .then(|| self.recovery.scan_resume(now))
+            .flatten()
+            .filter(|&gap| self.path.recent_scan(gap))
+            .or_else(|| self.recovery.restored(now))
     }
     pub fn sent(&mut self, sequence: u32, bytes: usize, now: u64) -> Result<()> {
         self.sent_at_position(sequence, bytes, now, Position::Unknown)
@@ -691,7 +715,7 @@ impl Controller {
                 ordered = false;
             }
         }
-        self.path.observe(observation, now);
+        self.path.observe(observation, now, self.min_rtt);
         let mut flight = Flight::default();
         let horizon = self.rtt.saturating_mul(3).max(100_000);
         let mut sample = None;
@@ -2218,6 +2242,68 @@ mod link_tests {
     }
 
     #[test]
+    fn scan_resumption_only_shortens_idr_backoff_after_verified_delivery() {
+        for medium in [Medium::Wifi, Medium::Wired, Medium::Unknown] {
+            let mut c = Controller::new(50_000_000, 0).unwrap();
+            c.path.observe(observed(medium, true, false, 0), 1, None);
+            c.recovery.sample(1, 4_000, Some(3_000));
+            assert_eq!(c.restored_delivery(1), None);
+            c.recovery.sample(120_001, 116_000, Some(3_000));
+            c.recovery.sample(125_001, 4_000, Some(3_000));
+            assert_eq!(c.restored_delivery(129_001), None);
+            c.recovery.sample(129_000, 4_000, Some(3_000));
+            assert_eq!(c.restored_delivery(129_000), None);
+            c.recovery.sample(129_001, 4_000, Some(3_000));
+            assert_eq!(
+                c.restored_delivery(129_001),
+                (medium == Medium::Wifi).then_some(120_001)
+            );
+            assert_eq!(c.recovery.restored(129_001), None);
+            assert_eq!(c.restored_delivery(139_002), None);
+            c.recovery.sample(140_000, 23_000, Some(3_000));
+            assert_eq!(c.restored_delivery(140_000), None);
+            c.recovery.sample(142_000, 4_000, None);
+            assert_eq!(c.recovery.scan_gap(142_000), None);
+        }
+    }
+
+    #[test]
+    fn late_remote_hint_preserves_a_gap_only_within_a_measured_feedback_rtt() {
+        for (lag, expected) in [(0, true), (2_000, true), (2_001, false)] {
+            let mut c = Controller::new(50_000_000, 0).unwrap();
+            let base = Some(2_000);
+            c.recovery.sample(0, 3_000, base);
+            c.recovery.sample(100_000, 100_000, base);
+            let hint = observed(Medium::Wifi, true, false, 0);
+            c.path.observe(hint, 100_000 + lag, base);
+            c.recovery.sample(103_000, 3_000, base);
+            c.path.observe(hint, 105_000, base);
+            c.recovery.sample(107_000, 3_000, base);
+            assert_eq!(c.restored_delivery(107_000), expected.then_some(100_000));
+        }
+    }
+
+    #[test]
+    fn scan_late_notification_never_revives_old_gaps_or_idle_sources() {
+        let mut c = Controller::new(50_000_000, 0).unwrap();
+        c.recovery.sample(0, 3_000, Some(2_000));
+        c.recovery.sample(100_000, 100_000, Some(2_000));
+        c.path
+            .observe(observed(Medium::Wifi, true, false, 0), 102_000, None);
+        c.recovery.sample(103_000, 3_000, Some(2_000));
+        c.recovery.sample(107_000, 3_000, Some(2_000));
+        assert_eq!(c.recovery.scan_resume(107_000), Some(100_000));
+        assert_eq!(c.restored_delivery(107_000), None);
+        assert_eq!(c.recovery.scan_gap(600_001), None);
+        c.path
+            .observe(observed(Medium::Wifi, true, false, 0), 610_000, Some(2_000));
+        for now in [615_000, 620_000, 625_000] {
+            c.recovery.sample(now, 3_000, Some(2_000));
+            assert_eq!(c.restored_delivery(now), None);
+        }
+    }
+
+    #[test]
     fn interleaving_requires_a_recent_cluster_and_short_serialization() {
         let mut c = Controller::new(50_000_000, 0).unwrap();
         c.min_rtt = Some(3500);
@@ -2225,7 +2311,8 @@ mod link_tests {
         c.variation = 800;
         c.rate = c.cap;
         for medium in [Medium::Wifi, Medium::Wired] {
-            c.path.observe(observed(medium, true, false, 0), 100);
+            c.path
+                .observe(observed(medium, true, false, 0), 100, c.min_rtt);
             assert!(!c.stripe_budget(200, 16666, 1064, 57));
         }
         c.last_cluster = Some(210);
@@ -2279,12 +2366,12 @@ mod link_tests {
         c.parity_rows = 2;
         c.last_cluster = Some(500_000);
         let sample = observed(Medium::Wifi, false, false, 0);
-        c.path.observe(sample, 0);
+        c.path.observe(sample, 0, c.min_rtt);
         for _ in 0..64 {
             c.parity_sent();
         }
         assert_eq!(c.unit_rows(540_000, 32, false, 16_666), 2);
-        c.path.observe(sample, 540_000);
+        c.path.observe(sample, 540_000, c.min_rtt);
         assert_eq!(c.unit_rows(540_000, 32, false, 16_666), 1);
         assert_eq!(c.unit_rows(540_000, 32, true, 16_666), 2);
         assert_eq!(c.unit_rows(540_000, 32, false, 6000), 2);
@@ -2294,7 +2381,7 @@ mod link_tests {
         assert_eq!(c.unit_rows(580_000, 32, false, 16_666), 2);
         assert_eq!(c.unit_rows(610_000, 32, false, 16_666), 1);
         c.path
-            .observe(observed(Medium::Wifi, false, false, 1), 610_001);
+            .observe(observed(Medium::Wifi, false, false, 1), 610_001, c.min_rtt);
         assert_eq!(c.unit_rows(610_001, 32, false, 16_666), 2);
     }
 
@@ -2456,7 +2543,7 @@ mod link_tests {
         assert_eq!(c.growth(500_000, Some(54_000)), 500_000);
         c.rtt = 51_000;
         c.path
-            .observe(observed(Medium::Other, false, true, 0), 500_000);
+            .observe(observed(Medium::Other, false, true, 0), 500_000, c.min_rtt);
         assert_eq!(c.growth(500_000, Some(54_000)), 500_000);
         assert_eq!(c.growth(1_500_000, Some(54_000)), 800_000);
         assert_eq!(c.growth(5_000_000, Some(54_000)), 500_000);

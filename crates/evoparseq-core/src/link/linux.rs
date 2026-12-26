@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
     ptr::null_mut,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::Instant,
@@ -57,8 +57,54 @@ fn interface(ip: IpAddr) -> Option<(u32, PathBuf)> {
     }
 }
 
+// A scan can span multiple one-second adapter samples. Refresh the hint
+// on existing ACKs only, with a bound if the end event is lost.
+// The fast feedback path consumes just the edge, with no clock query.
+struct ScanState {
+    edge: AtomicBool,
+    started: tokio::sync::Notify,
+    origin: Instant,
+    until_ms: AtomicU64,
+}
+
+impl ScanState {
+    fn new() -> Self {
+        Self {
+            edge: AtomicBool::new(false),
+            started: tokio::sync::Notify::new(),
+            origin: Instant::now(),
+            until_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn update(&self, phase: netlink::Scan, now: Instant) {
+        let until = if phase == netlink::Scan::Started {
+            now.duration_since(self.origin).as_millis() as u64 + 4_000
+        } else {
+            0
+        };
+        self.until_ms.store(until, Ordering::Relaxed);
+        self.edge.store(true, Ordering::Release);
+        if phase == netlink::Scan::Started {
+            // Coalesce starts. Wake the existing feedback loop even if the
+            // radio goes quiet before the next video packet can arrive.
+            self.started.notify_one();
+        }
+    }
+
+    fn active(&self, now: Instant) -> bool {
+        now.duration_since(self.origin).as_millis()
+            < u128::from(self.until_ms.load(Ordering::Relaxed))
+    }
+
+    fn invalidate(&self) {
+        self.until_ms.store(0, Ordering::Relaxed);
+        self.edge.store(false, Ordering::Release);
+    }
+}
+
 struct Listener {
-    seen: Arc<AtomicBool>,
+    seen: Arc<ScanState>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Listener {
@@ -146,7 +192,7 @@ impl Listener {
     fn watch(fd: OwnedFd, family: u16, index: u32) -> Option<Self> {
         let runtime = tokio::runtime::Handle::try_current().ok()?;
         let socket = AsyncFd::with_interest(fd, Interest::READABLE).ok()?;
-        let seen = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(ScanState::new());
         let flag = seen.clone();
         let task = runtime.spawn(async move {
             let mut started: Option<Instant> = None;
@@ -161,7 +207,10 @@ impl Listener {
                         let elapsed = Self::record(&flag, &mut started, phase);
                         log::info!(target:crate::diagnostics::TARGET,"wifi_scan phase={phase:?} observed_us={elapsed:?}");
                     }
-                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => started = None,
+                    Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+                        flag.invalidate();
+                        started = None;
+                    }
                     Ok(Err(e)) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Ok(Err(_)) => break,
                     _ => {}
@@ -173,22 +222,48 @@ impl Listener {
     }
 
     fn record(
-        seen: &AtomicBool,
+        seen: &ScanState,
         started: &mut Option<Instant>,
         phase: netlink::Scan,
     ) -> Option<u128> {
+        // Both edges are advisory. A multi-channel scan can last several
+        // seconds. Wake feedback at the start without waiting for completion.
+        let now = Instant::now();
+        seen.update(phase, now);
         if phase == netlink::Scan::Started {
-            *started = Some(Instant::now());
+            *started = Some(now);
             return None;
         }
-        seen.store(true, Ordering::Relaxed);
-        started.take().map(|t| t.elapsed().as_micros())
+        started.take().map(|t| now.duration_since(t).as_micros())
+    }
+}
+
+// Keep the event flag accessible while the adapter is on the sampling worker.
+// Only Monitor consumes it. Dropping the adapter still stops the listener.
+pub(super) struct ScanEvents {
+    seen: Arc<ScanState>,
+    task: tokio::task::AbortHandle,
+}
+
+impl ScanEvents {
+    pub fn wake(&self) -> &tokio::sync::Notify {
+        &self.seen.started
     }
 
-    // Monitor owns a single consumer. It moves the adapter into read()
-    // for a sample, using take_scan() only between those samples.
-    fn take(&self) -> bool {
-        !self.task.is_finished() && self.seen.swap(false, Ordering::Relaxed)
+    pub fn pending_start(&self) -> bool {
+        self.seen.edge.load(Ordering::Acquire)
+            && !self.task.is_finished()
+            && self.seen.active(Instant::now())
+    }
+
+    pub fn take(&self) -> bool {
+        self.seen.edge.load(Ordering::Relaxed)
+            && !self.task.is_finished()
+            && self.seen.edge.swap(false, Ordering::Acquire)
+    }
+
+    pub fn sample(&self) -> Option<bool> {
+        (!self.task.is_finished()).then(|| self.take() || self.seen.active(Instant::now()))
     }
 }
 
@@ -198,12 +273,31 @@ pub(super) struct Adapter {
     attempted: Option<u32>,
 }
 impl Adapter {
+    #[cfg(test)]
+    pub(super) fn simulated() -> (Self, impl Fn()) {
+        let seen = Arc::new(ScanState::new());
+        let listener = Listener {
+            seen: seen.clone(),
+            task: tokio::spawn(std::future::pending()),
+        };
+        (
+            Self {
+                listener: Some(listener),
+                attempted: Some(3),
+            },
+            move || seen.update(netlink::Scan::Started, Instant::now()),
+        )
+    }
+
     fn needs_listener(&self, index: u32) -> bool {
         self.attempted != Some(index)
             || self.listener.as_ref().is_some_and(|l| l.task.is_finished())
     }
-    pub fn take_scan(&self) -> bool {
-        self.listener.as_ref().is_some_and(Listener::take)
+    pub fn scan_events(&self) -> Option<ScanEvents> {
+        self.listener.as_ref().map(|listener| ScanEvents {
+            seen: listener.seen.clone(),
+            task: listener.task.abort_handle(),
+        })
     }
 
     pub fn read(&mut self, ip: IpAddr) -> Option<Reading> {
@@ -229,17 +323,12 @@ impl Adapter {
             self.listener = Listener::open(index);
             self.attempted = Some(index);
         }
-        let scanning = self
-            .listener
-            .as_ref()
-            .filter(|l| !l.task.is_finished())
-            .map(Listener::take);
         let drops = value("statistics/rx_dropped").zip(value("statistics/tx_dropped"));
         (value("ifindex") == Some(u64::from(index))).then_some(Reading {
             index,
             medium,
             drops,
-            scanning,
+            scanning: None, // read on the feedback path, after the worker returns
         })
     }
 }
@@ -247,6 +336,27 @@ impl Adapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scan_progress_spans_periodic_samples_and_expires_without_an_end_event() {
+        use netlink::Scan::*;
+        let s = ScanState::new();
+        let at = |ms| s.origin + std::time::Duration::from_millis(ms);
+        assert!(!s.active(at(0)));
+        s.update(Started, at(100));
+        assert!(s.active(at(100)));
+        assert!(s.active(at(3_278)));
+        assert!(!s.active(at(4_100)));
+        for end in [Aborted, Completed] {
+            s.update(Started, at(5_000));
+            s.update(end, at(5_002));
+            assert!(!s.active(at(5_003)));
+        }
+        s.update(Started, at(9_000));
+        s.invalidate();
+        assert!(!s.active(at(9_001)));
+        assert!(!s.edge.load(Ordering::Relaxed));
+    }
+
     #[test]
     fn no_runtime_leaves_scan_monitoring_optional() {
         let (reader, _writer) = std::os::unix::net::UnixDatagram::pair().unwrap();
@@ -265,15 +375,27 @@ mod tests {
             listener: Some(listener),
             attempted: Some(3),
         };
-        assert!(!adapter.take_scan());
+        let events = adapter.scan_events().unwrap();
+        assert!(!events.take());
+        assert_eq!(events.sample(), Some(false));
         assert!(!adapter.needs_listener(3));
         let flag = &adapter.listener.as_ref().unwrap().seen;
         let mut start = None;
+        let announced = events.wake().notified();
         Listener::record(flag, &mut start, netlink::Scan::Started);
-        assert!(!adapter.take_scan());
+        tokio::time::timeout(std::time::Duration::from_secs(1), announced)
+            .await
+            .unwrap();
+        assert!(events.pending_start());
+        assert!(events.take());
+        assert!(!events.pending_start());
+        assert!(!events.take());
+        assert_eq!(events.sample(), Some(true));
         assert!(Listener::record(flag, &mut start, netlink::Scan::Completed).is_some());
-        assert!(adapter.take_scan());
-        assert!(!adapter.take_scan());
+        assert!(!events.pending_start());
+        assert!(events.take());
+        assert!(!events.take());
+        assert_eq!(events.sample(), Some(false));
         assert!(Listener::record(flag, &mut start, netlink::Scan::Aborted).is_none());
         handle.abort();
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
@@ -284,6 +406,7 @@ mod tests {
         .await
         .unwrap();
         assert!(adapter.needs_listener(3));
-        assert!(!adapter.take_scan());
+        assert_eq!(events.sample(), None);
+        assert!(!events.take());
     }
 }

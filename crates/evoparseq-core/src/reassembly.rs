@@ -7,6 +7,7 @@ pub const FRAMES: usize = 16;
 pub const ENCODED_BYTES: usize = 2 * MAX_FRAME;
 const PARITY_GROUPS: usize = 8;
 const BURST_PARTS: u16 = 16;
+pub(crate) const CLOSING_PARTS: u16 = 3;
 
 fn burst_budget(path: Option<(u64, u64)>) -> Option<u64> {
     let (rtt @ 1..=12_000, jitter @ 0..=4_000) = path? else {
@@ -27,6 +28,14 @@ struct Parity {
     header: Header,
     lane: crate::fec::Stripe,
     rows: [Option<Vec<u8>>; 2],
+}
+impl Parity {
+    fn covers(&self, part: u16) -> bool {
+        part < self.lane.end()
+            && part
+                .checked_sub(self.lane.start)
+                .is_some_and(|offset| offset.is_multiple_of(self.lane.stride))
+    }
 }
 struct Slot {
     header: Header,
@@ -83,14 +92,39 @@ impl Slot {
     // Only an incomplete parity group covering the actual hole can
     // justify extra reorder grace. Never wait for an unobserved suffix.
     fn awaiting_parity(&self) -> bool {
-        self.parity.iter().any(|group| {
-            group.rows.iter().any(Option::is_none)
-                && self.cursor < group.lane.end()
-                && self
-                    .cursor
-                    .checked_sub(group.lane.start)
-                    .is_some_and(|offset| offset.is_multiple_of(group.lane.stride))
-        })
+        self.parity
+            .iter()
+            .any(|group| group.rows.iter().any(Option::is_none) && group.covers(self.cursor))
+    }
+    // Keep every NACK and the original rotation cursor. Within this unit
+    // request enough originals to unlock each retained P/Q lane first.
+    // The remaining IDs stay on the page in case a repair is lost.
+    fn prioritize_fec(&self, a: &Assembly, base: u32, ids: &mut [u32]) {
+        if ids.len() < 3 || self.parity.is_empty() {
+            return;
+        }
+        let mut end = ids.len();
+        for group in &self.parity {
+            let lane = group.lane;
+            let missing = (0..lane.count)
+                .filter(|i| a.fragment(lane.start + i * lane.stride).is_none())
+                .count();
+            let rows = group.rows.iter().flatten().count();
+            // fix() already handles immediately solvable groups.
+            let mut required = missing.saturating_sub(rows).max(1);
+            let mut i = 0;
+            while i < end {
+                if group.covers(ids[i].wrapping_sub(base) as u16) {
+                    if required == 0 {
+                        ids[i..end].rotate_left(1);
+                        end -= 1;
+                        continue;
+                    }
+                    required -= 1;
+                }
+                i += 1;
+            }
+        }
     }
     fn repair_at(&self) -> Option<u64> {
         self.assembly.as_ref()?;
@@ -105,6 +139,16 @@ impl Slot {
                 .unwrap_or_else(|| self.started.saturating_add(2_000))
                 .max(self.gap_due),
         )
+    }
+    fn observed_end(&self, now: u64) -> u16 {
+        if self
+            .tail_observed
+            .is_some_and(|at| now.saturating_sub(at) >= 2_000)
+        {
+            self.header.parts
+        } else {
+            self.seen_end
+        }
     }
     fn storage(&self) -> usize {
         self.complete.as_ref().map_or_else(
@@ -345,7 +389,14 @@ impl Window {
                 .iter()
                 .map(|s| now.saturating_sub(s.started))
                 .max();
-            log::info!(target:crate::diagnostics::TARGET,"video_window_reset cause={cause} units={} oldest_us={oldest:?} head_key={:?} head_parts={:?} absent_parts={:?} relay_refreshes={}",self.slots.len(),head.map(|v|v.0),head.map(|v|v.1),head.map(|v|v.2),crate::diagnostics::active_relay_refreshes());
+            let blocked = self
+                .slots
+                .front()
+                .filter(|s| Some(s.header.frame) == self.next);
+            log::info!(target:crate::diagnostics::TARGET,"video_window_reset cause={cause} units={} oldest_us={oldest:?} head_key={:?} head_parts={:?} absent_parts={:?} unconfirmed_tail={:?} head_nacked={:?} retained_lanes={:?} relay_refreshes={}",
+                self.slots.len(),head.map(|v|v.0),head.map(|v|v.1),head.map(|v|v.2),
+                blocked.map(|s|s.header.parts.saturating_sub(s.observed_end(now))),
+                blocked.map(|s|s.nacked),blocked.map(|s|s.parity.len()),crate::diagnostics::active_relay_refreshes());
         }
     }
     pub fn expire(&mut self, now: u64) -> bool {
@@ -507,7 +558,10 @@ impl Window {
         // Never restart the clock on duplicates or progress in an open gap.
         let single = slot.seen_end == slot.header.parts
             && slot.single_due.is_none()
-            && slot.assembly.as_ref().is_some_and(Assembly::one_missing);
+            && slot
+                .assembly
+                .as_ref()
+                .is_some_and(|a| a.remaining_parts() == 1);
         let fresh = !had_gap && slot.assembly.is_some() && slot.cursor < slot.seen_end;
         if !fresh && !single {
             return Ok(());
@@ -568,7 +622,20 @@ impl Window {
                 i
             } else {
                 if slot.parity.len() == PARITY_GROUPS {
-                    slot.parity.pop_front();
+                    // A late row for a complete lane must not displace
+                    // the very parity needed to finish a blocked unit.
+                    let Some(a) = slot.assembly.as_ref() else {
+                        return Ok(());
+                    };
+                    if (0..lane.count).all(|i| a.fragment(lane.start + i * lane.stride).is_some()) {
+                        return Ok(());
+                    }
+                    let oldest = slot
+                        .parity
+                        .iter()
+                        .position(|p| !p.covers(slot.cursor))
+                        .unwrap_or(0);
+                    slot.parity.remove(oldest);
                 }
                 slot.parity.push_back(Parity {
                     header: h,
@@ -657,17 +724,20 @@ impl Window {
             return Some(due);
         }
         let measured = path();
-        // A long run has drained down to one observed hole. The previous
-        // page may not even have included it. Advance one feedback wake
-        // only after actual progress, never on a stationary or guessed gap.
+        // A full page ended in the head unit, so falling to at most three
+        // missing parts proves progress even if its first hole hasn't moved.
+        // A short report consumes the cursor. Never guess an unseen tail.
         if let Some((rtt @ 2_001..=12_000, jitter @ 0..=2_000)) = measured {
             if let Some(head) = self.slots.front().filter(|s| {
                 Some(s.header.frame) == self.next
                     && s.continued
-                    && s.single_due.is_some()
+                    && s.seen_end == s.header.parts
                     && self
                         .repair_cursor
-                        .is_some_and(|(frame, next)| frame == s.header.frame && s.cursor >= next)
+                        .is_some_and(|(frame, _)| frame == s.header.frame)
+                    && s.assembly
+                        .as_ref()
+                        .is_some_and(|a| (1..=CLOSING_PARTS).contains(&a.remaining_parts()))
             }) {
                 let at = last_nack.saturating_add((rtt.div_ceil(2) + jitter).max(2_000));
                 if head.repair_at().is_some_and(|t| t <= at)
@@ -753,14 +823,7 @@ impl Window {
                 .header
                 .sequence
                 .wrapping_sub(u32::from(slot.header.part));
-            let end = if slot
-                .tail_observed
-                .is_some_and(|at| now.saturating_sub(at) >= 2_000)
-            {
-                slot.header.parts
-            } else {
-                slot.seen_end
-            };
+            let end = slot.observed_end(now);
             if end <= slot.cursor {
                 continue;
             }
@@ -769,6 +832,7 @@ impl Window {
                 .map_or(slot.cursor, |(_, next)| next.clamp(slot.cursor, end));
             let after = slot.cursor + 1;
             let split = start.max(after);
+            let first = len;
             for part in std::iter::once(slot.cursor)
                 .chain(split..end)
                 .chain(after..split)
@@ -777,10 +841,12 @@ impl Window {
                     out[len] = base.wrapping_add(u32::from(part));
                     len += 1;
                     if len == 8 {
+                        slot.prioritize_fec(a, base, &mut out[first..len]);
                         return ((out, 8), Some((slot.header.frame, part + 1)));
                     }
                 }
             }
+            slot.prioritize_fec(a, base, &mut out[first..len]);
         }
         ((out, len as u8), None)
     }
@@ -801,6 +867,121 @@ mod tests {
             budget_10ms: 0,
         }
     }
+    #[test]
+    fn fec_first_order_unlocks_three_lanes_without_changing_the_nack_page() {
+        let mut w = Window::new(100_000).unwrap();
+        let base = u32::MAX - 5;
+        let part = |i| Header {
+            parts: 30,
+            sequence: base.wrapping_add(u32::from(i)),
+            ..h(1, i, true)
+        };
+        for i in 0..30 {
+            if i % 10 >= 3 {
+                w.push(part(i), b"x", 10).unwrap();
+            }
+        }
+        let before = w.page(3000, None);
+        for start in [0, 10, 20] {
+            let header = Header {
+                channel: Channel::Parity,
+                ..part(start)
+            };
+            for row in 0..2 {
+                let p = crate::fec::encode(10, row, 1, |_| b"x").unwrap();
+                w.push(header, &p, 20).unwrap();
+            }
+        }
+        let ((ids, count), next) = w.page(3000, None);
+        assert_eq!((count, next), (8, Some((1, 22))));
+        let mut expected = before.0 .0;
+        expected.sort_unstable();
+        let mut sorted = ids;
+        sorted.sort_unstable();
+        assert_eq!(sorted, expected);
+        for (i, start) in [0, 10, 20].into_iter().enumerate() {
+            assert_eq!(ids[i], part(start).sequence);
+            w.push(part(start), b"x", 3100).unwrap();
+        }
+        assert_eq!(w.take_recovered().count(), 6);
+        assert_eq!(w.ready().unwrap().bytes, vec![b'x'; 30]);
+    }
+
+    #[test]
+    fn four_requested_originals_unlock_twelve_striped_losses() {
+        let mut w = Window::new(100_000).unwrap();
+        w.striped_fec = true;
+        let part = |i| Header {
+            parts: 40,
+            ..h(1, i, true)
+        };
+        let losses = [0, 4, 8, 9, 10, 11, 13, 14, 15, 17, 18, 19];
+        for i in 0..40 {
+            if !losses.contains(&i) {
+                w.push(part(i), b"x", 10).unwrap();
+            }
+        }
+        for row in 0..2 {
+            let mut symbol = crate::fec::encode(10, row, 1, |_| b"x").unwrap();
+            symbol[1] |= crate::fec::STRIPED;
+            for start in 0..4 {
+                let header = Header {
+                    channel: Channel::Parity,
+                    ..part(start)
+                };
+                w.push(header, &symbol, 20).unwrap();
+            }
+        }
+        let ((ids, count), next) = w.page(3000, None);
+        assert_eq!((count, next), (8, Some((1, 15))));
+        for (i, start) in [0, 9, 10, 11].into_iter().enumerate() {
+            assert_eq!(ids[i], part(start).sequence);
+            w.push(part(start), b"x", 3100).unwrap();
+        }
+        assert_eq!(w.fec.striped_fixed, 8);
+        assert_eq!(w.ready().unwrap().bytes, vec![b'x'; 40]);
+    }
+
+    #[test]
+    fn full_parity_store_protects_the_blocking_lane_without_growing() {
+        let mut w = Window::new(100_000).unwrap();
+        let part = |i| Header {
+            parts: 100,
+            ..h(1, i, true)
+        };
+        let parity = |i| Header {
+            channel: Channel::Parity,
+            ..part(i)
+        };
+        let p = crate::fec::encode(10, 0, 1, |_| b"x").unwrap();
+        let q = crate::fec::encode(10, 1, 1, |_| b"x").unwrap();
+        for i in (3..10).chain(80..90) {
+            w.push(part(i), b"x", 1).unwrap();
+        }
+        w.push(parity(0), &q, 2).unwrap();
+        for start in (0..80).step_by(10) {
+            w.push(parity(start), &p, 3).unwrap();
+        }
+        assert_eq!(w.slots[0].parity.len(), PARITY_GROUPS);
+        w.push(parity(80), &p, 4).unwrap();
+        assert!(w.slots[0].parity.iter().any(|g| g.covers(10)));
+        w.push(parity(90), &p, 5).unwrap();
+        assert_eq!(w.slots[0].parity.len(), PARITY_GROUPS);
+        assert!(w.slots[0].parity.iter().any(|g| g.covers(90)));
+        w.push(part(0), b"x", 6).unwrap();
+        assert_eq!(w.take_recovered().count(), 2);
+        assert_eq!(w.slots[0].cursor, 10);
+        for i in (10..80).chain(90..100) {
+            w.push(part(i), b"x", 7).unwrap();
+        }
+        // A late datagram cannot recreate or evict state after completion.
+        w.push(parity(90), &q, 8).unwrap();
+        assert!(w.slots[0].parity.is_empty());
+        assert_eq!(w.ready().unwrap().bytes, vec![b'x'; 100]);
+        w.push(parity(90), &q, 9).unwrap();
+        assert!(w.slots.is_empty());
+    }
+
     #[test]
     fn striped_parity_never_mixes_layouts_or_counts_a_late_fix_as_early() {
         let mut w = Window::new(100_000).unwrap();
@@ -1238,6 +1419,33 @@ mod tests {
         w.require_keyframe();
         assert_eq!(w.repair_cursor, None);
     }
+    #[test]
+    fn three_remaining_parts_advance_once_even_if_the_first_hole_is_stationary() {
+        let mut w = Window::new(100_000).unwrap();
+        let part = |i| Header {
+            parts: 19,
+            ..h(1, i, true)
+        };
+        w.push(part(18), b"x", 10).unwrap();
+        let deadline = w.next_deadline_us();
+        let mut last = 0;
+        for now in [2100, 5100] {
+            assert_eq!(w.poll_repair(now, None, &mut last).1, 8);
+        }
+        let path = || Some((5000, 500));
+        for i in 1..15 {
+            w.push(part(i), b"x", 6000).unwrap();
+        }
+        assert_eq!(w.repair_wake(last, path), Some(11100)); // Four left.
+        w.push(part(15), b"x", 6100).unwrap();
+        assert_eq!(w.repair_wake(last, || Some((5000, 2100))), Some(14300));
+        assert_eq!(w.repair_wake(last, path), Some(8100));
+        let (page, n) = w.poll_repair(8100, Some(8100), &mut last);
+        assert_eq!(&page[..usize::from(n)], &[3, 19, 20]);
+        assert_eq!(w.repair_wake(last, path), Some(14100));
+        assert_eq!(w.next_deadline_us(), deadline);
+    }
+
     #[test]
     fn final_hole_after_a_paged_burst_advances_once_without_extending_expiry() {
         let mut w = Window::new(100_000).unwrap();
