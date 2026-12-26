@@ -17,18 +17,21 @@ impl Feedback {
     pub fn nacks(&self) -> &[u32] {
         &self.missing[..usize::from(self.missing_count).min(8)]
     }
+    pub(crate) fn conflicting_nacks(ack: Ack, ids: &[u32]) -> bool {
+        ids.iter()
+            .enumerate()
+            .any(|(i, id)| ack.contains(*id) || ids[..i].contains(id))
+    }
     fn validate(&self) -> Result<()> {
         ensure!(
             self.delay_us <= 100_000 && self.missing_count <= 8,
             "invalid feedback limits"
         );
         ensure!(self.ack.newest.is_some(), "empty ACK report");
-        for (i, &sequence) in self.nacks().iter().enumerate() {
-            ensure!(
-                !self.ack.contains(sequence) && !self.nacks()[..i].contains(&sequence),
-                "invalid selective NACK"
-            );
-        }
+        ensure!(
+            !Self::conflicting_nacks(self.ack, self.nacks()),
+            "invalid selective NACK"
+        );
         Ok(())
     }
     pub fn encode(self) -> Result<Vec<u8>> {

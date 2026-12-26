@@ -44,7 +44,7 @@ struct Slot {
     seen_end: u16,
     gap_due: u64,
     single_due: Option<u64>,
-    tail_observed: Option<u64>,
+    tail_due: Option<u64>,
     burst_due: Option<u64>,
     burst_seen: bool,
     continued: bool,
@@ -59,7 +59,7 @@ struct Slot {
 impl Slot {
     // Video sequences are contiguous across transport units. A following
     // unit proves the previous tail was sent only when both counters agree.
-    fn observe_successor(&mut self, next: Header, now: u64) {
+    fn observe_successor(&mut self, next: Header, now: u64, scan: bool) {
         let h = self.header;
         if self.assembly.is_some()
             && self.seen_end < h.parts
@@ -70,7 +70,7 @@ impl Slot {
                     .wrapping_sub(u32::from(h.part))
                     .wrapping_add(u32::from(h.parts))
         {
-            self.tail_observed = Some(now);
+            self.tail_due = Some(now.saturating_add(if scan { 1_000 } else { 2_000 }));
         }
     }
 
@@ -128,9 +128,8 @@ impl Slot {
     }
     fn repair_at(&self) -> Option<u64> {
         self.assembly.as_ref()?;
-        let tail = self.tail_observed.map(|at| at.saturating_add(2_000));
         if self.cursor >= self.seen_end {
-            return tail;
+            return self.tail_due;
         }
         // A successor only establishes the suffix. It must not bypass
         // the grace for a newly exposed interior hole.
@@ -141,10 +140,7 @@ impl Slot {
         )
     }
     fn observed_end(&self, now: u64) -> u16 {
-        if self
-            .tail_observed
-            .is_some_and(|at| now.saturating_sub(at) >= 2_000)
-        {
+        if self.tail_due.is_some_and(|due| now >= due) {
             self.header.parts
         } else {
             self.seen_end
@@ -250,6 +246,10 @@ pub(crate) struct FecTiming {
     pub recovery_peak_us: u64,
 }
 pub struct Window {
+    // Set only during a measured interruption overlapping a Wi-Fi scan.
+    // Continuations do not carry KEY on the wire.
+    pub(crate) scan_stall: bool,
+    pub(crate) key_continuation: bool,
     pub(crate) striped_fec: bool,
     pub(crate) fec: FecTiming,
     generation: Option<u32>,
@@ -265,6 +265,8 @@ impl Window {
     pub fn new(deadline: u64) -> Result<Self> {
         Assembly::new(deadline)?;
         Ok(Self {
+            scan_stall: false,
+            key_continuation: false,
             striped_fec: false,
             fec: FecTiming::default(),
             generation: None,
@@ -319,14 +321,7 @@ impl Window {
         let Some(a) = slot.assembly.as_ref() else {
             return;
         };
-        let end = if slot
-            .tail_observed
-            .is_some_and(|t| now.saturating_sub(t) >= 2_000)
-        {
-            slot.header.parts
-        } else {
-            slot.seen_end
-        };
+        let end = slot.observed_end(now);
         if end.saturating_sub(slot.cursor) < BURST_PARTS
             || (slot.cursor..slot.cursor + BURST_PARTS).any(|p| a.fragment(p).is_some())
         {
@@ -347,6 +342,28 @@ impl Window {
         }
     }
 
+    // A missing whole successor can strand an otherwise continuous
+    // prefix. Apply bounded whole-unit reordering from evidence of that
+    // gap. Never invent sequence numbers or shorten a key's life.
+    fn scan_gap_deadline(&self) -> Option<u64> {
+        if !self.scan_stall || self.key_continuation {
+            return None;
+        }
+        let head = self.slots.front()?;
+        let later = self.slots.get(1)?;
+        if Some(head.header.frame) != self.next
+            || head.header.keyframe
+            || head.assembly.is_none()
+            || head.cursor != head.seen_end
+            || head.tail_due.is_some()
+            || later.header.frame == head.header.frame.wrapping_add(1)
+        {
+            return None;
+        }
+        let grace = (head.deadline.saturating_sub(head.started) / 4).clamp(10_000, 25_000);
+        Some(later.started.max(head.started).saturating_add(grace))
+    }
+
     pub fn next_deadline_us(&self) -> Option<u64> {
         let frame = self.slots.iter().map(|s| s.deadline).min();
         // If the expected frame was not observed at all, there is no honest
@@ -364,6 +381,7 @@ impl Window {
         frame
             .into_iter()
             .chain(gap)
+            .chain(self.scan_gap_deadline())
             .chain(self.slots.front().and_then(|s| s.burst_due))
             .min()
     }
@@ -406,7 +424,17 @@ impl Window {
                 .front()
                 .and_then(|s| s.burst_due)
                 .is_some_and(|due| due <= now);
-            self.trace_reset(if burst { "burst_deadline" } else { "deadline" }, now);
+            let scan = self.scan_gap_deadline().is_some_and(|due| due <= now);
+            self.trace_reset(
+                if burst {
+                    "burst_deadline"
+                } else if scan {
+                    "scan_gap"
+                } else {
+                    "deadline"
+                },
+                now,
+            );
             self.floor = self.next.or(self.floor);
             self.require_keyframe();
             true
@@ -504,7 +532,7 @@ impl Window {
                     seen_end: 0,
                     gap_due: 0,
                     single_due: None,
-                    tail_observed: None,
+                    tail_due: None,
                     burst_due: None,
                     burst_seen: false,
                     continued: false,
@@ -518,10 +546,10 @@ impl Window {
                 },
             );
             if i > 0 {
-                self.slots[i - 1].observe_successor(h, now);
+                self.slots[i - 1].observe_successor(h, now, self.scan_stall);
             }
             if let Some(next) = self.slots.get(i + 1).map(|s| s.header) {
-                self.slots[i].observe_successor(next, now);
+                self.slots[i].observe_successor(next, now, self.scan_stall);
             }
             i
         };
@@ -722,6 +750,16 @@ impl Window {
         let due = self.slots.iter().filter_map(Slot::repair_at).min()?;
         if last_nack == 0 {
             return Some(due);
+        }
+        // A NACK for the lost chain must not delay the first repair of its
+        // replacement. Keep reorder grace and all normal repeat limits.
+        if self.scan_stall
+            && (self.assembling_key() || self.key_continuation)
+            && self.slots.front().is_some_and(|h| {
+                Some(h.header.frame) == self.next && !h.nacked && h.repair_at() == Some(due)
+            })
+        {
+            return Some(due.max(last_nack.saturating_add(1_000)));
         }
         let measured = path();
         // A full page ended in the head unit, so falling to at most three
@@ -1556,6 +1594,97 @@ mod tests {
         assert_eq!(w.next_repair_us(last), Some(12_100));
         assert_eq!(w.poll_repair(6000, None, &mut last).1, 1);
         assert_eq!(w.next_repair_us(last), Some(16_000));
+    }
+
+    #[test]
+    fn scan_missing_successor_expires_only_a_stranded_delta_prefix() {
+        let mut w = Window::new(100_000).unwrap();
+        w.push(
+            Header {
+                parts: 1,
+                ..h(0, 0, true)
+            },
+            b"k",
+            0,
+        )
+        .unwrap();
+        w.ready().unwrap();
+        w.push(h(1, 0, false), b"a", 1_000).unwrap();
+        w.push(h(3, 0, false), b"g", 10_000).unwrap();
+        assert_eq!(w.next_deadline_us(), Some(101_000));
+        w.scan_stall = true;
+        w.key_continuation = true;
+        assert_eq!(w.next_deadline_us(), Some(101_000));
+        w.key_continuation = false;
+        assert_eq!(w.next_deadline_us(), Some(35_000));
+        assert_eq!(w.missing(34_999).1, 0);
+        assert!(!w.expire(34_999));
+        assert!(w.expire(35_000));
+        assert!(w.needs_keyframe());
+    }
+
+    #[test]
+    fn scan_reordering_restores_normal_deadline_and_requires_sequence_proof() {
+        for seq in [6, 42] {
+            let mut w = Window::new(100_000).unwrap();
+            w.scan_stall = true;
+            w.push(
+                Header {
+                    parts: 1,
+                    ..h(0, 0, true)
+                },
+                b"k",
+                0,
+            )
+            .unwrap();
+            w.ready().unwrap();
+            w.push(h(1, 0, false), b"a", 1_000).unwrap();
+            w.push(h(3, 0, false), b"g", 10_000).unwrap();
+            assert_eq!(w.next_deadline_us(), Some(35_000));
+            w.push(
+                Header {
+                    sequence: seq,
+                    ..h(2, 0, false)
+                },
+                b"d",
+                14_000,
+            )
+            .unwrap();
+            assert_eq!(w.next_deadline_us(), Some(101_000));
+            assert_eq!(w.missing(14_999).1, 0);
+            assert_eq!(w.missing(15_000).1, if seq == 6 { 4 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn scan_key_first_repair_keeps_grace_and_normal_repeat_limit() {
+        for continuation in [false, true] {
+            let mut w = Window::new(100_000).unwrap();
+            if continuation {
+                w.push(
+                    Header {
+                        parts: 1,
+                        ..h(0, 0, true)
+                    },
+                    b"k",
+                    0,
+                )
+                .unwrap();
+                w.ready().unwrap();
+            }
+            w.scan_stall = true;
+            w.key_continuation = continuation;
+            w.push(h(1, 0, !continuation), b"a", 100).unwrap();
+            w.push(h(3, 0, false), b"g", 200).unwrap();
+            assert_eq!(w.next_deadline_us(), Some(100_100));
+            assert_eq!(w.next_repair_us(500), None);
+            w.push(h(1, 2, !continuation), b"c", 1_100).unwrap();
+            assert_eq!(w.next_repair_us(1_000), Some(2_100));
+            assert_eq!(w.missing(2_099).1, 0);
+            assert_eq!(w.missing(2_100).0[0], 4);
+            w.note_nack(&[4]);
+            assert_eq!(w.next_repair_us(2_100), Some(12_100));
+        }
     }
 
     #[test]

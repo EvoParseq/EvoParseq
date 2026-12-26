@@ -28,8 +28,8 @@ use crate::{
     recovery::Pacer,
 };
 #[cfg(any(feature = "host-capture", test))]
-use anyhow::anyhow;
-use anyhow::{bail, ensure, Result};
+use anyhow::{anyhow, ensure};
+use anyhow::{bail, Result};
 use dtls::conn::DTLSConn;
 use std::{
     sync::atomic::Ordering,
@@ -2156,6 +2156,15 @@ struct ReceiveTiming {
     report_at: u64,
 }
 
+// A discarded continuation must not leave the old Join deadline armed:
+// it would flush the *next* partial key even though that key is still live.
+fn retire_orphan(picture: &mut crate::subframe::Join, assembly: &Window) {
+    if picture.deadline().is_some() && (assembly.needs_keyframe() || assembly.assembling_key()) {
+        *picture = Default::default();
+        log::info!(target:crate::diagnostics::TARGET,"video_join_reset cause=lost_continuation");
+    }
+}
+
 // Use a feedback packet that is already going out. A scan notification only
 // arms the opportunity. An actual intra-unit read stall, new video and an
 // outstanding, unanswered key request are all necessary. This hint must not
@@ -2164,6 +2173,7 @@ struct ReceiveTiming {
 struct ScanRetry {
     window: crate::link::ScanWindow,
     stalled: Option<u64>,
+    protect_until: u64,
 }
 
 impl ScanRetry {
@@ -2180,6 +2190,13 @@ impl ScanRetry {
 
     fn stall(&mut self, now: u64) {
         self.stalled = self.window.covers(now).then_some(now);
+        if self.stalled.is_some() {
+            self.protect_until = now.saturating_add(250_000);
+        }
+    }
+
+    fn impaired(&self, now: u64) -> bool {
+        now < self.protect_until
     }
 
     fn take(&mut self, now: u64, last_request: u64, newest: u64) -> bool {
@@ -2196,7 +2213,9 @@ impl ScanRetry {
         {
             return false;
         }
-        *self = Self::default();
+        // Spending the retry must not disarm repair of the returning key.
+        self.window = Default::default();
+        self.stalled = None;
         log::info!(target:crate::diagnostics::TARGET,
             "wifi_recovery action=ack_retry since_stall_us={} request_age_us={}",now-stalled,now-last_request);
         true
@@ -2494,6 +2513,8 @@ fn wifi_retry_needs_both_signals_and_fresh_progress_without_a_new_timer() {
         assert!(!t.scan.take(240_000, last, newest));
     }
     assert!(t.scan.take(240_000, 200_000, 239_000));
+    assert!(t.scan.impaired(240_001));
+    assert!(!t.scan.impaired(450_000));
     assert!(!t.scan.take(241_000, 200_000, 240_000));
     assert_eq!(t.retry_at(200_000, 239_000), 300_000);
     t.video(3, 6, 300_000);
@@ -2503,6 +2524,82 @@ fn wifi_retry_needs_both_signals_and_fresh_progress_without_a_new_timer() {
     assert!(!t.scan.take(341_000, 300_000, 340_000));
     t.video(4, 6, 342_000);
     assert!(!t.scan.take(345_000, 300_000, 344_000));
+}
+
+#[test]
+fn discarded_subframe_does_not_expire_the_replacement_key() {
+    let mut w = Window::new(100_000).unwrap();
+    let mut picture = crate::subframe::Join::default();
+    let mut h = Header {
+        channel: Channel::Video,
+        keyframe: true,
+        part: 0,
+        parts: 1,
+        sequence: 1,
+        frame: 1,
+        budget_10ms: 1,
+        generation: 1,
+        timestamp_us: 0,
+    };
+    let chunk = crate::subframe::pack(b"first", 0, false, true).unwrap();
+    w.push(h, &chunk, 0).unwrap();
+    assert!(picture.push(w.ready().unwrap(), 0).unwrap().is_none());
+    retire_orphan(&mut picture, &w);
+    assert!(picture.pending_key());
+    h.frame = 3;
+    h.sequence = 5;
+    h.parts = 2;
+    h.budget_10ms = 10;
+    w.push(h, b"new", 9_000).unwrap();
+    retire_orphan(&mut picture, &w);
+    assert!(!picture.pending_key());
+    assert!(!picture.expire(10_001));
+    h.sequence += 1;
+    h.part = 1;
+    w.push(h, b"key", 10_002).unwrap();
+    assert_eq!(w.ready().unwrap().bytes, b"newkey");
+    w.push(
+        Header {
+            frame: 4,
+            sequence: 7,
+            part: 0,
+            parts: 1,
+            ..h
+        },
+        &chunk,
+        11_000,
+    )
+    .unwrap();
+    assert!(picture.push(w.ready().unwrap(), 11_000).unwrap().is_none());
+    w.require_keyframe();
+    retire_orphan(&mut picture, &w);
+    assert_eq!(picture.deadline(), None);
+}
+
+#[test]
+fn reset_does_not_turn_old_acks_into_invalid_feedback() {
+    let ack = Ack {
+        newest: Some(0),
+        previous: 1,
+    };
+    assert!(!Feedback::conflicting_nacks(ack, &[5, 6, u32::MAX - 1]));
+    for pair in [[1, u32::MAX], [0, 2], [5, 5]] {
+        assert!(Feedback::conflicting_nacks(ack, &pair));
+        let report = Feedback {
+            ack,
+            missing: [pair[0], pair[1], 0, 0, 0, 0, 0, 0],
+            missing_count: 2,
+            ..Default::default()
+        };
+        assert!(report.encode().is_err());
+        assert!(Feedback {
+            ack,
+            request_idr: true,
+            ..Default::default()
+        }
+        .encode()
+        .is_ok());
+    }
 }
 
 #[test]
@@ -2659,6 +2756,8 @@ async fn receive_monitored(
     codec: crate::config::VideoCodec,
     mut link: crate::link::monitor::Monitor,
 ) -> Result<()> {
+    use crate::diagnostics::MediaStage;
+    use anyhow::Context as _;
     let start = Instant::now();
     #[cfg(windows)]
     let _timer = MediaTimer::start();
@@ -2717,9 +2816,19 @@ async fn receive_monitored(
                 log::info!(target:crate::diagnostics::TARGET,"video_recovery cause={} deadline_late_us={}",if expired{"reassembly_deadline"}else{"subframe_deadline"},now.saturating_sub(due.unwrap_or(now)));
                 picture=Default::default();assembly.require_keyframe();want_idr=true;
             }
-            let request=want_idr && assembly.needs_keyframe() && (last_request==0 || now>=timing.retry_at(last_request,newest_at));
             let previous_check=last_repair_check;
             let (mut missing,mut missing_count)=assembly.poll_repair(now,repair_due,&mut last_repair_check);
+            // After a reset a partial retransmission can expose an already ACKed
+            // hole. Never send an impossible NACK or discard the ACK history.
+            if missing_count!=0 && Feedback::conflicting_nacks(ack,&missing[..usize::from(missing_count)]) {
+                log::warn!(target:crate::diagnostics::TARGET,"video_recovery cause=conflicting_feedback");
+                assembly.require_keyframe();
+                picture=Default::default();
+                want_idr=true;
+                missing_count=0;
+                missing=[0;8];
+            }
+            let request=want_idr && assembly.needs_keyframe() && (last_request==0 || now>=timing.retry_at(last_request,newest_at));
             let eligible=FlightNacks::eligible(&assembly,&picture,request,ack);
             if !eligible {
                 flight_nacks.last=None;
@@ -2742,7 +2851,7 @@ async fn receive_monitored(
                 // eligible excludes both assembly.assembling_key() and picture.pending_key().
                 let retry = eligible && want_idr && assembly.needs_keyframe()
                     && !recovery.waiting && missing_count == 0 && timing.scan.take(now,last_request,newest_at);
-                Feedback{ack,delay_us:now.saturating_sub(newest_at).min(100_000) as u32,request_idr:request || retry,missing,missing_count}.encode_with(signal)?
+                Feedback{ack,delay_us:now.saturating_sub(newest_at).min(100_000) as u32,request_idr:request || retry,missing,missing_count}.encode_with(signal).context(MediaStage("feedback_encode"))?
             };
             Header {
                 channel: Channel::Feedback,
@@ -2755,8 +2864,8 @@ async fn receive_monitored(
                 generation: 0,
                 budget_10ms: 0,
             }
-            .encode(&body, &mut feedback)?;
-            let sent=crate::deadline::send(connection,&feedback,Instant::now()+Duration::from_millis(20)).await?;
+            .encode(&body, &mut feedback).context(MediaStage("feedback_header"))?;
+            let sent=crate::deadline::send(connection,&feedback,Instant::now()+Duration::from_millis(20)).await.context(MediaStage("feedback_write"))?;
             sequence = sequence.wrapping_add(1);
             if sent && ack.newest.is_some() && !request && missing_count>0 {
                 assembly.note_nack(&missing[..usize::from(missing_count)]);
@@ -2799,15 +2908,16 @@ async fn receive_monitored(
         result=&mut controls=>return result.inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=controls")),
         received=connection.read(&mut packet,None)=>{
         let length = received.inspect_err(|e|crate::diagnostics::transport_error("client_read",e))?;
-        ensure!(
-            length <= usize::from(datagram),
-            "peer exceeded negotiated datagram limit"
-        );
+        if length>usize::from(datagram) {
+            return Err(anyhow::anyhow!("peer exceeded negotiated datagram limit").context(MediaStage("datagram_limit")));
+        }
         let (header, payload) = Header::decode(&packet[..length]).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=media_header"))?;
         let now=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
         if header.channel==Channel::Clipboard{let _=clip_tx.try_send((header.sequence,payload.to_vec()));continue;}
         if matches!(header.channel,Channel::Control|Channel::Audio|Channel::Cursor){services.receive(header,payload).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=side_channel channel={:?}",header.channel))?;continue;}
-        ensure!(matches!(header.channel,Channel::Video|Channel::Parity),"unexpected video channel");
+        if !matches!(header.channel,Channel::Video|Channel::Parity) {
+            return Err(anyhow::anyhow!("unexpected video channel").context(MediaStage("video_channel")));
+        }
         if first_packet && header.channel==Channel::Video {
             log::info!(target:crate::diagnostics::TARGET,"first_video_datagram parts={} keyframe={} budget_ms={}",header.parts,header.keyframe,u64::from(header.budget_10ms)*10);first_packet=false;
         }
@@ -2821,9 +2931,14 @@ async fn receive_monitored(
                 } else {cadence.force(now);}
             }
         }
+        assembly.scan_stall=timing.scan.impaired(now);
+        assembly.key_continuation=assembly.scan_stall && picture.pending_key();
         assembly.push_with_path(header,payload,now,|| {
             services.repair_path()
         }).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=reassembly"))?;
+        if header.keyframe || assembly.needs_keyframe() {
+            retire_orphan(&mut picture,&assembly);
+        }
         for sequence in assembly.take_recovered(){
             timing.repaired_by_fec+=1;
             link.recovered=link.recovered.saturating_add(1);
@@ -2854,6 +2969,7 @@ async fn receive_monitored(
                 assembly.require_keyframe();want_idr=true;cadence.force(now);break;
             }
         }
+        if assembly.scan_stall {assembly.key_continuation=picture.pending_key();}
         if assembly.needs_keyframe() && !want_idr {want_idr=true;cadence.force(now);}
 
         }
