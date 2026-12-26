@@ -112,6 +112,7 @@ pub struct Window {
     pub wake: tokio::sync::Notify,
     pub stop: tokio::sync::Notify,
     pub closing: AtomicBool,
+    pub managed_wifi: AtomicBool,
     pub fullscreen_requested: AtomicBool,
     pub focused: AtomicBool,
     pub shown: AtomicBool,
@@ -135,6 +136,7 @@ impl Window {
             wake: Default::default(),
             stop: Default::default(),
             closing: Default::default(),
+            managed_wifi: Default::default(),
             fullscreen_requested: Default::default(),
             focused: Default::default(),
             shown: Default::default(),
@@ -223,6 +225,7 @@ impl Window {
     pub fn request_stop(&self) {
         let mut slot = self.parent.lock().unwrap();
         self.closing.store(true, Ordering::Release);
+        self.managed_wifi.store(false, Ordering::Release);
         slot.take();
         drop(slot);
         self.attached.notify_all();
@@ -232,6 +235,7 @@ impl Window {
     }
 }
 pub struct Session {
+    scan_guard: crate::bgscan::Guard,
     pub load: crate::process_load::Sampler,
     pub window: Arc<Window>,
     owner: Option<std::thread::JoinHandle<Result<()>>>,
@@ -240,6 +244,7 @@ impl Session {
     #[cfg(test)]
     pub fn fixture() -> Self {
         Self {
+            scan_guard: crate::bgscan::Guard::new(false),
             window: Arc::new(Window::new(Default::default())),
             load: Default::default(),
             owner: None,
@@ -259,6 +264,7 @@ impl Session {
             slice_rows: settings.slice_rows,
         })?;
         let window = Arc::new(Window::new(panel));
+        let scan_guard = crate::bgscan::Guard::new(network.wifi_guard_enabled());
         let owner = std::thread::Builder::new()
             .name("evoparseq-wayland".into())
             .spawn({
@@ -266,6 +272,7 @@ impl Session {
                 move || crate::stream::run(window, settings, network, turn, decoder)
             })?;
         Ok(Self {
+            scan_guard,
             window,
             load: Default::default(),
             owner: Some(owner),
@@ -273,6 +280,12 @@ impl Session {
     }
     pub fn finished(&mut self) -> Option<Result<(), String>> {
         if !self.owner.as_ref()?.is_finished() {
+            if !self.window.closing.load(Ordering::Acquire)
+                && !self.window.managed_wifi.load(Ordering::Acquire)
+            {
+                self.scan_guard
+                    .update(self.window.panel.media_ip.get().copied());
+            }
             return None;
         }
         Some(
@@ -286,6 +299,7 @@ impl Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        self.scan_guard = crate::bgscan::Guard::new(false);
         self.window.request_stop();
         if let Some(worker) = self.owner.take() {
             let _ = worker.join();

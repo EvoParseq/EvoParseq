@@ -66,6 +66,13 @@ pub struct Settings {
     pub route: Route,
     pub enabled: bool,
     pub port_mapping: bool,
+    #[cfg(target_os = "linux")]
+    pub pause_bgscan: bool,
+    // Older builds only asked about Wi-Fi. Require a fresh opt-in for location.
+    #[cfg(target_os = "linux")]
+    pub pause_location: bool,
+    #[cfg(target_os = "linux")]
+    pub wifi_reconnect: bool,
     pub turn_key_id: String,
     pub protected_api_token: Vec<u8>,
     pub ttl: u32,
@@ -77,6 +84,12 @@ impl Default for Settings {
             route: Route::Automatic,
             enabled: false,
             port_mapping: false,
+            #[cfg(target_os = "linux")]
+            pause_bgscan: false,
+            #[cfg(target_os = "linux")]
+            pause_location: false,
+            #[cfg(target_os = "linux")]
+            wifi_reconnect: false,
             turn_key_id: String::new(),
             protected_api_token: Vec::new(),
             ttl: 3600,
@@ -129,6 +142,12 @@ impl Settings {
             route: draft.route,
             enabled: draft.enabled,
             port_mapping: draft.port_mapping,
+            #[cfg(target_os = "linux")]
+            pause_bgscan: draft.pause_bgscan,
+            #[cfg(target_os = "linux")]
+            pause_location: draft.pause_bgscan && draft.location_consent,
+            #[cfg(target_os = "linux")]
+            wifi_reconnect: draft.pause_bgscan && draft.wifi_reconnect,
             turn_key_id: draft.key_id.trim().into(),
             ttl: draft
                 .ttl
@@ -158,6 +177,12 @@ pub struct Draft {
     pub route: Route,
     pub enabled: bool,
     pub port_mapping: bool,
+    #[cfg(target_os = "linux")]
+    pub pause_bgscan: bool,
+    #[cfg(target_os = "linux")]
+    pub location_consent: bool,
+    #[cfg(target_os = "linux")]
+    pub wifi_reconnect: bool,
     pub key_id: String,
     pub token: Zeroizing<String>,
     pub ttl: String,
@@ -170,6 +195,12 @@ impl Draft {
             route: settings.route,
             enabled: settings.enabled,
             port_mapping: settings.port_mapping,
+            #[cfg(target_os = "linux")]
+            pause_bgscan: settings.wifi_guard_enabled(),
+            #[cfg(target_os = "linux")]
+            location_consent: settings.wifi_guard_enabled(),
+            #[cfg(target_os = "linux")]
+            wifi_reconnect: settings.wifi_guard_enabled() && settings.wifi_reconnect,
             key_id: settings.turn_key_id.clone(),
             token: Zeroizing::new(String::new()),
             ttl: settings.ttl.to_string(),
@@ -183,6 +214,74 @@ pub const TOKEN_LABEL: &str = "TURN key API token";
 pub const TOKEN_HELP: &str = "The secret for this TURN key. Leave blank to keep your saved token.";
 pub const TTL_LABEL: &str = "Credential lifetime (seconds, 120–86400)";
 pub const MAP_LABEL: &str = "Allow temporary UDP port mapping (PCP / NAT-PMP)";
+#[cfg(target_os = "linux")]
+impl Settings {
+    pub fn wifi_guard_enabled(&self) -> bool {
+        self.pause_bgscan && self.pause_location
+    }
+}
+#[cfg(target_os = "linux")]
+pub const BGSCAN_LABEL: &str = "Reduce background scans while streaming over Wi-Fi";
+#[cfg(target_os = "linux")]
+pub const CLEAR_WIFI_GUARD: &str = "Clear saved Wi-Fi preference";
+#[cfg(target_os = "linux")]
+pub const BGSCAN_HELP: &str = "Uses available controls only. Roaming may be delayed. Pausing location affects all your apps. Other scans can still run.";
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum ScanSupport {
+    #[default]
+    Checking,
+    Compatible,
+    Managed,
+    LocationOnly,
+    DirectAndLocation,
+    ManagedAndLocation,
+    Denied,
+    Unavailable,
+}
+#[cfg(target_os = "linux")]
+impl ScanSupport {
+    pub fn with_location(self, supported: bool) -> Self {
+        if !supported {
+            return self;
+        }
+        match self {
+            Self::Managed | Self::ManagedAndLocation => Self::ManagedAndLocation,
+            Self::Compatible | Self::DirectAndLocation => Self::DirectAndLocation,
+            _ => Self::LocationOnly,
+        }
+    }
+
+    pub fn reconnect(self) -> bool {
+        matches!(self, Self::Managed | Self::ManagedAndLocation)
+    }
+
+    pub fn available(self) -> bool {
+        !matches!(self, Self::Checking | Self::Denied | Self::Unavailable)
+    }
+    pub fn location_label(self) -> &'static str {
+        match self {
+            Self::Checking => "Checking location services…",
+            Self::LocationOnly | Self::DirectAndLocation | Self::ManagedAndLocation => {
+                "Location services · GNOME location pause available (GeoClue)."
+            }
+            _ => "Location services · Unavailable, skipped.",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Checking => "Checking Wi-Fi support…",
+            Self::Managed | Self::ManagedAndLocation => "Wi-Fi · NetworkManager reconnects before streaming and on exit. This interrupts other apps and disables roaming. The current Wi-Fi key is reused in memory only.",
+            Self::Compatible | Self::DirectAndLocation => {
+                "Wi-Fi · Background scan control available. Write access is checked when streaming starts."
+            }
+            Self::Denied => "Access denied by the system Wi-Fi service.",
+            Self::Unavailable | Self::LocationOnly => {
+                "Wi-Fi · Background scan control unavailable, skipped."
+            }
+        }
+    }
+}
 pub const MAP_HELP:&str="Direct connections only. Requests a temporary opening on this router and, if allowed locally, on the host router.";
 pub const ENABLE_LABEL: &str = "Use Cloudflare TURN fallback";
 pub const CACHE_LABEL: &str = "Reuse unexpired credentials until EvoParseq closes";
@@ -375,6 +474,50 @@ mod tests {
         assert!(!service.provider(next).port_mapping());
     }
     use super::*;
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn scan_pause_is_an_independent_local_opt_in() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        let mut draft = Draft::new(&old);
+        assert!(!draft.pause_bgscan);
+        draft.pause_bgscan = true;
+        assert!(!draft.location_consent);
+        draft.location_consent = true;
+        assert!(!draft.wifi_reconnect);
+        draft.wifi_reconnect = true;
+        let next = old.updated(draft, |_| unreachable!()).unwrap();
+        let saved: Settings = serde_json::from_slice(&serde_json::to_vec(&next).unwrap()).unwrap();
+        assert!(Draft::new(&saved).pause_bgscan);
+        assert!(saved.wifi_guard_enabled());
+        let legacy: Settings =
+            serde_json::from_str(r#"{"pause_bgscan":true,"wifi_reconnect":true}"#).unwrap();
+        assert!(!legacy.wifi_guard_enabled());
+        assert!(!Draft::new(&legacy).pause_bgscan);
+        assert!(!Draft::new(&legacy).wifi_reconnect);
+        let resaved = legacy
+            .updated(Draft::new(&legacy), |_| unreachable!())
+            .unwrap();
+        assert!(!resaved.pause_location && !resaved.pause_bgscan && !resaved.wifi_reconnect);
+        use ScanSupport::*;
+        for (wifi, combined) in [
+            (Compatible, DirectAndLocation),
+            (Managed, ManagedAndLocation),
+            (Denied, LocationOnly),
+            (Unavailable, LocationOnly),
+        ] {
+            assert!(wifi.with_location(true) == combined);
+            assert!(wifi.with_location(false) == wifi);
+            assert_eq!(wifi.available(), matches!(wifi, Compatible | Managed));
+            assert!(combined.available());
+            assert_eq!(wifi.reconnect(), combined.reconnect());
+            assert_ne!(wifi.location_label(), combined.location_label());
+            assert!(!combined.label().is_empty());
+        }
+        assert!(Draft::new(&saved).wifi_reconnect);
+        assert!(!saved.invalidates_cache(&old));
+        assert!(!saved.port_mapping);
+        assert!(!saved.enabled);
+    }
     #[cfg(windows)]
     #[tokio::test]
     async fn local_credential_exchange_caches_all_carriers_and_invalidates_changed_credentials() {

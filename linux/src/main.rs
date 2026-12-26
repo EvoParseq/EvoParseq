@@ -1,5 +1,6 @@
 //! Iced desktop and native Vulkan presentation for the paired Linux client.
 pub use evoparseq_client::*;
+mod bgscan;
 mod clipboard;
 #[path = "../../client/src/controller.rs"]
 mod controller;
@@ -25,6 +26,12 @@ pub mod video_vulkan;
 mod wayland_keys;
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(bgscan::COMMAND)) {
+        if let Err(e) = bgscan::helper() {
+            std::process::exit(bgscan::exit_status(&e));
+        }
+        return;
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--version")) {
         println!(
             "EvoParseq {} / EvoParseq protocol",

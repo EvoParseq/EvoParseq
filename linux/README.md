@@ -8,6 +8,22 @@ The Flatpak is a Wayland client for a paired EvoParseq host. The executable uses
 - A Vulkan Video driver that exposes the selected codec and image formats. Choose H.264 or HEVC on GPUs without AV1 Main decoding. For HDR, enable HDR on the desktop and use a 10-bit HEVC or AV1 stream with an HDR10-capable display and compositor. The client requires an HDR10 swapchain and offers no software decoder or EvoHEVC mode.
 - Pointer constraints and the relative pointer protocol for relative mouse mode. The compositor controls shortcut inhibition and top-level placement.
 
+## Wi-Fi background scans
+
+In **Settings → Network**, enable **Pause background Wi-Fi scans during streaming** and save before connecting. The option is off by default. The direct method requires a running wpa_supplicant with a per-network `simple` policy and permission to read and update it over D-Bus. Flatpak requests access to wpa_supplicant and NetworkManager. EvoParseq never prompts for root or changes system permissions.
+
+The client uses the authenticated stream's local address to select a Wi-Fi adapter. With Ethernet, an ambiguous route, an unsupported policy or denied access, streaming continues without changing the radio settings. Pausing background scans may delay roaming. Manual scans, other applications and firmware can still initiate scans.
+
+An unprivileged helper restores the previous value on disconnect, network change or client crash. If both processes stop, the next launch checks the saved undo record against the same bus, service and network object. Recovery requires continued D-Bus access and leaves externally changed policies alone. With logging enabled, look for `linux_wifi_guard` and `paused` to confirm that the service accepted the change.
+
+When direct access is unavailable, the switch can offer a NetworkManager reconnect instead. Enable it explicitly on the supported Wi-Fi connection. This interrupts connectivity for all applications before and after the stream. The helper reuses the active WPA-PSK or SAE key in memory, pins a volatile profile to the current access point and requests activation of the unchanged original profile on exit. NetworkManager removes the temporary connection if its D-Bus client disappears. If the helper itself is killed, reconnecting then depends on normal system autoconnect. Ethernet, concurrent routes, enterprise authentication and unavailable saved keys skip this option.
+
+For NetworkManager, `linux_wifi_guard` logs `network_manager_pinned` after activation. On exit, `network_manager_restored` confirms the original profile is active on that device after the helper requested restoration. `network_manager_original_already_active` means it was already back. Other outcomes distinguish a different selection, no active connection, missing confirmation and restoration errors. The helper can still restore after a client crash, but a stopped client cannot record the result.
+
+The single **Reduce background scans while streaming over Wi-Fi** switch requires a new opt-in after upgrading from Wi-Fi-only builds. It is enabled when at least one control is available. The two status lines describe Wi-Fi scan control and GNOME location control separately. A Wi-Fi session can use either or both. The helper verifies the applied Wi-Fi configuration. Location control requires GNOME/Zorin, an available GeoClue service, a dconf writer and an explicit boolean value for `/org/gnome/system/location/enabled`. The helper reads back that key and never requests coordinates. Flatpak's dconf permissions cover more settings than this key. No host command execution, administrator rights or separate installation are required.
+
+The pause affects all apps in your desktop session. If the setting was already off it stays off. After a client crash the independent helper restores the previous value. The next launch checks for pending restoration if the helper also exited unexpectedly. If the user database has changed since the pause, automatic restoration conservatively leaves location off. An interrupted write without a verified undo record leaves the current value untouched and reports `location_restore_skipped_unverified_write` when logging is enabled. Other scan sources can remain active.
+
 ## Gamepads
 
 Connect the USB receiver before opening a session. For a controller with multiple modes, use its PC gamepad mode. Enable input on the host and focus the stream window. Check **Connection stats → Gamepads** to see how many controllers the client is forwarding.
