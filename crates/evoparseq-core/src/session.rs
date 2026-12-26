@@ -1730,6 +1730,9 @@ async fn send_monitored(
                         let stage=if video.evohevc {"evohevc_host_window"}else{"video_host_window"};
                         let peak=|v:&std::sync::atomic::AtomicU32|sample(v.swap(0,Ordering::Relaxed));
                         let retry=std::mem::take(&mut repair.policy);
+                        if [retry.nack_full_reports,retry.nack_unavailable,retry.nack_pending,retry.head_protected,retry.repeat_limited,retry.closing_limited].iter().any(|&v|v>0) {
+                            log::info!(target:crate::diagnostics::TARGET,"video_repair_skips nack_full_reports={} unavailable_ids={} already_queued_ids={} head_protected_checks={} repeat_limited_checks={} closing_limited_checks={}",retry.nack_full_reports,retry.nack_unavailable,retry.nack_pending,retry.head_protected,retry.repeat_limited,retry.closing_limited);
+                        }
                         log::info!(target:crate::diagnostics::TARGET,"{stage} handoff_peak_us={handoff_peak_us:?} capture_to_sender_peak_us={source_peak_us:?} acquire_peak_us={:?} prepare_peak_us={:?} encode_peak_us={:?} retry_late_checks={} retry_wait_checks={} retry_exhausted_checks={} repeats_sent={} explicit_nack_sent={} inferred_ack_sent={} explicit_followup_ack={} inferred_followup_ack={}",peak(&worker.meters.acquire_peak),peak(&worker.meters.prepare_peak),peak(&worker.meters.encode_peak),retry.late,retry.waiting,retry.exhausted,retry.repeated,retry.explicit_nack_sent,retry.inferred_ack_sent,retry.explicit_confirmed,retry.inferred_confirmed);
                         if let Some((picture_us,tail_us,unit))=tail_peak.take(){
                             log::info!(target:crate::diagnostics::TARGET,"video_picture_send final_unit={unit} picture_send_peak_us={picture_us} final_unit_send_us={tail_us}");
@@ -1941,6 +1944,7 @@ async fn send_monitored(
                 outbox.acknowledge(report.ack);
                 repair.observe_delivery(report.ack);
                 if !report.request_idr {
+                    if !report.nacks().is_empty(){repair.note_nacks(report.nacks(),now,pending.as_ref(),&outbox);}
                     for _ in 0..4 {
                         if outbox.is_full(){break;}
                         let request=Request{ack:report.ack,missing:report.nacks(),now,rtt:controller.repair_rtt()};
