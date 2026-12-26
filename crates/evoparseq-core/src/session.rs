@@ -28,8 +28,8 @@ use crate::{
     recovery::Pacer,
 };
 #[cfg(any(feature = "host-capture", test))]
-use anyhow::anyhow;
-use anyhow::{bail, ensure, Result};
+use anyhow::{anyhow, ensure};
+use anyhow::{bail, Result};
 use dtls::conn::DTLSConn;
 use std::{
     sync::atomic::Ordering,
@@ -654,6 +654,9 @@ struct KeyRequests {
     sent_key: Option<u32>,
     last_complete: Option<u64>,
     resumed_after: Option<u64>,
+    // At most one suppressed explicit request, identified by outage and
+    // ACK frontier. No stored media, extra timer or unsolicited IDR.
+    scan_request: Option<(u64, u32)>,
     burst_guard: u64,
     coalesced: u64,
 }
@@ -698,6 +701,7 @@ impl KeyRequests {
     }
 
     fn abandon(&mut self, repair: &mut crate::repair::Repair, outbox: &mut crate::repair::Outbox) {
+        self.scan_request = None;
         self.next_chunk = None;
         self.partial_at = 0;
         repair.retire(outbox);
@@ -728,6 +732,7 @@ impl KeyRequests {
     // A fully transmitted random-access picture supersedes the old reference chain.
     // Time the guard from the last successful send, never a partial frame.
     fn completed(&mut self, now: u64, sequence: u32) {
+        self.scan_request = None;
         // Back off only across a run of completed responses. A quiet
         // interval resets the guard and no suppressed request extends it.
         self.burst_guard = match self.last_complete {
@@ -774,6 +779,92 @@ impl KeyRequests {
         let fresh = self.sent_key.is_some_and(|seq| ack.contains(seq));
         self.admit(now, rtt, fresh)
     }
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    fn can_resume_scan(&self, now: u64, gap: u64, recovering: bool, report: Feedback) -> bool {
+        !recovering
+            && self.next_chunk.is_none()
+            && report.nacks().is_empty()
+            && self.burst_guard > 100_000
+            && self.resumed_after != Some(gap)
+            && self.last_complete.is_some_and(|sent| sent <= gap)
+            && self.sent_key.is_some()
+            && now.saturating_sub(gap) < 100_000
+    }
+
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    fn on_report(
+        &mut self,
+        now: u64,
+        report: Feedback,
+        recovering: bool,
+        controller: &Controller,
+    ) -> bool {
+        if !report.request_idr && self.scan_request.is_none() {
+            return false;
+        }
+        let gap = controller.scan_interruption(now);
+        let resumed = controller.restored_delivery(now);
+        let Some(gap) = gap else {
+            self.scan_request = None;
+            return report.request_idr
+                && self.delivery_feedback(
+                    now,
+                    controller.rtt_us(),
+                    recovering,
+                    report.ack,
+                    resumed,
+                );
+        };
+        let Some(newest) = report.ack.newest else {
+            return false;
+        };
+        let can_resume = self.can_resume_scan(now, gap, recovering, report);
+        if !can_resume
+            || self
+                .scan_request
+                .is_some_and(|(previous, _)| previous != gap)
+        {
+            self.scan_request = None;
+        }
+        if report.request_idr {
+            // A reordered retry for a key sent before the outage must not
+            // force another one while its replacement is travelling.
+            if self
+                .last_complete
+                .is_some_and(|sent| sent > gap && now.saturating_sub(sent) < 100_000)
+                && self.sent_key.is_some_and(|key| {
+                    !report.ack.contains(key) && !crate::protocol::newer(newest, key)
+                })
+            {
+                return false;
+            }
+            if self.delivery_feedback(now, controller.rtt_us(), recovering, report.ack, resumed) {
+                return true;
+            }
+            if can_resume && self.scan_request.is_none() {
+                self.scan_request = Some((gap, newest));
+                log::info!(target:crate::diagnostics::TARGET,"wifi_recovery action=coalesced_request");
+            }
+            return false;
+        }
+        // Use the first ordinary, advancing ACK after distinct low-delay
+        // originals confirm delivery. A NACK already has repair work to do.
+        if resumed == Some(gap)
+            && controller.fresh_delivery(now)
+            && self
+                .sent_key
+                .is_some_and(|seq| crate::protocol::newer(newest, seq))
+            && self
+                .scan_request
+                .is_some_and(|(_, prev)| crate::protocol::newer(newest, prev))
+            && self.delivery_feedback(now, controller.rtt_us(), recovering, report.ack, resumed)
+        {
+            log::info!(target:crate::diagnostics::TARGET,"wifi_recovery action=ack_resume gap_age_us={}",now.saturating_sub(gap));
+            return true;
+        }
+        false
+    }
+
     // A replacement completed before the last outage can no longer be
     // assumed to be in flight once new originals have been acknowledged.
     // Consume this exception once, without changing ordinary IDR backoff.
@@ -810,10 +901,160 @@ impl KeyRequests {
             return false;
         }
         self.last = Some(now);
+        self.scan_request = None;
         self.sent_key = None;
         true
     }
 }
+#[test]
+fn negotiated_scan_ack_can_replace_a_lost_key_without_overriding_an_inflight_key() {
+    use crate::link::{Medium, Observation, Signal};
+    for medium in [Medium::Wifi, Medium::Wired] {
+        let mut controller = Controller::new(50_000_000, 0).unwrap();
+        let mut keys = KeyRequests::default();
+        let mut ack = Ack::default();
+        let mut retry = ScanRetry::default();
+        let mut admitted = false;
+        // A delayed original straddles the pause. The following two fresh
+        // originals return before normal IDR backoff has expired.
+        for (seq, sent, received) in [
+            (1, 0, 4_000),
+            (2, 8_000, 124_000),
+            (3, 125_000, 129_000),
+            (4, 136_000, 140_000),
+        ] {
+            controller.sent(seq, 1000, sent).unwrap();
+            ack.observe(seq);
+            // The closing edge arrives after the stall and before the retry.
+            let signal = (seq == 1 || seq == 3).then_some(Signal {
+                medium,
+                scan: medium == Medium::Wifi,
+                ..Default::default()
+            });
+            if let Some(signal) = signal {
+                retry.observe(received, signal);
+            }
+            if seq == 2 {
+                keys.completed(1_000, 1);
+                keys.completed(8_000, 2);
+                retry.stall(received);
+            }
+            let request_idr = seq == 4 && retry.take(received, 85_000, received);
+            let bytes = Feedback {
+                ack,
+                request_idr,
+                ..Default::default()
+            }
+            .encode_with(signal)
+            .unwrap();
+            let (feedback, remote) = Feedback::decode_with(&bytes, true).unwrap();
+            controller
+                .feedback_on(
+                    feedback,
+                    received,
+                    Some(seq),
+                    Observation {
+                        remote,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            if seq == 4 {
+                let resume = controller.restored_delivery(received);
+                assert_eq!(resume, (medium == Medium::Wifi).then_some(124_000));
+                assert!(!keys.delivery_feedback(received, controller.rtt_us(), true, ack, resume));
+                admitted = feedback.request_idr
+                    && keys.delivery_feedback(received, controller.rtt_us(), false, ack, resume);
+                assert!(!keys.delivery_feedback(received, controller.rtt_us(), false, ack, resume));
+            }
+        }
+        assert_eq!(admitted, medium == Medium::Wifi);
+    }
+}
+
+#[test]
+fn scan_coalesces_only_suppressed_requests_until_original_delivery_recovers() {
+    use crate::link::{Medium, Observation, Signal};
+    for medium in [Medium::Wifi, Medium::Wired] {
+        let mut controller = Controller::new(50_000_000, 0).unwrap();
+        let mut keys = KeyRequests::default();
+        let mut ack = Ack::default();
+        keys.completed(1_000, 1);
+        keys.completed(8_000, 2);
+        for (seq, sent, received) in [
+            (1, 0, 4_000),
+            (2, 8_000, 124_000),
+            (3, 125_000, 129_000),
+            (4, 136_000, 140_000),
+        ] {
+            controller.sent(seq, 1000, sent).unwrap();
+            ack.observe(seq);
+            let report = Feedback {
+                ack,
+                request_idr: seq == 2,
+                ..Default::default()
+            };
+            let remote = (seq == 1).then_some(Signal {
+                medium,
+                scan: medium == Medium::Wifi,
+                ..Default::default()
+            });
+            controller
+                .feedback_on(
+                    report,
+                    received,
+                    Some(seq),
+                    Observation {
+                        remote,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            if seq == 4 && medium == Medium::Wifi {
+                assert_eq!(keys.scan_request, Some((124_000, 2)));
+                assert!(!keys.on_report(received + 1, report, false, &controller));
+                let mut busy = KeyRequests {
+                    scan_request: keys.scan_request,
+                    ..Default::default()
+                };
+                assert!(!busy.on_report(received, report, true, &controller));
+                assert!(busy.scan_request.is_none());
+            }
+            assert_eq!(
+                keys.on_report(received, report, false, &controller),
+                seq == 4 && medium == Medium::Wifi
+            );
+            assert_eq!(
+                keys.scan_request.is_some(),
+                medium == Medium::Wifi && (2..4).contains(&seq)
+            );
+        }
+        assert!(!keys.on_report(
+            140_001,
+            Feedback {
+                ack,
+                ..Default::default()
+            },
+            false,
+            &controller
+        ));
+        if medium == Medium::Wifi {
+            // A crossed request cannot trigger a second replacement. A
+            // genuine rejection covering the current key stays actionable.
+            let mut first = KeyRequests::default();
+            first.completed(140_001, 5);
+            let request = Feedback {
+                ack,
+                request_idr: true,
+                ..Default::default()
+            };
+            assert!(!first.on_report(169_000, request, false, &controller));
+            ack.observe(5);
+            assert!(first.on_report(170_000, Feedback { ack, ..request }, false, &controller));
+        }
+    }
+}
+
 #[test]
 fn restored_link_only_relaxes_backoff_for_an_old_complete_key_once() {
     let mut keys = KeyRequests::default();
@@ -1877,7 +2118,8 @@ async fn send_monitored(
                 outbox.set_clustered(controller.clustered_repairs(now));
                 outbox.acknowledge(report.ack);
                 repair.observe_delivery(report.ack);
-                if !report.request_idr {
+                let admitted=key_requests.on_report(now,report,need_idr || pending.as_ref().is_some_and(|s|s.header.keyframe),&controller);
+                if !report.request_idr && !admitted {
                     if !report.nacks().is_empty(){repair.note_nacks(report.nacks(),now,pending.as_ref(),&outbox);}
                     for _ in 0..4 {
                         if outbox.is_full(){break;}
@@ -1887,14 +2129,13 @@ async fn send_monitored(
                         wake=Instant::now();
                     }
                 }
-                if report.request_idr {
-                    let admitted=key_requests.delivery_feedback(now,controller.rtt_us(),need_idr || pending.as_ref().is_some_and(|s|s.header.keyframe),report.ack,controller.restored_delivery(now));
-                    if admitted{
-                        if video.codec!=crate::config::VideoCodec::Av1 {
-                            key_requests.abandon(&mut repair,&mut outbox);
-                        }
-                        feedback_requests+=1;worker.force.store(true,Ordering::Release);
-                    }else{key_requests.coalesced+=1;}
+                if admitted{
+                    if video.codec!=crate::config::VideoCodec::Av1 {
+                        key_requests.abandon(&mut repair,&mut outbox);
+                    }
+                    feedback_requests+=1;worker.force.store(true,Ordering::Release);
+                }else if report.request_idr {
+                    key_requests.coalesced+=1;
                 }
                 if old!=controller.bitrate(){worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);pacer.set_bitrate(controller.wire_budget())?;wake=Instant::now();}
             }
@@ -2068,6 +2309,7 @@ impl Av1Recovery {
 struct ReceiveTiming {
     last_video: Option<(u32, u32, u64)>,
     interruptions: crate::link::Interruptions,
+    scan: ScanRetry,
     handling_since: Option<u64>,
     last_finish: Option<u64>,
     outside_handler_peak: u64,
@@ -2087,6 +2329,72 @@ struct ReceiveTiming {
     gap: u64,
     handling: u64,
     report_at: u64,
+}
+
+// A discarded continuation must not leave the old Join deadline armed:
+// it would flush the *next* partial key even though that key is still live.
+fn retire_orphan(picture: &mut crate::subframe::Join, assembly: &Window) {
+    if picture.deadline().is_some() && (assembly.needs_keyframe() || assembly.assembling_key()) {
+        *picture = Default::default();
+        log::info!(target:crate::diagnostics::TARGET,"video_join_reset cause=lost_continuation");
+    }
+}
+
+// Use a feedback packet that is already going out. A scan notification only
+// arms the opportunity. An actual intra-unit read stall, new video and an
+// outstanding, unanswered key request are all necessary. This hint must not
+// slide the normal retry deadline or consume AV1's full-picture retry budget.
+#[derive(Default)]
+struct ScanRetry {
+    window: crate::link::ScanWindow,
+    stalled: Option<u64>,
+    protect_until: u64,
+}
+
+impl ScanRetry {
+    fn observe(&mut self, now: u64, signal: crate::link::Signal) {
+        if signal.medium != crate::link::Medium::Wifi {
+            *self = Self::default();
+        } else if signal.scan {
+            self.window.note(now, None);
+            // A progress or completion report must not erase a measured
+            // interruption. A disjoint scan cannot inherit it.
+            self.stalled = self.stalled.filter(|&t| self.window.covers(t));
+        }
+    }
+
+    fn stall(&mut self, now: u64) {
+        self.stalled = self.window.covers(now).then_some(now);
+        if self.stalled.is_some() {
+            self.protect_until = now.saturating_add(250_000);
+        }
+    }
+
+    fn impaired(&self, now: u64) -> bool {
+        now < self.protect_until
+    }
+
+    fn take(&mut self, now: u64, last_request: u64, newest: u64) -> bool {
+        let Some(stalled) = self.stalled else {
+            return false;
+        };
+        if last_request == 0
+            || !self.window.covers(now)
+            || now.saturating_sub(stalled) > 250_000
+            || !(32_000..80_000).contains(&now.saturating_sub(last_request))
+            || newest <= last_request
+            || newest.saturating_sub(stalled) < 16_000
+            || now.saturating_sub(newest) > 10_000
+        {
+            return false;
+        }
+        // Spending the retry must not disarm repair of the returning key.
+        self.window = Default::default();
+        self.stalled = None;
+        log::info!(target:crate::diagnostics::TARGET,
+            "wifi_recovery action=ack_retry since_stall_us={} request_age_us={}",now-stalled,now-last_request);
+        true
+    }
 }
 // A regular ACK can wake us before the repair timer. Do not repeat the
 // same or shrinking short NACK list during its measured flight, or slide the original timer.
@@ -2309,6 +2617,7 @@ impl ReceiveTiming {
                 self.gap = self.gap.max(now.saturating_sub(at));
                 let idle = now.saturating_sub(self.last_finish.unwrap_or(at));
                 if idle >= 80_000 {
+                    self.scan.stall(now);
                     self.interruptions.record(now, idle);
                     let repeated = self.interruptions.recent(now).is_some();
                     log::info!(target:crate::diagnostics::TARGET,"video_read_stall idle_us={idle} repeated={repeated}");
@@ -2316,6 +2625,7 @@ impl ReceiveTiming {
                 self.outside_handler_peak = self.outside_handler_peak.max(idle);
                 self.slow_reads += u64::from(idle >= 2000);
             } else if g != generation {
+                self.scan = ScanRetry::default();
                 self.interruptions = Default::default();
             }
         }
@@ -2352,6 +2662,179 @@ impl ReceiveTiming {
         }
     }
 }
+#[test]
+fn wifi_retry_needs_both_signals_and_fresh_progress_without_a_new_timer() {
+    use crate::link::{Medium, Signal};
+    let wifi = Signal {
+        medium: Medium::Wifi,
+        scan: true,
+        ..Default::default()
+    };
+    let mut t = ReceiveTiming::default();
+    t.scan.observe(1, wifi);
+    t.video(3, 5, 1);
+    // A long gap between pictures (an idle desktop) is not evidence.
+    t.video(3, 6, 100_000);
+    assert!(!t.scan.take(100_000, 60_000, 99_000));
+    t.video(3, 6, 200_000);
+    assert!(!t.scan.take(202_000, 160_000, 202_000));
+    for (last, newest) in [
+        (0, 239_000),
+        (160_000, 239_000),
+        (209_000, 239_000),
+        (200_000, 200_000),
+        (200_000, 229_999),
+    ] {
+        assert!(!t.scan.take(240_000, last, newest));
+    }
+    assert!(t.scan.take(240_000, 200_000, 239_000));
+    assert!(t.scan.impaired(240_001));
+    assert!(!t.scan.impaired(450_000));
+    assert!(!t.scan.take(241_000, 200_000, 240_000));
+    assert_eq!(t.retry_at(200_000, 239_000), 300_000);
+    t.video(3, 6, 300_000);
+    assert!(t.scan.stalled.is_none());
+    assert!(!t.scan.take(340_000, 300_000, 339_000));
+    t.scan.observe(341_000, wifi);
+    assert!(!t.scan.take(341_000, 300_000, 340_000));
+    t.video(4, 6, 342_000);
+    assert!(!t.scan.take(345_000, 300_000, 344_000));
+}
+
+#[test]
+fn discarded_subframe_does_not_expire_the_replacement_key() {
+    let mut w = Window::new(100_000).unwrap();
+    let mut picture = crate::subframe::Join::default();
+    let mut h = Header {
+        channel: Channel::Video,
+        keyframe: true,
+        part: 0,
+        parts: 1,
+        sequence: 1,
+        frame: 1,
+        budget_10ms: 1,
+        generation: 1,
+        timestamp_us: 0,
+    };
+    let chunk = crate::subframe::pack(b"first", 0, false, true).unwrap();
+    w.push(h, &chunk, 0).unwrap();
+    assert!(picture.push(w.ready().unwrap(), 0).unwrap().is_none());
+    retire_orphan(&mut picture, &w);
+    assert!(picture.pending_key());
+    h.frame = 3;
+    h.sequence = 5;
+    h.parts = 2;
+    h.budget_10ms = 10;
+    w.push(h, b"new", 9_000).unwrap();
+    retire_orphan(&mut picture, &w);
+    assert!(!picture.pending_key());
+    assert!(!picture.expire(10_001));
+    h.sequence += 1;
+    h.part = 1;
+    w.push(h, b"key", 10_002).unwrap();
+    assert_eq!(w.ready().unwrap().bytes, b"newkey");
+    w.push(
+        Header {
+            frame: 4,
+            sequence: 7,
+            part: 0,
+            parts: 1,
+            ..h
+        },
+        &chunk,
+        11_000,
+    )
+    .unwrap();
+    assert!(picture.push(w.ready().unwrap(), 11_000).unwrap().is_none());
+    w.require_keyframe();
+    retire_orphan(&mut picture, &w);
+    assert_eq!(picture.deadline(), None);
+}
+
+#[test]
+fn reset_does_not_turn_old_acks_into_invalid_feedback() {
+    let ack = Ack {
+        newest: Some(0),
+        previous: 1,
+    };
+    assert!(!Feedback::conflicting_nacks(ack, &[5, 6, u32::MAX - 1]));
+    for pair in [[1, u32::MAX], [0, 2], [5, 5]] {
+        assert!(Feedback::conflicting_nacks(ack, &pair));
+        let report = Feedback {
+            ack,
+            missing: [pair[0], pair[1], 0, 0, 0, 0, 0, 0],
+            missing_count: 2,
+            ..Default::default()
+        };
+        assert!(report.encode().is_err());
+        assert!(Feedback {
+            ack,
+            request_idr: true,
+            ..Default::default()
+        }
+        .encode()
+        .is_ok());
+    }
+}
+
+#[test]
+fn scan_progress_and_completion_preserve_one_pending_retry() {
+    let wifi = crate::link::Signal {
+        medium: crate::link::Medium::Wifi,
+        scan: true,
+        ..Default::default()
+    };
+    let mut retry = ScanRetry::default();
+    retry.observe(1, wifi);
+    retry.stall(460_000);
+    retry.observe(470_000, wifi); // progress
+    retry.observe(490_000, wifi); // completion
+    assert_eq!(retry.stalled, Some(460_000));
+    assert!(retry.take(501_000, 460_000, 501_000));
+    retry.observe(502_000, wifi);
+    assert!(!retry.take(503_000, 460_000, 503_000));
+
+    retry.stall(990_000);
+    retry.observe(1_002_000, wifi); // no overlap, old gap still under 250 ms
+    assert!(retry.stalled.is_none());
+    assert!(!retry.take(1_030_000, 990_000, 1_030_000));
+}
+
+#[test]
+fn wifi_retry_expires_on_time_or_adapter_change() {
+    use crate::link::{Medium, Signal};
+    let mut s = ScanRetry::default();
+    s.observe(
+        1,
+        Signal {
+            medium: Medium::Wifi,
+            scan: true,
+            ..Default::default()
+        },
+    );
+    s.stall(460_000);
+    assert!(!s.take(500_001, 460_000, 500_000));
+    s.observe(
+        705_000,
+        Signal {
+            medium: Medium::Wifi,
+            scan: true,
+            ..Default::default()
+        },
+    );
+    s.stall(710_000);
+    assert!(!s.take(960_001, 920_000, 960_000));
+    s.stall(970_000);
+    s.observe(
+        990_000,
+        Signal {
+            medium: Medium::Wired,
+            ..Default::default()
+        },
+    );
+    assert!(!s.take(1_010_000, 970_000, 1_009_000));
+}
+
 #[test]
 fn repeated_read_silence_coalesces_only_duplicates_until_progress() {
     let mut t = ReceiveTiming::default();
@@ -2448,6 +2931,8 @@ async fn receive_monitored(
     codec: crate::config::VideoCodec,
     mut link: crate::link::monitor::Monitor,
 ) -> Result<()> {
+    use crate::diagnostics::MediaStage;
+    use anyhow::Context as _;
     let start = Instant::now();
     #[cfg(windows)]
     let _timer = MediaTimer::start();
@@ -2494,6 +2979,7 @@ async fn receive_monitored(
             .chain(repair_due)
             .chain(request_due)
             .min();
+        let scan_wake = link.scan_wake();
         tokio::select! {
         biased;
         woke=media_wake(start+Duration::from_micros(next.unwrap_or(0))),if next.is_some()=>{
@@ -2505,9 +2991,19 @@ async fn receive_monitored(
                 log::info!(target:crate::diagnostics::TARGET,"video_recovery cause={} deadline_late_us={}",if expired{"reassembly_deadline"}else{"subframe_deadline"},now.saturating_sub(due.unwrap_or(now)));
                 picture=Default::default();assembly.require_keyframe();want_idr=true;
             }
-            let request=want_idr && assembly.needs_keyframe() && (last_request==0 || now>=timing.retry_at(last_request,newest_at));
             let previous_check=last_repair_check;
             let (mut missing,mut missing_count)=assembly.poll_repair(now,repair_due,&mut last_repair_check);
+            // After a reset a partial retransmission can expose an already ACKed
+            // hole. Never send an impossible NACK or discard the ACK history.
+            if missing_count!=0 && Feedback::conflicting_nacks(ack,&missing[..usize::from(missing_count)]) {
+                log::warn!(target:crate::diagnostics::TARGET,"video_recovery cause=conflicting_feedback");
+                assembly.require_keyframe();
+                picture=Default::default();
+                want_idr=true;
+                missing_count=0;
+                missing=[0;8];
+            }
+            let request=want_idr && assembly.needs_keyframe() && (last_request==0 || now>=timing.retry_at(last_request,newest_at));
             let eligible=FlightNacks::eligible(&assembly,&picture,request,ack);
             if !eligible {
                 flight_nacks.last=None;
@@ -2522,7 +3018,16 @@ async fn receive_monitored(
                 assembly.observe_burst(now,services.repair_path());
             }
             if cadence.due().is_none() && !request && missing_count==0 {continue;}
-            let body=if request && recovery.request_full(){vec![AV1_FULL_IDR]}else if ack.newest.is_none(){vec![1]}else{Feedback{ack,delay_us:now.saturating_sub(newest_at).min(100_000) as u32,request_idr:request,missing,missing_count}.encode_with(link.report(now))?};
+            let body=if request && recovery.request_full(){vec![AV1_FULL_IDR]}else if ack.newest.is_none(){vec![1]}else{
+                let signal = link.report(now);
+                if let Some(reading) = signal {
+                    timing.scan.observe(now, reading);
+                }
+                // eligible excludes both assembly.assembling_key() and picture.pending_key().
+                let retry = eligible && want_idr && assembly.needs_keyframe()
+                    && !recovery.waiting && missing_count == 0 && timing.scan.take(now,last_request,newest_at);
+                Feedback{ack,delay_us:now.saturating_sub(newest_at).min(100_000) as u32,request_idr:request || retry,missing,missing_count}.encode_with(signal).context(MediaStage("feedback_encode"))?
+            };
             Header {
                 channel: Channel::Feedback,
                 keyframe: false,
@@ -2534,8 +3039,8 @@ async fn receive_monitored(
                 generation: 0,
                 budget_10ms: 0,
             }
-            .encode(&body, &mut feedback)?;
-            let sent=crate::deadline::send(connection,&feedback,Instant::now()+Duration::from_millis(20)).await?;
+            .encode(&body, &mut feedback).context(MediaStage("feedback_header"))?;
+            let sent=crate::deadline::send(connection,&feedback,Instant::now()+Duration::from_millis(20)).await.context(MediaStage("feedback_write"))?;
             sequence = sequence.wrapping_add(1);
             if sent && ack.newest.is_some() && !request && missing_count>0 {
                 assembly.note_nack(&missing[..usize::from(missing_count)]);
@@ -2547,6 +3052,15 @@ async fn receive_monitored(
                 flight_nacks.sent(&missing[..usize::from(missing_count)],start.elapsed().as_micros() as u64);
             }
             cadence.sent();if request {last_request=now;}
+        }
+        _=async { if let Some(wake) = scan_wake { wake.notified().await; } },if scan_wake.is_some()=>{
+            let now=start.elapsed().as_micros() as u64;
+            // Never fabricate an ACK, send stale timing or wake the encoder.
+            // Coalesce with any pending regular feedback on the same connection.
+            if link.pending_start(now, ack.newest.map(|_|newest_at)) {
+                cadence.force(now);
+                log::info!(target:crate::diagnostics::TARGET,"wifi_scan feedback=expedited");
+            }
         }
         _=async {if let Some(panel)=&damage_panel{panel.av1_resync.notified().await;}},if damage_panel.is_some()=>{
             picture=Default::default();
@@ -2569,15 +3083,16 @@ async fn receive_monitored(
         result=&mut controls=>return result.inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=controls")),
         received=connection.read(&mut packet,None)=>{
         let length = received.inspect_err(|e|crate::diagnostics::transport_error("client_read",e))?;
-        ensure!(
-            length <= usize::from(datagram),
-            "peer exceeded negotiated datagram limit"
-        );
+        if length>usize::from(datagram) {
+            return Err(anyhow::anyhow!("peer exceeded negotiated datagram limit").context(MediaStage("datagram_limit")));
+        }
         let (header, payload) = Header::decode(&packet[..length]).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=media_header"))?;
         let now=start.elapsed().as_micros().min(u64::MAX as u128) as u64;
         if header.channel==Channel::Clipboard{let _=clip_tx.try_send((header.sequence,payload.to_vec()));continue;}
         if matches!(header.channel,Channel::Control|Channel::Audio|Channel::Cursor){services.receive(header,payload).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=side_channel channel={:?}",header.channel))?;continue;}
-        ensure!(matches!(header.channel,Channel::Video|Channel::Parity),"unexpected video channel");
+        if !matches!(header.channel,Channel::Video|Channel::Parity) {
+            return Err(anyhow::anyhow!("unexpected video channel").context(MediaStage("video_channel")));
+        }
         if first_packet && header.channel==Channel::Video {
             log::info!(target:crate::diagnostics::TARGET,"first_video_datagram parts={} keyframe={} budget_ms={}",header.parts,header.keyframe,u64::from(header.budget_10ms)*10);first_packet=false;
         }
@@ -2591,9 +3106,15 @@ async fn receive_monitored(
                 } else {cadence.force(now);}
             }
         }
+        assembly.scan_watch=timing.scan.window.covers(now);
+        assembly.scan_stall=timing.scan.impaired(now);
+        assembly.key_continuation=(assembly.scan_watch || assembly.scan_stall) && picture.pending_key();
         assembly.push_with_path(header,payload,now,|| {
             services.repair_path()
         }).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=reassembly"))?;
+        if header.keyframe || assembly.needs_keyframe() {
+            retire_orphan(&mut picture,&assembly);
+        }
         for sequence in assembly.take_recovered(){
             timing.repaired_by_fec+=1;
             link.recovered=link.recovered.saturating_add(1);
@@ -2618,12 +3139,13 @@ async fn receive_monitored(
                 recovery.accept(sink.frame_timed(&complete.bytes,header.timestamp_us).await,split,header.keyframe).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=video_sink"))?
             };
             if first_frame{log::info!(target:crate::diagnostics::TARGET,"first_assembled_frame bytes={} keyframe={} sink_accepted={accepted}",complete.bytes.len(),header.keyframe);first_frame=false;}
-            if accepted && header.keyframe{want_idr=false;}
+            if accepted && header.keyframe{want_idr=false;timing.scan.stalled=None;}
             if !accepted || sink.request_idr(){
                 log::info!(target:crate::diagnostics::TARGET,"video_recovery cause={}",if accepted{"decoder_request"}else{"sink_rejected"});
                 assembly.require_keyframe();want_idr=true;cadence.force(now);break;
             }
         }
+        if assembly.scan_watch || assembly.scan_stall {assembly.key_continuation=picture.pending_key();}
         if assembly.needs_keyframe() && !want_idr {want_idr=true;cadence.force(now);}
 
         }
