@@ -184,13 +184,10 @@ fn guard_child() {
         Ok(())
     })
     .unwrap();
-    serve(
-        |addr| {
-            assert_eq!(addr, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-            Some("wifi".into())
-        },
-        false,
-    )
+    serve(|addr| {
+        assert_eq!(addr, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        Some("wifi".into())
+    })
     .unwrap();
 }
 
@@ -294,10 +291,19 @@ async fn isolated_linux_bgscan_restores_on_eof_and_respects_new_owners() {
         assert_eq!(file.metadata().unwrap().len(), 0);
     }
     let (mut client, mut child) = Socket::pair().unwrap();
-    supervise(&bus, &mut journal, "denied", &mut child)
-        .await
-        .unwrap_err();
+    let denied = supervise(&bus, &mut journal, "denied", &mut child).await;
+    keep_location(&mut child, false, denied).await.unwrap_err();
     assert_eq!(client.read_u8().await.unwrap(), 0);
+    let denied = supervise(&bus, &mut journal, "denied", &mut child).await;
+    let (result, ()) = timeout(Duration::from_secs(3), async {
+        tokio::join!(keep_location(&mut child, true, denied), async move {
+            assert_eq!(client.read_u8().await.unwrap(), 2);
+            drop(client);
+        })
+    })
+    .await
+    .unwrap();
+    assert!(result.is_err());
     *policy.lock().unwrap() = ORIGINAL.into();
     journal.pause(&bus, INTERFACE, NETWORK).await.unwrap();
     assert!(journal.pending().unwrap());

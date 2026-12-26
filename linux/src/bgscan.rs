@@ -71,12 +71,8 @@ fn log(status: &'static str) {
 }
 
 pub async fn probe() -> ScanSupport {
-    let wifi = probe_wifi().await;
-    if wifi.available() {
-        location::support(wifi).await
-    } else {
-        wifi
-    }
+    let (wifi, location) = tokio::join!(probe_wifi(), location::available());
+    wifi.with_location(location)
 }
 
 async fn probe_wifi() -> ScanSupport {
@@ -117,7 +113,7 @@ pub struct Guard {
 impl Guard {
     // Called on the receiver thread before signaling, never on a frame deadline.
     pub async fn prepare() -> Result<Option<Self>> {
-        if probe().await != ScanSupport::Managed {
+        if !probe_wifi().await.reconnect() {
             return Ok(None);
         }
         let exe = std::env::current_exe()?;
@@ -170,10 +166,10 @@ impl Guard {
                 let mut status = [0];
                 if let Ok(1) = channel.read(&mut status) {
                     self.confirmed = true;
-                    log(if status[0] == 1 {
-                        "paused"
-                    } else {
-                        "access_denied"
+                    log(match status[0] {
+                        1 => "paused",
+                        2 => "location_only_paused",
+                        _ => "access_denied",
                     });
                 }
             }
@@ -277,37 +273,53 @@ fn run(f: impl Future<Output = Result<()>>) -> Result<()> {
 }
 
 pub fn helper() -> Result<()> {
-    serve(evoparseq_core::wifi_interface, true)
+    serve(evoparseq_core::wifi_interface)
 }
 
-fn serve(resolve: impl FnOnce(IpAddr) -> Option<String>, combined: bool) -> Result<()> {
+fn serve(resolve: impl FnOnce(IpAddr) -> Option<String>) -> Result<()> {
     let input = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned()?);
     input.set_nonblocking(true)?;
     run(async {
         let mut channel = Socket::from_std(input)?;
         let mut bytes = [0; 16];
         timeout(LIMIT, channel.read_exact(&mut bytes)).await??;
-        // The one combined opt-in is all-or-nothing. Failure only declines
-        // the optional guard. Session establishment can continue without it.
-        if combined && !location::support(ScanSupport::Compatible).await.available() {
-            std::io::stdout().write_all(b"U")?;
-            anyhow::bail!("Location control unavailable");
-        }
         let ip = Ipv6Addr::from(bytes).to_canonical();
         if ip == IpAddr::V6(Ipv6Addr::UNSPECIFIED) {
             let _lock = Journal::lock(&path()?)?;
             return manager::supervise(&mut channel).await;
         }
         let name = resolve(ip).ok_or_else(|| anyhow::anyhow!("No Wi-Fi route"))?;
-        let mut journal = Journal::lock(&path()?)?;
-        let bus = timeout(LIMIT, Bus::connect()).await??;
-        let result = supervise(&bus, &mut journal, &name, &mut channel).await;
-        if result.is_err() && journal.pending()? {
-            let fresh = timeout(LIMIT, Bus::connect()).await??;
-            timeout(LIMIT, journal.restore(&fresh)).await??;
-        }
-        result
+        let location = location::pause().await;
+        let result = direct(&name, &mut channel).await;
+        keep_location(&mut channel, location.is_some(), result).await
     })
+}
+
+async fn direct(name: &str, channel: &mut Socket) -> Result<()> {
+    let mut journal = Journal::lock(&path()?)?;
+    let bus = timeout(LIMIT, Bus::connect()).await??;
+    let result = supervise(&bus, &mut journal, name, channel).await;
+    if result.is_err() && journal.pending()? {
+        let fresh = timeout(LIMIT, Bus::connect()).await??;
+        timeout(LIMIT, journal.restore(&fresh)).await??;
+    }
+    result
+}
+
+// Keep the independent location lease until EOF even if Wi-Fi control
+// is denied or the supplicant association changes during the session.
+async fn keep_location(channel: &mut Socket, active: bool, result: Result<()>) -> Result<()> {
+    if active {
+        if matches!(channel.try_read(&mut [0]),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock) {
+            channel.write_all(&[2]).await?;
+            channel.read(&mut [0]).await?;
+        }
+    } else if let Err(e) = &result
+        && bus::failure(e) == ScanSupport::Denied
+    {
+        let _ = channel.try_write(&[0]);
+    }
+    result
 }
 
 // A simultaneous loss of both processes can leave a pending undo. Only the
@@ -349,11 +361,6 @@ async fn supervise(
 ) -> Result<()> {
     timeout(LIMIT, journal.restore(bus)).await??;
     let result = hold(bus, journal, name, channel).await;
-    if let Err(e) = &result
-        && bus::failure(e) == ScanSupport::Denied
-    {
-        let _ = channel.try_write(&[0]);
-    }
     // Even a lost Set reply can mean that the change took effect.
     timeout(LIMIT, journal.restore(bus)).await??;
     result
@@ -374,7 +381,6 @@ async fn hold(bus: &Bus, journal: &mut Journal, name: &str, channel: &mut Socket
         Ok::<_, anyhow::Error>((interface, network, changes))
     })
     .await??;
-    let _location = location::pause().await?;
     channel.write_all(&[1]).await?;
     let mut eof = [0];
     loop {

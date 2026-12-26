@@ -419,9 +419,9 @@ async fn supervise_on(channel: &mut Socket, conn: Connection) -> Result<()> {
         }
         timeout(LIMIT,route.verify_pin(&bus, selected)).await??;
         ensure!(matches!(channel.try_read(&mut eof), Err(e) if e.kind()==std::io::ErrorKind::WouldBlock), "Session ended");
-        let _location = super::location::pause().await?;
         timeout(LIMIT,channel.write_all(&[1])).await??;
         confirmed=true;
+        let _location = super::location::pause().await;
         channel.read(&mut eof).await?;
         Ok(())
     }

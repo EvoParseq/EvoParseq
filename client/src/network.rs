@@ -221,11 +221,11 @@ impl Settings {
     }
 }
 #[cfg(target_os = "linux")]
-pub const BGSCAN_LABEL: &str = "Reduce Wi-Fi scans and pause location services";
+pub const BGSCAN_LABEL: &str = "Reduce background scans while streaming over Wi-Fi";
 #[cfg(target_os = "linux")]
 pub const CLEAR_WIFI_GUARD: &str = "Clear saved Wi-Fi preference";
 #[cfg(target_os = "linux")]
-pub const BGSCAN_HELP: &str = "During streaming, this may delay roaming and turns off GNOME location services for all your apps. Previous settings are restored on exit. Other scans can still run.";
+pub const BGSCAN_HELP: &str = "Uses available controls only. Roaming may be delayed. Pausing location affects all your apps. Other scans can still run.";
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum ScanSupport {
@@ -233,28 +233,51 @@ pub enum ScanSupport {
     Checking,
     Compatible,
     Managed,
-    NoGeoClue,
-    NoLocationSetting,
+    LocationOnly,
+    DirectAndLocation,
+    ManagedAndLocation,
     Denied,
     Unavailable,
 }
 #[cfg(target_os = "linux")]
 impl ScanSupport {
+    pub fn with_location(self, supported: bool) -> Self {
+        if !supported {
+            return self;
+        }
+        match self {
+            Self::Managed | Self::ManagedAndLocation => Self::ManagedAndLocation,
+            Self::Compatible | Self::DirectAndLocation => Self::DirectAndLocation,
+            _ => Self::LocationOnly,
+        }
+    }
+
+    pub fn reconnect(self) -> bool {
+        matches!(self, Self::Managed | Self::ManagedAndLocation)
+    }
+
     pub fn available(self) -> bool {
-        matches!(self, Self::Compatible | Self::Managed)
+        !matches!(self, Self::Checking | Self::Denied | Self::Unavailable)
+    }
+    pub fn location_label(self) -> &'static str {
+        match self {
+            Self::Checking => "Checking location services…",
+            Self::LocationOnly | Self::DirectAndLocation | Self::ManagedAndLocation => {
+                "Location services · GNOME location pause available (GeoClue)."
+            }
+            _ => "Location services · Unavailable, skipped.",
+        }
     }
     pub fn label(self) -> &'static str {
         match self {
             Self::Checking => "Checking Wi-Fi support…",
-            Self::NoGeoClue => "GeoClue is unavailable on the system bus.",
-            Self::NoLocationSetting => "Cannot verify the GNOME location setting or its settings service.",
-            Self::Managed => "NetworkManager will reconnect Wi-Fi before streaming and on exit. This interrupts other apps and disables roaming. The current Wi-Fi key is reused in memory only.",
-            Self::Compatible => {
-                "Compatible Wi-Fi detected. Write access is checked when streaming starts."
+            Self::Managed | Self::ManagedAndLocation => "Wi-Fi · NetworkManager reconnects before streaming and on exit. This interrupts other apps and disables roaming. The current Wi-Fi key is reused in memory only.",
+            Self::Compatible | Self::DirectAndLocation => {
+                "Wi-Fi · Background scan control available. Write access is checked when streaming starts."
             }
             Self::Denied => "Access denied by the system Wi-Fi service.",
-            Self::Unavailable => {
-                "Requires compatible Wi-Fi scan settings or a supported NetworkManager personal Wi-Fi connection."
+            Self::Unavailable | Self::LocationOnly => {
+                "Wi-Fi · Background scan control unavailable, skipped."
             }
         }
     }
@@ -475,9 +498,20 @@ mod tests {
             .updated(Draft::new(&legacy), |_| unreachable!())
             .unwrap();
         assert!(!resaved.pause_location && !resaved.pause_bgscan && !resaved.wifi_reconnect);
-        for state in [ScanSupport::NoGeoClue, ScanSupport::NoLocationSetting] {
-            assert!(!state.available());
-            assert!(!state.label().is_empty());
+        use ScanSupport::*;
+        for (wifi, combined) in [
+            (Compatible, DirectAndLocation),
+            (Managed, ManagedAndLocation),
+            (Denied, LocationOnly),
+            (Unavailable, LocationOnly),
+        ] {
+            assert!(wifi.with_location(true) == combined);
+            assert!(wifi.with_location(false) == wifi);
+            assert_eq!(wifi.available(), matches!(wifi, Compatible | Managed));
+            assert!(combined.available());
+            assert_eq!(wifi.reconnect(), combined.reconnect());
+            assert_ne!(wifi.location_label(), combined.location_label());
+            assert!(!combined.label().is_empty());
         }
         assert!(Draft::new(&saved).wifi_reconnect);
         assert!(!saved.invalidates_cache(&old));

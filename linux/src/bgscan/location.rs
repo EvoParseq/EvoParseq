@@ -1,5 +1,5 @@
 //! Read-only capability probe. Only the Wi-Fi helper can pause location.
-use super::{Journal, LIMIT, ScanSupport, log};
+use super::{Journal, LIMIT, log};
 use anyhow::{Result, ensure};
 use std::{
     fs::File,
@@ -52,14 +52,11 @@ async fn present(conn: zbus::Connection, name: &str) -> Result<bool> {
         .any(|entry| entry.as_str() == name))
 }
 
-fn verified(wifi: ScanSupport, value: Option<Value>) -> ScanSupport {
-    match value {
-        Some(Value::Enabled | Value::Disabled) => wifi,
-        _ => ScanSupport::NoLocationSetting,
-    }
+fn verified(value: Option<Value>) -> bool {
+    matches!(value, Some(Value::Enabled | Value::Disabled))
 }
 
-pub(super) async fn support(wifi: ScanSupport) -> ScanSupport {
+pub(super) async fn available() -> bool {
     // Neither check starts the services or requests coordinates.
     let geo = async {
         present(
@@ -69,17 +66,17 @@ pub(super) async fn support(wifi: ScanSupport) -> ScanSupport {
         .await
     };
     if !matches!(tokio::time::timeout(LIMIT, geo).await, Ok(Ok(true))) {
-        return ScanSupport::NoGeoClue;
+        return false;
     }
     let writer = async { present(zbus::Connection::session().await?, "ca.desrt.dconf").await };
     if !matches!(tokio::time::timeout(LIMIT, writer).await, Ok(Ok(true))) {
-        return ScanSupport::NoLocationSetting;
+        return false;
     }
     let setting = tokio::task::spawn_blocking(|| Dconf::detect()?.read().ok())
         .await
         .ok()
         .flatten();
-    verified(wifi, setting)
+    verified(setting)
 }
 
 impl Dconf {
@@ -242,23 +239,27 @@ impl Drop for Pause {
     }
 }
 
-pub(super) async fn pause() -> Result<Option<Pause>> {
+pub(super) async fn pause() -> Option<Pause> {
     // The test harness calls the wireless backends directly with isolated
     // buses. Only the separate Flatpak guard command may change the desktop.
     if std::env::args_os().nth(1).as_deref() != Some(std::ffi::OsStr::new(super::COMMAND)) {
-        return Ok(None);
+        return None;
     }
-    tokio::task::spawn_blocking(start).await?
+    if !available().await {
+        let _ = std::io::stdout().write_all(b"U");
+        return None;
+    }
+    tokio::task::spawn_blocking(start).await.ok().flatten()
 }
 
-fn start() -> Result<Option<Pause>> {
+fn start() -> Option<Pause> {
     let open = || {
         let path = super::path().ok()?.with_file_name(UNDO);
         Lease::open(&path, Dconf::detect()?).ok()
     };
     let result = if let Some(mut lease) = open() {
         match lease.begin() {
-            Ok(true) => return Ok(Some(Pause(lease))),
+            Ok(true) => return Some(Pause(lease)),
             Ok(false) => b'D',
             Err(_) if lease.restore().is_err() => b'E',
             Err(_) => b'F',
@@ -267,8 +268,7 @@ fn start() -> Result<Option<Pause>> {
         b'U'
     };
     let _ = std::io::stdout().write_all(&[result]);
-    ensure!(result == b'D', "Could not verify location pause");
-    Ok(None)
+    None
 }
 
 fn label(code: u8) -> &'static str {
@@ -414,12 +414,10 @@ mod tests {
         lease.pref.set(Value::Disabled).unwrap();
         assert_eq!(lease.restore().unwrap(), b'P');
         assert_eq!(pref.value.get(), Value::Disabled);
-        for wifi in [ScanSupport::Managed, ScanSupport::Compatible] {
-            assert!(!verified(wifi, None).available());
-            assert!(!verified(wifi, Some(Value::Default)).available());
-            assert!(verified(wifi, Some(Value::Enabled)) == wifi);
-            assert!(verified(wifi, Some(Value::Disabled)) == wifi);
-        }
+        assert!(!verified(None));
+        assert!(!verified(Some(Value::Default)));
+        assert!(verified(Some(Value::Enabled)));
+        assert!(verified(Some(Value::Disabled)));
         std::fs::remove_file(path).unwrap();
     }
 
