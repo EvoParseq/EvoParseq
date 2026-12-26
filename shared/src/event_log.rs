@@ -144,7 +144,7 @@ fn entry(level: &str, event: &str, details: Value, dropped: u64, failed: bool) -
 }
 
 /// The UI alone rotates logs. An independent helper reopens the current file
-/// for each lifecycle event and appends the entire line in one write.
+/// for each lifecycle event and appends a pre-serialized JSON line.
 #[cfg(target_os = "linux")]
 pub fn helper_line(event: &'static str, details: Value) -> serde_json::Result<Vec<u8>> {
     let mut line = serde_json::to_vec(&entry("INFO", event, details, 0, false))?;

@@ -99,10 +99,7 @@ fn append_status(path: &Path, status: &'static str) -> Result<()> {
         result => result?,
     };
     ensure!(file.metadata()?.is_file(), "Invalid log file");
-    ensure!(
-        file.write(&line)? == line.len(),
-        "Incomplete guard log record"
-    );
+    file.write_all(&line)?;
     Ok(())
 }
 
