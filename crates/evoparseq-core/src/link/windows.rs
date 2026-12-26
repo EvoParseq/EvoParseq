@@ -1,5 +1,5 @@
-//! Adapter statistics and passive WLAN notifications only. No scan request,
-//! BSSID, network name or profile lookup.
+//! Request media streaming on the selected Wi-Fi interface only. No scan
+//! control, location access, BSSID, network name or profile lookup.
 use super::{
     monitor::{unique, Reading},
     Medium,
@@ -13,16 +13,19 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc, OnceLock,
     },
+    time::{Duration, Instant},
 };
 use windows_sys::{
     core::GUID,
     Win32::{
-        Foundation::HANDLE,
+        Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_NOT_SUPPORTED, HANDLE},
         NetworkManagement::{
             IpHelper::*,
             WiFi::{
+                wlan_intf_opcode_media_streaming_mode, wlan_notification_acm_connection_complete,
                 wlan_notification_acm_scan_complete, wlan_notification_acm_scan_fail,
-                L2_NOTIFICATION_DATA, WLAN_NOTIFICATION_CALLBACK, WLAN_NOTIFICATION_SOURCE_ACM,
+                L2_NOTIFICATION_DATA, WLAN_INTF_OPCODE, WLAN_NOTIFICATION_CALLBACK,
+                WLAN_NOTIFICATION_SOURCE_ACM,
             },
         },
         Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_INET},
@@ -62,9 +65,19 @@ fn interface(ip: IpAddr) -> Option<u32> {
     }
 }
 
+type SetInterface = unsafe extern "system" fn(
+    HANDLE,
+    *const GUID,
+    WLAN_INTF_OPCODE,
+    u32,
+    *const c_void,
+    *const c_void,
+) -> u32;
+
 // WLAN AutoConfig is optional on Windows Server. Resolve only the documented
 // wlanapi.h entry points, from System32, and keep them alive during callbacks.
 struct Wlan {
+    set: Option<SetInterface>,
     open: unsafe extern "system" fn(u32, *const c_void, *mut u32, *mut HANDLE) -> u32,
     close: unsafe extern "system" fn(HANDLE, *const c_void) -> u32,
     register: unsafe extern "system" fn(
@@ -84,6 +97,10 @@ impl Wlan {
             let library = Library::load_with_flags("wlanapi.dll", 0x800).ok()?;
             Some((
                 Self {
+                    set: library
+                        .get::<SetInterface>(b"WlanSetInterface\0")
+                        .ok()
+                        .map(|f| *f),
                     open: *library.get(b"WlanOpenHandle\0").ok()?,
                     close: *library.get(b"WlanCloseHandle\0").ok()?,
                     register: *library.get(b"WlanRegisterNotification\0").ok()?,
@@ -99,6 +116,7 @@ impl Wlan {
 struct Events {
     guid: GUID,
     seen: AtomicBool,
+    connected: AtomicBool,
 }
 fn same(a: GUID, b: GUID) -> bool {
     a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
@@ -108,13 +126,16 @@ unsafe extern "system" fn notify(data: *mut L2_NOTIFICATION_DATA, ctx: *mut c_vo
     let (Some(d), Some(events)) = (data.as_ref(), ctx.cast::<Events>().as_ref()) else {
         return;
     };
-    if d.NotificationSource == WLAN_NOTIFICATION_SOURCE_ACM
-        && [
-            wlan_notification_acm_scan_complete as u32,
-            wlan_notification_acm_scan_fail as u32,
-        ]
-        .contains(&d.NotificationCode)
-        && same(events.guid, d.InterfaceGuid)
+    if d.NotificationSource != WLAN_NOTIFICATION_SOURCE_ACM || !same(events.guid, d.InterfaceGuid) {
+        return;
+    }
+    if d.NotificationCode == wlan_notification_acm_connection_complete as u32 {
+        events.connected.store(true, Ordering::Relaxed);
+    } else if [
+        wlan_notification_acm_scan_complete as u32,
+        wlan_notification_acm_scan_fail as u32,
+    ]
+    .contains(&d.NotificationCode)
     {
         events.seen.store(true, Ordering::Relaxed);
     }
@@ -123,11 +144,12 @@ struct Listener {
     api: &'static Wlan,
     handle: usize,
     events: Arc<Events>,
+    registered: bool,
+    requested: bool,
+    last_result: Option<u32>,
+    next_refresh: Instant,
 }
 impl Listener {
-    fn start(guid: GUID) -> Option<Self> {
-        Self::register(guid, Wlan::get()?)
-    }
     fn register(guid: GUID, api: &'static Wlan) -> Option<Self> {
         let mut handle = null_mut();
         let mut version = 0;
@@ -139,9 +161,10 @@ impl Listener {
             let events = Arc::new(Events {
                 guid,
                 seen: AtomicBool::new(false),
+                connected: AtomicBool::new(false),
             });
             let ctx = Arc::into_raw(events.clone());
-            if (api.register)(
+            let registered = (api.register)(
                 handle,
                 WLAN_NOTIFICATION_SOURCE_ACM,
                 0,
@@ -149,26 +172,82 @@ impl Listener {
                 ctx.cast(),
                 null(),
                 null_mut(),
-            ) != 0
-            {
-                (api.close)(handle, null());
+            ) == 0;
+            if !registered {
+                // Notification access is independent of the media request.
                 drop(Arc::from_raw(ctx));
-                return None;
             }
             Some(Self {
                 api,
                 handle: handle as usize,
                 events,
+                registered,
+                requested: false,
+                last_result: None,
+                next_refresh: Instant::now(),
             })
         }
+    }
+
+    fn set_media(&self, enabled: bool) -> u32 {
+        let Some(set) = self.api.set else {
+            return ERROR_NOT_SUPPORTED;
+        };
+        let value = i32::from(enabled);
+        // SAFETY: WlanSetInterface synchronously consumes the documented BOOL
+        // for this GUID and client handle. The reserved argument must be null.
+        unsafe {
+            set(
+                self.handle as HANDLE,
+                &self.events.guid,
+                wlan_intf_opcode_media_streaming_mode,
+                size_of_val(&value) as u32,
+                (&raw const value).cast(),
+                null(),
+            )
+        }
+    }
+
+    // Called only by the existing blocking sampler. Windows clears media mode
+    // on disconnect. Reassert periodically for silent roams (no MSM/location
+    // permission), or on the next sample after an ACM connection notification.
+    fn refresh(&mut self, now: Instant) -> bool {
+        let reconnected = self.events.connected.swap(false, Ordering::Relaxed);
+        if self.last_result.is_some() && !reconnected && now < self.next_refresh {
+            return true;
+        }
+        let status = self.set_media(true);
+        if self.last_result != Some(status) || reconnected {
+            log::info!(target:crate::diagnostics::TARGET,
+                "wifi_media request=enable status={status} notifications={} reconnected={reconnected}",self.registered);
+        }
+        self.last_result = Some(status);
+        self.requested |= status == 0;
+        let delay = match status {
+            0 => 30,
+            ERROR_ACCESS_DENIED | ERROR_NOT_SUPPORTED => 300,
+            ERROR_INVALID_HANDLE => {
+                self.requested = false;
+                return false;
+            }
+            _ => 5,
+        };
+        self.next_refresh = now + Duration::from_secs(delay);
+        true
     }
 }
 impl Drop for Listener {
     fn drop(&mut self) {
+        // Release only our own successful request. Other WLAN clients may
+        // still hold media mode on this interface.
+        if self.requested {
+            let status = self.set_media(false);
+            log::info!(target:crate::diagnostics::TARGET,"wifi_media request=release status={status}");
+        }
         // WlanCloseHandle waits for pending callbacks. If it fails, retaining
         // the callback's reference is safer than freeing live context.
         unsafe {
-            if (self.api.close)(self.handle as HANDLE, null()) == 0 {
+            if (self.api.close)(self.handle as HANDLE, null()) == 0 && self.registered {
                 drop(Arc::from_raw(Arc::as_ptr(&self.events)));
             }
         }
@@ -178,14 +257,41 @@ impl Drop for Listener {
 #[derive(Default)]
 pub(super) struct Adapter {
     listener: Option<Listener>,
-    attempted: Option<GUID>,
+    retry: Option<(GUID, Instant)>,
 }
 impl Adapter {
+    fn update(&mut self, guid: GUID, now: Instant, api: Option<&'static Wlan>) {
+        if self
+            .listener
+            .as_ref()
+            .is_some_and(|l| !same(l.events.guid, guid))
+        {
+            self.listener = None;
+        }
+        if self
+            .retry
+            .is_some_and(|(id, due)| same(id, guid) && now < due)
+        {
+            return;
+        }
+        if self.listener.is_none() {
+            self.listener = api.and_then(|api| Listener::register(guid, api));
+        }
+        if self.listener.as_mut().is_some_and(|l| l.refresh(now)) {
+            self.retry = None;
+        } else {
+            self.listener = None;
+            self.retry = Some((guid, now + Duration::from_secs(5)));
+        }
+    }
+
     // Read only a callback flag on the ACK path. Never make a WLAN call here.
     pub fn take_scan(&self) -> bool {
         self.listener.as_ref().is_some_and(|listener| {
             let seen = &listener.events.seen;
-            seen.load(Ordering::Relaxed) && seen.swap(false, Ordering::Relaxed)
+            listener.registered
+                && seen.load(Ordering::Relaxed)
+                && seen.swap(false, Ordering::Relaxed)
         })
     }
     pub fn read(&mut self, ip: IpAddr) -> Option<Reading> {
@@ -203,16 +309,15 @@ impl Adapter {
             IF_TYPE_ETHERNET_CSMACD => Medium::Wired,
             _ => Medium::Other,
         };
-        if medium != Medium::Wifi {
-            self.listener = None;
-            self.attempted = None;
-        } else if !self.attempted.is_some_and(|id| same(id, row.InterfaceGuid)) {
-            self.listener = Listener::start(row.InterfaceGuid);
-            self.attempted = Some(row.InterfaceGuid);
+        if medium == Medium::Wifi {
+            self.update(row.InterfaceGuid, Instant::now(), Wlan::get());
+        } else {
+            *self = Self::default();
         }
         let scanning = self
             .listener
             .as_ref()
+            .filter(|l| l.registered)
             .map(|l| l.events.seen.swap(false, Ordering::Relaxed));
         Some(Reading {
             index,
@@ -234,6 +339,7 @@ mod tests {
         let events = Events {
             guid: data.InterfaceGuid,
             seen: AtomicBool::new(false),
+            connected: AtomicBool::new(false),
         };
         let ctx = (&raw const events).cast_mut().cast();
         unsafe {
@@ -246,6 +352,12 @@ mod tests {
         }
         assert!(!events.seen.load(Ordering::Relaxed));
         data.InterfaceGuid = events.guid;
+        data.NotificationCode = wlan_notification_acm_connection_complete as u32;
+        unsafe {
+            notify(&mut data, ctx);
+        }
+        assert!(events.connected.load(Ordering::Relaxed));
+        assert!(!events.seen.load(Ordering::Relaxed));
         data.NotificationCode = 0;
         unsafe {
             notify(&mut data, ctx);
@@ -294,6 +406,7 @@ mod tests {
             u32::from(!(*ctx.cast::<Events>()).seen.load(Ordering::Relaxed))
         }
         static API: Wlan = Wlan {
+            set: None,
             open,
             register,
             close,
@@ -304,15 +417,129 @@ mod tests {
         assert!(listener.events.seen.load(Ordering::Relaxed));
         let adapter = Adapter {
             listener: Some(listener),
-            attempted: Some(id),
+            retry: None,
         };
         assert!(adapter.take_scan());
         assert!(!adapter.take_scan());
         drop(adapter);
         assert!(weak.upgrade().is_none());
         id.data1 = 1;
-        assert!(Listener::register(id, &API).is_none());
+        let unregistered = Listener::register(id, &API).unwrap();
+        assert!(!unregistered.registered);
+        assert_eq!(Arc::strong_count(&unregistered.events), 1);
+        assert_eq!(unregistered.set_media(true), ERROR_NOT_SUPPORTED);
+        drop(unregistered);
         assert_eq!(CLOSED.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn media_is_scoped_to_the_selected_handle_and_rearmed_off_the_ack_path() {
+        use std::sync::atomic::AtomicU32;
+        static STATUS: AtomicU32 = AtomicU32::new(0);
+        static ENABLED: AtomicU32 = AtomicU32::new(0);
+        static RELEASED: AtomicU32 = AtomicU32::new(0);
+        static CLOSED: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "system" fn open(
+            _: u32,
+            _: *const c_void,
+            _: *mut u32,
+            h: *mut HANDLE,
+        ) -> u32 {
+            *h = std::ptr::dangling_mut();
+            0
+        }
+        unsafe extern "system" fn close(_: HANDLE, _: *const c_void) -> u32 {
+            CLOSED.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        unsafe extern "system" fn register(
+            _: HANDLE,
+            _: u32,
+            _: i32,
+            _: WLAN_NOTIFICATION_CALLBACK,
+            _: *const c_void,
+            _: *const c_void,
+            _: *mut u32,
+        ) -> u32 {
+            ERROR_ACCESS_DENIED
+        }
+        unsafe extern "system" fn set(
+            h: HANDLE,
+            guid: *const GUID,
+            op: WLAN_INTF_OPCODE,
+            len: u32,
+            value: *const c_void,
+            reserved: *const c_void,
+        ) -> u32 {
+            if h.is_null()
+                || guid.is_null()
+                || (*guid).data1 == 0
+                || op != wlan_intf_opcode_media_streaming_mode
+                || len != 4
+                || value.is_null()
+                || !reserved.is_null()
+            {
+                return ERROR_NOT_SUPPORTED;
+            }
+            if *value.cast::<i32>() == 1 {
+                ENABLED.fetch_add(1, Ordering::Relaxed);
+            } else {
+                RELEASED.fetch_add(1, Ordering::Relaxed);
+            }
+            STATUS.load(Ordering::Relaxed)
+        }
+        static API: Wlan = Wlan {
+            open,
+            register,
+            close,
+            set: Some(set),
+        };
+        let mut adapter = Adapter::default();
+        let mut guid: GUID = unsafe { std::mem::zeroed() };
+        guid.data1 = 1;
+        let now = Instant::now();
+        let at = |s| now + Duration::from_secs(s);
+        adapter.update(guid, at(0), None);
+        adapter.update(guid, at(4), Some(&API));
+        assert!(adapter.listener.is_none());
+        adapter.update(guid, at(5), Some(&API));
+        adapter.update(guid, at(34), Some(&API));
+        assert_eq!(ENABLED.load(Ordering::Relaxed), 1);
+        adapter.update(guid, at(35), Some(&API));
+        adapter
+            .listener
+            .as_ref()
+            .unwrap()
+            .events
+            .connected
+            .store(true, Ordering::Relaxed);
+        adapter.update(guid, at(36), Some(&API));
+        assert_eq!(ENABLED.load(Ordering::Relaxed), 3);
+        guid.data1 = 2;
+        STATUS.store(ERROR_ACCESS_DENIED, Ordering::Relaxed);
+        adapter.update(guid, at(37), Some(&API));
+        assert_eq!(RELEASED.load(Ordering::Relaxed), 1);
+        adapter.update(guid, at(336), Some(&API));
+        assert_eq!(ENABLED.load(Ordering::Relaxed), 4);
+        STATUS.store(5023, Ordering::Relaxed);
+        adapter.update(guid, at(337), Some(&API));
+        adapter.update(guid, at(341), Some(&API));
+        assert_eq!(ENABLED.load(Ordering::Relaxed), 5);
+        STATUS.store(ERROR_INVALID_HANDLE, Ordering::Relaxed);
+        adapter.update(guid, at(342), Some(&API));
+        assert!(adapter.listener.is_none());
+        assert_eq!(RELEASED.load(Ordering::Relaxed), 1);
+        STATUS.store(0, Ordering::Relaxed);
+        adapter.update(guid, at(347), Some(&API));
+        STATUS.store(ERROR_INVALID_HANDLE, Ordering::Relaxed);
+        adapter.update(guid, at(377), Some(&API));
+        assert!(adapter.listener.is_none());
+        assert_eq!(RELEASED.load(Ordering::Relaxed), 1);
+        STATUS.store(0, Ordering::Relaxed);
+        adapter.update(guid, at(382), Some(&API));
+        drop(adapter);
+        assert_eq!(RELEASED.load(Ordering::Relaxed), 2);
+        assert_eq!(CLOSED.load(Ordering::Relaxed), 4);
     }
 
     #[test]

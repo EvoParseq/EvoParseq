@@ -96,11 +96,39 @@ pub(crate) enum Condition {
     Congested,
 }
 
+// The wire bit represents start, progress and end. Merge overlapping hints
+// so the closing edge cannot discard a stall from the same interval.
+#[derive(Default)]
+pub(crate) struct ScanWindow {
+    from: u64,
+    until: u64,
+}
+
+impl ScanWindow {
+    pub fn covers(&self, at: u64) -> bool {
+        (self.from..self.until).contains(&at)
+    }
+
+    pub fn note(&mut self, now: u64, feedback_rtt: Option<u64>) {
+        // A remote hint may trail a returning ACK. Allow one measured
+        // short baseline RTT, never the inflated RTT across the outage.
+        // Local events and unknown paths have no look-back allowance.
+        let allowance = feedback_rtt.filter(|&us| us <= 25_000).unwrap_or_default();
+        let start = now.saturating_sub(allowance);
+        self.from = if self.covers(now) {
+            self.from.min(start)
+        } else {
+            start
+        };
+        self.until = now.saturating_add(500_000);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Path {
     peer: Medium,
     expires: u64,
-    scan_until: u64,
+    scan: ScanWindow,
     discard_until: u64,
     pub fec_until: u64,
     #[cfg(any(all(windows, feature = "host-capture"), test))]
@@ -151,7 +179,11 @@ impl FecSample {
 }
 
 impl Path {
-    pub fn observe(&mut self, observation: Observation, now: u64) {
+    pub(crate) fn recent_scan(&self, at: u64) -> bool {
+        self.scan.covers(at)
+    }
+
+    pub fn observe(&mut self, observation: Observation, now: u64, baseline: Option<u64>) {
         let local = observation.local;
         if let Some(remote) = observation.remote {
             #[cfg(any(all(windows, feature = "host-capture"), test))]
@@ -164,8 +196,13 @@ impl Path {
             }
         }
         let remote = observation.remote.unwrap_or_default();
-        if local.scan || remote.scan {
-            self.scan_until = now.saturating_add(500_000);
+        let peer_scan = remote.scan && remote.medium == Medium::Wifi;
+        if (local.scan && local.medium == Medium::Wifi) || peer_scan {
+            self.scan.note(now, if peer_scan { baseline } else { None });
+            log::info!(target:crate::diagnostics::TARGET,
+                "wifi_scan hint_received local={} peer={}", local.scan, remote.scan);
+        } else if remote.medium == Medium::Wired && local.medium != Medium::Wifi {
+            self.scan = ScanWindow::default();
         }
         if local.discards || remote.discards {
             self.discard_until = now.saturating_add(1_000_000);
@@ -197,7 +234,7 @@ impl Path {
         } else if pressure || burst {
             if now < self.discard_until {
                 Discards
-            } else if now < self.scan_until {
+            } else if self.recent_scan(now) {
                 ScanOverlap
             } else {
                 Burst
@@ -229,7 +266,7 @@ impl Path {
             } else {
                 Medium::Unknown
             };
-            log::info!(target:crate::diagnostics::TARGET,"link_window condition={condition:?} burst_credit_delta_us={credit_delta} local={local:?} peer={peer:?} fec_recovered={} nack_head={head} nack_body={body} nack_tail={tail} scan_recent={} discards_recent={}",self.recovered,now<self.scan_until,now<self.discard_until);
+            log::info!(target:crate::diagnostics::TARGET,"link_window condition={condition:?} burst_credit_delta_us={credit_delta} local={local:?} peer={peer:?} fec_recovered={} nack_head={head} nack_body={body} nack_tail={tail} scan_recent={} discards_recent={}",self.recovered,self.recent_scan(now),now<self.discard_until);
         }
         self.recovered = 0;
         self.lost = [0; 3];
@@ -318,6 +355,41 @@ mod tests {
         assert_eq!(Position::of(16, 17, false, true), Position::Tail);
     }
     #[test]
+    fn scan_hint_only_covers_gaps_in_its_own_time_window() {
+        let mut path = Path::default();
+        assert!(!path.recent_scan(0));
+        let mut hint = Observation {
+            remote: Some(Signal {
+                medium: Medium::Wired,
+                scan: true,
+                ..Signal::default()
+            }),
+            ..Observation::default()
+        };
+        path.observe(hint, 100, Some(10));
+        assert!(!path.recent_scan(101));
+        hint.remote.as_mut().unwrap().medium = Medium::Wifi;
+        path.observe(hint, 200, None);
+        assert!(!path.recent_scan(199));
+        assert!(path.recent_scan(200));
+        assert!(path.recent_scan(500_199));
+        assert!(!path.recent_scan(500_200));
+        path.observe(hint, 900_000, Some(3_000));
+        path.observe(hint, 950_000, Some(3_000));
+        assert!(!path.recent_scan(896_999));
+        assert!(path.recent_scan(897_000));
+        assert!(path.recent_scan(1_449_999));
+        assert!(!path.recent_scan(1_450_000));
+        path.observe(hint, 2_000_000, Some(100_000));
+        assert!(!path.recent_scan(1_999_999));
+        assert!(!path.recent_scan(900_000));
+        assert!(path.recent_scan(2_000_000));
+        hint.remote.as_mut().unwrap().medium = Medium::Wired;
+        path.observe(hint, 2_000_001, Some(3_000));
+        assert!(!path.recent_scan(2_000_001));
+    }
+
+    #[test]
     fn correlated_events_expire_and_sender_pressure_takes_precedence() {
         use Condition::*;
         let mut path = Path::default();
@@ -332,7 +404,9 @@ mod tests {
                 remote: None,
             },
             1,
+            Some(3_000),
         );
+        assert!(!path.recent_scan(0));
         assert_eq!(
             path.evaluate(10, Medium::Wifi, false, false, false),
             Unremarkable
@@ -351,6 +425,7 @@ mod tests {
                 }),
             },
             30,
+            None,
         );
         assert_eq!(
             path.evaluate(40, Medium::Wired, false, false, false),
