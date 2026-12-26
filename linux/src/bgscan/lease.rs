@@ -132,7 +132,10 @@ impl Journal {
         // unique owner only, and leave changes by NetworkManager untouched.
         if undo.bus == bus.id && undo.owner == bus.owner {
             let policy = match bus.policy(&undo.network).await {
-                Err(e) if vanished(&e) => return self.clear(),
+                Err(e) if vanished(&e) => {
+                    super::helper_log("supplicant_network_removed");
+                    return self.clear();
+                }
                 result => result?,
             };
             if paused(policy.as_deref()) {
@@ -142,7 +145,12 @@ impl Journal {
                         == Some(undo.previous.as_str()),
                     "Restore unconfirmed"
                 );
+                super::helper_log("supplicant_restored");
+            } else {
+                super::helper_log("supplicant_change_preserved");
             }
+        } else {
+            super::helper_log("supplicant_owner_changed");
         }
         self.clear()
     }

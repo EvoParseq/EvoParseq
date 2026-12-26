@@ -6,7 +6,7 @@ use std::{
     io::{Read, Seek, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Command, Stdio},
 };
 
 const KEY: &str = "/org/gnome/system/location/enabled";
@@ -188,7 +188,7 @@ impl<P: Preference> Lease<P> {
     fn begin(&mut self) -> Result<bool> {
         if self.restore()? == b'I' {
             // Only happens if the helper wins the startup recovery lock.
-            let _ = std::io::stdout().write_all(b"I");
+            super::helper_log(label(b'I'));
         }
         let previous = self.pref.read()?;
         match previous {
@@ -238,7 +238,7 @@ pub(super) struct Pause(Lease<Dconf>);
 impl Drop for Pause {
     fn drop(&mut self) {
         let result = self.0.restore().unwrap_or(b'E');
-        let _ = std::io::stdout().write_all(&[result]);
+        super::helper_log(label(result));
     }
 }
 
@@ -249,10 +249,15 @@ pub(super) async fn pause() -> Option<Pause> {
         return None;
     }
     if !available().await {
-        let _ = std::io::stdout().write_all(b"U");
+        super::helper_log(label(b'U'));
         return None;
     }
-    tokio::task::spawn_blocking(start).await.ok().flatten()
+    tokio::task::spawn_blocking(start)
+        .await
+        .unwrap_or_else(|_| {
+            super::helper_log(label(b'F'));
+            None
+        })
 }
 
 fn start() -> Option<Pause> {
@@ -262,7 +267,10 @@ fn start() -> Option<Pause> {
     };
     let result = if let Some(mut lease) = open() {
         match lease.begin() {
-            Ok(true) => return Some(Pause(lease)),
+            Ok(true) => {
+                super::helper_log("location_paused");
+                return Some(Pause(lease));
+            }
             Ok(false) => b'D',
             Err(_) if lease.restore().is_err() => b'E',
             Err(_) => b'F',
@@ -270,11 +278,11 @@ fn start() -> Option<Pause> {
     } else {
         b'U'
     };
-    let _ = std::io::stdout().write_all(&[result]);
+    super::helper_log(label(result));
     None
 }
 
-fn label(code: u8) -> &'static str {
+pub(super) fn label(code: u8) -> &'static str {
     match code {
         b'R' => "location_paused_and_restored",
         b'P' => "location_change_preserved",
@@ -283,18 +291,6 @@ fn label(code: u8) -> &'static str {
         b'E' => "location_restore_pending",
         b'F' => "location_pause_failed",
         _ => "location_unavailable",
-    }
-}
-
-pub(super) fn report(child: &mut Child) {
-    if let Some(mut pipe) = child.stdout.take() {
-        let mut code = [0];
-        if pipe.read_exact(&mut code).is_ok() {
-            log(label(code[0]));
-            if code[0] == b'I' && pipe.read_exact(&mut code).is_ok() {
-                log(label(code[0]));
-            }
-        }
     }
 }
 

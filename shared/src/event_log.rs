@@ -110,21 +110,46 @@ pub fn enabled() -> bool {
     LOG.get().is_some_and(|l| l.enabled.load(Ordering::Acquire))
 }
 
+#[cfg(target_os = "linux")]
+pub fn enabled_path() -> Option<&'static std::path::Path> {
+    LOG.get()
+        .filter(|l| l.enabled.load(Ordering::Acquire))
+        .map(|l| l.path.as_path())
+}
+
 /// Callers supply only explicitly selected metadata, never raw errors/URLs/payloads.
 pub fn record(level: &'static str, event: &'static str, details: Value) {
     let Some(log) = LOG.get().filter(|l| l.enabled.load(Ordering::Acquire)) else {
         return;
     };
+    let entry = entry(
+        level,
+        event,
+        details,
+        log.dropped.load(Ordering::Relaxed),
+        log.failed.load(Ordering::Relaxed),
+    );
+    if log.sender.try_send(Command::Entry(entry)).is_err() {
+        log.dropped.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn entry(level: &str, event: &str, details: Value, dropped: u64, failed: bool) -> Value {
     let millis = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    let entry = json!({"timestamp":timestamp(millis),"level":level,"event":event,
-        "details":details,"dropped_log_events":log.dropped.load(Ordering::Relaxed),
-        "previous_write_failed":log.failed.load(Ordering::Relaxed)});
-    if log.sender.try_send(Command::Entry(entry)).is_err() {
-        log.dropped.fetch_add(1, Ordering::Relaxed);
-    }
+    json!({"timestamp":timestamp(millis),"level":level,"event":event,
+        "details":details,"dropped_log_events":dropped,"previous_write_failed":failed})
+}
+
+/// The UI alone rotates logs. An independent helper reopens the current file
+/// for each lifecycle event and appends the entire line in one write.
+#[cfg(target_os = "linux")]
+pub fn helper_line(event: &'static str, details: Value) -> serde_json::Result<Vec<u8>> {
+    let mut line = serde_json::to_vec(&entry("INFO", event, details, 0, false))?;
+    line.push(b'\n');
+    Ok(line)
 }
 
 /// Export barrier outside media/UI threads. Keeps the process-wide logger alive.
@@ -197,7 +222,12 @@ fn write_entry(
             Err(e) => return Err(e),
         }
         std::fs::rename(path, previous)?;
-        *output = Some(OpenOptions::new().create_new(true).write(true).open(path)?);
+        *output = Some(
+            OpenOptions::new()
+                .create_new(true)
+                .append(true)
+                .open(path)?,
+        );
     }
     let file = output.as_mut().unwrap();
     file.write_all(&bytes)?;

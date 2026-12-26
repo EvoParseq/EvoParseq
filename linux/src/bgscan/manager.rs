@@ -184,6 +184,13 @@ const ALREADY_ACTIVE: u8 = 11;
 const OTHER_SELECTION: u8 = 12;
 const DISCONNECTED: u8 = 13;
 const UNKNOWN: u8 = 14;
+const LOGGED: u8 = 15;
+
+pub(super) fn fallback(code: Option<u8>) {
+    if code != Some(LOGGED) {
+        super::log(status(code));
+    }
+}
 
 pub(super) fn status(code: Option<u8>) -> &'static str {
     match code {
@@ -418,6 +425,7 @@ async fn supervise_on(channel: &mut Socket, conn: Connection) -> Result<()> {
             result=timeout(WAIT,route.ready(&bus,selected,true))=>result??,
         }
         timeout(LIMIT,route.verify_pin(&bus, selected)).await??;
+        super::helper_log("network_manager_pinned");
         ensure!(matches!(channel.try_read(&mut eof), Err(e) if e.kind()==std::io::ErrorKind::WouldBlock), "Session ended");
         timeout(LIMIT,channel.write_all(&[1])).await??;
         confirmed=true;
@@ -426,13 +434,21 @@ async fn supervise_on(channel: &mut Socket, conn: Connection) -> Result<()> {
         Ok(())
     }
     .await;
+    if !confirmed {
+        super::helper_log("network_manager_activation_unconfirmed");
+    }
     if let Some(uuid) = issued {
         let restored = timeout(WAIT, route.restore(&bus, active.as_ref(), &uuid)).await;
+        let logged = super::helper_log(match &restored {
+            Ok(Ok(outcome)) => status(Some(*outcome)),
+            Ok(Err(_)) => "network_manager_restore_failed",
+            Err(_) => "network_manager_restore_timeout",
+        });
         if let Ok(Ok(outcome)) = &restored {
             // A crashed UI cannot receive the report. Restoration remains
             // independent of whether the reader is still present.
             // Reserve byte zero for the readiness result, even if preparation failed.
-            let reply = [0, *outcome];
+            let reply = [0, if logged { LOGGED } else { *outcome }];
             let _ = timeout(LIMIT, channel.write_all(&reply[usize::from(confirmed)..])).await;
         }
         return finish(result, restored.map(|r| r.map(|_| ())));

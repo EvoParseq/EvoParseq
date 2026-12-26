@@ -70,6 +70,42 @@ fn log(status: &'static str) {
     }
 }
 
+// Only the separate guard process sets this. No logger thread or shutdown
+// handshake is needed, even if the UI has already closed its end of the pipe.
+static HELPER_LOG: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn helper_log(status: &'static str) -> bool {
+    HELPER_LOG
+        .get()
+        .is_some_and(|path| append_status(path, status).is_ok())
+}
+
+fn append_status(path: &Path, status: &'static str) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let line =
+        crate::event_log::helper_line("linux_wifi_guard", serde_json::json!({"status":status}))?;
+    let open = || {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+    };
+    let mut file = match open() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // The UI can be between rename and create_new during rotation.
+            std::thread::sleep(Duration::from_millis(5));
+            open()?
+        }
+        result => result?,
+    };
+    ensure!(file.metadata()?.is_file(), "Invalid log file");
+    ensure!(
+        file.write(&line)? == line.len(),
+        "Incomplete guard log record"
+    );
+    Ok(())
+}
+
 pub async fn probe() -> ScanSupport {
     let (wifi, location) = tokio::join!(probe_wifi(), location::available());
     wifi.with_location(location)
@@ -100,6 +136,9 @@ fn command(flatpak: bool, exe: &Path) -> Command {
         Command::new(exe)
     };
     cmd.arg(COMMAND);
+    if let Some(path) = crate::event_log::enabled_path() {
+        cmd.arg(path);
+    }
     cmd
 }
 
@@ -132,7 +171,6 @@ impl Guard {
             timeout(Duration::from_secs(50), channel.read_u8()).await?? == 1,
             "Wi-Fi preparation failed"
         );
-        log("network_manager_pinned");
         Ok(Some(guard))
     }
     pub fn new(enabled: bool) -> Self {
@@ -166,15 +204,12 @@ impl Guard {
                 let mut status = [0];
                 if let Ok(1) = channel.read(&mut status) {
                     self.confirmed = true;
-                    log(match status[0] {
-                        1 => "paused",
-                        2 => "location_only_paused",
-                        _ => "access_denied",
-                    });
+                    if status[0] == 0 {
+                        log("access_denied");
+                    }
                 }
             }
             if let Ok(Some(exit)) = child.try_wait() {
-                location::report(child);
                 self.worker = None;
                 log(if exit.success() {
                     "inactive"
@@ -199,7 +234,7 @@ fn spawn(mut cmd: Command, ip: IpAddr) -> std::io::Result<(Child, UnixStream)> {
     owner.set_nonblocking(true)?;
     let child = cmd
         .stdin(Stdio::from(OwnedFd::from(peer)))
-        .stdout(Stdio::piped())
+        .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
     Ok((child, owner))
@@ -235,15 +270,12 @@ impl Drop for Guard {
                 .name("wifi-restore".into())
                 .spawn(move || {
                     let exit = child.wait();
-                    location::report(&mut child);
                     let outcome = report.and_then(read_report);
                     match exit {
-                        Ok(status) if managed && status.success() => {
-                            log(manager::status(outcome));
-                        }
+                        Ok(status) if managed && status.success() => manager::fallback(outcome),
                         Ok(status) if status.code() == Some(1) && outcome.is_some() => {
                             log("network_manager_session_failed");
-                            log(manager::status(outcome));
+                            manager::fallback(outcome);
                         }
                         Ok(status) if status.success() => log("finished"),
                         Ok(status) if status.code() == Some(RESTORE_ERROR) => {
@@ -273,6 +305,9 @@ fn run(f: impl Future<Output = Result<()>>) -> Result<()> {
 }
 
 pub fn helper() -> Result<()> {
+    if let Some(path) = std::env::args_os().nth(2) {
+        let _ = HELPER_LOG.set(path.into());
+    }
     serve(evoparseq_core::wifi_interface)
 }
 
@@ -291,6 +326,9 @@ fn serve(resolve: impl FnOnce(IpAddr) -> Option<String>) -> Result<()> {
         let name = resolve(ip).ok_or_else(|| anyhow::anyhow!("No Wi-Fi route"))?;
         let location = location::pause().await;
         let result = direct(&name, &mut channel).await;
+        if result.is_err() {
+            helper_log("supplicant_session_unavailable");
+        }
         keep_location(&mut channel, location.is_some(), result).await
     })
 }
@@ -378,6 +416,7 @@ async fn hold(bus: &Bus, journal: &mut Journal, name: &str, channel: &mut Socket
         journal
             .pause(bus, interface.as_str(), network.as_str())
             .await?;
+        helper_log("paused");
         Ok::<_, anyhow::Error>((interface, network, changes))
     })
     .await??;

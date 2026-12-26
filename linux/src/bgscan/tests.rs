@@ -3,6 +3,44 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Str};
 
+fn statuses(file: &Path) -> Vec<String> {
+    std::fs::read_to_string(file)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let value: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(value["event"], "linux_wifi_guard");
+            assert!(value["timestamp"].as_str().unwrap().ends_with('Z'));
+            assert_eq!(value["details"].as_object().unwrap().len(), 1);
+            value["details"]["status"].as_str().unwrap().to_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn independent_helper_follows_rotation_and_writes_after_ui_exit() {
+    let path = scratch("helper-log");
+    let previous = path.with_extension("previous");
+    assert!(append_status(&path, "paused").is_err());
+    std::fs::File::create(&path).unwrap();
+    append_status(&path, "network_manager_pinned").unwrap();
+    append_status(&path, "location_paused").unwrap();
+    std::fs::rename(&path, &previous).unwrap();
+    std::fs::File::create(&path).unwrap();
+    append_status(&path, location::label(b'R')).unwrap();
+    append_status(&path, manager::status(Some(10))).unwrap();
+    assert_eq!(
+        statuses(&previous),
+        ["network_manager_pinned", "location_paused"]
+    );
+    assert_eq!(
+        statuses(&path),
+        ["location_paused_and_restored", "network_manager_restored"]
+    );
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_file(previous).unwrap();
+}
+
 #[test]
 fn restore_report_handles_unread_readiness_and_eof() {
     for (bytes, expected) in [
@@ -177,6 +215,7 @@ fn guard_child() {
     // Join only in this test. Polling by taking the lock could shut out
     // the recovery worker while the old undo record is still pending.
     let file = path().unwrap();
+    HELPER_LOG.set(file.with_extension("jsonl")).unwrap();
     start_recovery(file.clone()).unwrap().join().unwrap();
     assert_eq!(file.metadata().unwrap().len(), 0);
     run(async {
@@ -196,6 +235,8 @@ async fn check_child_process(bus: &Bus, policy: &Mutex<String>) {
     let data = dir.join("EvoParseq");
     std::fs::create_dir_all(&data).unwrap();
     let file = data.join("wifi-scan-undo.json");
+    let log_file = file.with_extension("jsonl");
+    std::fs::File::create(&log_file).unwrap();
     // Simulate a previous simultaneous loss of UI and helper.
     let mut stale = Journal::lock(&file).unwrap();
     stale.pause(bus, INTERFACE, NETWORK).await.unwrap();
@@ -220,6 +261,7 @@ async fn check_child_process(bus: &Bus, policy: &Mutex<String>) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(policy.lock().unwrap().is_empty());
+        assert_eq!(statuses(&log_file), ["supplicant_restored", "paused"]);
         drop(guard);
         while file.metadata().unwrap().len() != 0 || Journal::lock(&file).is_err() {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -228,6 +270,11 @@ async fn check_child_process(bus: &Bus, policy: &Mutex<String>) {
     })
     .await
     .unwrap();
+    assert_eq!(
+        statuses(&log_file),
+        ["supplicant_restored", "paused", "supplicant_restored"]
+    );
+    std::fs::remove_file(log_file).unwrap();
     std::fs::remove_file(file).unwrap();
     std::fs::remove_dir(data).unwrap();
     std::fs::remove_dir(dir).unwrap();
