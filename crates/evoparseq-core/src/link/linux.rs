@@ -79,7 +79,9 @@ impl ScanState {
 
     fn update(&self, phase: netlink::Scan, now: Instant) {
         let until = if phase == netlink::Scan::Started {
-            now.duration_since(self.origin).as_millis() as u64 + 4_000
+            // Some measured scans span nearly six seconds. Keep a bound
+            // even if the kernel's completion event is lost.
+            now.duration_since(self.origin).as_millis() as u64 + 7_000
         } else {
             0
         };
@@ -263,7 +265,8 @@ impl ScanEvents {
     }
 
     pub fn sample(&self) -> Option<bool> {
-        (!self.task.is_finished()).then(|| self.take() || self.seen.active(Instant::now()))
+        // Sampling the live level must not consume the expedited edge.
+        (!self.task.is_finished()).then(|| self.seen.active(Instant::now()))
     }
 }
 
@@ -345,7 +348,8 @@ mod tests {
         s.update(Started, at(100));
         assert!(s.active(at(100)));
         assert!(s.active(at(3_278)));
-        assert!(!s.active(at(4_100)));
+        assert!(s.active(at(6_100)));
+        assert!(!s.active(at(7_100)));
         for end in [Aborted, Completed] {
             s.update(Started, at(5_000));
             s.update(end, at(5_002));
@@ -386,6 +390,8 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(1), announced)
             .await
             .unwrap();
+        assert!(events.pending_start());
+        assert_eq!(events.sample(), Some(true));
         assert!(events.pending_start());
         assert!(events.take());
         assert!(!events.pending_start());

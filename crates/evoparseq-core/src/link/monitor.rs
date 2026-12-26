@@ -105,6 +105,10 @@ impl Monitor {
     }
 
     pub fn sample(&mut self, now: u64) -> Signal {
+        #[cfg(target_os = "linux")]
+        let fresh_edge = self.scans.is_some() && self.recent(now);
+        #[cfg(windows)]
+        let fresh_edge = true;
         let mut signal = self.sample_adapter(now);
         // Drain stale notifications too. An ordinary ACK which consumes
         // the start event also suppresses the corresponding expedited ACK.
@@ -112,7 +116,7 @@ impl Monitor {
         let edge = self.scans.as_ref().is_some_and(os::ScanEvents::take);
         #[cfg(windows)]
         let edge = self.adapter.as_ref().is_some_and(os::Adapter::take_scan);
-        if edge && self.recent(now) && signal.medium == super::Medium::Wifi {
+        if edge && fresh_edge && self.recent(now) && signal.medium == super::Medium::Wifi {
             signal.scan = true;
             log::info!(target:crate::diagnostics::TARGET,"link_sample medium=Wifi scan_event=true");
         }
@@ -127,7 +131,11 @@ impl Monitor {
                     && self.scans.as_ref().and_then(os::ScanEvents::sample) == Some(true);
             }
             if signal.scan {
-                self.refresh_scan_at = Some(now.saturating_add(400_000));
+                // A first indication may itself fall in the scan blackout.
+                // Repeat once on existing traffic if still active, then use
+                // the usual cadence. Never transmit a synthetic ACK.
+                let interval = if edge || !fresh_edge { 32_000 } else { 400_000 };
+                self.refresh_scan_at = Some(now.saturating_add(interval));
             }
         }
         signal
@@ -147,6 +155,10 @@ impl Monitor {
         if let Some(mut pending) = self.task.take() {
             match (&mut pending).now_or_never() {
                 Some(Ok((adapter, reading))) => {
+                    // Clear stale counter deltas and queued notifications
+                    // first. The Linux listener also exposes a live level
+                    // on this verified adapter, valid even after an idle gap.
+                    let reading = self.fresh(reading, now);
                     #[cfg(target_os = "linux")]
                     let reading = {
                         self.scans = adapter.scan_events();
@@ -155,9 +167,6 @@ impl Monitor {
                             ..reading
                         }
                     };
-                    // After an idle interval there is no evidence that a
-                    // queued notification or a counter delta is recent.
-                    let reading = self.fresh(reading, now);
                     signal = reading.signal(self.previous);
                     self.previous = reading;
                     self.adapter = Some(adapter);
@@ -354,14 +363,47 @@ mod tests {
         assert!(link.report(200_000).unwrap().scan);
         assert!(!link.pending_start(200_001, Some(200_001)));
         assert!(link.report(200_001).is_none());
+        assert!(link.report(231_999).is_none());
+        assert!(link.report(232_000).unwrap().scan);
+        assert!(link.report(232_001).is_none());
         // If a normal report won the race, the wakeup must not repeat it.
         start();
         assert!(link.report(300_000).unwrap().scan);
         assert!(!link.pending_start(300_001, Some(300_001)));
-        assert!(link.report(699_999).is_none());
-        assert!(link.report(700_000).unwrap().scan);
-        assert!(link.report(700_001).is_none());
-        assert!(!link.pending_start(700_001, Some(700_001)));
+        assert!(link.report(332_000).unwrap().scan);
+        assert!(link.report(731_999).is_none());
+        assert!(link.report(732_000).unwrap().scan);
+        assert!(link.report(732_001).is_none());
+        assert!(!link.pending_start(732_001, Some(732_001)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn lookup_after_idle_reports_live_scan_without_replaying_old_counters() {
+        let mut link = Monitor::new(Some(std::net::Ipv4Addr::LOCALHOST.into()), &[FEATURE_LINK]);
+        let (adapter, start) = os::Adapter::simulated();
+        let mut wifi = Reading {
+            index: 3,
+            medium: Medium::Wifi,
+            drops: Some((1, 1)),
+            ..Default::default()
+        };
+        link.previous = link.fresh(wifi, 1);
+        wifi.drops = Some((10, 20));
+        start();
+        link.task = Some(tokio::spawn(async move { (adapter, wifi) }));
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !link.task.as_ref().unwrap().is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let signal = link.report(2_000_000).unwrap();
+        assert!(signal.scan && !signal.discards);
+        assert!(!link.pending_start(2_000_001, Some(2_000_001)));
+        assert!(link.report(2_000_001).is_none());
+        assert!(link.report(2_032_000).unwrap().scan);
     }
 
     #[tokio::test]

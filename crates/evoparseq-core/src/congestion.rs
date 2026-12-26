@@ -637,6 +637,17 @@ impl Controller {
         self.min_rtt.map(|_| self.variation)
     }
     #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub(crate) fn scan_interruption(&self, now: u64) -> Option<u64> {
+        let gap = self.recovery.scan_gap(now)?;
+        (self.path.recent_scan(now) && self.path.recent_scan(gap)).then_some(gap)
+    }
+
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub(crate) fn fresh_delivery(&self, now: u64) -> bool {
+        self.recovery.previous == Some(now)
+    }
+
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
     pub(crate) fn restored_delivery(&self, now: u64) -> Option<u64> {
         self.path
             .recent_scan(now)

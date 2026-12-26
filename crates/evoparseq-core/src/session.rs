@@ -654,6 +654,9 @@ struct KeyRequests {
     sent_key: Option<u32>,
     last_complete: Option<u64>,
     resumed_after: Option<u64>,
+    // At most one suppressed explicit request, identified by outage and
+    // ACK frontier. No stored media, extra timer or unsolicited IDR.
+    scan_request: Option<(u64, u32)>,
     burst_guard: u64,
     coalesced: u64,
 }
@@ -698,6 +701,7 @@ impl KeyRequests {
     }
 
     fn abandon(&mut self, repair: &mut crate::repair::Repair, outbox: &mut crate::repair::Outbox) {
+        self.scan_request = None;
         self.next_chunk = None;
         self.partial_at = 0;
         repair.retire(outbox);
@@ -728,6 +732,7 @@ impl KeyRequests {
     // A fully transmitted random-access picture supersedes the old reference chain.
     // Time the guard from the last successful send, never a partial frame.
     fn completed(&mut self, now: u64, sequence: u32) {
+        self.scan_request = None;
         // Back off only across a run of completed responses. A quiet
         // interval resets the guard and no suppressed request extends it.
         self.burst_guard = match self.last_complete {
@@ -774,6 +779,92 @@ impl KeyRequests {
         let fresh = self.sent_key.is_some_and(|seq| ack.contains(seq));
         self.admit(now, rtt, fresh)
     }
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    fn can_resume_scan(&self, now: u64, gap: u64, recovering: bool, report: Feedback) -> bool {
+        !recovering
+            && self.next_chunk.is_none()
+            && report.nacks().is_empty()
+            && self.burst_guard > 100_000
+            && self.resumed_after != Some(gap)
+            && self.last_complete.is_some_and(|sent| sent <= gap)
+            && self.sent_key.is_some()
+            && now.saturating_sub(gap) < 100_000
+    }
+
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    fn on_report(
+        &mut self,
+        now: u64,
+        report: Feedback,
+        recovering: bool,
+        controller: &Controller,
+    ) -> bool {
+        if !report.request_idr && self.scan_request.is_none() {
+            return false;
+        }
+        let gap = controller.scan_interruption(now);
+        let resumed = controller.restored_delivery(now);
+        let Some(gap) = gap else {
+            self.scan_request = None;
+            return report.request_idr
+                && self.delivery_feedback(
+                    now,
+                    controller.rtt_us(),
+                    recovering,
+                    report.ack,
+                    resumed,
+                );
+        };
+        let Some(newest) = report.ack.newest else {
+            return false;
+        };
+        let can_resume = self.can_resume_scan(now, gap, recovering, report);
+        if !can_resume
+            || self
+                .scan_request
+                .is_some_and(|(previous, _)| previous != gap)
+        {
+            self.scan_request = None;
+        }
+        if report.request_idr {
+            // A reordered retry for a key sent before the outage must not
+            // force another one while its replacement is travelling.
+            if self
+                .last_complete
+                .is_some_and(|sent| sent > gap && now.saturating_sub(sent) < 100_000)
+                && self.sent_key.is_some_and(|key| {
+                    !report.ack.contains(key) && !crate::protocol::newer(newest, key)
+                })
+            {
+                return false;
+            }
+            if self.delivery_feedback(now, controller.rtt_us(), recovering, report.ack, resumed) {
+                return true;
+            }
+            if can_resume && self.scan_request.is_none() {
+                self.scan_request = Some((gap, newest));
+                log::info!(target:crate::diagnostics::TARGET,"wifi_recovery action=coalesced_request");
+            }
+            return false;
+        }
+        // Use the first ordinary, advancing ACK after distinct low-delay
+        // originals confirm delivery. A NACK already has repair work to do.
+        if resumed == Some(gap)
+            && controller.fresh_delivery(now)
+            && self
+                .sent_key
+                .is_some_and(|seq| crate::protocol::newer(newest, seq))
+            && self
+                .scan_request
+                .is_some_and(|(_, prev)| crate::protocol::newer(newest, prev))
+            && self.delivery_feedback(now, controller.rtt_us(), recovering, report.ack, resumed)
+        {
+            log::info!(target:crate::diagnostics::TARGET,"wifi_recovery action=ack_resume gap_age_us={}",now.saturating_sub(gap));
+            return true;
+        }
+        false
+    }
+
     // A replacement completed before the last outage can no longer be
     // assumed to be in flight once new originals have been acknowledged.
     // Consume this exception once, without changing ordinary IDR backoff.
@@ -810,6 +901,7 @@ impl KeyRequests {
             return false;
         }
         self.last = Some(now);
+        self.scan_request = None;
         self.sent_key = None;
         true
     }
@@ -877,6 +969,89 @@ fn negotiated_scan_ack_can_replace_a_lost_key_without_overriding_an_inflight_key
             }
         }
         assert_eq!(admitted, medium == Medium::Wifi);
+    }
+}
+
+#[test]
+fn scan_coalesces_only_suppressed_requests_until_original_delivery_recovers() {
+    use crate::link::{Medium, Observation, Signal};
+    for medium in [Medium::Wifi, Medium::Wired] {
+        let mut controller = Controller::new(50_000_000, 0).unwrap();
+        let mut keys = KeyRequests::default();
+        let mut ack = Ack::default();
+        keys.completed(1_000, 1);
+        keys.completed(8_000, 2);
+        for (seq, sent, received) in [
+            (1, 0, 4_000),
+            (2, 8_000, 124_000),
+            (3, 125_000, 129_000),
+            (4, 136_000, 140_000),
+        ] {
+            controller.sent(seq, 1000, sent).unwrap();
+            ack.observe(seq);
+            let report = Feedback {
+                ack,
+                request_idr: seq == 2,
+                ..Default::default()
+            };
+            let remote = (seq == 1).then_some(Signal {
+                medium,
+                scan: medium == Medium::Wifi,
+                ..Default::default()
+            });
+            controller
+                .feedback_on(
+                    report,
+                    received,
+                    Some(seq),
+                    Observation {
+                        remote,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            if seq == 4 && medium == Medium::Wifi {
+                assert_eq!(keys.scan_request, Some((124_000, 2)));
+                assert!(!keys.on_report(received + 1, report, false, &controller));
+                let mut busy = KeyRequests {
+                    scan_request: keys.scan_request,
+                    ..Default::default()
+                };
+                assert!(!busy.on_report(received, report, true, &controller));
+                assert!(busy.scan_request.is_none());
+            }
+            assert_eq!(
+                keys.on_report(received, report, false, &controller),
+                seq == 4 && medium == Medium::Wifi
+            );
+            assert_eq!(
+                keys.scan_request.is_some(),
+                medium == Medium::Wifi && (2..4).contains(&seq)
+            );
+        }
+        assert!(!keys.on_report(
+            140_001,
+            Feedback {
+                ack,
+                ..Default::default()
+            },
+            false,
+            &controller
+        ));
+        if medium == Medium::Wifi {
+            // A crossed request cannot trigger a second replacement. A
+            // genuine rejection covering the current key stays actionable.
+            let mut first = KeyRequests::default();
+            first.completed(140_001, 5);
+            let request = Feedback {
+                ack,
+                request_idr: true,
+                ..Default::default()
+            };
+            assert!(!first.on_report(169_000, request, false, &controller));
+            ack.observe(5);
+            assert!(first.on_report(170_000, Feedback { ack, ..request }, false, &controller));
+        }
     }
 }
 
@@ -1943,7 +2118,8 @@ async fn send_monitored(
                 outbox.set_clustered(controller.clustered_repairs(now));
                 outbox.acknowledge(report.ack);
                 repair.observe_delivery(report.ack);
-                if !report.request_idr {
+                let admitted=key_requests.on_report(now,report,need_idr || pending.as_ref().is_some_and(|s|s.header.keyframe),&controller);
+                if !report.request_idr && !admitted {
                     if !report.nacks().is_empty(){repair.note_nacks(report.nacks(),now,pending.as_ref(),&outbox);}
                     for _ in 0..4 {
                         if outbox.is_full(){break;}
@@ -1953,14 +2129,13 @@ async fn send_monitored(
                         wake=Instant::now();
                     }
                 }
-                if report.request_idr {
-                    let admitted=key_requests.delivery_feedback(now,controller.rtt_us(),need_idr || pending.as_ref().is_some_and(|s|s.header.keyframe),report.ack,controller.restored_delivery(now));
-                    if admitted{
-                        if video.codec!=crate::config::VideoCodec::Av1 {
-                            key_requests.abandon(&mut repair,&mut outbox);
-                        }
-                        feedback_requests+=1;worker.force.store(true,Ordering::Release);
-                    }else{key_requests.coalesced+=1;}
+                if admitted{
+                    if video.codec!=crate::config::VideoCodec::Av1 {
+                        key_requests.abandon(&mut repair,&mut outbox);
+                    }
+                    feedback_requests+=1;worker.force.store(true,Ordering::Release);
+                }else if report.request_idr {
+                    key_requests.coalesced+=1;
                 }
                 if old!=controller.bitrate(){worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);pacer.set_bitrate(controller.wire_budget())?;wake=Instant::now();}
             }
