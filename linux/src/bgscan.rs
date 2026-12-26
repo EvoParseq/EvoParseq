@@ -31,11 +31,27 @@ use tokio::{
 pub const COMMAND: &str = "--wifi-scan-guard";
 const LIMIT: Duration = Duration::from_secs(3);
 pub const RESTORE_ERROR: i32 = 2;
+pub const RESTORE_TIMEOUT: i32 = 3;
+pub const BOTH_FAILED: i32 = 4;
 #[derive(Debug)]
-pub struct RestoreFailed;
+pub struct RestoreFailed {
+    session_error: Option<anyhow::Error>,
+}
 impl std::fmt::Display for RestoreFailed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Wi-Fi restoration failed")
+        if self.session_error.is_some() {
+            f.write_str("Wi-Fi session and restoration failed")
+        } else {
+            f.write_str("Wi-Fi session ended but restoration failed")
+        }
+    }
+}
+pub fn exit_status(error: &anyhow::Error) -> i32 {
+    match error.downcast_ref::<RestoreFailed>() {
+        None => 1,
+        Some(e) if e.session_error.is_some() => BOTH_FAILED,
+        Some(_) if error.is::<tokio::time::error::Elapsed>() => RESTORE_TIMEOUT,
+        Some(_) => RESTORE_ERROR,
     }
 }
 
@@ -189,6 +205,12 @@ impl Drop for Guard {
                     Ok(status) if status.success() => log("finished"),
                     Ok(status) if status.code() == Some(RESTORE_ERROR) => {
                         log("network_manager_restore_failed")
+                    }
+                    Ok(status) if status.code() == Some(RESTORE_TIMEOUT) => {
+                        log("network_manager_restore_timeout")
+                    }
+                    Ok(status) if status.code() == Some(BOTH_FAILED) => {
+                        log("network_manager_session_and_restore_failed")
                     }
                     _ => {
                         log("check_restore");

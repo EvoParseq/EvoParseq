@@ -259,7 +259,18 @@ impl Route {
     }
 
     async fn restore(&self, bus: &Bus, active: Option<&Path>, uuid: &str) -> Result<()> {
-        let selected = self.selected(bus).await?;
+        let mut selected = self.selected(bus).await?;
+        // A lost reply can precede the device selecting the new connection.
+        // Bound the grace period to two seconds and stop at any other choice.
+        if active.is_none() {
+            for _ in 0..20 {
+                if selected != self.active && selected.as_str() != "/" {
+                    break;
+                }
+                sleep(Duration::from_millis(100)).await;
+                selected = self.selected(bus).await?;
+            }
+        }
         // Never displace a network the user selected during the session.
         if active.is_some_and(|p| p != &selected)
             || selected.as_str() == "/"
@@ -342,14 +353,23 @@ async fn supervise_on(channel: &mut Socket, conn: Connection) -> Result<()> {
     .await;
     if let Some(uuid) = issued {
         let restored = timeout(WAIT, route.restore(&bus, active.as_ref(), &uuid)).await;
-        if !matches!(restored, Ok(Ok(()))) {
-            return Err(result
-                .err()
-                .unwrap_or_else(|| anyhow::anyhow!("Session ended"))
-                .context(super::RestoreFailed));
-        }
+        return finish(result, restored);
     }
     result
+}
+
+fn finish(
+    session: Result<()>,
+    restored: std::result::Result<Result<()>, tokio::time::error::Elapsed>,
+) -> Result<()> {
+    let cause = match restored {
+        Ok(Ok(())) => return session,
+        Ok(Err(err)) => err,
+        Err(elapsed) => anyhow::Error::new(elapsed),
+    };
+    Err(cause.context(super::RestoreFailed {
+        session_error: session.err(),
+    }))
 }
 
 #[cfg(test)]

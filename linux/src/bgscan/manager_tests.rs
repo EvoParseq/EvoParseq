@@ -96,10 +96,16 @@ impl Manager {
             Vec::<u8>::try_from(settings[RADIO]["bssid"].try_clone().unwrap()).unwrap(),
             [2; 6]
         );
-        *self.0.lock().unwrap() = "/tmp1".into();
         if self.2.load(std::sync::atomic::Ordering::Acquire) {
+            *self.0.lock().unwrap() = "/".into();
+            let pending = self.0.clone();
+            tokio::spawn(async move {
+                sleep(Duration::from_millis(130)).await;
+                *pending.lock().unwrap() = "/tmp1".into();
+            });
             return Err(zbus::fdo::Error::Failed("Lost activation reply".into()));
         }
+        *self.0.lock().unwrap() = "/tmp1".into();
         Ok((path("/volatile1"), self.active(), Map::new()))
     }
     fn activate_connection(&self, original: Path, device: Path, any: Path) -> Path {
@@ -111,6 +117,29 @@ impl Manager {
     }
 }
 struct Device(Manager);
+
+#[tokio::test]
+async fn restoration_keeps_both_outcomes() {
+    use super::super::{BOTH_FAILED, RESTORE_ERROR, RESTORE_TIMEOUT, exit_status};
+    let err = finish(Ok(()), Ok(Err(anyhow::anyhow!("restore")))).unwrap_err();
+    assert_eq!(exit_status(&err), RESTORE_ERROR);
+    assert_eq!(err.root_cause().to_string(), "restore");
+    let both = finish(
+        Err(anyhow::anyhow!("stream")),
+        Ok(Err(anyhow::anyhow!("restore"))),
+    )
+    .unwrap_err();
+    assert_eq!(exit_status(&both), BOTH_FAILED);
+    let late = timeout(Duration::from_millis(1), std::future::pending()).await;
+    assert_eq!(
+        exit_status(&finish(Ok(()), late).unwrap_err()),
+        RESTORE_TIMEOUT
+    );
+    assert_eq!(
+        exit_status(&finish(Err(anyhow::anyhow!("stream")), Ok(Ok(()))).unwrap_err()),
+        1
+    );
+}
 #[zbus::interface(name = "org.freedesktop.NetworkManager.Device")]
 impl Device {
     #[zbus(property)]

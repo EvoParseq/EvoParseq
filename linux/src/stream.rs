@@ -261,6 +261,8 @@ fn receive(
                 None
             };
             if window.closing.load(Ordering::Acquire) {
+                // A stop can race the preflight store above.
+                window.managed_wifi.store(false, Ordering::Release);
                 return Ok(());
             }
             session::receive_into_with_turn(keys, &settings, &mut video, stop, &mut provider).await
@@ -941,7 +943,9 @@ fn cancelled_session_stops_before_signaling_and_clears_input() {
         crate::identity::create(&path).unwrap();
         let window = Window::new(Default::default());
         window.panel.change(|s| s.key(30, true));
+        window.managed_wifi.store(true, Ordering::Release);
         window.request_stop();
+        assert!(!window.managed_wifi.load(Ordering::Acquire));
         let result = receive(&window, settings, Default::default(), Default::default());
         std::fs::remove_file(path).unwrap();
         result.unwrap();
