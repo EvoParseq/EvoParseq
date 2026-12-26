@@ -1,0 +1,299 @@
+//! NetworkManager fallback. No Update, Save, Delete or device Disconnect calls.
+use super::{Bus, LIMIT, Socket};
+use anyhow::{Context, Result, ensure};
+use std::collections::HashMap;
+use std::time::Duration;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    time::{sleep, timeout},
+};
+use zbus::{
+    Connection,
+    zvariant::{OwnedObjectPath as Path, OwnedValue as Field, Str, Value},
+};
+
+const NM: &str = "org.freedesktop.NetworkManager";
+const ROOT: &str = "/org/freedesktop/NetworkManager";
+const ACTIVE: &str = "org.freedesktop.NetworkManager.Connection.Active";
+const DEVICE: &str = "org.freedesktop.NetworkManager.Device";
+const WIFI: &str = "org.freedesktop.NetworkManager.Device.Wireless";
+const AP: &str = "org.freedesktop.NetworkManager.AccessPoint";
+const PROFILE: &str = "org.freedesktop.NetworkManager.Settings.Connection";
+const RADIO: &str = "802-11-wireless";
+const SECURITY: &str = "802-11-wireless-security";
+const WAIT: Duration = Duration::from_secs(18);
+type Map = HashMap<String, Field>;
+type Settings = HashMap<String, Map>;
+
+struct Route {
+    active: Path,
+    device: Path,
+    original: Path,
+    ap: Path,
+    mac: Vec<u8>,
+}
+
+fn text(s: &str) -> Field {
+    Field::from(Str::from(s.to_owned()))
+}
+
+fn personal(settings: &Settings) -> Result<()> {
+    let wifi = settings.get(RADIO).context("Not Wi-Fi")?;
+    ensure!(
+        !wifi.contains_key("bssid") && !settings.contains_key("802-1x"),
+        "Unsupported network"
+    );
+    let mode = settings
+        .get(SECURITY)
+        .and_then(|s| s.get("key-mgmt"))
+        .context("Missing security")?;
+    ensure!(
+        matches!(<&str>::try_from(mode)?, "wpa-psk" | "sae"),
+        "Not personal Wi-Fi"
+    );
+    Ok(())
+}
+
+fn temporary(mut settings: Settings, mac: Vec<u8>, psk: Field) -> Result<Settings> {
+    personal(&settings)?;
+    ensure!(!<&str>::try_from(&psk)?.is_empty(), "No saved key");
+    let profile = settings
+        .get_mut("connection")
+        .context("Missing connection")?;
+    for key in ["uuid", "timestamp", "read-only"] {
+        profile.remove(key);
+    }
+    profile.insert("id".into(), text("EvoParseq temporary Wi-Fi"));
+    profile.insert("autoconnect".into(), false.into());
+    let wifi = settings
+        .get_mut(RADIO)
+        .context("Missing wireless settings")?;
+    wifi.remove("seen-bssids");
+    wifi.insert("bssid".into(), Value::from(mac).try_into()?);
+    let security = settings.get_mut(SECURITY).context("Missing security")?;
+    security.insert("psk".into(), psk);
+    // NM owns this secret only for the lifetime of the volatile connection.
+    security.insert("psk-flags".into(), 0u32.into());
+    Ok(settings)
+}
+
+fn allowed(permissions: &HashMap<String, String>) -> bool {
+    ["network-control", "settings.modify.system"]
+        .into_iter()
+        .all(|key| {
+            permissions
+                .get(&format!("{NM}.{key}"))
+                .is_some_and(|v| v == "yes")
+        })
+}
+
+async fn object(bus: &Bus, path: &str, api: &str, key: &str) -> Result<Path> {
+    Ok(Path::try_from(bus.get(path, api, key).await?)?)
+}
+
+async fn inspect(bus: &Bus) -> Result<(Route, Settings)> {
+    let permissions: HashMap<String, String> = bus
+        .conn
+        .call_method(
+            Some(bus.owner.as_str()),
+            ROOT,
+            Some(NM),
+            "GetPermissions",
+            &(),
+        )
+        .await?
+        .body()
+        .deserialize()?;
+    ensure!(
+        allowed(&permissions),
+        "Insufficient NetworkManager permissions"
+    );
+    let active = object(bus, ROOT, NM, "PrimaryConnection").await?;
+    ensure!(active.as_str() != "/", "No primary connection");
+    let connections = Vec::<Path>::try_from(bus.get(ROOT, NM, "ActiveConnections").await?)?;
+    for candidate in connections {
+        let kind = String::try_from(bus.get(candidate.as_str(), ACTIVE, "Type").await?)?;
+        ensure!(
+            if candidate == active {
+                kind == RADIO
+            } else {
+                kind == "loopback"
+            },
+            "Ambiguous or wired route"
+        );
+    }
+    let devices = Vec::<Path>::try_from(bus.get(active.as_str(), ACTIVE, "Devices").await?)?;
+    let [device]: [Path; 1] = devices
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("Ambiguous device"))?;
+    ensure!(
+        u32::try_from(bus.get(device.as_str(), DEVICE, "DeviceType").await?)? == 2,
+        "Not wireless"
+    );
+    let original = object(bus, active.as_str(), ACTIVE, "Connection").await?;
+    let ap = object(bus, device.as_str(), WIFI, "ActiveAccessPoint").await?;
+    let address = String::try_from(bus.get(ap.as_str(), AP, "HwAddress").await?)?;
+    let mac = address
+        .split(':')
+        .map(|v| u8::from_str_radix(v, 16))
+        .collect::<Result<Vec<_>, _>>()?;
+    ensure!(
+        mac.len() == 6 && mac[0] & 1 == 0 && mac.iter().any(|b| *b != 0),
+        "Invalid AP"
+    );
+    let settings: Settings = bus
+        .conn
+        .call_method(
+            Some(bus.owner.as_str()),
+            original.as_str(),
+            Some(PROFILE),
+            "GetSettings",
+            &(),
+        )
+        .await?
+        .body()
+        .deserialize()?;
+    personal(&settings)?;
+    Ok((
+        Route {
+            active,
+            device,
+            original,
+            ap,
+            mac,
+        },
+        settings,
+    ))
+}
+
+pub async fn available() -> Result<()> {
+    let bus = Bus::service(Connection::system().await?, NM).await?;
+    inspect(&bus).await?;
+    Ok(())
+}
+
+impl Route {
+    async fn selected(&self, bus: &Bus) -> Result<Path> {
+        object(bus, self.device.as_str(), DEVICE, "ActiveConnection").await
+    }
+
+    async fn check(&self, bus: &Bus) -> Result<()> {
+        ensure!(
+            self.selected(bus).await? == self.active
+                && object(bus, ROOT, NM, "PrimaryConnection").await? == self.active
+                && object(bus, self.device.as_str(), WIFI, "ActiveAccessPoint").await? == self.ap
+                && u32::try_from(bus.get(self.active.as_str(), ACTIVE, "State").await?)? == 2,
+            "Association changed"
+        );
+        Ok(())
+    }
+
+    async fn activate(&self, bus: &Bus, settings: Settings, channel: &Socket) -> Result<Path> {
+        self.check(bus).await?;
+        let mut keys: Settings = bus
+            .conn
+            .call_method(
+                Some(bus.owner.as_str()),
+                self.original.as_str(),
+                Some(PROFILE),
+                "GetSecrets",
+                &(SECURITY,),
+            )
+            .await?
+            .body()
+            .deserialize()?;
+        let key = keys
+            .get_mut(SECURITY)
+            .and_then(|s| s.remove("psk"))
+            .context("Key unavailable")?;
+        let profile = temporary(settings, self.mac.clone(), key)?;
+        let options = HashMap::from([
+            ("persist", Value::from("volatile")),
+            ("bind-activation", Value::from("dbus-client")),
+        ]);
+        self.check(bus).await?;
+        ensure!(
+            matches!(channel.try_read(&mut [0]),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock),
+            "Session ended"
+        );
+        let (_, active, _): (Path, Path, Map) = bus
+            .conn
+            .call_method(
+                Some(bus.owner.as_str()),
+                ROOT,
+                Some(NM),
+                "AddAndActivateConnection2",
+                &(profile, &self.device, &self.ap, options),
+            )
+            .await?
+            .body()
+            .deserialize()?;
+        Ok(active)
+    }
+
+    async fn ready(&self, bus: &Bus, active: &Path) -> Result<()> {
+        loop {
+            let state = u32::try_from(bus.get(active.as_str(), ACTIVE, "State").await?)?;
+            ensure!(state < 3, "Activation failed");
+            if state == 2
+                && self.selected(bus).await? == *active
+                && object(bus, ROOT, NM, "PrimaryConnection").await? == *active
+            {
+                return Ok(());
+            }
+            sleep(Duration::from_millis(150)).await;
+        }
+    }
+
+    async fn restore(&self, bus: &Bus, active: &Path) -> Result<()> {
+        let selected = self.selected(bus).await?;
+        // Never displace a network the user selected during the session.
+        if selected != *active {
+            return Ok(());
+        }
+        let any = Path::try_from("/")?;
+        let restored: Path = bus
+            .conn
+            .call_method(
+                Some(bus.owner.as_str()),
+                ROOT,
+                Some(NM),
+                "ActivateConnection",
+                &(&self.original, &self.device, any),
+            )
+            .await?
+            .body()
+            .deserialize()?;
+        self.ready(bus, &restored).await
+    }
+}
+
+pub async fn supervise(channel: &mut Socket) -> Result<()> {
+    supervise_on(channel, Connection::system().await?).await
+}
+
+async fn supervise_on(channel: &mut Socket, conn: Connection) -> Result<()> {
+    let (bus, route, active) = timeout(Duration::from_secs(10), async {
+        let bus = Bus::service(conn, NM).await?;
+        let (route, settings) = inspect(&bus).await?;
+        let active = route.activate(&bus, settings, channel).await?;
+        Ok::<_, anyhow::Error>((bus, route, active))
+    })
+    .await??;
+    let mut eof = [0];
+    let result = tokio::select! {
+        _=channel.read(&mut eof)=> Ok(()),
+        result=timeout(WAIT,route.ready(&bus,&active))=>async {
+            result??;
+            timeout(LIMIT,channel.write_all(&[1])).await??;
+            channel.read(&mut eof).await?;
+            Ok::<_,anyhow::Error>(())
+        }.await
+    };
+    timeout(WAIT, route.restore(&bus, &active)).await??;
+    result
+}
+
+#[cfg(test)]
+#[path = "manager_tests.rs"]
+mod tests;

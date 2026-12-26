@@ -1,0 +1,214 @@
+use super::*;
+use std::sync::{Arc, Mutex};
+
+fn path(s: &str) -> Path {
+    s.try_into().unwrap()
+}
+fn profile(mode: &str) -> Settings {
+    HashMap::from([
+        (
+            "connection".into(),
+            Map::from([
+                ("uuid".into(), text("original")),
+                ("autoconnect".into(), true.into()),
+            ]),
+        ),
+        (RADIO.into(), Map::new()),
+        (
+            SECURITY.into(),
+            Map::from([("key-mgmt".into(), text(mode))]),
+        ),
+    ])
+}
+fn permissions() -> HashMap<String, String> {
+    ["network-control", "settings.modify.system"]
+        .into_iter()
+        .map(|p| (format!("{NM}.{p}"), "yes".into()))
+        .collect()
+}
+
+#[test]
+fn no_prompt_no_enterprise_no_saved_profile_updates() {
+    let mut p = permissions();
+    assert!(allowed(&p));
+    p.insert(format!("{NM}.network-control"), "auth".into());
+    assert!(!allowed(&p));
+    assert!(personal(&profile("wpa-eap")).is_err());
+    let mut pinned = profile("sae");
+    pinned
+        .get_mut(RADIO)
+        .unwrap()
+        .insert("bssid".into(), text("existing"));
+    assert!(personal(&pinned).is_err());
+    assert!(temporary(profile("sae"), vec![2; 6], text("")).is_err());
+    let tmp = temporary(profile("sae"), vec![2; 6], text("synthetic")).unwrap();
+    assert!(!tmp["connection"].contains_key("uuid"));
+    assert!(!bool::try_from(&tmp["connection"]["autoconnect"]).unwrap());
+    assert_eq!(
+        <&str>::try_from(&tmp[SECURITY]["psk"]).unwrap(),
+        "synthetic"
+    );
+}
+
+#[derive(Clone)]
+struct Manager(Arc<Mutex<String>>);
+impl Manager {
+    fn active(&self) -> Path {
+        path(&self.0.lock().unwrap())
+    }
+}
+#[zbus::interface(name = "org.freedesktop.NetworkManager")]
+impl Manager {
+    #[zbus(property)]
+    fn primary_connection(&self) -> Path {
+        self.active()
+    }
+    #[zbus(property)]
+    fn active_connections(&self) -> Vec<Path> {
+        vec![self.active()]
+    }
+    fn get_permissions(&self) -> HashMap<String, String> {
+        permissions()
+    }
+    #[zbus(name = "AddAndActivateConnection2")]
+    fn activate_temp(
+        &self,
+        settings: Settings,
+        device: Path,
+        ap: Path,
+        options: Map,
+    ) -> (Path, Path, Map) {
+        assert_eq!(device.as_str(), "/dev1");
+        assert_eq!(ap.as_str(), "/ap");
+        assert_eq!(<&str>::try_from(&options["persist"]).unwrap(), "volatile");
+        assert_eq!(
+            <&str>::try_from(&options["bind-activation"]).unwrap(),
+            "dbus-client"
+        );
+        assert!(!settings["connection"].contains_key("uuid"));
+        assert_eq!(
+            Vec::<u8>::try_from(settings[RADIO]["bssid"].try_clone().unwrap()).unwrap(),
+            [2; 6]
+        );
+        *self.0.lock().unwrap() = "/tmp1".into();
+        (path("/volatile1"), self.active(), Map::new())
+    }
+    fn activate_connection(&self, original: Path, device: Path, any: Path) -> Path {
+        assert_eq!(original.as_str(), "/original");
+        assert_eq!(device.as_str(), "/dev1");
+        assert_eq!(any.as_str(), "/");
+        *self.0.lock().unwrap() = "/initial".into();
+        self.active()
+    }
+}
+struct Device(Manager);
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Device")]
+impl Device {
+    #[zbus(property)]
+    fn active_connection(&self) -> Path {
+        self.0.active()
+    }
+    #[zbus(property)]
+    fn device_type(&self) -> u32 {
+        2
+    }
+}
+
+struct Wireless;
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Device.Wireless")]
+impl Wireless {
+    #[zbus(property)]
+    fn active_access_point(&self) -> Path {
+        path("/ap")
+    }
+}
+struct Access;
+#[zbus::interface(name = "org.freedesktop.NetworkManager.AccessPoint")]
+impl Access {
+    #[zbus(property)]
+    fn hw_address(&self) -> &str {
+        "02:02:02:02:02:02"
+    }
+}
+struct Active;
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Connection.Active")]
+impl Active {
+    #[zbus(property, name = "Type")]
+    fn kind(&self) -> &str {
+        RADIO
+    }
+    #[zbus(property)]
+    fn connection(&self) -> Path {
+        path("/original")
+    }
+    #[zbus(property)]
+    fn devices(&self) -> Vec<Path> {
+        vec![path("/dev1")]
+    }
+    #[zbus(property)]
+    fn state(&self) -> u32 {
+        2
+    }
+}
+struct Saved;
+#[zbus::interface(name = "org.freedesktop.NetworkManager.Settings.Connection")]
+impl Saved {
+    fn get_settings(&self) -> Settings {
+        profile("wpa-psk")
+    }
+    fn get_secrets(&self, setting: &str) -> Settings {
+        assert_eq!(setting, SECURITY);
+        HashMap::from([(
+            SECURITY.into(),
+            Map::from([("psk".into(), text("synthetic"))]),
+        )])
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires private dbus-run-session"]
+async fn isolated_linux_network_manager_restores_only_owned_association() {
+    let state = Manager(Arc::new(Mutex::new("/initial".into())));
+    let _mock = zbus::connection::Builder::session()
+        .unwrap()
+        .name(NM)
+        .unwrap()
+        .serve_at(ROOT, state.clone())
+        .unwrap()
+        .serve_at("/dev1", Device(state.clone()))
+        .unwrap()
+        .serve_at("/dev1", Wireless)
+        .unwrap()
+        .serve_at("/ap", Access)
+        .unwrap()
+        .serve_at("/initial", Active)
+        .unwrap()
+        .serve_at("/tmp1", Active)
+        .unwrap()
+        .serve_at("/original", Saved)
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    for manual in [false, true] {
+        let conn = Connection::session().await.unwrap();
+        let (mut client, mut child) = Socket::pair().unwrap();
+        let (result, ()) = timeout(Duration::from_secs(8), async {
+            tokio::join!(supervise_on(&mut child, conn), async {
+                assert_eq!(client.read_u8().await.unwrap(), 1);
+                assert_eq!(state.active().as_str(), "/tmp1");
+                if manual {
+                    *state.0.lock().unwrap() = "/manual".into();
+                }
+                drop(client);
+            })
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert_eq!(
+            state.active().as_str(),
+            if manual { "/manual" } else { "/initial" }
+        );
+    }
+}

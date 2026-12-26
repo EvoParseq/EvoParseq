@@ -112,6 +112,7 @@ pub struct Window {
     pub wake: tokio::sync::Notify,
     pub stop: tokio::sync::Notify,
     pub closing: AtomicBool,
+    pub managed_wifi: AtomicBool,
     pub fullscreen_requested: AtomicBool,
     pub focused: AtomicBool,
     pub shown: AtomicBool,
@@ -135,6 +136,7 @@ impl Window {
             wake: Default::default(),
             stop: Default::default(),
             closing: Default::default(),
+            managed_wifi: Default::default(),
             fullscreen_requested: Default::default(),
             focused: Default::default(),
             shown: Default::default(),
@@ -277,7 +279,9 @@ impl Session {
     }
     pub fn finished(&mut self) -> Option<Result<(), String>> {
         if !self.owner.as_ref()?.is_finished() {
-            if !self.window.closing.load(Ordering::Acquire) {
+            if !self.window.closing.load(Ordering::Acquire)
+                && !self.window.managed_wifi.load(Ordering::Acquire)
+            {
                 self.scan_guard
                     .update(self.window.panel.media_ip.get().copied());
             }

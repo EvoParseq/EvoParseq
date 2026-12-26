@@ -26,13 +26,17 @@ impl Bus {
     }
 
     pub async fn open(conn: Connection) -> Result<Self> {
+        Self::service(conn, WPA).await
+    }
+
+    pub async fn service(conn: Connection, name: &str) -> Result<Self> {
         let bus = zbus::fdo::DBusProxy::new(&conn).await?;
-        let owner = bus.get_name_owner(WPA.try_into()?).await?.to_string();
+        let owner = bus.get_name_owner(name.try_into()?).await?.to_string();
         let id = bus.get_id().await?.to_string();
         Ok(Self { conn, id, owner })
     }
 
-    async fn get(&self, path: &str, api: &str, key: &str) -> Result<OwnedValue> {
+    pub async fn get(&self, path: &str, api: &str, key: &str) -> Result<OwnedValue> {
         Ok(self
             .conn
             .call_method(

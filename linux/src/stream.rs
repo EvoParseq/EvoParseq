@@ -230,6 +230,7 @@ fn receive(
     turn: network::Service,
 ) -> Result<()> {
     let keys = crate::identity::load_secure(&settings.identity)?;
+    let reconnect = network.pause_bgscan && network.wifi_reconnect;
     let mut provider = turn.provider(network);
     let mut video = sink(window, settings.video.codec);
     let stop = async {
@@ -239,13 +240,27 @@ fn receive(
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
-        .block_on(session::receive_into_with_turn(
+        .block_on(async {
+            let _guard=if reconnect {
+                if window.closing.load(Ordering::Acquire) {return Ok(());}
+                let guard=tokio::select! {
+                    _=window.stop.notified()=>return Ok(()),
+                    result=crate::bgscan::Guard::prepare()=>result.unwrap_or_else(|_|{
+                        crate::event_log::record("INFO","linux_wifi_guard",serde_json::json!({"status":"network_manager_unavailable"}));
+                        None
+                    })
+                };
+                window.managed_wifi.store(guard.is_some(),Ordering::Release);
+                guard
+            } else {None};
+            if window.closing.load(Ordering::Acquire) {return Ok(());}
+            session::receive_into_with_turn(
             keys,
             &settings,
             &mut video,
             stop,
             &mut provider,
-        ))
+        ).await})
 }
 
 type DisplayFd = tokio::io::unix::AsyncFd<std::os::fd::OwnedFd>;

@@ -998,14 +998,16 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
     #[cfg(target_os = "linux")]
     let network = network
         .push(
-            toggler(draft.pause_bgscan)
-                .label(crate::network::BGSCAN_LABEL)
-                .on_toggle_maybe(
-                    (enabled
-                        && (draft.pause_bgscan
-                            || app.scan_support == crate::network::ScanSupport::Compatible))
-                        .then_some(Message::PauseBgscan),
-                ),
+            toggler(
+                draft.pause_bgscan
+                    && (app.scan_support != crate::network::ScanSupport::Managed
+                        || draft.wifi_reconnect),
+            )
+            .label(crate::network::BGSCAN_LABEL)
+            .on_toggle_maybe(
+                (enabled && (draft.pause_bgscan || app.scan_support.available()))
+                    .then_some(Message::PauseBgscan),
+            ),
         )
         .push(
             column![

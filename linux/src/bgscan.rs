@@ -2,6 +2,7 @@
 //! D-Bus write and its undo. EOF on its private socket covers client crashes.
 mod bus;
 mod lease;
+mod manager;
 #[cfg(test)]
 mod tests;
 
@@ -45,11 +46,17 @@ fn log(status: &'static str) {
 }
 
 pub async fn probe() -> ScanSupport {
-    match timeout(LIMIT, async { Bus::connect().await?.probe().await }).await {
+    let direct = match timeout(LIMIT, async { Bus::connect().await?.probe().await }).await {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => bus::failure(&e),
         Err(_) => ScanSupport::Unavailable,
+    };
+    if direct != ScanSupport::Compatible
+        && matches!(timeout(LIMIT, manager::available()).await, Ok(Ok(())))
+    {
+        return ScanSupport::Managed;
     }
+    direct
 }
 
 fn command(flatpak: bool, exe: &Path) -> Command {
@@ -73,6 +80,29 @@ pub struct Guard {
 }
 
 impl Guard {
+    // Called on the receiver thread before signaling, never on a frame deadline.
+    pub async fn prepare() -> Result<Option<Self>> {
+        if probe().await != ScanSupport::Managed {
+            return Ok(None);
+        }
+        let exe = std::env::current_exe()?;
+        let pair = spawn(
+            command(Path::new("/.flatpak-info").exists(), &exe),
+            Ipv6Addr::UNSPECIFIED.into(),
+        )?;
+        let mut channel = Socket::from_std(pair.1.try_clone()?)?;
+        let guard = Self {
+            pending: false,
+            worker: Some(pair),
+            confirmed: true,
+        };
+        ensure!(
+            timeout(Duration::from_secs(50), channel.read_u8()).await?? == 1,
+            "Wi-Fi preparation failed"
+        );
+        log("network_manager_pinned");
+        Ok(Some(guard))
+    }
     pub fn new(enabled: bool) -> Self {
         Self {
             pending: enabled,
@@ -178,6 +208,10 @@ fn serve(resolve: impl FnOnce(IpAddr) -> Option<String>) -> Result<()> {
         let mut bytes = [0; 16];
         timeout(LIMIT, channel.read_exact(&mut bytes)).await??;
         let ip = Ipv6Addr::from(bytes).to_canonical();
+        if ip == IpAddr::V6(Ipv6Addr::UNSPECIFIED) {
+            let _lock = Journal::lock(&path()?)?;
+            return manager::supervise(&mut channel).await;
+        }
         let name = resolve(ip).ok_or_else(|| anyhow::anyhow!("No Wi-Fi route"))?;
         let mut journal = Journal::lock(&path()?)?;
         let bus = timeout(LIMIT, Bus::connect()).await??;

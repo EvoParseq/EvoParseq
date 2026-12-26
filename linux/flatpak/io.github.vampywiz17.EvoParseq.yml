@@ -10,6 +10,7 @@ finish-args:
   - --share=network
   # Optional, session-scoped Wi-Fi background scanning. System policy still applies.
   - --system-talk-name=fi.w1.wpa_supplicant1
+  - --system-talk-name=org.freedesktop.NetworkManager
   - --socket=wayland
   - --filesystem=xdg-run/pipewire-0
   - --device=dri

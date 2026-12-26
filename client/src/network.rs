@@ -68,6 +68,8 @@ pub struct Settings {
     pub port_mapping: bool,
     #[cfg(target_os = "linux")]
     pub pause_bgscan: bool,
+    #[cfg(target_os = "linux")]
+    pub wifi_reconnect: bool,
     pub turn_key_id: String,
     pub protected_api_token: Vec<u8>,
     pub ttl: u32,
@@ -81,6 +83,8 @@ impl Default for Settings {
             port_mapping: false,
             #[cfg(target_os = "linux")]
             pause_bgscan: false,
+            #[cfg(target_os = "linux")]
+            wifi_reconnect: false,
             turn_key_id: String::new(),
             protected_api_token: Vec::new(),
             ttl: 3600,
@@ -135,6 +139,8 @@ impl Settings {
             port_mapping: draft.port_mapping,
             #[cfg(target_os = "linux")]
             pause_bgscan: draft.pause_bgscan,
+            #[cfg(target_os = "linux")]
+            wifi_reconnect: draft.pause_bgscan && draft.wifi_reconnect,
             turn_key_id: draft.key_id.trim().into(),
             ttl: draft
                 .ttl
@@ -166,6 +172,8 @@ pub struct Draft {
     pub port_mapping: bool,
     #[cfg(target_os = "linux")]
     pub pause_bgscan: bool,
+    #[cfg(target_os = "linux")]
+    pub wifi_reconnect: bool,
     pub key_id: String,
     pub token: Zeroizing<String>,
     pub ttl: String,
@@ -180,6 +188,8 @@ impl Draft {
             port_mapping: settings.port_mapping,
             #[cfg(target_os = "linux")]
             pause_bgscan: settings.pause_bgscan,
+            #[cfg(target_os = "linux")]
+            wifi_reconnect: settings.wifi_reconnect,
             key_id: settings.turn_key_id.clone(),
             token: Zeroizing::new(String::new()),
             ttl: settings.ttl.to_string(),
@@ -203,20 +213,25 @@ pub enum ScanSupport {
     #[default]
     Checking,
     Compatible,
+    Managed,
     Denied,
     Unavailable,
 }
 #[cfg(target_os = "linux")]
 impl ScanSupport {
+    pub fn available(self) -> bool {
+        matches!(self, Self::Compatible | Self::Managed)
+    }
     pub fn label(self) -> &'static str {
         match self {
             Self::Checking => "Checking Wi-Fi support…",
+            Self::Managed => "NetworkManager will reconnect Wi-Fi before streaming and on exit. This interrupts other apps and disables roaming. The current Wi-Fi key is reused in memory only.",
             Self::Compatible => {
                 "Compatible Wi-Fi detected. Write access is checked when streaming starts."
             }
             Self::Denied => "Access denied by the system Wi-Fi service.",
             Self::Unavailable => {
-                "Requires an active Wi-Fi connection with a supported wpa_supplicant scan policy."
+                "Requires compatible Wi-Fi scan settings or a supported NetworkManager personal Wi-Fi connection."
             }
         }
     }
@@ -420,9 +435,12 @@ mod tests {
         let mut draft = Draft::new(&old);
         assert!(!draft.pause_bgscan);
         draft.pause_bgscan = true;
+        assert!(!draft.wifi_reconnect);
+        draft.wifi_reconnect = true;
         let next = old.updated(draft, |_| unreachable!()).unwrap();
         let saved: Settings = serde_json::from_slice(&serde_json::to_vec(&next).unwrap()).unwrap();
         assert!(Draft::new(&saved).pause_bgscan);
+        assert!(Draft::new(&saved).wifi_reconnect);
         assert!(!saved.invalidates_cache(&old));
         assert!(!saved.port_mapping);
         assert!(!saved.enabled);

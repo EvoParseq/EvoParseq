@@ -10,11 +10,13 @@ The Flatpak is a Wayland client for a paired EvoParseq host. The executable uses
 
 ## Wi-Fi background scans
 
-In **Settings → Network**, enable **Pause background Wi-Fi scans during streaming** and save before connecting. The option is off by default. It requires a running wpa_supplicant with a per-network `simple` policy and permission to read and update it over D-Bus. Flatpak requests access to that service only. EvoParseq never prompts for root, changes system permissions or reconnects Wi-Fi.
+In **Settings → Network**, enable **Pause background Wi-Fi scans during streaming** and save before connecting. The option is off by default. The direct method requires a running wpa_supplicant with a per-network `simple` policy and permission to read and update it over D-Bus. Flatpak requests access to wpa_supplicant and NetworkManager. EvoParseq never prompts for root or changes system permissions.
 
 The client uses the authenticated stream's local address to select a Wi-Fi adapter. With Ethernet, an ambiguous route, an unsupported policy or denied access, streaming continues without changing the radio settings. Pausing background scans may delay roaming. Manual scans, other applications and firmware can still initiate scans.
 
 An unprivileged helper restores the previous value on disconnect, network change or client crash. If both processes stop, the next launch checks the saved undo record against the same bus, service and network object. Recovery requires continued D-Bus access and leaves externally changed policies alone. With logging enabled, look for `linux_wifi_guard` and `paused` to confirm that the service accepted the change.
+
+When direct access is unavailable, the switch can offer a NetworkManager reconnect instead. Enable it explicitly on the supported Wi-Fi connection. This interrupts connectivity for all applications before and after the stream. The helper reuses the active WPA-PSK or SAE key in memory, pins a volatile profile to the current access point and requests activation of the unchanged original profile on exit. NetworkManager removes the temporary connection if its D-Bus client disappears. If the helper itself is killed, reconnecting then depends on normal system autoconnect. Ethernet, concurrent routes, enterprise authentication and unavailable saved keys skip this option.
 
 ## Gamepads
 

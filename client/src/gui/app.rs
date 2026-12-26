@@ -1271,9 +1271,10 @@ impl App {
             Message::ScanSupport(support) => self.scan_support = support,
             #[cfg(target_os = "linux")]
             Message::PauseBgscan(value) => {
-                if !self.busy() && (!value || self.scan_support == network::ScanSupport::Compatible)
-                {
+                if !self.busy() && (!value || self.scan_support.available()) {
                     self.edit.network.pause_bgscan = value;
+                    self.edit.network.wifi_reconnect =
+                        value && self.scan_support == network::ScanSupport::Managed;
                     self.edit.settings_saved = false;
                 }
             }
@@ -1725,6 +1726,11 @@ mod tests {
             assert!(app.edit.network.pause_bgscan);
             let _ = app.update(Message::ScanSupport(ScanSupport::Denied));
             let _ = app.update(Message::PauseBgscan(false));
+            let _ = app.update(Message::ScanSupport(ScanSupport::Managed));
+            let _ = app.update(Message::PauseBgscan(true));
+            assert!(app.edit.network.wifi_reconnect);
+            let _ = app.update(Message::PauseBgscan(false));
+            assert!(!app.edit.network.wifi_reconnect);
             assert!(!app.edit.network.pause_bgscan);
         }
         assert!(!app.edit.network.cache);
