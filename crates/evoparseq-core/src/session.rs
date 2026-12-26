@@ -3106,8 +3106,9 @@ async fn receive_monitored(
                 } else {cadence.force(now);}
             }
         }
+        assembly.scan_watch=timing.scan.window.covers(now);
         assembly.scan_stall=timing.scan.impaired(now);
-        assembly.key_continuation=assembly.scan_stall && picture.pending_key();
+        assembly.key_continuation=(assembly.scan_watch || assembly.scan_stall) && picture.pending_key();
         assembly.push_with_path(header,payload,now,|| {
             services.repair_path()
         }).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=reassembly"))?;
@@ -3144,7 +3145,7 @@ async fn receive_monitored(
                 assembly.require_keyframe();want_idr=true;cadence.force(now);break;
             }
         }
-        if assembly.scan_stall {assembly.key_continuation=picture.pending_key();}
+        if assembly.scan_watch || assembly.scan_stall {assembly.key_continuation=picture.pending_key();}
         if assembly.needs_keyframe() && !want_idr {want_idr=true;cadence.force(now);}
 
         }

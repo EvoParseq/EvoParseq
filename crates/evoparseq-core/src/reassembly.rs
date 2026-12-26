@@ -246,9 +246,11 @@ pub(crate) struct FecTiming {
     pub recovery_peak_us: u64,
 }
 pub struct Window {
-    // Set only during a measured interruption overlapping a Wi-Fi scan.
-    // Continuations do not carry KEY on the wire.
+    // A scan can interrupt between units without causing an intra-unit
+    // read stall. Only a proven whole-unit gap uses the watch alone.
+    pub(crate) scan_watch: bool,
     pub(crate) scan_stall: bool,
+    // Continuations do not carry KEY on the wire.
     pub(crate) key_continuation: bool,
     pub(crate) striped_fec: bool,
     pub(crate) fec: FecTiming,
@@ -265,6 +267,7 @@ impl Window {
     pub fn new(deadline: u64) -> Result<Self> {
         Assembly::new(deadline)?;
         Ok(Self {
+            scan_watch: false,
             scan_stall: false,
             key_continuation: false,
             striped_fec: false,
@@ -346,7 +349,7 @@ impl Window {
     // prefix. Apply bounded whole-unit reordering from evidence of that
     // gap. Never invent sequence numbers or shorten a key's life.
     fn scan_gap_deadline(&self) -> Option<u64> {
-        if !self.scan_stall || self.key_continuation {
+        if !(self.scan_watch || self.scan_stall) || self.key_continuation {
             return None;
         }
         let head = self.slots.front()?;
@@ -361,7 +364,9 @@ impl Window {
             return None;
         }
         let grace = (head.deadline.saturating_sub(head.started) / 4).clamp(10_000, 25_000);
-        Some(later.started.max(head.started).saturating_add(grace))
+        // A closer but still non-adjacent arrival must not slide the timer.
+        let first = self.slots.iter().skip(1).map(|s| s.started).min()?;
+        Some(first.max(head.started).saturating_add(grace))
     }
 
     pub fn next_deadline_us(&self) -> Option<u64> {
@@ -1612,7 +1617,7 @@ mod tests {
         w.push(h(1, 0, false), b"a", 1_000).unwrap();
         w.push(h(3, 0, false), b"g", 10_000).unwrap();
         assert_eq!(w.next_deadline_us(), Some(101_000));
-        w.scan_stall = true;
+        w.scan_watch = true;
         w.key_continuation = true;
         assert_eq!(w.next_deadline_us(), Some(101_000));
         w.key_continuation = false;
@@ -1621,6 +1626,32 @@ mod tests {
         assert!(!w.expire(34_999));
         assert!(w.expire(35_000));
         assert!(w.needs_keyframe());
+    }
+
+    #[test]
+    fn scan_across_units_needs_a_whole_gap_and_never_extends_it() {
+        let mut w = Window::new(100_000).unwrap();
+        w.scan_watch = true;
+        w.push(
+            Header {
+                parts: 1,
+                ..h(0, 0, true)
+            },
+            b"k",
+            0,
+        )
+        .unwrap();
+        w.ready().unwrap();
+        w.push(h(1, 0, false), b"a", 500).unwrap();
+        assert_eq!(w.next_deadline_us(), Some(100_500));
+        w.push(h(4, 0, false), b"j", 4_000).unwrap();
+        w.push(h(3, 0, false), b"g", 20_000).unwrap();
+        assert_eq!(w.next_deadline_us(), Some(29_000));
+        assert_eq!(w.missing(21_000).1, 0);
+        w.push(h(2, 0, false), b"d", 22_000).unwrap();
+        assert_eq!(w.next_deadline_us(), Some(100_500));
+        assert_eq!(w.missing(23_999).0[0], 10);
+        assert_eq!(w.missing(24_000).0[0], 4);
     }
 
     #[test]
