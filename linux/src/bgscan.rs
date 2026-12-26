@@ -30,6 +30,14 @@ use tokio::{
 
 pub const COMMAND: &str = "--wifi-scan-guard";
 const LIMIT: Duration = Duration::from_secs(3);
+pub const RESTORE_ERROR: i32 = 2;
+#[derive(Debug)]
+pub struct RestoreFailed;
+impl std::fmt::Display for RestoreFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Wi-Fi restoration failed")
+    }
+}
 
 fn path() -> Result<PathBuf> {
     Ok(platform::data_directory()?.join("wifi-scan-undo.json"))
@@ -177,10 +185,12 @@ impl Drop for Guard {
             drop(channel);
             let _ = std::thread::Builder::new()
                 .name("wifi-restore".into())
-                .spawn(move || {
-                    if child.wait().is_ok_and(|s| s.success()) {
-                        log("finished");
-                    } else {
+                .spawn(move || match child.wait() {
+                    Ok(status) if status.success() => log("finished"),
+                    Ok(status) if status.code() == Some(RESTORE_ERROR) => {
+                        log("network_manager_restore_failed")
+                    }
+                    _ => {
                         log("check_restore");
                         recover_pending();
                     }

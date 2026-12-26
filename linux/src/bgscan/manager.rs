@@ -188,7 +188,13 @@ impl Route {
         Ok(())
     }
 
-    async fn activate(&self, bus: &Bus, settings: Settings, channel: &Socket) -> Result<Path> {
+    async fn activate(
+        &self,
+        bus: &Bus,
+        settings: Settings,
+        channel: &Socket,
+        issued: &mut Option<String>,
+    ) -> Result<Path> {
         self.check(bus).await?;
         let mut keys: Settings = bus
             .conn
@@ -206,7 +212,12 @@ impl Route {
             .get_mut(SECURITY)
             .and_then(|s| s.remove("psk"))
             .context("Key unavailable")?;
-        let profile = temporary(settings, self.mac.clone(), key)?;
+        let mut profile = temporary(settings, self.mac.clone(), key)?;
+        let uuid = activation_id()?;
+        profile
+            .get_mut("connection")
+            .context("Missing connection")?
+            .insert("uuid".into(), text(&uuid));
         let options = HashMap::from([
             ("persist", Value::from("volatile")),
             ("bind-activation", Value::from("dbus-client")),
@@ -216,6 +227,7 @@ impl Route {
             matches!(channel.try_read(&mut [0]),Err(e) if e.kind()==std::io::ErrorKind::WouldBlock),
             "Session ended"
         );
+        *issued = Some(uuid);
         let (_, active, _): (Path, Path, Map) = bus
             .conn
             .call_method(
@@ -231,13 +243,14 @@ impl Route {
         Ok(active)
     }
 
-    async fn ready(&self, bus: &Bus, active: &Path) -> Result<()> {
+    async fn ready(&self, bus: &Bus, active: &Path, require_primary: bool) -> Result<()> {
         loop {
             let state = u32::try_from(bus.get(active.as_str(), ACTIVE, "State").await?)?;
             ensure!(state < 3, "Activation failed");
             if state == 2
                 && self.selected(bus).await? == *active
-                && object(bus, ROOT, NM, "PrimaryConnection").await? == *active
+                && (!require_primary
+                    || object(bus, ROOT, NM, "PrimaryConnection").await? == *active)
             {
                 return Ok(());
             }
@@ -245,10 +258,20 @@ impl Route {
         }
     }
 
-    async fn restore(&self, bus: &Bus, active: &Path) -> Result<()> {
+    async fn restore(&self, bus: &Bus, active: Option<&Path>, uuid: &str) -> Result<()> {
         let selected = self.selected(bus).await?;
         // Never displace a network the user selected during the session.
-        if selected != *active {
+        if active.is_some_and(|p| p != &selected)
+            || selected.as_str() == "/"
+            || selected == self.active
+        {
+            return Ok(());
+        }
+        // Even when AddAndActivateConnection2 lost its reply, identify our
+        // volatile profile by the UUID assigned before issuing the call.
+        if String::try_from(bus.get(selected.as_str(), ACTIVE, "Uuid").await?)? != uuid
+            || self.selected(bus).await? != selected
+        {
             return Ok(());
         }
         let any = Path::try_from("/")?;
@@ -264,8 +287,24 @@ impl Route {
             .await?
             .body()
             .deserialize()?;
-        self.ready(bus, &restored).await
+        self.ready(bus, &restored, false).await
     }
+}
+
+fn activation_id() -> Result<String> {
+    let mut id = [0; 16];
+    getrandom::fill(&mut id).map_err(|_| anyhow::anyhow!("No session identifier"))?;
+    id[6] = (id[6] & 15) | 0x40;
+    id[8] = (id[8] & 63) | 0x80;
+    let n = u128::from_be_bytes(id);
+    Ok(format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        n >> 96,
+        (n >> 80) as u16,
+        (n >> 64) as u16,
+        (n >> 48) as u16,
+        n & 0xffff_ffff_ffff
+    ))
 }
 
 pub async fn supervise(channel: &mut Socket) -> Result<()> {
@@ -273,24 +312,43 @@ pub async fn supervise(channel: &mut Socket) -> Result<()> {
 }
 
 async fn supervise_on(channel: &mut Socket, conn: Connection) -> Result<()> {
-    let (bus, route, active) = timeout(Duration::from_secs(10), async {
+    let (bus, route, settings) = timeout(LIMIT, async {
         let bus = Bus::service(conn, NM).await?;
         let (route, settings) = inspect(&bus).await?;
-        let active = route.activate(&bus, settings, channel).await?;
-        Ok::<_, anyhow::Error>((bus, route, active))
+        Ok::<_, anyhow::Error>((bus, route, settings))
     })
     .await??;
-    let mut eof = [0];
-    let result = tokio::select! {
-        _=channel.read(&mut eof)=> Ok(()),
-        result=timeout(WAIT,route.ready(&bus,&active))=>async {
-            result??;
-            timeout(LIMIT,channel.write_all(&[1])).await??;
-            channel.read(&mut eof).await?;
-            Ok::<_,anyhow::Error>(())
-        }.await
-    };
-    timeout(WAIT, route.restore(&bus, &active)).await??;
+    let mut issued = None;
+    let activation = timeout(
+        Duration::from_secs(10),
+        route.activate(&bus, settings, channel, &mut issued),
+    )
+    .await;
+    let mut active = None;
+    let result = async {
+        active = Some(activation??);
+        let selected = active.as_ref().context("Missing activation")?;
+        let mut eof = [0];
+        tokio::select! {
+            _=channel.read(&mut eof)=> Ok(()),
+            result=timeout(WAIT,route.ready(&bus,selected,true))=>async {
+                result??;
+                timeout(LIMIT,channel.write_all(&[1])).await??;
+                channel.read(&mut eof).await?;
+                Ok::<_,anyhow::Error>(())
+            }.await
+        }
+    }
+    .await;
+    if let Some(uuid) = issued {
+        let restored = timeout(WAIT, route.restore(&bus, active.as_ref(), &uuid)).await;
+        if !matches!(restored, Ok(Ok(()))) {
+            return Err(result
+                .err()
+                .unwrap_or_else(|| anyhow::anyhow!("Session ended"))
+                .context(super::RestoreFailed));
+        }
+    }
     result
 }
 

@@ -27,8 +27,12 @@ mod wayland_keys;
 
 fn main() {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(bgscan::COMMAND)) {
-        if bgscan::helper().is_err() {
-            std::process::exit(1);
+        if let Err(e) = bgscan::helper() {
+            std::process::exit(if e.is::<bgscan::RestoreFailed>() {
+                bgscan::RESTORE_ERROR
+            } else {
+                1
+            });
         }
         return;
     }

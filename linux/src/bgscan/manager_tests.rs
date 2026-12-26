@@ -51,7 +51,11 @@ fn no_prompt_no_enterprise_no_saved_profile_updates() {
 }
 
 #[derive(Clone)]
-struct Manager(Arc<Mutex<String>>);
+struct Manager(
+    Arc<Mutex<String>>,
+    Arc<Mutex<String>>,
+    Arc<std::sync::atomic::AtomicBool>,
+);
 impl Manager {
     fn active(&self) -> Path {
         path(&self.0.lock().unwrap())
@@ -77,7 +81,7 @@ impl Manager {
         device: Path,
         ap: Path,
         options: Map,
-    ) -> (Path, Path, Map) {
+    ) -> zbus::fdo::Result<(Path, Path, Map)> {
         assert_eq!(device.as_str(), "/dev1");
         assert_eq!(ap.as_str(), "/ap");
         assert_eq!(<&str>::try_from(&options["persist"]).unwrap(), "volatile");
@@ -85,13 +89,18 @@ impl Manager {
             <&str>::try_from(&options["bind-activation"]).unwrap(),
             "dbus-client"
         );
-        assert!(!settings["connection"].contains_key("uuid"));
+        let uuid = <&str>::try_from(&settings["connection"]["uuid"]).unwrap();
+        assert_eq!(uuid.len(), 36);
+        *self.1.lock().unwrap() = uuid.into();
         assert_eq!(
             Vec::<u8>::try_from(settings[RADIO]["bssid"].try_clone().unwrap()).unwrap(),
             [2; 6]
         );
         *self.0.lock().unwrap() = "/tmp1".into();
-        (path("/volatile1"), self.active(), Map::new())
+        if self.2.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(zbus::fdo::Error::Failed("Lost activation reply".into()));
+        }
+        Ok((path("/volatile1"), self.active(), Map::new()))
     }
     fn activate_connection(&self, original: Path, device: Path, any: Path) -> Path {
         assert_eq!(original.as_str(), "/original");
@@ -130,9 +139,13 @@ impl Access {
         "02:02:02:02:02:02"
     }
 }
-struct Active;
+struct Active(Manager);
 #[zbus::interface(name = "org.freedesktop.NetworkManager.Connection.Active")]
 impl Active {
+    #[zbus(property)]
+    fn uuid(&self) -> String {
+        self.0.1.lock().unwrap().clone()
+    }
     #[zbus(property, name = "Type")]
     fn kind(&self) -> &str {
         RADIO
@@ -168,7 +181,11 @@ impl Saved {
 #[tokio::test]
 #[ignore = "requires private dbus-run-session"]
 async fn isolated_linux_network_manager_restores_only_owned_association() {
-    let state = Manager(Arc::new(Mutex::new("/initial".into())));
+    let state = Manager(
+        Arc::new(Mutex::new("/initial".into())),
+        Default::default(),
+        Default::default(),
+    );
     let _mock = zbus::connection::Builder::session()
         .unwrap()
         .name(NM)
@@ -181,15 +198,25 @@ async fn isolated_linux_network_manager_restores_only_owned_association() {
         .unwrap()
         .serve_at("/ap", Access)
         .unwrap()
-        .serve_at("/initial", Active)
+        .serve_at("/initial", Active(state.clone()))
         .unwrap()
-        .serve_at("/tmp1", Active)
+        .serve_at("/tmp1", Active(state.clone()))
         .unwrap()
         .serve_at("/original", Saved)
         .unwrap()
         .build()
         .await
         .unwrap();
+    state.2.store(true, std::sync::atomic::Ordering::Release);
+    let (_client, mut child) = Socket::pair().unwrap();
+    assert!(
+        supervise_on(&mut child, Connection::session().await.unwrap())
+            .await
+            .is_err()
+    );
+    assert!(!state.1.lock().unwrap().is_empty());
+    assert_eq!(state.active().as_str(), "/initial");
+    state.2.store(false, std::sync::atomic::Ordering::Release);
     for manual in [false, true] {
         let conn = Connection::session().await.unwrap();
         let (mut client, mut child) = Socket::pair().unwrap();

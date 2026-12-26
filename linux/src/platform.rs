@@ -225,6 +225,7 @@ impl Window {
     pub fn request_stop(&self) {
         let mut slot = self.parent.lock().unwrap();
         self.closing.store(true, Ordering::Release);
+        self.managed_wifi.store(false, Ordering::Release);
         slot.take();
         drop(slot);
         self.attached.notify_all();
