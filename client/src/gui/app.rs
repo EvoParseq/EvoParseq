@@ -181,8 +181,6 @@ fn overlay_settings(w: f32, h: f32) -> window::Settings {
 }
 pub fn run() -> Result<()> {
     platform::configure_renderer();
-    #[cfg(target_os = "linux")]
-    crate::bgscan::recover_pending();
     let options = Options::parse(std::env::args_os().skip(1))?;
     #[cfg(windows)]
     let directory =
@@ -228,6 +226,8 @@ pub fn run() -> Result<()> {
     let mut logging_initialized = false;
     crate::logging::configure(&log_path, enable_logging, &mut logging_initialized)?;
     let _guard = crate::event_log::Guard;
+    #[cfg(target_os = "linux")]
+    crate::bgscan::recover_pending();
     let boot = move || {
         let (main, open) = window::open(window::Settings {
             size: iced::Size::new(book.window_size.width, book.window_size.height),

@@ -160,11 +160,11 @@ impl<P: Preference> Lease<P> {
         if len == 0 {
             return Ok(b'-');
         }
-        if len == 1 {
-            // Uncommitted intent or a legacy undo with no proof of ownership.
+        if len < 17 {
+            // A partial record cannot establish who disabled location.
             self.file.set_len(0)?;
             self.file.sync_data()?;
-            return Ok(b'P');
+            return Ok(b'I');
         }
         ensure!(len == 17, "Incomplete location undo");
         self.file.read_exact(&mut record)?;
@@ -186,7 +186,10 @@ impl<P: Preference> Lease<P> {
     }
 
     fn begin(&mut self) -> Result<bool> {
-        self.restore()?;
+        if self.restore()? == b'I' {
+            // Only happens if the helper wins the startup recovery lock.
+            let _ = std::io::stdout().write_all(b"I");
+        }
         let previous = self.pref.read()?;
         match previous {
             Value::Disabled => return Ok(false),
@@ -275,6 +278,7 @@ fn label(code: u8) -> &'static str {
     match code {
         b'R' => "location_paused_and_restored",
         b'P' => "location_change_preserved",
+        b'I' => "location_restore_skipped_unverified_write",
         b'D' => "location_already_disabled",
         b'E' => "location_restore_pending",
         b'F' => "location_pause_failed",
@@ -283,11 +287,14 @@ fn label(code: u8) -> &'static str {
 }
 
 pub(super) fn report(child: &mut Child) {
-    let mut code = [0];
-    if let Some(mut pipe) = child.stdout.take()
-        && pipe.read_exact(&mut code).is_ok()
-    {
-        log(label(code[0]));
+    if let Some(mut pipe) = child.stdout.take() {
+        let mut code = [0];
+        if pipe.read_exact(&mut code).is_ok() {
+            log(label(code[0]));
+            if code[0] == b'I' && pipe.read_exact(&mut code).is_ok() {
+                log(label(code[0]));
+            }
+        }
     }
 }
 
@@ -300,10 +307,11 @@ pub(super) fn recover_pending(wifi: &Path) {
                 if let Some(pref) = Dconf::detect()
                     && let Ok(mut lease) = Lease::open(&path, pref)
                 {
-                    if let Ok(b'R') = lease.restore() {
-                        log("location_recovered");
-                    } else {
-                        log("location_recovery_unconfirmed");
+                    match lease.restore() {
+                        Ok(b'R') => log("location_recovered"),
+                        Ok(code @ (b'I' | b'P')) => log(label(code)),
+                        Ok(b'-') => (),
+                        _ => log("location_recovery_unconfirmed"),
                     }
                 } else {
                     log("location_restore_pending");
@@ -393,11 +401,29 @@ mod tests {
         assert_eq!(lease.restore().unwrap(), b'P');
         assert_eq!(pref.value.get(), Value::Default);
         std::fs::write(&path, b"T").unwrap();
-        assert_eq!(lease.restore().unwrap(), b'P');
+        assert_eq!(lease.restore().unwrap(), b'I');
         assert_eq!(lease.restore().unwrap(), b'-');
-        std::fs::write(&path, b"wrong").unwrap();
+        std::fs::write(&path, [0; 18]).unwrap();
         assert!(lease.begin().is_err());
         assert_eq!(pref.writes.get(), 3);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn interrupted_location_write_is_reported_once_and_never_enables_location() {
+        let path = super::super::tests::scratch("location-interrupted");
+        let pref = mock(Value::Disabled);
+        let mut lease = Lease::open(&path, &pref).unwrap();
+        for bytes in [&b"?"[..], b"Tpartial"] {
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(
+                label(lease.restore().unwrap()),
+                "location_restore_skipped_unverified_write"
+            );
+            assert_eq!(lease.restore().unwrap(), b'-');
+            assert_eq!(pref.value.get(), Value::Disabled);
+            assert_eq!(pref.writes.get(), 0);
+        }
         std::fs::remove_file(path).unwrap();
     }
 
