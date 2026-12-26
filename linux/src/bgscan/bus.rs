@@ -65,9 +65,17 @@ impl Bus {
     pub async fn current(&self, interface: &str) -> Result<OwnedObjectPath> {
         let state = String::try_from(self.get(interface, IFACE, "State").await?)?;
         ensure!(state == "completed", "Wi-Fi is not associated");
-        let path = OwnedObjectPath::try_from(self.get(interface, IFACE, "CurrentNetwork").await?)?;
+        let path = self.association(interface).await?;
         ensure!(path.as_str() != "/", "No current Wi-Fi network");
         Ok(path)
+    }
+
+    // During a rekey the state can leave "completed" while the same
+    // CurrentNetwork is still selected. Only activation needs the state check.
+    pub async fn association(&self, interface: &str) -> Result<OwnedObjectPath> {
+        Ok(OwnedObjectPath::try_from(
+            self.get(interface, IFACE, "CurrentNetwork").await?,
+        )?)
     }
 
     pub async fn policy(&self, network: &str) -> Result<Option<String>> {

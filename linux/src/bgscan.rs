@@ -53,7 +53,7 @@ pub async fn probe() -> ScanSupport {
 }
 
 fn command(flatpak: bool, exe: &Path) -> Command {
-    if flatpak {
+    let mut cmd = if flatpak {
         // A sibling sandbox survives teardown of the UI sandbox. Never use
         // --host, --latest-version or --watch-bus.
         let mut cmd = Command::new("/usr/bin/flatpak-spawn");
@@ -61,7 +61,9 @@ fn command(flatpak: bool, exe: &Path) -> Command {
         cmd
     } else {
         Command::new(exe)
-    }
+    };
+    cmd.arg(COMMAND);
+    cmd
 }
 
 pub struct Guard {
@@ -132,7 +134,6 @@ fn spawn(mut cmd: Command, ip: IpAddr) -> std::io::Result<(Child, UnixStream)> {
     owner.write_all(&address.octets())?;
     owner.set_nonblocking(true)?;
     let child = cmd
-        .arg(COMMAND)
         .stdin(Stdio::from(OwnedFd::from(peer)))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -166,6 +167,10 @@ fn run(f: impl Future<Output = Result<()>>) -> Result<()> {
 }
 
 pub fn helper() -> Result<()> {
+    serve(evoparseq_core::wifi_interface)
+}
+
+fn serve(resolve: impl FnOnce(IpAddr) -> Option<String>) -> Result<()> {
     let input = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned()?);
     input.set_nonblocking(true)?;
     run(async {
@@ -173,8 +178,7 @@ pub fn helper() -> Result<()> {
         let mut bytes = [0; 16];
         timeout(LIMIT, channel.read_exact(&mut bytes)).await??;
         let ip = Ipv6Addr::from(bytes).to_canonical();
-        let name =
-            evoparseq_core::wifi_interface(ip).ok_or_else(|| anyhow::anyhow!("No Wi-Fi route"))?;
+        let name = resolve(ip).ok_or_else(|| anyhow::anyhow!("No Wi-Fi route"))?;
         let mut journal = Journal::lock(&path()?)?;
         let bus = timeout(LIMIT, Bus::connect()).await??;
         let result = supervise(&bus, &mut journal, &name, &mut channel).await;
@@ -251,7 +255,7 @@ async fn hold(bus: &Bus, journal: &mut Journal, name: &str, channel: &mut Socket
         tokio::select! {
             _ = channel.read(&mut eof) => break,
             change = changes.next() => {
-                if change.is_none() || timeout(LIMIT,bus.current(interface.as_str())).await?? != network {
+                if change.is_none() || timeout(LIMIT, bus.association(interface.as_str())).await?? != network {
                     break;
                 }
             }
