@@ -98,6 +98,7 @@ fn command(flatpak: bool, exe: &Path) -> Command {
 }
 
 pub struct Guard {
+    managed: bool,
     pending: bool,
     worker: Option<(Child, UnixStream)>,
     confirmed: bool,
@@ -116,6 +117,7 @@ impl Guard {
         )?;
         let mut channel = Socket::from_std(pair.1.try_clone()?)?;
         let guard = Self {
+            managed: true,
             pending: false,
             worker: Some(pair),
             confirmed: true,
@@ -129,6 +131,7 @@ impl Guard {
     }
     pub fn new(enabled: bool) -> Self {
         Self {
+            managed: false,
             pending: enabled,
             worker: None,
             confirmed: false,
@@ -198,10 +201,25 @@ fn spawn(mut cmd: Command, ip: IpAddr) -> std::io::Result<(Child, UnixStream)> {
 impl Drop for Guard {
     fn drop(&mut self) {
         if let Some((mut child, channel)) = self.worker.take() {
-            drop(channel);
+            // EOF starts restoration. Keep only the read half open for the
+            // NetworkManager result. Fall back to closing on shutdown failure.
+            let report = if self.managed && channel.shutdown(std::net::Shutdown::Write).is_ok() {
+                Some(channel)
+            } else {
+                drop(channel);
+                None
+            };
+            let managed = self.managed;
             let _ = std::thread::Builder::new()
                 .name("wifi-restore".into())
                 .spawn(move || match child.wait() {
+                    Ok(status) if status.success() && managed => {
+                        let code = report.and_then(|mut socket| {
+                            let mut byte = [0];
+                            socket.read_exact(&mut byte).ok().map(|_| byte[0])
+                        });
+                        log(manager::status(code));
+                    }
                     Ok(status) if status.success() => log("finished"),
                     Ok(status) if status.code() == Some(RESTORE_ERROR) => {
                         log("network_manager_restore_failed")

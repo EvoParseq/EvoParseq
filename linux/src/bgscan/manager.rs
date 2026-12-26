@@ -172,6 +172,24 @@ pub async fn available() -> Result<()> {
     Ok(())
 }
 
+// Single-byte replies on the existing private socket. Never send profile
+// names, object paths, addresses or credentials to diagnostics.
+const RESTORED: u8 = 10;
+const ALREADY_ACTIVE: u8 = 11;
+const OTHER_SELECTION: u8 = 12;
+const DISCONNECTED: u8 = 13;
+const UNKNOWN: u8 = 14;
+
+pub(super) fn status(code: Option<u8>) -> &'static str {
+    match code {
+        Some(RESTORED) => "network_manager_restored",
+        Some(ALREADY_ACTIVE) => "network_manager_original_already_active",
+        Some(OTHER_SELECTION) => "network_manager_other_selection_preserved",
+        Some(DISCONNECTED) => "network_manager_no_active_connection",
+        _ => "network_manager_restore_unconfirmed",
+    }
+}
+
 impl Route {
     async fn selected(&self, bus: &Bus) -> Result<Path> {
         object(bus, self.device.as_str(), DEVICE, "ActiveConnection").await
@@ -258,7 +276,24 @@ impl Route {
         }
     }
 
-    async fn restore(&self, bus: &Bus, active: Option<&Path>, uuid: &str) -> Result<()> {
+    async fn verify(&self, bus: &Bus, selected: &Path, requested: bool) -> Result<u8> {
+        if selected.as_str() == "/" {
+            return Ok(DISCONNECTED);
+        }
+        let profile = object(bus, selected.as_str(), ACTIVE, "Connection").await?;
+        let state = u32::try_from(bus.get(selected.as_str(), ACTIVE, "State").await?)?;
+        if state != 2 || self.selected(bus).await? != *selected {
+            return Ok(UNKNOWN);
+        }
+        Ok(match (profile == self.original, requested) {
+            (true, true) => RESTORED,
+            (true, false) => ALREADY_ACTIVE,
+            (false, false) => OTHER_SELECTION,
+            (false, true) => UNKNOWN,
+        })
+    }
+
+    async fn restore(&self, bus: &Bus, active: Option<&Path>, uuid: &str) -> Result<u8> {
         let mut selected = self.selected(bus).await?;
         // A lost reply can precede the device selecting the new connection.
         // Bound the grace period to two seconds and stop at any other choice.
@@ -276,14 +311,14 @@ impl Route {
             || selected.as_str() == "/"
             || selected == self.active
         {
-            return Ok(());
+            return Ok(self.verify(bus, &selected, false).await.unwrap_or(UNKNOWN));
         }
         // Even when AddAndActivateConnection2 lost its reply, identify our
         // volatile profile by the UUID assigned before issuing the call.
         if String::try_from(bus.get(selected.as_str(), ACTIVE, "Uuid").await?)? != uuid
             || self.selected(bus).await? != selected
         {
-            return Ok(());
+            return Ok(UNKNOWN);
         }
         let any = Path::try_from("/")?;
         let restored: Path = bus
@@ -298,7 +333,8 @@ impl Route {
             .await?
             .body()
             .deserialize()?;
-        self.ready(bus, &restored, false).await
+        self.ready(bus, &restored, false).await?;
+        Ok(self.verify(bus, &restored, true).await.unwrap_or(UNKNOWN))
     }
 }
 
@@ -336,6 +372,7 @@ async fn supervise_on(channel: &mut Socket, conn: Connection) -> Result<()> {
     )
     .await;
     let mut active = None;
+    let mut confirmed = false;
     let result = async {
         active = Some(activation??);
         let selected = active.as_ref().context("Missing activation")?;
@@ -345,6 +382,7 @@ async fn supervise_on(channel: &mut Socket, conn: Connection) -> Result<()> {
             result=timeout(WAIT,route.ready(&bus,selected,true))=>async {
                 result??;
                 timeout(LIMIT,channel.write_all(&[1])).await??;
+                confirmed=true;
                 channel.read(&mut eof).await?;
                 Ok::<_,anyhow::Error>(())
             }.await
@@ -353,7 +391,12 @@ async fn supervise_on(channel: &mut Socket, conn: Connection) -> Result<()> {
     .await;
     if let Some(uuid) = issued {
         let restored = timeout(WAIT, route.restore(&bus, active.as_ref(), &uuid)).await;
-        return finish(result, restored);
+        if confirmed && let Ok(Ok(outcome)) = &restored {
+            // A crashed UI cannot receive the report. Restoration remains
+            // independent of whether the reader is still present.
+            let _ = timeout(LIMIT, channel.write_all(&[*outcome])).await;
+        }
+        return finish(result, restored.map(|r| r.map(|_| ())));
     }
     result
 }

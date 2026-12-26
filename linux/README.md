@@ -18,6 +18,8 @@ An unprivileged helper restores the previous value on disconnect, network change
 
 When direct access is unavailable, the switch can offer a NetworkManager reconnect instead. Enable it explicitly on the supported Wi-Fi connection. This interrupts connectivity for all applications before and after the stream. The helper reuses the active WPA-PSK or SAE key in memory, pins a volatile profile to the current access point and requests activation of the unchanged original profile on exit. NetworkManager removes the temporary connection if its D-Bus client disappears. If the helper itself is killed, reconnecting then depends on normal system autoconnect. Ethernet, concurrent routes, enterprise authentication and unavailable saved keys skip this option.
 
+For NetworkManager, `linux_wifi_guard` logs `network_manager_pinned` after activation. On exit, `network_manager_restored` confirms the original profile is active on that device after the helper requested restoration. `network_manager_original_already_active` means it was already back. Other outcomes distinguish a different selection, no active connection, missing confirmation and restoration errors. The helper can still restore after a client crash, but a stopped client cannot record the result.
+
 ## Gamepads
 
 Connect the USB receiver before opening a session. For a controller with multiple modes, use its PC gamepad mode. Enable input on the host and focus the stream window. Check **Connection stats → Gamepads** to see how many controllers the client is forwarding.

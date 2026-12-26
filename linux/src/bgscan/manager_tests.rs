@@ -168,7 +168,7 @@ impl Access {
         "02:02:02:02:02:02"
     }
 }
-struct Active(Manager);
+struct Active(Manager, &'static str);
 #[zbus::interface(name = "org.freedesktop.NetworkManager.Connection.Active")]
 impl Active {
     #[zbus(property)]
@@ -181,7 +181,7 @@ impl Active {
     }
     #[zbus(property)]
     fn connection(&self) -> Path {
-        path("/original")
+        path(self.1)
     }
     #[zbus(property)]
     fn devices(&self) -> Vec<Path> {
@@ -227,9 +227,13 @@ async fn isolated_linux_network_manager_restores_only_owned_association() {
         .unwrap()
         .serve_at("/ap", Access)
         .unwrap()
-        .serve_at("/initial", Active(state.clone()))
+        .serve_at("/initial", Active(state.clone(), "/original"))
         .unwrap()
-        .serve_at("/tmp1", Active(state.clone()))
+        .serve_at("/tmp1", Active(state.clone(), "/volatile1"))
+        .unwrap()
+        .serve_at("/manual", Active(state.clone(), "/other"))
+        .unwrap()
+        .serve_at("/again", Active(state.clone(), "/original"))
         .unwrap()
         .serve_at("/original", Saved)
         .unwrap()
@@ -246,17 +250,23 @@ async fn isolated_linux_network_manager_restores_only_owned_association() {
     assert!(!state.1.lock().unwrap().is_empty());
     assert_eq!(state.active().as_str(), "/initial");
     state.2.store(false, std::sync::atomic::Ordering::Release);
-    for manual in [false, true] {
+    for (selected, expected) in [
+        ("/tmp1", "network_manager_restored"),
+        ("/again", "network_manager_original_already_active"),
+        ("/", "network_manager_no_active_connection"),
+        ("/gone", "network_manager_restore_unconfirmed"),
+        ("/manual", "network_manager_other_selection_preserved"),
+    ] {
+        *state.0.lock().unwrap() = "/initial".into();
         let conn = Connection::session().await.unwrap();
         let (mut client, mut child) = Socket::pair().unwrap();
         let (result, ()) = timeout(Duration::from_secs(8), async {
             tokio::join!(supervise_on(&mut child, conn), async {
                 assert_eq!(client.read_u8().await.unwrap(), 1);
                 assert_eq!(state.active().as_str(), "/tmp1");
-                if manual {
-                    *state.0.lock().unwrap() = "/manual".into();
-                }
-                drop(client);
+                *state.0.lock().unwrap() = selected.into();
+                client.shutdown().await.unwrap();
+                assert_eq!(status(Some(client.read_u8().await.unwrap())), expected);
             })
         })
         .await
@@ -264,7 +274,26 @@ async fn isolated_linux_network_manager_restores_only_owned_association() {
         result.unwrap();
         assert_eq!(
             state.active().as_str(),
-            if manual { "/manual" } else { "/initial" }
+            if selected == "/tmp1" {
+                "/initial"
+            } else {
+                selected
+            }
         );
     }
+    assert_eq!(status(None), "network_manager_restore_unconfirmed");
+    // Missing reader on UI crash must not prevent restoration.
+    *state.0.lock().unwrap() = "/initial".into();
+    let (mut client, mut child) = Socket::pair().unwrap();
+    let conn = Connection::session().await.unwrap();
+    let (result, ()) = timeout(Duration::from_secs(8), async {
+        tokio::join!(supervise_on(&mut child, conn), async move {
+            assert_eq!(client.read_u8().await.unwrap(), 1);
+            drop(client);
+        })
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert_eq!(state.active().as_str(), "/initial");
 }
