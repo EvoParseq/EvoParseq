@@ -365,7 +365,23 @@ mod tests {
             assert_eq!(pref.value.get(), Value::Disabled);
             assert!(Lease::open(&path, &pref).is_err());
             drop(first);
-            let mut retry = Lease::open(&path, &pref).unwrap();
+            // A concurrent test spawning a process can briefly hold the
+            // inherited descriptor between fork and exec, even with CLOEXEC.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            let mut retry = loop {
+                match Lease::open(&path, &pref) {
+                    Ok(lease) => break lease,
+                    Err(error)
+                        if matches!(
+                            error.downcast_ref::<std::fs::TryLockError>(),
+                            Some(std::fs::TryLockError::WouldBlock)
+                        ) && std::time::Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("Could not reopen recovery file: {error}"),
+                }
+            };
             let restored = retry.restore().unwrap();
             assert_eq!(
                 restored,
