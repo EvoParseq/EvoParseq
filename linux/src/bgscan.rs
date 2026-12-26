@@ -62,7 +62,7 @@ fn command(flatpak: bool, exe: &Path) -> Command {
     } else {
         Command::new(exe)
     };
-    cmd.arg(COMMAND).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.arg(COMMAND);
     cmd
 }
 
@@ -133,7 +133,11 @@ fn spawn(mut cmd: Command, ip: IpAddr) -> std::io::Result<(Child, UnixStream)> {
     };
     owner.write_all(&address.octets())?;
     owner.set_nonblocking(true)?;
-    let child = cmd.stdin(Stdio::from(OwnedFd::from(peer))).spawn()?;
+    let child = cmd
+        .stdin(Stdio::from(OwnedFd::from(peer)))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
     Ok((child, owner))
 }
 
