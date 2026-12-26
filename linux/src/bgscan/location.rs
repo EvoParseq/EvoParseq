@@ -394,7 +394,11 @@ mod tests {
         assert!(lease.begin().is_err());
         assert_eq!(pref.value.get(), Value::Enabled);
         pref.fail.set(false);
-        assert_eq!(lease.restore().unwrap(), b'P');
+        // Both replies were lost. Only the intent survived, even though
+        // the mock applied the rollback. Recovery must not write again.
+        assert_eq!(lease.restore().unwrap(), b'I');
+        assert_eq!(pref.writes.get(), 2);
+        assert_eq!(lease.restore().unwrap(), b'-');
         assert_eq!(pref.value.get(), Value::Enabled);
         assert!(lease.begin().unwrap());
         pref.value.set(Value::Default);
