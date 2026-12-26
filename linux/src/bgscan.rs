@@ -277,20 +277,22 @@ fn run(f: impl Future<Output = Result<()>>) -> Result<()> {
 }
 
 pub fn helper() -> Result<()> {
-    ensure!(
-        run(async { Ok(location::support(ScanSupport::Compatible).await.available()) })?,
-        "Location control unavailable"
-    );
-    serve(evoparseq_core::wifi_interface)
+    serve(evoparseq_core::wifi_interface, true)
 }
 
-fn serve(resolve: impl FnOnce(IpAddr) -> Option<String>) -> Result<()> {
+fn serve(resolve: impl FnOnce(IpAddr) -> Option<String>, combined: bool) -> Result<()> {
     let input = UnixStream::from(std::io::stdin().as_fd().try_clone_to_owned()?);
     input.set_nonblocking(true)?;
     run(async {
         let mut channel = Socket::from_std(input)?;
         let mut bytes = [0; 16];
         timeout(LIMIT, channel.read_exact(&mut bytes)).await??;
+        // The one combined opt-in is all-or-nothing. Failure only declines
+        // the optional guard. Session establishment can continue without it.
+        if combined && !location::support(ScanSupport::Compatible).await.available() {
+            std::io::stdout().write_all(b"U")?;
+            anyhow::bail!("Location control unavailable");
+        }
         let ip = Ipv6Addr::from(bytes).to_canonical();
         if ip == IpAddr::V6(Ipv6Addr::UNSPECIFIED) {
             let _lock = Journal::lock(&path()?)?;

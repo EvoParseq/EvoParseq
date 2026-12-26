@@ -163,6 +163,12 @@ impl<P: Preference> Lease<P> {
         if len == 0 {
             return Ok(b'-');
         }
+        if len == 1 {
+            // Uncommitted intent or a legacy undo with no proof of ownership.
+            self.file.set_len(0)?;
+            self.file.sync_data()?;
+            return Ok(b'P');
+        }
         ensure!(len == 17, "Incomplete location undo");
         self.file.read_exact(&mut record)?;
         ensure!(record[0] == b'T', "Invalid location undo");
@@ -193,18 +199,28 @@ impl<P: Preference> Lease<P> {
         if self.pref.read()? != previous {
             anyhow::bail!("Location changed during preparation");
         }
-        let write = self.pref.set(Value::Disabled);
+        self.file.rewind()?;
+        self.file.write_all(b"?")?;
+        self.file.sync_data()?;
+        if let Err(error) = self.apply() {
+            // Even a failed command could have reached the dconf writer.
+            if self.pref.read()? == Value::Disabled {
+                self.pref.set(previous)?;
+                ensure!(self.pref.read()? == previous, "Rollback unconfirmed");
+            }
+            self.file.set_len(0)?;
+            return Err(error);
+        }
+        Ok(true)
+    }
+
+    fn apply(&mut self) -> Result<()> {
+        self.pref.set(Value::Disabled)?;
         let stamp = self.pref.revision()?;
         ensure!(self.pref.read()? == Value::Disabled, "Pause unconfirmed");
         // Only a confirmed override may re-enable location after a crash.
         // If dconf was rewritten again, preserve the newer user choice.
-        if let Err(error) = self.record(stamp) {
-            if self.pref.revision()? == stamp && self.pref.read()? == Value::Disabled {
-                self.pref.set(previous)?;
-            }
-            return Err(error);
-        }
-        write.map(|()| true)
+        self.record(stamp)
     }
 
     fn record(&mut self, stamp: [u8; 16]) -> Result<()> {
@@ -368,7 +384,7 @@ mod tests {
         let mut lease = Lease::open(&path, &pref).unwrap();
         pref.fail.set(true);
         assert!(lease.begin().is_err());
-        assert!(lease.restore().is_err());
+        assert_eq!(pref.value.get(), Value::Enabled);
         pref.fail.set(false);
         assert_eq!(lease.restore().unwrap(), b'P');
         assert_eq!(pref.value.get(), Value::Enabled);
@@ -376,6 +392,9 @@ mod tests {
         pref.value.set(Value::Default);
         assert_eq!(lease.restore().unwrap(), b'P');
         assert_eq!(pref.value.get(), Value::Default);
+        std::fs::write(&path, b"T").unwrap();
+        assert_eq!(lease.restore().unwrap(), b'P');
+        assert_eq!(lease.restore().unwrap(), b'-');
         std::fs::write(&path, b"wrong").unwrap();
         assert!(lease.begin().is_err());
         assert_eq!(pref.writes.get(), 3);

@@ -223,6 +223,8 @@ impl Settings {
 #[cfg(target_os = "linux")]
 pub const BGSCAN_LABEL: &str = "Reduce Wi-Fi scans and pause location services";
 #[cfg(target_os = "linux")]
+pub const CLEAR_WIFI_GUARD: &str = "Clear saved Wi-Fi preference";
+#[cfg(target_os = "linux")]
 pub const BGSCAN_HELP: &str = "During streaming, this may delay roaming and turns off GNOME location services for all your apps. Previous settings are restored on exit. Other scans can still run.";
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -244,7 +246,7 @@ impl ScanSupport {
     pub fn label(self) -> &'static str {
         match self {
             Self::Checking => "Checking Wi-Fi support…",
-            Self::NoGeoClue => "GeoClue is not running or cannot be reached.",
+            Self::NoGeoClue => "GeoClue is unavailable on the system bus.",
             Self::NoLocationSetting => "Cannot verify the GNOME location setting or its settings service.",
             Self::Managed => "NetworkManager will reconnect Wi-Fi before streaming and on exit. This interrupts other apps and disables roaming. The current Wi-Fi key is reused in memory only.",
             Self::Compatible => {

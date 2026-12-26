@@ -414,17 +414,16 @@ async fn supervise_on(channel: &mut Socket, conn: Connection) -> Result<()> {
         let selected = active.as_ref().context("Missing activation")?;
         let mut eof = [0];
         tokio::select! {
-            _=channel.read(&mut eof)=> Ok(()),
-            result=timeout(WAIT,route.ready(&bus,selected,true))=>async {
-                result??;
-                timeout(LIMIT,route.verify_pin(&bus, selected)).await??;
-                let _location = super::location::pause().await?;
-                timeout(LIMIT,channel.write_all(&[1])).await??;
-                confirmed=true;
-                channel.read(&mut eof).await?;
-                Ok::<_,anyhow::Error>(())
-            }.await
+            _=channel.read(&mut eof)=> return Ok::<_,anyhow::Error>(()),
+            result=timeout(WAIT,route.ready(&bus,selected,true))=>result??,
         }
+        timeout(LIMIT,route.verify_pin(&bus, selected)).await??;
+        ensure!(matches!(channel.try_read(&mut eof), Err(e) if e.kind()==std::io::ErrorKind::WouldBlock), "Session ended");
+        let _location = super::location::pause().await?;
+        timeout(LIMIT,channel.write_all(&[1])).await??;
+        confirmed=true;
+        channel.read(&mut eof).await?;
+        Ok(())
     }
     .await;
     if let Some(uuid) = issued {

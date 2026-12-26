@@ -184,10 +184,13 @@ fn guard_child() {
         Ok(())
     })
     .unwrap();
-    serve(|addr| {
-        assert_eq!(addr, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
-        Some("wifi".into())
-    })
+    serve(
+        |addr| {
+            assert_eq!(addr, IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+            Some("wifi".into())
+        },
+        false,
+    )
     .unwrap();
 }
 
