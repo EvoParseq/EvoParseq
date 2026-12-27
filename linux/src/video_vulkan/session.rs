@@ -616,27 +616,15 @@ impl Session {
                 .bind_video_session_memory(resources.session, &bindings)?
         };
         if direct {
-            ensure!(
-                decode_caps
-                    .flags
-                    .contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT),
-                "no independent decode output"
-            );
-            resources.surfaces.distinct = true;
-            let formats = unsafe {
+            validate_export(decode_caps.flags, pixel, || unsafe {
                 crate::video_profile::formats(
                     &video,
                     context.physical,
                     &profile,
                     vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
-                )?
-            };
-            ensure!(
-                formats.iter().any(|f| f.format == pixel
-                    && f.image_type == vk::ImageType::TYPE_2D
-                    && f.image_tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT),
-                "no video DMA-BUF layout"
-            );
+                )
+            })?;
+            resources.surfaces.distinct = true;
             self.direct = Some(super::direct::Pool::new(
                 context,
                 profile,
@@ -699,24 +687,23 @@ impl Session {
                     .tiling(vk::ImageTiling::OPTIMAL)
                     .usage(usage);
                 let export = output && direct;
-                let modifiers = [self.direct.as_ref().map_or(0, |p| p.modifier)];
-                let mut tiling = vk::ImageDrmFormatModifierListCreateInfoEXT::default()
-                    .drm_format_modifiers(&modifiers);
-                let mut external = vk::ExternalMemoryImageCreateInfo::default()
-                    .handle_types(super::direct::HANDLE);
-                if export {
-                    info = info
-                        .usage(vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR)
-                        .flags(vk::ImageCreateFlags::empty())
-                        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
-                        .push_next(&mut tiling)
-                        .push_next(&mut external);
-                } else if graphics_family != context.decode_family {
-                    info = info
-                        .sharing_mode(vk::SharingMode::CONCURRENT)
-                        .queue_family_indices(&families);
-                }
-                let image = unsafe { raw.create_image(&info, None)? };
+                let image = if export {
+                    with_export_image(
+                        info,
+                        self.direct
+                            .as_ref()
+                            .context("missing display pool")?
+                            .modifier,
+                        |descriptor| unsafe { raw.create_image(descriptor, None) },
+                    )?
+                } else {
+                    if graphics_family != context.decode_family {
+                        info = info
+                            .sharing_mode(vk::SharingMode::CONCURRENT)
+                            .queue_family_indices(&families);
+                    }
+                    unsafe { raw.create_image(&info, None)? }
+                };
                 let mut allocation = Image {
                     context: context.clone(),
                     image,
@@ -724,19 +711,19 @@ impl Session {
                     view: vk::ImageView::null(),
                 };
                 let requirement = unsafe { raw.get_image_memory_requirements(image) };
-                let mut alloc = vk::MemoryAllocateInfo::default()
+                let alloc = vk::MemoryAllocateInfo::default()
                     .allocation_size(requirement.size)
                     .memory_type_index(context.memory_type(
                         requirement.memory_type_bits,
                         vk::MemoryPropertyFlags::DEVICE_LOCAL,
                     )?);
-                let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
-                let mut handle =
-                    vk::ExportMemoryAllocateInfo::default().handle_types(super::direct::HANDLE);
-                if export {
-                    alloc = alloc.push_next(&mut dedicated).push_next(&mut handle);
-                }
-                let memory = unsafe { raw.allocate_memory(&alloc, None)? };
+                let memory = if export {
+                    with_export_memory(alloc, image, |descriptor| unsafe {
+                        raw.allocate_memory(descriptor, None)
+                    })?
+                } else {
+                    unsafe { raw.allocate_memory(&alloc, None)? }
+                };
                 allocation.memory = memory;
                 unsafe { raw.bind_image_memory(image, memory, 0)? };
                 let mut view_usage = vk::ImageViewUsageCreateInfo::default()
@@ -1739,4 +1726,99 @@ fn direct_failure_does_not_repeat_or_override_normal_rendering() {
         ))
         .is_err()
     );
+}
+
+fn validate_export(
+    flags: vk::VideoDecodeCapabilityFlagsKHR,
+    pixel: vk::Format,
+    formats: impl FnOnce() -> Result<Vec<vk::VideoFormatPropertiesKHR<'static>>>,
+) -> Result<()> {
+    ensure!(
+        flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT),
+        "no independent decode output"
+    );
+    ensure!(
+        formats()?.iter().any(|f| f.format == pixel
+            && f.image_type == vk::ImageType::TYPE_2D
+            && f.image_tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT
+            && f.image_usage_flags
+                .contains(vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR)),
+        "no video DMA-BUF layout"
+    );
+    Ok(())
+}
+// Keep the pNext data alive until the synchronous Vulkan call returns.
+fn with_export_image<T>(
+    info: vk::ImageCreateInfo<'_>,
+    modifier: u64,
+    create: impl FnOnce(&vk::ImageCreateInfo<'_>) -> T,
+) -> T {
+    let modifiers = [modifier];
+    let mut tiling =
+        vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(&modifiers);
+    let mut external =
+        vk::ExternalMemoryImageCreateInfo::default().handle_types(super::direct::HANDLE);
+    create(
+        &info
+            .usage(vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR)
+            .flags(vk::ImageCreateFlags::empty())
+            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+            .push_next(&mut tiling)
+            .push_next(&mut external),
+    )
+}
+fn with_export_memory<T>(
+    alloc: vk::MemoryAllocateInfo<'_>,
+    image: vk::Image,
+    allocate: impl FnOnce(&vk::MemoryAllocateInfo<'_>) -> T,
+) -> T {
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+    let mut handle = vk::ExportMemoryAllocateInfo::default().handle_types(super::direct::HANDLE);
+    allocate(&alloc.push_next(&mut dedicated).push_next(&mut handle))
+}
+#[test]
+fn export_requires_independent_matching_video_surfaces() {
+    let distinct = vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT;
+    let format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
+    let supported = vk::VideoFormatPropertiesKHR::default()
+        .format(format)
+        .image_type(vk::ImageType::TYPE_2D)
+        .image_tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+        .image_usage_flags(vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR);
+    assert!(validate_export(Default::default(), format, || panic!()).is_err());
+    assert!(validate_export(distinct, format, || anyhow::bail!("driver error")).is_err());
+    for bad in [
+        supported.format(vk::Format::UNDEFINED),
+        supported.image_type(vk::ImageType::TYPE_3D),
+        supported.image_tiling(vk::ImageTiling::OPTIMAL),
+        supported.image_usage_flags(vk::ImageUsageFlags::SAMPLED),
+    ] {
+        assert!(validate_export(distinct, format, || Ok(vec![bad])).is_err());
+        validate_export(distinct, format, || Ok(vec![bad, supported])).unwrap();
+    }
+}
+#[test]
+fn dma_buf_allocation_preserves_image_parameters_and_memory_requirements() {
+    let base = vk::ImageCreateInfo::default()
+        .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
+        .usage(vk::ImageUsageFlags::SAMPLED)
+        .array_layers(1)
+        .mip_levels(1);
+    let result = with_export_image(base, 42, |d| {
+        assert_eq!(d.array_layers, 1);
+        assert!(d.usage == vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR);
+        assert!(d.flags.is_empty());
+        assert!(d.tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT);
+        assert!(!d.p_next.is_null());
+        vk::Result::ERROR_FORMAT_NOT_SUPPORTED
+    });
+    assert!(result == vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
+    let alloc = vk::MemoryAllocateInfo::default()
+        .allocation_size(4096)
+        .memory_type_index(3);
+    with_export_memory(alloc, vk::Image::null(), |d| {
+        assert!(!d.p_next.is_null());
+        assert_eq!(d.allocation_size, 4096);
+        assert_eq!(d.memory_type_index, 3);
+    });
 }

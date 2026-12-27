@@ -1874,6 +1874,88 @@ fn av1_preparation_is_optional_and_never_locks_the_input_queue_during_setup() {
     assert_eq!(prepare_av1(&shared, true, skip), None);
 }
 
+#[cfg(evoparseq_product)]
+fn direct_output<T>(
+    requested: bool,
+    compute: bool,
+    full_chroma: bool,
+    synthetic: bool,
+    create: impl FnOnce() -> anyhow::Result<T>,
+    configure: impl FnOnce() -> Result<()>,
+) -> Result<Option<T>> {
+    if !requested || compute || full_chroma || synthetic {
+        return Ok(None);
+    }
+    let presenter = create().map_err(|_| unavailable("video-direct-manager"))?;
+    configure()?;
+    Ok(Some(presenter))
+}
+#[cfg(evoparseq_product)]
+fn request_displayable(output: windows::core::Result<IMFAttributes>) -> Result<()> {
+    let attributes = api("video-direct-attributes", output)?;
+    // SAFETY: the live output attributes belong to this decoder thread.
+    api("video-direct-allocate", unsafe {
+        attributes.SetUINT32(&MF_SA_D3D11_ALLOCATE_DISPLAYABLE_RESOURCES, 1)
+    })
+}
+#[cfg(all(test, evoparseq_product))]
+#[test]
+fn direct_allocation_is_opt_in_and_only_changes_the_decoder_output() {
+    for (enabled, compute, full, probe) in [
+        (false, false, false, false),
+        (true, true, false, false),
+        (true, false, true, false),
+        (true, false, false, true),
+    ] {
+        let skipped =
+            direct_output::<()>(enabled, compute, full, probe, || panic!(), || panic!()).unwrap();
+        assert!(skipped.is_none());
+    }
+    let missing = direct_output::<()>(
+        true,
+        false,
+        false,
+        false,
+        || anyhow::bail!("no presenter"),
+        || panic!(),
+    )
+    .unwrap_err();
+    assert_eq!(missing.stage, "video-direct-manager");
+    let lease = std::rc::Rc::new(());
+    let failure = direct_output(
+        true,
+        false,
+        false,
+        false,
+        || Ok(lease.clone()),
+        || {
+            request_displayable(Err(windows::core::Error::from_hresult(
+                windows::core::HRESULT(0x80004005u32 as i32),
+            )))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(failure.stage, "video-direct-attributes");
+    assert_eq!(std::rc::Rc::strong_count(&lease), 1);
+    // SAFETY: isolated attribute store with matching MF/COM lifetime on this thread.
+    unsafe {
+        let _runtime = Runtime::start().unwrap();
+        let attributes: IMFAttributes = MFCreateMediaType().unwrap().cast().unwrap();
+        let key = &MF_SA_D3D11_ALLOCATE_DISPLAYABLE_RESOURCES;
+        assert!(attributes.GetUINT32(key).is_err());
+        let shown = direct_output(
+            true,
+            false,
+            false,
+            false,
+            || Ok(7),
+            || request_displayable(Ok(attributes.clone())),
+        )
+        .unwrap();
+        assert_eq!(shown, Some(7));
+        assert_eq!(attributes.GetUINT32(key).unwrap(), 1);
+    }
+}
 struct Runtime;
 impl Runtime {
     unsafe fn start() -> Result<Self> {
@@ -2494,15 +2576,14 @@ impl Session {
                 })
             };
             if hardware.is_some() {
-                let direct =
-                    if _zero_copy && !compute && !request.full_chroma && !verify_synthetic_pixels {
-                        Some(
-                            crate::direct_output::Presenter::new(&renderer.device, hwnd)
-                                .map_err(|_| unavailable("video-direct-manager"))?,
-                        )
-                    } else {
-                        None
-                    };
+                let direct = direct_output(
+                    _zero_copy,
+                    compute,
+                    request.full_chroma,
+                    verify_synthetic_pixels,
+                    || crate::direct_output::Presenter::new(&renderer.device, hwnd),
+                    || Ok(()),
+                )?;
                 let zero_copy_status = direct
                     .as_ref()
                     .map(|_| "Starting".to_string())
@@ -2588,21 +2669,14 @@ impl Session {
             decoder.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize),
         )?;
         #[cfg(evoparseq_product)]
-        let direct = if _zero_copy && !compute && !request.full_chroma && !verify_synthetic_pixels {
-            let presenter = crate::direct_output::Presenter::new(&renderer.device, hwnd)
-                .map_err(|_| unavailable("video-direct-manager"))?;
-            let attributes = api(
-                "video-direct-attributes",
-                decoder.GetOutputStreamAttributes(0),
-            )?;
-            api(
-                "video-direct-allocate",
-                attributes.SetUINT32(&MF_SA_D3D11_ALLOCATE_DISPLAYABLE_RESOURCES, 1),
-            )?;
-            Some(presenter)
-        } else {
-            None
-        };
+        let direct = direct_output(
+            _zero_copy,
+            compute,
+            request.full_chroma,
+            verify_synthetic_pixels,
+            || crate::direct_output::Presenter::new(&renderer.device, hwnd),
+            || request_displayable(decoder.GetOutputStreamAttributes(0)),
+        )?;
         #[cfg(evoparseq_product)]
         let zero_copy_status = direct.as_ref().map(|_| String::from("Starting"));
         let input = api("video-input-type-create", MFCreateMediaType())?;

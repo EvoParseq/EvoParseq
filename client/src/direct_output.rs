@@ -360,9 +360,9 @@ pub(crate) fn record_present(s: &mut crate::video_output::Snapshot, shown: bool,
     } else {
         "Active · NV12"
     };
+    s.renderer = Some("Original decoder surface");
+    s.presentation_mode = Some("Windows Presentation API");
     if s.zero_copy_status.as_deref() != Some(label) {
-        s.renderer = Some("Original decoder surface");
-        s.presentation_mode = Some("Windows Presentation API");
         s.zero_copy_status = Some(label.into());
     }
 }
@@ -439,7 +439,14 @@ fn direct_stats_require_a_successful_present() {
             let before = s.frames_presented;
             record_decode(&mut s, size, ten, std::time::Duration::from_millis(1));
             let actual = submit_surface(&t, 0, ten, None, None, size, |_| Ok(shown)).unwrap();
+            s.renderer = None;
+            s.presentation_mode = None;
             record_present(&mut s, actual, ten);
+            assert_eq!(s.renderer, shown.then_some("Original decoder surface"));
+            assert_eq!(
+                s.presentation_mode,
+                shown.then_some("Windows Presentation API")
+            );
             assert_eq!(s.frames_presented, before + u64::from(shown));
             if before == 0 && !shown {
                 assert!(s.zero_copy_status.is_none());
