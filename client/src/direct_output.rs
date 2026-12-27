@@ -37,10 +37,10 @@ pub(crate) enum Lease {
         _surface: crate::amf_decode::Owned<evoparseq_native_decode_sys::amf::AMFSurface>,
     },
 }
-struct Slot {
-    resource: ID3D11Texture2D,
-    buffer: IPresentationBuffer,
-    sample: Option<Lease>,
+struct Slot<T, B, L> {
+    resource: T,
+    buffer: B,
+    sample: Option<L>,
 }
 pub struct Presenter {
     manager: IPresentationManager,
@@ -50,7 +50,7 @@ pub struct Presenter {
     _visual: IDCompositionVisual2,
     _content: IUnknown,
     _handle: OwnedHandle,
-    buffers: Vec<Slot>,
+    buffers: Vec<Slot<ID3D11Texture2D, IPresentationBuffer, Lease>>,
 }
 impl Presenter {
     pub fn new(device: &ID3D11Device, hwnd: HWND) -> Result<Self> {
@@ -109,34 +109,15 @@ impl Presenter {
         let (target, transform) = layout(source, client)?;
         // SAFETY: all objects live on the decoder worker. Never wait on the compositor.
         unsafe {
-            let mut held = 0;
-            for slot in &mut self.buffers {
-                if slot.sample.is_some() {
-                    if slot.buffer.IsAvailable()? != 0 {
-                        slot.sample = None;
-                    } else {
-                        held += 1;
-                    }
-                }
-            }
-            if held >= 2 {
+            let Some(slot) = reserve(
+                &mut self.buffers,
+                texture,
+                |buffer| Ok(buffer.IsAvailable()? != 0),
+                |t| Ok(self.manager.AddBufferFromResource(t)?),
+            )?
+            else {
                 return Ok(false);
-            }
-            let slot = if let Some(index) = self.buffers.iter().position(|v| &v.resource == texture)
-            {
-                &mut self.buffers[index]
-            } else {
-                ensure!(self.buffers.len() < 31, "decoder pool changed");
-                self.buffers.push(Slot {
-                    resource: texture.clone(),
-                    buffer: self.manager.AddBufferFromResource(texture)?,
-                    sample: None,
-                });
-                self.buffers.last_mut().unwrap()
             };
-            if slot.sample.is_some() {
-                return Ok(false);
-            }
             self.surface.SetSourceRect(&source)?;
             self.surface.SetColorSpace(space)?;
             self.surface.SetLetterboxingMargins(
@@ -291,4 +272,195 @@ fn crop_scaling_and_letterbox_match_the_client_pointer_viewport() {
     assert!(layout(rect, (0, 0)).is_err());
     assert!(layout(RECT::default(), (1, 1)).is_err());
     assert!(layout(RECT { left: -1, ..rect }, (1, 1)).is_err());
+}
+
+fn reserve<'a, T: PartialEq + Clone, B, L>(
+    slots: &'a mut Vec<Slot<T, B, L>>,
+    texture: &T,
+    mut available: impl FnMut(&B) -> Result<bool>,
+    register: impl FnOnce(&T) -> Result<B>,
+) -> Result<Option<&'a mut Slot<T, B, L>>> {
+    let mut held = 0;
+    for slot in slots.iter_mut() {
+        if slot.sample.is_some() {
+            if available(&slot.buffer)? {
+                slot.sample = None;
+            } else {
+                held += 1;
+            }
+        }
+    }
+    if held >= 2 {
+        return Ok(None);
+    }
+    if let Some(i) = slots.iter().position(|v| &v.resource == texture) {
+        let s = &mut slots[i];
+        return Ok(if s.sample.is_none() { Some(s) } else { None });
+    }
+    ensure!(slots.len() < 31, "decoder pool changed");
+    slots.push(Slot {
+        resource: texture.clone(),
+        buffer: register(texture)?,
+        sample: None,
+    });
+    Ok(slots.last_mut())
+}
+
+pub(crate) fn submit_surface(
+    desc: &D3D11_TEXTURE2D_DESC,
+    index: u32,
+    hdr: bool,
+    matrix: Option<u32>,
+    range: Option<u32>,
+    size: (u32, u32),
+    submit: impl FnOnce(DXGI_COLOR_SPACE_TYPE) -> Result<bool>,
+) -> Result<bool> {
+    let space = color_space(desc, index, hdr, matrix, range);
+    let result = match space {
+        Some(s) if size.0 > 0 && size.1 > 0 => submit(s),
+        Some(_) => Ok(false),
+        None => Err(anyhow::anyhow!(
+            "decoder texture cannot be displayed directly"
+        )),
+    };
+    result.inspect_err(|error| {
+        log::warn!("direct presentation failed: {error}");
+        crate::event_log::record(
+            "INFO",
+            "native_direct_rejected",
+            serde_json::json!({
+                "flags":desc.MiscFlags,"bind":desc.BindFlags,"displayable":space.is_some()
+            }),
+        );
+    })
+}
+pub(crate) fn record_decode(
+    s: &mut crate::video_output::Snapshot,
+    size: (u32, u32),
+    ten: bool,
+    elapsed: std::time::Duration,
+) {
+    s.frames_decoded += 1;
+    s.gpu_surface_output = true;
+    s.d3d11_decoder_surface = Some(true);
+    s.width = Some(size.0);
+    s.height = Some(size.1);
+    s.decoded_bit_depth = Some(if ten { 10 } else { 8 });
+    s.decoded_chroma = Some("4:2:0");
+    s.local_timing.decoder_residence.record(elapsed);
+}
+pub(crate) fn record_present(s: &mut crate::video_output::Snapshot, shown: bool, ten: bool) {
+    if !shown {
+        s.presentations_busy += 1;
+        return;
+    }
+    s.frames_presented += 1;
+    let label = if ten {
+        "Active · P010"
+    } else {
+        "Active · NV12"
+    };
+    if s.zero_copy_status.as_deref() != Some(label) {
+        s.renderer = Some("Original decoder surface");
+        s.presentation_mode = Some("Windows Presentation API");
+        s.zero_copy_status = Some(label.into());
+    }
+}
+
+#[test]
+fn leases_are_retained_until_available_and_registration_is_bounded() {
+    use std::rc::Rc;
+    let lease = Rc::new(());
+    let mut pool = Vec::new();
+    for i in [0, 1] {
+        reserve(&mut pool, &i, |_| Ok(false), |t| Ok(*t))
+            .unwrap()
+            .unwrap()
+            .sample = Some(lease.clone());
+        assert!(reserve(&mut pool, &i, |_| Ok(false), |_| panic!())
+            .unwrap()
+            .is_none());
+    }
+    assert_eq!(Rc::strong_count(&lease), 3);
+    assert!(reserve(&mut pool, &2, |_| Ok(false), |_| panic!())
+        .unwrap()
+        .is_none());
+    assert!(reserve(
+        &mut pool,
+        &0,
+        |_| anyhow::bail!("device lost"),
+        |_| panic!()
+    )
+    .is_err());
+    let slot = reserve(&mut pool, &0, |id| Ok(*id == 0), |_| panic!())
+        .unwrap()
+        .unwrap();
+    assert_eq!(slot.resource, 0);
+    assert_eq!(Rc::strong_count(&lease), 2);
+    assert!(reserve(
+        &mut pool,
+        &2,
+        |_| Ok(true),
+        |_| anyhow::bail!("registration failed")
+    )
+    .is_err());
+    assert_eq!(pool.len(), 2);
+    assert_eq!(Rc::strong_count(&lease), 1);
+    for id in 2..31 {
+        assert!(reserve(&mut pool, &id, |_| panic!(), |v| Ok(*v))
+            .unwrap()
+            .is_some());
+    }
+    assert!(reserve(&mut pool, &31, |_| panic!(), |_| panic!()).is_err());
+    assert!(reserve(&mut pool, &30, |_| panic!(), |_| panic!())
+        .unwrap()
+        .is_some());
+}
+#[test]
+fn direct_stats_require_a_successful_present() {
+    let mut s = crate::video_output::Snapshot::default();
+    let mut t = D3D11_TEXTURE2D_DESC {
+        Format: DXGI_FORMAT_NV12,
+        ArraySize: 1,
+        MipLevels: 1,
+        BindFlags: D3D11_BIND_DECODER.0 as u32,
+        MiscFlags: D3D11_RESOURCE_MISC_SHARED_DISPLAYABLE.0 as u32,
+        ..Default::default()
+    };
+    t.SampleDesc.Count = 1;
+    let size = (1920, 1080);
+    for ten in [false, true] {
+        t.Format = if ten {
+            DXGI_FORMAT_P010
+        } else {
+            DXGI_FORMAT_NV12
+        };
+        for shown in [false, true, true] {
+            let before = s.frames_presented;
+            record_decode(&mut s, size, ten, std::time::Duration::from_millis(1));
+            let actual = submit_surface(&t, 0, ten, None, None, size, |_| Ok(shown)).unwrap();
+            record_present(&mut s, actual, ten);
+            assert_eq!(s.frames_presented, before + u64::from(shown));
+            if before == 0 && !shown {
+                assert!(s.zero_copy_status.is_none());
+            }
+            if shown {
+                assert_eq!(
+                    s.zero_copy_status.as_deref(),
+                    Some(if ten {
+                        "Active · P010"
+                    } else {
+                        "Active · NV12"
+                    })
+                );
+            }
+        }
+        assert!(!submit_surface(&t, 0, ten, None, None, (0, 1), |_| panic!()).unwrap());
+        assert!(submit_surface(&t, 1, ten, None, None, size, |_| panic!()).is_err());
+        assert!(submit_surface(&t, 0, ten, None, None, size, |_| anyhow::bail!("lost")).is_err());
+    }
+    assert_eq!(s.frames_decoded, 6);
+    assert_eq!(s.presentations_busy, 2);
+    assert_eq!(s.decoded_bit_depth, Some(10));
+    assert_eq!((s.width, s.height), (Some(1920), Some(1080)));
 }

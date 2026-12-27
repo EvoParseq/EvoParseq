@@ -120,21 +120,55 @@ impl Pool {
         ten: bool,
     ) -> Result<Self> {
         let connection = c.direct.as_ref().context("missing display")?;
+        Self::negotiate(
+            connection,
+            ten,
+            pixel,
+            profile,
+            |values| {
+                let mut mods = vk::DrmFormatModifierPropertiesListEXT::default();
+                if !values.is_empty() {
+                    mods = mods.drm_format_modifier_properties(values);
+                }
+                unsafe {
+                    c.instance.get_physical_device_format_properties2(
+                        c.physical,
+                        pixel,
+                        &mut vk::FormatProperties2::default().push_next(&mut mods),
+                    )
+                };
+                mods.drm_format_modifier_count as usize
+            },
+            |info, props| unsafe {
+                c.instance
+                    .get_physical_device_image_format_properties2(
+                        c.physical,
+                        info,
+                        &mut vk::ImageFormatProperties2::default().push_next(props),
+                    )
+                    .is_ok()
+            },
+        )
+    }
+    fn negotiate(
+        connection: &Connection,
+        ten: bool,
+        pixel: vk::Format,
+        profile: vk::VideoProfileInfoKHR<'_>,
+        mut query: impl FnMut(&mut [vk::DrmFormatModifierPropertiesEXT]) -> usize,
+        mut check: impl FnMut(
+            &vk::PhysicalDeviceImageFormatInfo2<'_>,
+            &mut vk::ExternalImageFormatProperties<'_>,
+        ) -> bool,
+    ) -> Result<Self> {
         let mut result = Self::connect(connection, ten)?;
-        // Only explicit modifiers with the exact codec profile and external handle support.
         let usage = vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR;
-        let mut mods = vk::DrmFormatModifierPropertiesListEXT::default();
-        let query = |mods: &mut vk::DrmFormatModifierPropertiesListEXT<'_>| unsafe {
-            c.instance.get_physical_device_format_properties2(
-                c.physical,
-                pixel,
-                &mut vk::FormatProperties2::default().push_next(mods),
-            )
-        };
-        query(&mut mods);
-        let mut values = vec![Default::default(); mods.drm_format_modifier_count as usize];
-        mods = mods.drm_format_modifier_properties(&mut values);
-        query(&mut mods);
+        let count = query(&mut []);
+        ensure!(count > 0, "no modifiers");
+        let mut values = vec![Default::default(); count];
+        let written = query(&mut values);
+        ensure!(written <= count, "modifier count changed");
+        values.truncate(written);
         result.choose(&values, |modifier| {
             let profiles = [profile];
             let mut list = vk::VideoProfileListInfoKHR::default().profiles(&profiles);
@@ -151,14 +185,7 @@ impl Pool {
                 .push_next(&mut external)
                 .push_next(&mut list);
             let mut props = vk::ExternalImageFormatProperties::default();
-            let ok = unsafe {
-                c.instance.get_physical_device_image_format_properties2(
-                    c.physical,
-                    &info,
-                    &mut vk::ImageFormatProperties2::default().push_next(&mut props),
-                )
-            };
-            ok.is_ok()
+            check(&info, &mut props)
                 && props
                     .external_memory_properties
                     .external_memory_features

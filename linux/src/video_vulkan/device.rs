@@ -376,20 +376,7 @@ unsafe fn create_on(
             .any(|e| unsafe { CStr::from_ptr(e.extension_name.as_ptr()) == name })
     };
     let mut required = hal_adapter.required_device_extensions(features);
-    let export = [
-        ash::khr::external_memory_fd::NAME,
-        ash::ext::external_memory_dma_buf::NAME,
-        ash::ext::image_drm_format_modifier::NAME,
-        ash::ext::queue_family_foreign::NAME,
-    ];
-    let export_enabled = direct && export.into_iter().all(available);
-    if export_enabled {
-        for ext in export {
-            if !required.contains(&ext) {
-                required.push(ext);
-            }
-        }
-    }
+    let export_enabled = enable_export(direct, &mut required, available);
     for extension in [
         ash::khr::video_queue::NAME,
         ash::khr::video_decode_queue::NAME,
@@ -617,4 +604,43 @@ fn codec_available(
         },
         format,
     )
+}
+
+fn enable_export(
+    direct: bool,
+    required: &mut Vec<&'static CStr>,
+    available: impl Fn(&CStr) -> bool,
+) -> bool {
+    let export = [
+        ash::khr::external_memory_fd::NAME,
+        ash::ext::external_memory_dma_buf::NAME,
+        ash::ext::image_drm_format_modifier::NAME,
+        ash::ext::queue_family_foreign::NAME,
+    ];
+    let export_enabled = direct && export.into_iter().all(available);
+    if export_enabled {
+        for ext in export {
+            if !required.contains(&ext) {
+                required.push(ext);
+            }
+        }
+    }
+    export_enabled
+}
+#[test]
+fn export_extensions_are_optional_atomic_and_idempotent() {
+    let mut required = vec![ash::khr::external_memory_fd::NAME];
+    assert!(!enable_export(false, &mut required, |_| panic!()));
+    assert_eq!(required.len(), 1);
+    let mut all = Vec::new();
+    assert!(enable_export(true, &mut all, |_| true));
+    assert_eq!(all.len(), 4);
+    for missing in &all {
+        assert!(!enable_export(true, &mut required, |name| name != *missing));
+        assert_eq!(required.len(), 1);
+    }
+    for _ in 0..2 {
+        assert!(enable_export(true, &mut required, |_| true));
+        assert_eq!(required, all);
+    }
 }

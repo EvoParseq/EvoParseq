@@ -784,6 +784,63 @@ impl Drop for Pipeline {
     }
 }
 
+// Only a requested direct session can retry startup. A second attempt
+// always restores the original vendor policy and never reuses a prepared decoder.
+fn open_output<T, E>(
+    direct: bool,
+    vendor: bool,
+    mf_surface: bool,
+    mut create: impl FnMut(bool, bool) -> std::result::Result<T, E>,
+    fallback: impl FnOnce(),
+) -> std::result::Result<T, E> {
+    let first = create(vendor && !mf_surface, direct);
+    if cfg!(evoparseq_product) && direct && first.is_err() {
+        fallback();
+        create(vendor, false)
+    } else {
+        first
+    }
+}
+#[cfg(all(test, evoparseq_product))]
+#[test]
+fn direct_open_retries_only_the_failed_request() {
+    for vendor in [true, false] {
+        for mf in [true, false] {
+            for requested in [true, false] {
+                for fail in [true, false] {
+                    let mut attempts = Vec::new();
+                    let mut fallback = false;
+                    let result = open_output(
+                        requested,
+                        vendor,
+                        mf,
+                        |v, d| {
+                            attempts.push((v, d));
+                            if fail && attempts.len() == 1 {
+                                Err(1)
+                            } else {
+                                Ok(())
+                            }
+                        },
+                        || fallback = true,
+                    );
+                    assert_eq!(attempts[0], (vendor && !mf, requested));
+                    assert_eq!(fallback, requested && fail);
+                    if fallback {
+                        assert_eq!(attempts[1], (vendor, false));
+                        assert_eq!(attempts.len(), 2);
+                    } else {
+                        assert_eq!(attempts.len(), 1);
+                    }
+                    assert_eq!(result.is_err(), fail && !requested);
+                }
+            }
+        }
+    }
+    let failure: std::result::Result<(), _> =
+        open_output(true, true, false, |_, direct| Err(direct), || {});
+    assert_eq!(failure, Err(false));
+}
 fn update(shared: &Shared, f: impl FnOnce(&mut Snapshot)) {
     f(&mut shared.0.lock().unwrap_or_else(|e| e.into_inner()).report);
 }
@@ -1303,44 +1360,26 @@ fn run(
                 continue;
             }
             let setup_started = Instant::now();
-            let created = unsafe {
-                Session::create(
-                    HWND(hwnd as *mut _),
-                    (verify_synthetic_pixels, window.as_ref()),
-                    preferred_gpu,
-                    (frame.codec, &frame.bytes, prepared.take()),
-                    hevc,
-                    surface_generation,
-                    (
-                        !vendor_failed && !verify_synthetic_pixels && !try_mf_surface,
-                        zero_requested && !zero_failed && frame.rotation == 0,
-                        presentation_mode,
-                    ),
-                )
-            };
-            #[cfg(evoparseq_product)]
-            let created =
-                if created.is_err() && zero_requested && !zero_failed && frame.rotation == 0 {
+            let created = open_output(
+                zero_requested && !zero_failed && frame.rotation == 0,
+                !vendor_failed && !verify_synthetic_pixels,
+                try_mf_surface,
+                |vendor, direct| unsafe {
+                    Session::create(
+                        HWND(hwnd as *mut _),
+                        (verify_synthetic_pixels, window.as_ref()),
+                        preferred_gpu,
+                        (frame.codec, &frame.bytes, prepared.take()),
+                        hevc,
+                        surface_generation,
+                        (vendor, direct, presentation_mode),
+                    )
+                },
+                || {
                     zero_failed = true;
                     zero_fallback = Some("Unavailable on this decoder".into());
-                    unsafe {
-                        Session::create(
-                            HWND(hwnd as *mut _),
-                            (verify_synthetic_pixels, window.as_ref()),
-                            preferred_gpu,
-                            (frame.codec, &frame.bytes, None),
-                            hevc,
-                            surface_generation,
-                            (
-                                !vendor_failed && !verify_synthetic_pixels,
-                                false,
-                                presentation_mode,
-                            ),
-                        )
-                    }
-                } else {
-                    created
-                };
+                },
+            );
             let mut native = match created {
                 Ok(native) => native,
                 Err(error)
@@ -2868,57 +2907,26 @@ impl Session {
                         presentation_error = Some(e);
                         anyhow::anyhow!("viewport unavailable")
                     })?;
-                    let space =
-                        crate::direct_output::color_space(&desc, 0, renderer.hdr, None, Some(2));
-                    let result = match space {
-                        Some(space) if size.0 > 0 && size.1 > 0 => {
-                            direct.submit(lease, texture, source, size, space)
-                        }
-                        Some(_) => Ok(false),
-                        None => Err(anyhow::anyhow!(
-                            "decoder texture cannot be displayed directly"
-                        )),
-                    };
-                    let shown = result.inspect_err(|_| {
-                        crate::event_log::record(
-                            "INFO",
-                            "native_direct_rejected",
-                            serde_json::json!({
-                                "flags": desc.MiscFlags,
-                                "bind": desc.BindFlags,
-                                "displayable": space.is_some()
-                            }),
-                        );
+                    let shown = crate::direct_output::submit_surface(
+                        &desc,
+                        0,
+                        renderer.hdr,
+                        None,
+                        Some(2),
+                        size,
+                        |space| direct.submit(lease, texture, source, size, space),
+                    )
+                    .inspect_err(|_| {
                         presentation_error = Some(unavailable("video-zero-copy-process"));
                     })?;
                     update(shared, |s| {
-                        s.frames_decoded += 1;
-                        s.gpu_surface_output = true;
-                        s.d3d11_decoder_surface = Some(true);
-                        s.width = Some(width);
-                        s.height = Some(height);
-                        s.decoded_bit_depth = Some(if self.ten_bit { 10 } else { 8 });
-                        s.decoded_chroma = Some("4:2:0");
-                        s.local_timing
-                            .decoder_residence
-                            .record(ready.duration_since(start));
-                        if shown {
-                            s.frames_presented += 1;
-                            if s.renderer != Some("Original decoder surface") {
-                                s.renderer = Some("Original decoder surface");
-                                s.presentation_mode = Some("Windows Presentation API");
-                                s.zero_copy_status = Some(
-                                    if self.ten_bit {
-                                        "Active · P010"
-                                    } else {
-                                        "Active · NV12"
-                                    }
-                                    .into(),
-                                );
-                            }
-                        } else {
-                            s.presentations_busy += 1;
-                        }
+                        crate::direct_output::record_decode(
+                            s,
+                            (width, height),
+                            self.ten_bit,
+                            ready.duration_since(start),
+                        );
+                        crate::direct_output::record_present(s, shown, self.ten_bit);
                     });
                     if shown {
                         window.set_video_ready_for(generation, true);
@@ -3361,57 +3369,36 @@ impl Session {
                     update(shared, |s| s.display_updates_skipped += 1);
                     continue;
                 }
-                let space = crate::direct_output::color_space(
+                let shown = crate::direct_output::submit_surface(
                     &texture_desc,
                     subresource,
                     renderer.hdr,
                     matrix,
                     nominal,
-                );
-                let result = space.and_then(|space| {
-                    presenter
-                        .submit(
+                    size,
+                    |space| {
+                        presenter.submit(
                             crate::direct_output::Lease::Media { _sample: sample },
                             &texture,
                             source,
                             size,
                             space,
                         )
-                        .map_err(|error| {
-                            log::warn!("direct presentation failed: {error}");
-                            error
-                        })
-                        .ok()
-                });
-                if let Some(shown) = result {
+                    },
+                )
+                .map_err(|_| {
                     update(shared, |s| {
-                        if shown {
-                            s.frames_presented += 1;
-                            if s.renderer != Some("Original decoder surface") {
-                                s.renderer = Some("Original decoder surface");
-                                s.presentation_mode = Some("Windows Presentation API");
-                                s.zero_copy_status = Some(
-                                    if self.ten_bit {
-                                        "Active · P010"
-                                    } else {
-                                        "Active · NV12"
-                                    }
-                                    .into(),
-                                );
-                            }
-                        } else {
-                            s.presentations_busy += 1;
-                        }
+                        s.zero_copy_status = Some("Surface unavailable".into())
                     });
-                    if shown {
-                        window.set_video_ready_for(self.surface_generation, true);
-                    }
-                    continue;
-                }
+                    unavailable("video-zero-copy-process")
+                })?;
                 update(shared, |s| {
-                    s.zero_copy_status = Some("Surface unavailable".into())
+                    crate::direct_output::record_present(s, shown, self.ten_bit)
                 });
-                return Err(unavailable("video-zero-copy-process"));
+                if shown {
+                    window.set_video_ready_for(self.surface_generation, true);
+                }
+                continue;
             }
             let presented = self.renderer.as_mut().unwrap().present_ready(
                 &texture,

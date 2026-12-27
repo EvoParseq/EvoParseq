@@ -99,7 +99,30 @@ fn import_release_and_rejection() {
         let (client, server) = UnixStream::pair().unwrap();
         let peer = std::thread::spawn(move || serve(server, fourcc(ten), accept));
         let display = Connection::from_socket(client).unwrap();
-        let mut pool = Pool::connect(&display, ten).unwrap();
+        let mut pool = Pool::negotiate(
+            &display,
+            ten,
+            vk::Format::G8_B8R8_2PLANE_420_UNORM,
+            Default::default(),
+            |mods| {
+                if let Some(first) = mods.first_mut() {
+                    *first = vk::DrmFormatModifierPropertiesEXT::default()
+                        .drm_format_modifier(MOD)
+                        .drm_format_modifier_plane_count(2);
+                }
+                1
+            },
+            |info, props| {
+                assert!(info.tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT);
+                assert!(info.usage == vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR);
+                assert!(!info.p_next.is_null());
+                props.external_memory_properties.external_memory_features =
+                    vk::ExternalMemoryFeatureFlags::EXPORTABLE;
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(pool.modifier, MOD);
         assert_eq!(pool.state.modifiers, [(fourcc(ten), MOD)]);
         assert!(pool.ready().is_err());
         let candidate = |m, n| {

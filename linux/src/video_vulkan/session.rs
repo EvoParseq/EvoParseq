@@ -376,25 +376,21 @@ impl Session {
         ten_bit: bool,
         full_chroma: bool,
     ) -> Result<Self> {
-        if context.direct.is_some()
-            && !context.blocked.load(std::sync::atomic::Ordering::Relaxed)
-            && !full_chroma
-        {
-            match Self::allocate(context.clone(), sequence, size, ten_bit, full_chroma, true) {
-                Ok(s) => return Ok(s),
-                Err(_) => {
-                    context
-                        .blocked
-                        .store(true, std::sync::atomic::Ordering::Relaxed);
-                    crate::event_log::record(
-                        "INFO",
-                        "zero_copy_fallback",
-                        serde_json::json!({"stage":"dma_buf_negotiation"}),
-                    )
-                }
-            }
-        }
-        Self::allocate(context, sequence, size, ten_bit, full_chroma, false)
+        open_session(
+            context.direct.is_some(),
+            &context.blocked,
+            full_chroma,
+            |direct| {
+                Self::allocate(
+                    context.clone(),
+                    sequence,
+                    size,
+                    ten_bit,
+                    full_chroma,
+                    direct,
+                )
+            },
+        )
     }
     fn allocate(
         context: Arc<Context>,
@@ -1689,4 +1685,58 @@ fn exported_outputs_return_from_the_compositor_in_the_released_layout() {
             assert_eq!(back.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
         }
     }
+}
+
+fn open_session<T>(
+    requested: bool,
+    blocked: &std::sync::atomic::AtomicBool,
+    full_chroma: bool,
+    mut allocate: impl FnMut(bool) -> Result<T>,
+) -> Result<T> {
+    use std::sync::atomic::Ordering;
+    if requested && !full_chroma && !blocked.load(Ordering::Relaxed) {
+        if let Ok(session) = allocate(true) {
+            return Ok(session);
+        }
+        blocked.store(true, Ordering::Relaxed);
+        crate::event_log::record(
+            "INFO",
+            "zero_copy_fallback",
+            serde_json::json!({"stage":"dma_buf_negotiation"}),
+        );
+    }
+    allocate(false)
+}
+#[test]
+fn direct_failure_does_not_repeat_or_override_normal_rendering() {
+    let blocked = std::sync::atomic::AtomicBool::new(false);
+    for (request, chroma, expected) in [
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+    ] {
+        assert_eq!(
+            open_session(request, &blocked, chroma, Ok).unwrap(),
+            expected
+        );
+    }
+    let mut calls = Vec::new();
+    for _ in 0..2 {
+        assert_eq!(
+            open_session(true, &blocked, false, |d| {
+                calls.push(d);
+                anyhow::ensure!(!d, "no export");
+                Ok(7)
+            })
+            .unwrap(),
+            7
+        );
+    }
+    assert_eq!(calls, [true, false, false]);
+    assert!(
+        open_session::<()>(true, &blocked, false, |_| anyhow::bail!(
+            "default unavailable"
+        ))
+        .is_err()
+    );
 }

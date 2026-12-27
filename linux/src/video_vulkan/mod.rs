@@ -515,24 +515,15 @@ impl Decoder {
         } else {
             "Vulkan / FIFO requested, maximum frame latency 1 requested"
         });
-        if self.session.as_ref().is_some_and(|s| s.direct.is_some())
-            && let Some(size) = self.frame_size()
-        {
-            report.width = Some(size.0);
-            report.height = Some(size.1);
-            report.renderer = Some("Vulkan Video / Wayland DMA-BUF");
-            report.presentation_mode = Some("Original decoder surface");
-            report.zero_copy_status = Some(
-                if self.presented > 0 {
-                    "Active"
-                } else {
-                    "Starting"
-                }
-                .into(),
-            );
-        } else if self.context.direct.is_some() {
-            report.zero_copy_status = Some("GPU rendering".into());
-        }
+        describe_output(
+            report,
+            self.context.direct.is_some(),
+            self.session
+                .as_ref()
+                .filter(|s| s.direct.is_some())
+                .and_then(|_| self.frame_size()),
+            self.presented > 0,
+        );
         if let Some(frame) = &self.frame {
             report.width = Some(frame.size.0);
             report.height = Some(frame.size.1);
@@ -676,5 +667,36 @@ fn startup_and_rebuild_do_not_report_an_assumed_decoder_format() {
         assert!(report.native_decoder_surface.is_none() && report.renderer.is_none());
         assert!(report.decoded_bit_depth.is_none() && report.decoded_chroma.is_none());
         assert!(!report.decoder_initialized && !report.gpu_surface_output);
+    }
+}
+
+fn describe_output(
+    report: &mut crate::video_output::Snapshot,
+    requested: bool,
+    active_size: Option<(u32, u32)>,
+    presented: bool,
+) {
+    if let Some(size) = active_size {
+        report.width = Some(size.0);
+        report.height = Some(size.1);
+        report.renderer = Some("Vulkan Video / Wayland DMA-BUF");
+        report.presentation_mode = Some("Original decoder surface");
+        report.zero_copy_status = Some(if presented { "Active" } else { "Starting" }.into());
+    } else if requested {
+        report.zero_copy_status = Some("GPU rendering".into());
+    }
+}
+#[test]
+fn direct_diagnostics_follow_the_selected_output() {
+    let mut report = crate::video_output::Snapshot::default();
+    describe_output(&mut report, false, None, false);
+    assert!(report.zero_copy_status.is_none());
+    describe_output(&mut report, true, None, true);
+    assert_eq!(report.zero_copy_status.as_deref(), Some("GPU rendering"));
+    for (presented, label) in [(false, "Starting"), (true, "Active")] {
+        describe_output(&mut report, true, Some((1920, 1080)), presented);
+        assert_eq!(report.zero_copy_status.as_deref(), Some(label));
+        assert_eq!((report.width, report.height), (Some(1920), Some(1080)));
+        assert_eq!(report.presentation_mode, Some("Original decoder surface"));
     }
 }
