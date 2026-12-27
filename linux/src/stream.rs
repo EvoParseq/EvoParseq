@@ -811,11 +811,12 @@ pub(crate) fn render<T>(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let parent = match window.take_parent() {
-        Ok(p) => p,
-        Err(_) if window.closing.load(Ordering::Acquire) => return Ok(()),
-        Err(e) => return Err(e),
-    };
+    // The primary must reject a missing adapter before waiting on UI attachment.
+    // Secondary windows may be cancelled before opening, without starting Vulkan.
+    let attached = (window.index != 0).then(|| window.take_parent());
+    if window.closing.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let instance = platform::instance();
     let requested = (video.width, video.height);
     let context = video_vulkan::create_for(
@@ -824,6 +825,11 @@ pub(crate) fn render<T>(
         video.codec == evoparseq_core::config::VideoCodec::Av1,
         video.is_10bit(),
     )?;
+    let parent = match attached.unwrap_or_else(|| window.take_parent()) {
+        Ok(parent) => parent,
+        Err(_) if window.closing.load(Ordering::Acquire) => return Ok(()),
+        Err(error) => return Err(error),
+    };
     let mut native = wayland::Native::new(window.clone(), requested, Some(parent))?;
     let mut surface = video_surface(&instance, &native, video.hdr)?;
     let mut config = configure_surface(
