@@ -202,6 +202,9 @@ async fn receive_attempts(
     standby: &mut Option<standby::Ready>,
     opening: impl std::future::Future<Output = Result<Inbox>>,
 ) -> Result<()> {
+    if let Some(panel) = sink.panel() {
+        panel.multiple_displays.store(false, Ordering::Release);
+    }
     tokio::pin!(stop);
     let mut mailbox =
         tokio::select! {biased;result=&mut stop=>return result,result=opening=>result?};
@@ -215,10 +218,15 @@ async fn receive_attempts(
         {
             standby::discard(standby).await;
         }
+        if let Some(panel) = sink.panel() {
+            panel.multiple_displays.store(false, Ordering::Release);
+        }
+        let mut initial = settings.stream();
+        initial.display = crate::control::initial_display(initial.display);
         let (offer, turn) = if standby.is_some() {
-            tokio::select! {result=&mut stop=>return result, result=signal_offer(&mut mailbox,&id,attempt,settings.stream())=>(result?,None)}
+            tokio::select! {result=&mut stop=>return result, result=signal_offer(&mut mailbox,&id,attempt,initial)=>(result?,None)}
         } else {
-            tokio::select! {result=&mut stop=>return result,result=request_offer(&mut mailbox,&id,attempt,settings.stream(),provider)=>result?}
+            tokio::select! {result=&mut stop=>return result,result=request_offer(&mut mailbox,&id,attempt,initial,provider)=>result?}
         };
         let received = tokio::time::Instant::now();
         let id = offer.session.clone();
@@ -270,8 +278,7 @@ async fn receive_attempts(
             let agreed=crate::negotiation::Hello::implemented().negotiate(&crate::negotiation::Hello::decode(&description.hello)?,settings.video.codec as u16)?;
             let datagram=agreed.max_datagram;
             let multi=agreed.features.contains(&crate::negotiation::FEATURE_DISPLAYS);
-            anyhow::ensure!(multi||crate::control::display_count(settings.defaults.display)==1,"host does not support multiple displays");
-            if let Some(p)=sink.panel(){p.multiple_displays.store(multi,std::sync::atomic::Ordering::Release);p.absolute.store(agreed.features.contains(&crate::negotiation::FEATURE_ABSOLUTE),std::sync::atomic::Ordering::Relaxed);}
+            if let Some(p)=sink.panel(){p.negotiate_displays(multi);p.absolute.store(agreed.features.contains(&crate::negotiation::FEATURE_ABSOLUTE),std::sync::atomic::Ordering::Relaxed);}
             plan.selected(attempt)?;
             if attempt==Attempt::Direct && endpoint.selected_route()==Some("Direct"){
                 remember(&endpoint);

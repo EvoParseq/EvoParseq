@@ -613,6 +613,21 @@ pub struct Panel {
     pub audio_rate: Mutex<crate::audio::ReceivedRate>,
 }
 impl Panel {
+    #[cfg(any(test, windows, all(target_os = "linux", feature = "linux-client")))]
+    pub(crate) fn negotiate_displays(&self, multi: bool) {
+        use std::sync::atomic::Ordering;
+        self.multiple_displays.store(multi, Ordering::Release);
+        if multi {
+            self.wake.notify_one();
+            return;
+        }
+        // Preserve input edges, including any queued during connection setup.
+        let mut guard = self.inner.lock().unwrap();
+        guard.0.display = initial_display(guard.0.display);
+        for pending in &mut guard.1 {
+            pending.state.display = initial_display(pending.state.display);
+        }
+    }
     pub fn configure(&self, value: LiveVideo) -> Result<()> {
         value.validate()?;
         *self.video.lock().unwrap() = Some(value);
@@ -683,7 +698,38 @@ impl Panel {
         g.1.pop_front().map_or(g.0, |snapshot| snapshot.state)
     }
 }
-// The upper two clock bits identify the decoded stream. Strip them before A/V timing.
+// Signaling precedes feature negotiation. Start with a legacy-safe primary
+// and request the remaining windows over the live control channel.
+#[cfg(any(test, windows, all(target_os = "linux", feature = "linux-client")))]
+pub(crate) fn initial_display(mode: u8) -> u8 {
+    if display_count(mode) > 1 {
+        2
+    } else {
+        mode
+    }
+}
+#[test]
+fn legacy_display_negotiation_preserves_input_edges() {
+    for mode in [0, 2, 3, 4, 5] {
+        let p = Panel::default();
+        p.change(|s| {
+            s.display = mode;
+            s.buttons = 1;
+        });
+        p.change(|s| s.buttons = 0);
+        p.negotiate_displays(true);
+        assert_eq!(p.state().display, mode);
+        p.negotiate_displays(false);
+        assert!(!p
+            .multiple_displays
+            .load(std::sync::atomic::Ordering::Acquire));
+        let expected = if mode >= 4 { 2 } else { mode };
+        assert_eq!(p.state().display, expected);
+        let guard = p.inner.lock().unwrap();
+        assert_eq!(guard.1.len(), 2);
+        assert!(guard.1.iter().all(|q| q.state.display == expected));
+    }
+}
 pub fn display_count(mode: u8) -> usize {
     match mode {
         4 => 2,
@@ -691,6 +737,7 @@ pub fn display_count(mode: u8) -> usize {
         _ => 1,
     }
 }
+// The upper two clock bits identify the decoded stream. Strip them before A/V timing.
 const MASK: u64 = (1 << 62) - 1;
 pub fn video_stamp(time: u64, index: usize) -> u64 {
     (time & MASK) | ((index as u64) << 62)
