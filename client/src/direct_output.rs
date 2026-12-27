@@ -106,14 +106,7 @@ impl Presenter {
         client: (u32, u32),
         space: DXGI_COLOR_SPACE_TYPE,
     ) -> Result<bool> {
-        let width = u32::try_from(source.right - source.left)?;
-        let height = u32::try_from(source.bottom - source.top)?;
-        let target = crate::viewport::Viewport {
-            source: (width, height),
-            client,
-        }
-        .rect()
-        .context("empty viewport")?;
+        let (target, transform) = layout(source, client)?;
         // SAFETY: all objects live on the decoder worker. Never wait on the compositor.
         unsafe {
             let mut held = 0;
@@ -152,13 +145,7 @@ impl Presenter {
                 (client.0 as i32 - target[2]) as f32,
                 (client.1 as i32 - target[3]) as f32,
             )?;
-            self.surface.SetTransform(&PresentationTransform {
-                M31: target[0] as f32,
-                M32: target[1] as f32,
-                M11: (target[2] - target[0]) as f32 / width as f32,
-                M22: (target[3] - target[1]) as f32 / height as f32,
-                ..Default::default()
-            })?;
+            self.surface.SetTransform(&transform)?;
             self.surface.SetBuffer(&slot.buffer)?;
             // Immediate readiness, no target-time pacing and no CPU completion wait.
             self.manager
@@ -253,4 +240,55 @@ fn accept_only_individual_displayable_decoder_surfaces() {
     t.ArraySize = 1;
     t.MiscFlags = 0;
     assert!(color_space(&t, 0, false, None, None).is_none());
+}
+
+fn layout(source: RECT, client: (u32, u32)) -> Result<([i32; 4], PresentationTransform)> {
+    ensure!(
+        source.left >= 0
+            && source.top >= 0
+            && source.right > source.left
+            && source.bottom > source.top,
+        "invalid decoder crop"
+    );
+    let width = (source.right - source.left) as u32;
+    let height = (source.bottom - source.top) as u32;
+    let target = crate::viewport::Viewport {
+        source: (width, height),
+        client,
+    }
+    .rect()
+    .context("empty viewport")?;
+    Ok((
+        target,
+        PresentationTransform {
+            M31: target[0] as f32,
+            M32: target[1] as f32,
+            M11: (target[2] - target[0]) as f32 / width as f32,
+            M22: (target[3] - target[1]) as f32 / height as f32,
+            ..Default::default()
+        },
+    ))
+}
+#[test]
+fn crop_scaling_and_letterbox_match_the_client_pointer_viewport() {
+    let rect = RECT {
+        left: 8,
+        top: 4,
+        right: 1928,
+        bottom: 1084,
+    };
+    for (client, expected) in [
+        ((1920, 1200), [0, 60, 1920, 1140]),
+        ((1600, 720), [160, 0, 1440, 720]),
+        ((1920, 1080), [0, 0, 1920, 1080]),
+    ] {
+        let (r, t) = layout(rect, client).unwrap();
+        assert_eq!(r, expected);
+        assert_eq!(t.M31, r[0] as f32);
+        assert_eq!(t.M32, r[1] as f32);
+        assert!((t.M11 - t.M22).abs() < 0.0001);
+    }
+    assert!(layout(rect, (0, 0)).is_err());
+    assert!(layout(RECT::default(), (1, 1)).is_err());
+    assert!(layout(RECT { left: -1, ..rect }, (1, 1)).is_err());
 }

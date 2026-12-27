@@ -1068,6 +1068,9 @@ fn isolated_linux_wayland_session() {
         video.dispatch().unwrap();
         assert_eq!(video.size, (1280, 720));
         assert!(video.viewport.is_some());
+        assert!(video.can_attach());
+        assert!(video.update_original((1920, 1080)).unwrap());
+        assert!(!video.update_original((1920, 1080)).unwrap());
         for (width, height, scale) in [(976., 576., 1.5), (1200., 700., 2.), (1280., 755., 1.)] {
             {
                 let mut l = session.layout.lock().unwrap();
@@ -1087,6 +1090,10 @@ fn isolated_linux_wayland_session() {
         session.layout.lock().unwrap().fullscreen = true;
         video.dispatch().unwrap();
         assert_eq!(video.size, (1280, 755));
+        assert_eq!(video.original.unwrap().2, 0);
+        assert!(!video.update_original((1920, 1080)).unwrap());
+        video.restore_rendering();
+        assert!(video.original.is_none());
         video.queue.roundtrip(&mut video.state).unwrap();
         video.state.focused = true;
         session.shown.store(true, Ordering::Release);

@@ -1469,37 +1469,13 @@ impl Session {
                 let direct_slot = resources.direct_slot;
                 let slot = direct_slot.unwrap_or(*used.last().context("Missing output slot")?);
                 barriers.push(
-                    vk::ImageMemoryBarrier::default()
-                        .image(resources.outputs[slot].image)
-                        .subresource_range(range)
-                        .src_queue_family_index(
-                            if self.direct.as_ref().is_some_and(|p| p.initialized[slot]) {
-                                vk::QUEUE_FAMILY_FOREIGN_EXT
-                            } else {
-                                vk::QUEUE_FAMILY_IGNORED
-                            },
-                        )
-                        .dst_queue_family_index(
-                            if self.direct.as_ref().is_some_and(|p| p.initialized[slot]) {
-                                context.decode_family
-                            } else {
-                                vk::QUEUE_FAMILY_IGNORED
-                            },
-                        )
-                        .old_layout(
-                            if self.direct.as_ref().is_some_and(|p| p.initialized[slot]) {
-                                vk::ImageLayout::GENERAL
-                            } else if direct_slot.is_some()
-                                || self.full_chroma && !resources.reference_initialized[slot]
-                            {
-                                vk::ImageLayout::UNDEFINED
-                            } else {
-                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                            },
-                        )
-                        .new_layout(vk::ImageLayout::VIDEO_DECODE_DST_KHR)
-                        .src_access_mask(vk::AccessFlags::MEMORY_READ)
-                        .dst_access_mask(vk::AccessFlags::MEMORY_WRITE),
+                    output_acquire(
+                        self.direct.as_ref().map(|p| p.initialized[slot]),
+                        context.decode_family,
+                        self.full_chroma && !resources.reference_initialized[slot],
+                    )
+                    .image(resources.outputs[slot].image)
+                    .subresource_range(range),
                 );
             }
             raw.cmd_pipeline_barrier(
@@ -1564,27 +1540,7 @@ impl Session {
                     !resources.surfaces.distinct
                         || barrier.new_layout == vk::ImageLayout::VIDEO_DECODE_DST_KHR
                 })
-                .map(|barrier| vk::ImageMemoryBarrier {
-                    old_layout: barrier.new_layout,
-                    new_layout: if self.direct.is_some() {
-                        vk::ImageLayout::GENERAL
-                    } else {
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                    },
-                    src_queue_family_index: if direct {
-                        context.decode_family
-                    } else {
-                        barrier.src_queue_family_index
-                    },
-                    dst_queue_family_index: if direct {
-                        vk::QUEUE_FAMILY_FOREIGN_EXT
-                    } else {
-                        barrier.dst_queue_family_index
-                    },
-                    src_access_mask: vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                    dst_access_mask: vk::AccessFlags::MEMORY_READ,
-                    ..*barrier
-                })
+                .map(|barrier| output_release(*barrier, direct.then_some(context.decode_family)))
                 .collect();
             raw.cmd_pipeline_barrier(
                 resources.jobs[resources.active].command,
@@ -1661,4 +1617,76 @@ enum Sequence<'a> {
         &'a lowlat_decode::hevc::sps::Sps,
         &'a super::hevc_parameters::Header,
     ),
+}
+
+fn output_acquire(
+    reused: Option<bool>,
+    family: u32,
+    first_chroma: bool,
+) -> vk::ImageMemoryBarrier<'static> {
+    let (src, dst, layout) = match reused {
+        Some(true) => (
+            vk::QUEUE_FAMILY_FOREIGN_EXT,
+            family,
+            vk::ImageLayout::GENERAL,
+        ),
+        _ => (
+            vk::QUEUE_FAMILY_IGNORED,
+            vk::QUEUE_FAMILY_IGNORED,
+            if reused.is_some() || first_chroma {
+                vk::ImageLayout::UNDEFINED
+            } else {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            },
+        ),
+    };
+    vk::ImageMemoryBarrier::default()
+        .src_queue_family_index(src)
+        .dst_queue_family_index(dst)
+        .old_layout(layout)
+        .new_layout(vk::ImageLayout::VIDEO_DECODE_DST_KHR)
+        .src_access_mask(vk::AccessFlags::MEMORY_READ)
+        .dst_access_mask(vk::AccessFlags::MEMORY_WRITE)
+}
+fn output_release(
+    barrier: vk::ImageMemoryBarrier<'_>,
+    family: Option<u32>,
+) -> vk::ImageMemoryBarrier<'_> {
+    let mut result = vk::ImageMemoryBarrier {
+        old_layout: barrier.new_layout,
+        new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        src_access_mask: vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+        dst_access_mask: vk::AccessFlags::MEMORY_READ,
+        ..barrier
+    };
+    if let Some(decode) = family {
+        result.new_layout = vk::ImageLayout::GENERAL;
+        result.src_queue_family_index = decode;
+        result.dst_queue_family_index = vk::QUEUE_FAMILY_FOREIGN_EXT;
+    }
+    result
+}
+#[test]
+fn exported_outputs_return_from_the_compositor_in_the_released_layout() {
+    for family in [0, 5] {
+        let first = output_acquire(Some(false), family, false);
+        assert!(first.old_layout == vk::ImageLayout::UNDEFINED);
+        assert_eq!(first.src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        let release = output_release(first, Some(family));
+        assert!(release.old_layout == vk::ImageLayout::VIDEO_DECODE_DST_KHR);
+        assert!(release.new_layout == vk::ImageLayout::GENERAL);
+        assert_eq!(release.dst_queue_family_index, vk::QUEUE_FAMILY_FOREIGN_EXT);
+        let next = output_acquire(Some(true), family, false);
+        assert_eq!(next.src_queue_family_index, release.dst_queue_family_index);
+        assert_eq!(next.dst_queue_family_index, family);
+        assert_eq!(release.src_queue_family_index, family);
+        assert!(next.old_layout == release.new_layout);
+        for fresh in [true, false] {
+            let normal = output_acquire(None, family, fresh);
+            assert_eq!(normal.old_layout == vk::ImageLayout::UNDEFINED, fresh);
+            let back = output_release(normal, None);
+            assert!(back.new_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            assert_eq!(back.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        }
+    }
 }
