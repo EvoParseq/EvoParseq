@@ -2950,31 +2950,15 @@ impl Session {
                 let ready = Instant::now();
                 let mut desc = D3D11_TEXTURE2D_DESC::default();
                 texture.GetDesc(&mut desc);
-                anyhow::ensure!(
-                    texture.GetDevice()?.as_raw() == renderer.device.as_raw()
-                        && desc.CPUAccessFlags == 0
-                        && desc.ArraySize == 1
-                        && desc.Format
-                            == if self.hevc.is_some_and(|h| h.chroma == 3) {
-                                DXGI_FORMAT_AYUV
-                            } else if self.ten_bit {
-                                DXGI_FORMAT_P010
-                            } else {
-                                DXGI_FORMAT_NV12
-                            }
-                        && width > 0
-                        && height > 0
-                        && width <= desc.Width
-                        && height <= desc.Height,
-                    "invalid decoder surface"
-                );
-                let height = av1_visible_height(renderer.av1_1080, width, height);
-                let source = RECT {
-                    left: 0,
-                    top: 0,
-                    right: width as i32,
-                    bottom: height as i32,
-                };
+                let source = vendor_rect(
+                    &desc,
+                    texture.GetDevice()?.as_raw() == renderer.device.as_raw(),
+                    (width, height),
+                    self.hevc.is_some_and(|h| h.chroma == 3),
+                    self.ten_bit,
+                    renderer.av1_1080,
+                )?;
+                let height = source.bottom as u32;
                 let color = crate::video_color::processor_color(Some(1), Some(2));
                 if let Some(direct) = self.direct.as_mut() {
                     let size = renderer.compute_size().map_err(|e| {
@@ -3024,27 +3008,14 @@ impl Session {
                         anyhow::anyhow!("presentation failed")
                     })?;
                 update(shared, |s| {
-                    s.local_timing
-                        .decoder_residence
-                        .record(ready.duration_since(start));
-                    s.frames_decoded += 1;
-                    s.gpu_surface_output = true;
-                    s.d3d11_decoder_surface =
-                        Some(desc.BindFlags & D3D11_BIND_DECODER.0 as u32 != 0);
-                    s.width = Some(width);
-                    s.height = Some(height);
-                    s.nominal_range = Some(2);
-                    s.decoded_bit_depth = Some(if self.ten_bit { 10 } else { 8 });
-                    s.decoded_chroma = Some(if matches!(desc.Format, DXGI_FORMAT_AYUV) {
-                        "4:4:4"
-                    } else {
-                        "4:2:0"
-                    });
-                    match presented {
-                        Presentation::Presented => s.frames_presented += 1,
-                        Presentation::Busy => s.presentations_busy += 1,
-                        Presentation::NotVisible => s.presentations_not_visible += 1,
-                    }
+                    record_vendor(
+                        s,
+                        &desc,
+                        (width, height),
+                        self.ten_bit,
+                        ready.duration_since(start),
+                        &presented,
+                    )
                 });
                 if presented == Presentation::Presented {
                     window.set_video_ready_for(generation, true);
@@ -3432,43 +3403,25 @@ impl Session {
             if let Some(presenter) = self.direct.as_mut() {
                 let renderer = self.renderer.as_ref().unwrap();
                 let size = renderer.compute_size()?;
-                if size.0 == 0
-                    || size.1 == 0
-                    || shared
-                        .0
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .should_skip_display()
-                {
-                    update(shared, |s| s.display_updates_skipped += 1);
-                    continue;
-                }
-                let shown = crate::direct_output::submit_surface(
-                    &texture_desc,
-                    subresource,
-                    renderer.hdr,
-                    matrix,
-                    nominal,
-                    size,
-                    |space| {
-                        presenter.submit(
-                            crate::direct_output::Lease::Media { _sample: sample },
-                            &texture,
-                            source,
-                            size,
-                            space,
-                        )
-                    },
-                )
-                .map_err(|_| {
-                    update(shared, |s| {
-                        s.zero_copy_status = Some("Surface unavailable".into())
-                    });
-                    unavailable("video-zero-copy-process")
+                let shown = present_media_surface(shared, size, self.ten_bit, || {
+                    crate::direct_output::submit_surface(
+                        &texture_desc,
+                        subresource,
+                        renderer.hdr,
+                        matrix,
+                        nominal,
+                        size,
+                        |space| {
+                            presenter.submit(
+                                crate::direct_output::Lease::Media { _sample: sample },
+                                &texture,
+                                source,
+                                size,
+                                space,
+                            )
+                        },
+                    )
                 })?;
-                update(shared, |s| {
-                    crate::direct_output::record_present(s, shown, self.ten_bit)
-                });
                 if shown {
                     window.set_video_ready_for(self.surface_generation, true);
                 }
@@ -3522,6 +3475,198 @@ impl Drop for Session {
     }
 }
 
+#[cfg(evoparseq_product)]
+fn present_media_surface(
+    shared: &Shared,
+    size: (u32, u32),
+    ten: bool,
+    submit: impl FnOnce() -> anyhow::Result<bool>,
+) -> Result<bool> {
+    if size.0 == 0
+        || size.1 == 0
+        || shared
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .should_skip_display()
+    {
+        update(shared, |s| s.display_updates_skipped += 1);
+        return Ok(false);
+    }
+
+    let shown = submit().map_err(|_| {
+        update(shared, |s| {
+            s.zero_copy_status = Some("Surface unavailable".into())
+        });
+        unavailable("video-zero-copy-process")
+    })?;
+    update(shared, |s| {
+        crate::direct_output::record_present(s, shown, ten)
+    });
+
+    Ok(shown)
+}
+
+#[test]
+#[cfg(evoparseq_product)]
+fn direct_media_skips_obsolete_frames_and_reports_only_successful_submissions() {
+    let shared = Arc::new((Mutex::new(Queue::default()), Condvar::new(), None));
+    let full = (1920, 1080);
+    for size in [(0, 1080), (1920, 0)] {
+        assert!(!present_media_surface(&shared, size, true, || panic!("minimized")).unwrap());
+    }
+    assert!(!present_media_surface(&shared, full, true, || Ok(false)).unwrap());
+    update(&shared, |s| {
+        assert_eq!(s.display_updates_skipped, 2);
+        assert_eq!(s.presentations_busy, 1);
+        assert_eq!(s.frames_presented, 0);
+        assert!(s.zero_copy_status.is_none());
+    });
+    let failure =
+        present_media_surface(&shared, full, true, || anyhow::bail!("unsupported surface"))
+            .unwrap_err();
+    assert_eq!(failure.stage, "video-zero-copy-process");
+    update(&shared, |s| {
+        assert_eq!(s.zero_copy_status.as_deref(), Some("Surface unavailable"));
+        assert_eq!(s.frames_presented, 0);
+    });
+    for (ten, expected) in [(true, "Active · P010"), (false, "Active · NV12")] {
+        assert!(present_media_surface(&shared, full, ten, || Ok(true)).unwrap());
+        update(&shared, |s| {
+            assert_eq!(s.zero_copy_status.as_deref(), Some(expected))
+        });
+    }
+    update(&shared, |s| assert_eq!(s.frames_presented, 2));
+}
+#[cfg(evoparseq_product)]
+fn vendor_rect(
+    desc: &D3D11_TEXTURE2D_DESC,
+    same_device: bool,
+    (width, height): (u32, u32),
+    full: bool,
+    ten: bool,
+    crop: bool,
+) -> anyhow::Result<RECT> {
+    anyhow::ensure!(
+        same_device
+            && desc.CPUAccessFlags == 0
+            && desc.ArraySize == 1
+            && desc.Format
+                == if full {
+                    DXGI_FORMAT_AYUV
+                } else if ten {
+                    DXGI_FORMAT_P010
+                } else {
+                    DXGI_FORMAT_NV12
+                }
+            && width > 0
+            && height > 0
+            && width <= desc.Width
+            && height <= desc.Height,
+        "invalid decoder surface"
+    );
+    let height = av1_visible_height(crop, width, height);
+    let source = RECT {
+        left: 0,
+        top: 0,
+        right: width as i32,
+        bottom: height as i32,
+    };
+
+    Ok(source)
+}
+#[cfg(evoparseq_product)]
+fn record_vendor(
+    s: &mut Snapshot,
+    desc: &D3D11_TEXTURE2D_DESC,
+    (width, height): (u32, u32),
+    ten: bool,
+    elapsed: Duration,
+    presented: &Presentation,
+) {
+    s.local_timing.decoder_residence.record(elapsed);
+    s.frames_decoded += 1;
+    s.gpu_surface_output = true;
+    s.d3d11_decoder_surface = Some(desc.BindFlags & D3D11_BIND_DECODER.0 as u32 != 0);
+    s.width = Some(width);
+    s.height = Some(height);
+    s.nominal_range = Some(2);
+    s.decoded_bit_depth = Some(if ten { 10 } else { 8 });
+    s.decoded_chroma = Some(if matches!(desc.Format, DXGI_FORMAT_AYUV) {
+        "4:4:4"
+    } else {
+        "4:2:0"
+    });
+    match presented {
+        Presentation::Presented => s.frames_presented += 1,
+        Presentation::Busy => s.presentations_busy += 1,
+        Presentation::NotVisible => s.presentations_not_visible += 1,
+    }
+}
+#[cfg(evoparseq_product)]
+#[test]
+fn native_surfaces_keep_cropping_format_and_presentation_outcomes() {
+    let mut desc = D3D11_TEXTURE2D_DESC {
+        Width: 1920,
+        Height: 1088,
+        ArraySize: 1,
+        BindFlags: D3D11_BIND_DECODER.0 as u32,
+        ..Default::default()
+    };
+    for (format, full, ten, depth, chroma) in [
+        (DXGI_FORMAT_NV12, false, false, 8, "4:2:0"),
+        (DXGI_FORMAT_P010, false, true, 10, "4:2:0"),
+        (DXGI_FORMAT_AYUV, true, false, 8, "4:4:4"),
+    ] {
+        desc.Format = format;
+        let size = (1920, 1082);
+        let crop = vendor_rect(&desc, true, size, full, ten, true).unwrap();
+        assert_eq!(
+            (crop.left, crop.top, crop.right, crop.bottom),
+            (0, 0, 1920, 1080)
+        );
+        assert_eq!(
+            vendor_rect(&desc, true, size, full, ten, false)
+                .unwrap()
+                .bottom,
+            1082
+        );
+        assert!(vendor_rect(&desc, false, size, full, ten, true).is_err());
+        assert!(vendor_rect(&desc, true, size, !full, ten, true).is_err());
+        for invalid in [(0, 1080), (1920, 0), (1921, 1080), (1920, 1089)] {
+            assert!(vendor_rect(&desc, true, invalid, full, ten, true).is_err());
+        }
+        let mut report = Snapshot::default();
+        for result in [
+            Presentation::Busy,
+            Presentation::NotVisible,
+            Presentation::Presented,
+        ] {
+            record_vendor(
+                &mut report,
+                &desc,
+                (1920, 1080),
+                ten,
+                Duration::from_millis(1),
+                &result,
+            );
+        }
+        assert_eq!(report.frames_decoded, 3);
+        assert_eq!(report.frames_presented, 1);
+        assert_eq!(report.presentations_busy, 1);
+        assert_eq!(report.presentations_not_visible, 1);
+        assert_eq!(report.decoded_chroma, Some(chroma));
+        assert_eq!(report.decoded_bit_depth, Some(depth));
+        assert_eq!(report.d3d11_decoder_surface, Some(true));
+        assert_eq!((report.width, report.height), (Some(1920), Some(1080)));
+        assert_eq!(report.local_timing.decoder_residence.count, 3);
+    }
+    desc.ArraySize = 2;
+    assert!(vendor_rect(&desc, true, (1920, 1080), true, false, false).is_err());
+    desc.ArraySize = 1;
+    desc.CPUAccessFlags = 1;
+    assert!(vendor_rect(&desc, true, (1920, 1080), true, false, false).is_err());
+}
 #[derive(Debug, PartialEq, Eq)]
 enum Presentation {
     Presented,
