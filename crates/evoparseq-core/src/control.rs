@@ -280,7 +280,7 @@ impl State {
         ensure!(
             b.len() == 42
                 && matches!(b[0], 0 | ABSOLUTE | RELATIVE)
-                && matches!(b[1], 0 | 2..=4)
+                && matches!(b[1], 0 | 2..=5)
                 && b[2] <= 3
                 && b[3] < 8,
             "invalid controls"
@@ -682,56 +682,67 @@ impl Panel {
         g.1.pop_front().map_or(g.0, |snapshot| snapshot.state)
     }
 }
-// Dual-output sessions reserve the upper bit of the video clock (over
-// 290,000 years in microseconds). Keep the tag through parity and assembly.
-pub const DUAL: u8 = 4;
-const SECOND: u64 = 1 << 63;
-pub fn video_stamp(time: u64, second: bool) -> u64 {
-    (time & !SECOND) | if second { SECOND } else { 0 }
+// The upper two clock bits identify the decoded stream. Strip them before A/V timing.
+pub fn display_count(mode: u8) -> usize {
+    match mode {
+        4 => 2,
+        5 => 3,
+        _ => 1,
+    }
 }
-pub fn split_stamp(stamp: u64) -> (u64, bool) {
-    (stamp & !SECOND, stamp & SECOND != 0)
+const MASK: u64 = (1 << 62) - 1;
+pub fn video_stamp(time: u64, index: usize) -> u64 {
+    (time & MASK) | ((index as u64) << 62)
 }
-
-// Zero is the existing "no pointer" sentinel. Divide only the absolute axis.
-// Relative deltas, button masks, HID wheel and controller state are unchanged.
-pub fn desktop_x(x: u16, second: bool) -> u16 {
-    if x == 0 {
+pub fn split_stamp(stamp: u64) -> (u64, usize) {
+    (stamp & MASK, (stamp >> 62) as usize)
+}
+// Reserve zero for no pointer. Keep both endpoints exact within each monitor.
+fn interval(index: usize, count: usize) -> (u32, u32) {
+    let start = index * 65535 / count;
+    let end = (index + 1) * 65535 / count;
+    ((start + 1) as u32, (end - start - 1) as u32)
+}
+pub fn desktop_x(x: u16, index: usize, count: usize) -> u16 {
+    if x == 0 || index >= count || !(1..=3).contains(&count) {
         return 0;
     }
-    let width = if second { 32766 } else { 32767 };
-    let start = if second { 32769 } else { 1 };
+    let (start, width) = interval(index, count);
     (start + ((u32::from(x) - 1) * width + 32767) / 65534) as u16
 }
-pub fn split_x(x: u16) -> (u16, bool) {
-    if x == 0 {
-        return (0, false);
+pub fn split_x(x: u16, count: usize) -> (u16, usize) {
+    if x == 0 || !(1..=3).contains(&count) {
+        return (0, 0);
     }
-    let second = x > 32768;
-    let (start, width) = if second { (32769, 32766) } else { (1, 32767) };
+    let index = (x as usize * count - 1) / 65535;
+    let (start, width) = interval(index, count);
     (
         (1 + ((u32::from(x) - start) * 65534 + width / 2) / width) as u16,
-        second,
+        index,
     )
 }
 #[test]
-fn dual_axes_and_video_clocks() {
-    for second in [false, true] {
-        for stamp in [0, 1, 1_000_000, SECOND - 1] {
-            assert_eq!(split_stamp(video_stamp(stamp, second)), (stamp, second));
-        }
-        assert_eq!(desktop_x(0, second), 0);
-        for x in 1..=u16::MAX {
-            let (local, right) = split_x(desktop_x(x, second));
-            assert_eq!(right, second);
-            assert!(local.abs_diff(x) <= 1);
+fn three_axes_and_video_clocks() {
+    for (mode, count) in [(0, 1), (2, 1), (3, 1), (4, 2), (5, 3)] {
+        assert_eq!(display_count(mode), count);
+        for index in 0..count {
+            for stamp in [0, 1, 1_000_000, MASK] {
+                assert_eq!(split_stamp(video_stamp(stamp, index)), (stamp, index));
+            }
+            assert_eq!(desktop_x(0, index, count), 0);
+            for x in 1..=u16::MAX {
+                let (local, right) = split_x(desktop_x(x, index, count), count);
+                assert_eq!(right, index);
+                assert!(local.abs_diff(x) <= 2);
+                if x == 1 || x == 65535 {
+                    assert_eq!(local, x);
+                }
+            }
         }
     }
-    assert_eq!(split_x(0), (0, false));
-    assert_eq!(split_x(32768), (65535, false));
-    assert_eq!(split_x(32769), (1, true));
+    assert_eq!(split_x(0, 3), (0, 0));
+    assert_eq!(desktop_x(1, 3, 3), 0);
 }
-
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1051,7 +1062,7 @@ mod tests {
         panel.configure(value).unwrap();
         assert!(panel.configure(invalid).is_err());
         assert_eq!(*panel.video.lock().unwrap(), Some(value));
-        for display in [0, 2, 3, 4] {
+        for display in [0, 2, 3, 4, 5] {
             let state = State {
                 display,
                 ..Default::default()
@@ -1060,7 +1071,7 @@ mod tests {
         }
         assert!(State::decode(
             &State {
-                display: 5,
+                display: 6,
                 ..Default::default()
             }
             .encode()

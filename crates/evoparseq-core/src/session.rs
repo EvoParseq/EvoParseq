@@ -104,8 +104,8 @@ pub async fn receive(settings: &Settings, output: &Path) -> Result<()> {
 /// A complete encoded access unit, borrowed until submission finishes. Native
 /// clients feed their existing decoder; no decoded pixels cross this boundary.
 pub trait VideoSink {
-    fn select_display(&mut self, second: bool) -> Result<()> {
-        anyhow::ensure!(!second, "unexpected companion video");
+    fn select_display(&mut self, index: usize) -> Result<()> {
+        anyhow::ensure!(index == 0, "unexpected companion video");
         Ok(())
     }
     fn configuration_changed(&mut self) {}
@@ -376,16 +376,41 @@ pub async fn serve_monitored(
 }
 
 #[cfg(feature = "host-capture")]
-fn capture(stream: crate::config::Stream) -> Worker {
-    #[cfg(feature = "devices")]
-    if stream.display == crate::control::DUAL {
-        let mut primary = capture_one(stream.clone());
-        let other = capture_one(stream);
-        let _ = primary.meters.companion.set(other.meters.clone());
-        primary.second = Some(Box::new(other));
-        return primary;
+fn capture(mut stream: crate::config::Stream) -> Worker {
+    let mode = stream.display;
+    if crate::control::display_count(mode) > 1 {
+        stream.display = 2;
     }
-    capture_one(stream)
+    let mut primary = capture_one(stream.clone());
+    primary
+        .meters
+        .requested_group
+        .store(mode, Ordering::Relaxed);
+    #[cfg(feature = "devices")]
+    resize_group(&mut primary, mode, stream.video, stream.video.bitrate);
+    primary
+}
+#[cfg(all(feature = "host-capture", feature = "devices"))]
+fn resize_group(worker: &mut Worker, mode: u8, video: Video, rate: u32) {
+    let count = crate::control::display_count(mode) - 1;
+    if worker.extra.len() == count {
+        return;
+    }
+    worker.extra.truncate(count);
+    while worker.extra.len() < count {
+        let stream = crate::config::Stream {
+            display: 2,
+            video,
+            slice_rows: worker.meters.slice_rows.load(Ordering::Relaxed),
+            encoder: worker.meters.encoder.clone(),
+            port_mapping: false,
+        };
+        worker.extra.push(capture_one(stream));
+    }
+    *worker.meters.companions.lock().unwrap() =
+        worker.extra.iter().map(|w| w.meters.clone()).collect();
+    worker.set_rate(rate);
+    worker.refresh_all();
 }
 #[cfg(feature = "host-capture")]
 fn capture_one(stream: crate::config::Stream) -> Worker {
@@ -618,10 +643,10 @@ impl HostSession {
             remember(endpoint);
         }
         let path = endpoint.report_selection(attempt);
-        let paired = stream.display == crate::control::DUAL;
+        let expected = crate::control::display_count(stream.display);
         let mut worker = start(stream);
         ensure!(
-            !paired || worker.second.is_some(),
+            worker.extra.len() + 1 == expected,
             "host refused paired display capture"
         );
         worker.host_probe = path.map(|p| p.predicted);
@@ -1861,6 +1886,11 @@ async fn send_monitored(
     let payload_limit = usize::from(datagram) - crate::protocol::HEADER - crate::repair::OVERHEAD;
     loop {
         let now = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        #[cfg(all(feature = "host-capture", feature = "devices"))]
+        if pending.is_none() && worker.continuation.is_none() && worker.permissions.display {
+            let mode = worker.meters.requested_group.load(Ordering::Acquire);
+            resize_group(&mut worker, mode, video, controller.bitrate());
+        }
         let old = controller.bitrate();
         controller.tick(now);
         if old != controller.bitrate() {
@@ -1910,7 +1940,7 @@ async fn send_monitored(
                 if changed && video.codec==crate::config::VideoCodec::Av1 && !keyframe {
                     key_requests.abandon(&mut repair,&mut outbox);
                     need_idr=true;
-                    worker.refresh_both();
+                    worker.refresh_all();
                     log::warn!(target:crate::diagnostics::TARGET,"av1_startup=awaiting_key");
                 }
                 if need_idr&&!keyframe{continue;}else if keyframe{need_idr=false;}
@@ -1974,7 +2004,7 @@ async fn send_monitored(
                         (feedback_requests,budget_requests,capture_requests,send_requests)=(0,0,0,0);
                     }
                 }else{encoder_window=(queued_at_us,0,0,0);(feedback_requests,budget_requests,capture_requests,send_requests)=(0,0,0,0);}
-                let timestamp_us=crate::control::video_stamp(encoded.timestamp_us.unwrap_or(queued_at_us),encoded.secondary);
+                let timestamp_us=crate::control::video_stamp(encoded.timestamp_us.unwrap_or(queued_at_us),encoded.output_index);
                 let base=bytes.len()+(parts-bytes.len().div_ceil(payload_limit))*96;
                 picture.begin(queued_at_us,chunk,keyframe);
                 let rows=controller.unit_rows(queued_at_us,parts,picture.key,repair.frame_period_us);
@@ -1999,7 +2029,7 @@ async fn send_monitored(
                     }
                     if transport_budget.is_some() && remaining.is_none(){capture_requests+=1;}else{budget_requests+=1;}
                     key_requests.abandon(&mut repair,&mut outbox);
-                    need_idr=true;worker.refresh_both();continue;};
+                    need_idr=true;worker.refresh_all();continue;};
                 // Local budget rejection ends at admission, even if a later
                 // socket write fails or the sender misses its pacing wake.
                 if picture.key && picture.next.is_none(){
@@ -2063,7 +2093,7 @@ async fn send_monitored(
                         expiry_log_at=now+1_000_000;
                     }
                     send_requests+=1;pending=None;key_requests.abandon(&mut repair,&mut outbox);
-                    need_idr=true;worker.refresh_both();continue;
+                    need_idr=true;worker.refresh_all();continue;
                 };
                 let waited=gate.waited || gate.early_waited;
                 if let Some(at)=gate_timing.next_release(&mut gate,sending.header.part,now,sending.expires()) {
@@ -2095,7 +2125,7 @@ async fn send_monitored(
                         expiry_log_at=sent_at+1_000_000;
                     }
                     send_requests+=1;pending=None;key_requests.abandon(&mut repair,&mut outbox);
-                    need_idr=true;worker.refresh_both();continue;}
+                    need_idr=true;worker.refresh_all();continue;}
                 sending.offset=end;sending.header.part+=1;
                 let sent_done=start.elapsed().as_micros() as u64;
                 let spread=picture.shaped && !picture.key && sending.header.budget_10ms>=2;
@@ -2132,7 +2162,7 @@ async fn send_monitored(
                         if video.codec!=crate::config::VideoCodec::Av1 {
                             key_requests.abandon(&mut repair,&mut outbox);
                         }
-                        feedback_requests+=1;worker.refresh_both();
+                        feedback_requests+=1;worker.refresh_all();
                     }else{key_requests.coalesced+=1;}
                     continue;
                 }
@@ -2157,7 +2187,7 @@ async fn send_monitored(
                     if video.codec!=crate::config::VideoCodec::Av1 {
                         key_requests.abandon(&mut repair,&mut outbox);
                     }
-                    feedback_requests+=1;worker.refresh_both();
+                    feedback_requests+=1;worker.refresh_all();
                 }else if report.request_idr {
                     key_requests.coalesced+=1;
                 }

@@ -781,11 +781,11 @@ impl Session {
                             video: settings.video,
                             slice_rows: settings.slice_rows,
                         })?;
-                        if settings.defaults.display == evoparseq_core::control::DUAL {
-                            if let Err(e) = window.add_companion() {
-                                window.close();
-                                return Err(e);
-                            }
+                        let mut count =
+                            evoparseq_core::control::display_count(settings.defaults.display);
+                        if let Err(e) = window.show_group(count) {
+                            window.close();
+                            return Err(e);
                         }
                         if ready.send(window.clone()).is_err() {
                             window.close();
@@ -829,6 +829,19 @@ impl Session {
                                 }
                                 TranslateMessage(&message);
                                 DispatchMessageW(&message);
+                                if message.message == WM_NULL
+                                    && !window.closing.load(std::sync::atomic::Ordering::Acquire)
+                                {
+                                    let next = evoparseq_core::control::display_count(
+                                        window.panel.state().display,
+                                    );
+                                    if count != next {
+                                        if window.show_group(next).is_err() {
+                                            window.request_stop();
+                                        }
+                                        count = next;
+                                    }
+                                }
                             }
                         }
                         let outcome = worker

@@ -200,18 +200,22 @@ impl Seat {
                 || press
                 || state.wheel != self.previous.wheel
             {
-                let (target, x) = if let Some(other) = meters.companion.get() {
-                    let (x, second) = crate::control::split_x(state.x);
-                    (
-                        if second {
-                            *other.output.lock().unwrap()
-                        } else {
-                            output
-                        },
-                        x,
-                    )
-                } else {
-                    (output, state.x)
+                let (target, x) = {
+                    let (x, index) = crate::control::split_x(
+                        state.x,
+                        crate::control::display_count(state.display),
+                    );
+                    let bounds = if index == 0 {
+                        output
+                    } else {
+                        meters
+                            .companions
+                            .lock()
+                            .unwrap()
+                            .get(index - 1)
+                            .and_then(|m| *m.output.lock().unwrap())
+                    };
+                    (bounds, x)
                 };
                 if let Some((x, y)) = target.and_then(|r| physical(r, x, state.y)) {
                     absolute_motion(&mut *self.mouse, (x, y), virtual_desktop()?)?;

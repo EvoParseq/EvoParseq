@@ -375,7 +375,7 @@ impl Host {
             return Ok(());
         }
         if bytes.len() == 24 {
-            if let Some(other) = &worker.second {
+            for other in &worker.extra {
                 other
                     .configuration
                     .request(crate::control::LiveVideo::decode(bytes)?)?;
@@ -403,9 +403,16 @@ impl Host {
                 .get_or_insert_with(|| crate::devices::InputWorker::spawn(worker.meters.clone()))
                 .send(s);
         }
-        if worker.second.is_none() && s.display != crate::control::DUAL {
-            worker.meters.desired.store(s.display, Ordering::Relaxed);
-        }
+        let primary = if crate::control::display_count(s.display) > 1 {
+            2
+        } else {
+            s.display
+        };
+        worker.meters.desired.store(primary, Ordering::Relaxed);
+        worker
+            .meters
+            .requested_group
+            .store(s.display, Ordering::Release);
         if self.audio_codec != s.codec {
             self.audio = None;
             self.audio_codec = s.codec;

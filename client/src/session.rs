@@ -8,53 +8,111 @@ use std::{
     time::{Duration, Instant},
 };
 struct Displays<T> {
-    first: T,
-    second: Option<T>,
-    right: bool,
+    outputs: [T; 3],
+    index: usize,
 }
 impl<T: session::VideoSink> session::VideoSink for Displays<T> {
     fn panel(&self) -> Option<Arc<evoparseq_core::control::Panel>> {
-        self.first.panel()
+        self.outputs[0].panel()
     }
-    fn select_display(&mut self, second: bool) -> Result<()> {
-        anyhow::ensure!(
-            !second || self.second.is_some(),
-            "unexpected companion video"
-        );
-        self.right = second;
+    fn select_display(&mut self, index: usize) -> Result<()> {
+        anyhow::ensure!(index < self.outputs.len(), "unexpected video output");
+        self.index = index;
         Ok(())
     }
     fn configuration_changed(&mut self) {
-        self.first.configuration_changed();
-        if let Some(other) = &mut self.second {
-            other.configuration_changed();
+        for s in &mut self.outputs {
+            s.configuration_changed();
         }
     }
     async fn frame(&mut self, b: &[u8]) -> Result<bool> {
         self.frame_timed(b, 0).await
     }
     async fn frame_timed(&mut self, b: &[u8], at: u64) -> Result<bool> {
-        if self.right {
-            self.second.as_mut().unwrap().frame_timed(b, at).await
-        } else {
-            self.first.frame_timed(b, at).await
-        }
+        self.outputs[self.index].frame_timed(b, at).await
     }
     fn request_idr(&mut self) -> bool {
-        self.first.request_idr() | self.second.as_mut().is_some_and(|o| o.request_idr())
+        let mut requested = false;
+        for s in &mut self.outputs {
+            requested |= s.request_idr();
+        }
+        requested
     }
 }
-fn sink(
-    pipeline: &Pipeline,
+#[derive(Default)]
+struct Output {
+    current: std::cell::RefCell<Option<Pipeline>>,
+    retiring: std::cell::RefCell<Option<Pipeline>>,
+    key: std::cell::Cell<bool>,
+}
+impl Output {
+    fn sync(&self, window: Option<&Arc<Window>>) -> Result<()> {
+        if self
+            .retiring
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| p.snapshot().resources_released)
+        {
+            self.retiring.take();
+        }
+        let mut current = self.current.borrow_mut();
+        if let Some(window) = window {
+            if current.is_none() && self.retiring.borrow().is_none() {
+                *current = Some(Pipeline::start(
+                    window.clone(),
+                    crate::video_output::DisplayCatchUpPolicy::Fixed,
+                ));
+                self.key.set(true);
+            }
+            if let Some(stage) = current.as_ref().and_then(Pipeline::failure) {
+                anyhow::bail!("{}", crate::presentation::video_error(stage));
+            }
+        } else if let Some(old) = current.take() {
+            old.stop();
+            self.retiring.replace(Some(old));
+        }
+        Ok(())
+    }
+}
+fn sink<'a>(
+    pipeline: Option<&'a Pipeline>,
+    extra: Option<&'a Output>,
     codec: evoparseq_core::config::VideoCodec,
     panel: Arc<evoparseq_core::control::Panel>,
-) -> impl session::VideoSink + '_ {
+) -> impl session::VideoSink + 'a {
     Video::new(
         codec,
         panel,
-        move |bytes: &[u8], info, at| pipeline.submit_at(bytes, info, at),
-        move || pipeline.take_keyframe_request().is_some(),
-        move || pipeline.encoder_rebuilt(),
+        move |bytes: &[u8], info, at| {
+            if let Some(p) = pipeline {
+                return p.submit_at(bytes, info, at);
+            }
+            extra
+                .unwrap()
+                .current
+                .borrow()
+                .as_ref()
+                .is_none_or(|p| p.submit_at(bytes, info, at))
+        },
+        move || {
+            if let Some(p) = pipeline {
+                return p.take_keyframe_request().is_some();
+            }
+            let slot = extra.unwrap();
+            slot.key.replace(false)
+                || slot
+                    .current
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.take_keyframe_request().is_some())
+        },
+        move || {
+            if let Some(p) = pipeline {
+                p.encoder_rebuilt()
+            } else if let Some(p) = extra.unwrap().current.borrow().as_ref() {
+                p.encoder_rebuilt()
+            }
+        },
     )
 }
 pub fn run(
@@ -76,20 +134,21 @@ pub fn run(
         window.clone(),
         crate::video_output::DisplayCatchUpPolicy::Fixed,
     );
-    let other = window
-        .companion
-        .get()
-        .map(|w| Pipeline::start(w.clone(), crate::video_output::DisplayCatchUpPolicy::Fixed));
+    let others: [Output; 2] = Default::default();
     let start = Instant::now();
-    let result=runtime.block_on(async {
-        let mut video=Displays{first:sink(&pipeline,settings.video.codec,window.panel.clone()),second:other.as_ref().map(|p|sink(p,settings.video.codec,window.panel.clone())),right:false};
+    let result=runtime.block_on(async{
+ let mut count=0;
+ let mut video=Displays{outputs:std::array::from_fn(|i|sink((i==0).then_some(&pipeline),i.checked_sub(1).map(|j|&others[j]),settings.video.codec,window.panel.clone())),index:0};
         let stop=async {
             if window.closing.load(Ordering::Acquire){return Ok(())}
             let mut tick=tokio::time::interval(Duration::from_millis(50));let mut reported=false;let mut uncovered=false;let mut last=Instant::now();let mut cursor=None;let mut dimensions=None;
             loop{tick.tick().await;
                 if window.closing.load(Ordering::Acquire){return Ok(())}
                 let shape=window.panel.stats.lock().unwrap().as_ref().map(|s|crate::session_controls::cursor_signature(s,window.panel.cursor_ack.load(Ordering::Acquire)));
-                if shape!=cursor {cursor=shape;window.refresh_cursor();if let Some(w)=window.companion.get(){w.refresh_cursor();}} if let Some(stage)=other.as_ref().and_then(Pipeline::failure){anyhow::bail!("{}",crate::presentation::video_error(stage));}
+let next=evoparseq_core::control::display_count(window.panel.state().display);
+ if next!=count{window.update_group();count=next;}
+ for (i,p) in others.iter().enumerate(){p.sync(if i+1<count{window.companions[i].get()}else{None})?;}
+ if shape!=cursor {cursor=shape;window.refresh_cursor();for w in window.companions.iter().filter_map(|s|s.get()){w.refresh_cursor();}}
                 if let Some(stage)=pipeline.failure(){decoder_diagnostics(&pipeline.snapshot(),&window.panel.client_load);anyhow::bail!("{}",crate::presentation::video_error(stage));}
                 if last.elapsed()>=Duration::from_secs(1){
                     let snapshot=pipeline.snapshot();
@@ -113,16 +172,19 @@ pub fn run(
         session::receive_into_with_turn(&settings,&mut video,stop,&mut provider).await
     });
     pipeline.stop();
-    if let Some(p) = &other {
-        p.stop();
+    for p in &others {
+        p.sync(None)?;
     }
     // Keep the HWND alive until the existing graphics worker has dropped its
     // decoder/renderer. This uses the same lifecycle cadence, never the hot path.
     runtime.block_on(async {
         while !pipeline.snapshot().resources_released
-            || other
-                .as_ref()
-                .is_some_and(|p| !p.snapshot().resources_released)
+            || others.iter().any(|o| {
+                o.retiring
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| !p.snapshot().resources_released)
+            })
         {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -151,21 +213,19 @@ mod tests {
             }
         }
         let mut d = Displays {
-            first: Count(0),
-            second: None,
-            right: false,
+            outputs: [Count(0), Count(0), Count(0)],
+            index: 0,
         };
-        assert!(d.select_display(true).is_err());
-        d.second = Some(Count(0));
+        assert!(d.select_display(3).is_err());
         tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap()
             .block_on(async {
                 d.frame(&[1]).await.unwrap();
-                d.select_display(true).unwrap();
+                d.select_display(2).unwrap();
                 d.frame_timed(&[2], 1).await.unwrap();
             });
-        assert_eq!(d.first.0, 1);
+        assert_eq!(d.outputs[0].0, 1);
         assert!(d.request_idr());
         d.configuration_changed();
         assert!(!d.request_idr());

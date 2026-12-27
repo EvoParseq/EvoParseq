@@ -30,7 +30,7 @@ const OVERLAY_CHANGED: u32 = WM_APP + 14;
 const CAPTURE_CHANGED: u32 = WM_APP + 16;
 const DESTROY: u32 = WM_APP + 11;
 pub struct Window {
-    pub(crate) companion: std::sync::OnceLock<Arc<Window>>,
+    pub(crate) companions: [std::sync::OnceLock<Arc<Window>>; 2],
     primary: std::sync::Weak<Window>,
     decoder: Option<GpuPreference>,
     pub panel: Arc<evoparseq_core::control::Panel>,
@@ -61,20 +61,44 @@ impl Window {
         Self::create_for_gpu(None)
     }
     pub fn create_for_gpu(decoder: Option<GpuPreference>) -> Result<Arc<Self>> {
-        Self::create_output(decoder, None)
+        Self::create_output(decoder, None, 0)
     }
-    pub fn add_companion(self: &Arc<Self>) -> Result<()> {
-        let other = Self::create_output(self.decoder.clone(), Some(self))?;
-        self.companion
-            .set(other)
-            .map_err(|_| anyhow::anyhow!("duplicate display"))
+    // Created on the existing UI thread only. Hidden shells have no active decoder.
+    pub fn show_group(self: &Arc<Self>, count: usize) -> Result<()> {
+        for (i, slot) in self.companions.iter().enumerate() {
+            if i + 1 < count && slot.get().is_none() {
+                let other = Self::create_output(self.decoder.clone(), Some(self), i + 1)?;
+                *other.controls.lock().unwrap() = self.controls();
+                slot.set(other)
+                    .map_err(|_| anyhow::anyhow!("duplicate display"))?;
+            }
+            if let Some(other) = slot.get() {
+                unsafe {
+                    ShowWindow(
+                        other.handle(),
+                        if i + 1 < count {
+                            SW_SHOWNOACTIVATE
+                        } else {
+                            SW_HIDE
+                        },
+                    );
+                }
+            }
+        }
+        Ok(())
     }
     pub(crate) fn paired(&self) -> bool {
-        self.companion.get().is_some() || self.primary.strong_count() > 0
+        evoparseq_core::control::display_count(self.panel.state().display) > 1
+    }
+    pub(crate) fn update_group(&self) {
+        unsafe {
+            PostMessageW(self.handle(), WM_NULL, 0, 0);
+        }
     }
     fn create_output(
         decoder: Option<GpuPreference>,
         owner: Option<&Arc<Self>>,
+        index: usize,
     ) -> Result<Arc<Self>> {
         // State::default remains the fail-safe released/off state. Only a new
         // product session requests input; host authorization still gates use.
@@ -87,7 +111,7 @@ impl Window {
         };
         let window = Arc::new(Self {
             decoder,
-            companion: Default::default(),
+            companions: Default::default(),
             primary: owner.map(Arc::downgrade).unwrap_or_default(),
             panel,
             local: Default::default(),
@@ -104,7 +128,7 @@ impl Window {
             handle: AtomicUsize::new(0),
             surface: AtomicUsize::new(0),
             closing: AtomicBool::new(false),
-            display_stream: AtomicUsize::new(usize::from(owner.is_some())),
+            display_stream: AtomicUsize::new(index),
             video_report: Mutex::new(None),
             generation: Mutex::new(0),
             ready: AtomicBool::new(false),
@@ -188,7 +212,7 @@ impl Window {
         !self.closing.load(Ordering::Acquire) && self.panel.state().input!=0 &&
         self.released_input.lock().unwrap().is_none() &&
         // SAFETY: only compare the active top-level HWND, without dereferencing it.
-        unsafe{GetForegroundWindow()==self.handle() && !self.handle().is_null()}
+        unsafe{!self.handle().is_null() && (GetForegroundWindow()==self.handle()||self.companions.iter().filter_map(|s|s.get()).any(|w|w.handle()==GetForegroundWindow()))}
     }
     pub fn is_fullscreen(&self) -> bool {
         self.fullscreen.load(Ordering::Acquire)
@@ -453,7 +477,7 @@ impl Window {
     }
     /// Only call after the decoder has released its resources (or without one).
     pub fn close(&self) {
-        if let Some(other) = self.companion.get() {
+        for other in self.companions.iter().filter_map(|s| s.get()) {
             other.close();
         }
         self.panel.release();
@@ -598,14 +622,18 @@ unsafe fn map_pointer(
     if drag && window.paired() {
         let mut screen = p;
         if ClientToScreen(hwnd, &mut screen) != 0 {
-            if let Some(peer) = window
-                .companion
-                .get()
-                .cloned()
-                .or_else(|| window.primary.upgrade())
-            {
-                if let Some(point) = map_pointer_screen(&peer, peer.handle(), screen) {
-                    return Some(point);
+            let owner = window.primary.upgrade();
+            let root = owner.as_deref().unwrap_or(window);
+            let hit = GetAncestor(WindowFromPoint(screen), GA_ROOT);
+            for peer in std::iter::once(root).chain(
+                root.companions
+                    .iter()
+                    .filter_map(|s| s.get().map(Arc::as_ref)),
+            ) {
+                if peer.handle() != hwnd && peer.handle() == hit {
+                    if let Some(point) = map_pointer_screen(peer, peer.handle(), screen) {
+                        return Some(point);
+                    }
                 }
             }
         }
@@ -629,7 +657,8 @@ unsafe fn map_pointer(
             (
                 evoparseq_core::control::desktop_x(
                     x,
-                    window.display_stream.load(Ordering::Acquire) == 1,
+                    window.display_stream.load(Ordering::Acquire),
+                    evoparseq_core::control::display_count(window.panel.state().display),
                 ),
                 y,
             )
