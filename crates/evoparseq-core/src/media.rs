@@ -189,9 +189,13 @@ impl CaptureProgress {
     }
 }
 pub struct Worker {
+    #[cfg(any(feature = "host-capture", test))]
     pub(crate) extra: Vec<Worker>,
+    #[cfg(any(feature = "host-capture", test))]
     pub(crate) continuation: Option<usize>,
+    #[cfg(any(feature = "host-capture", test))]
     generations: [u32; 3],
+    #[cfg(any(feature = "host-capture", test))]
     combined: u32,
     pub host_probe: Option<bool>,
     pub permissions: crate::control::Permissions,
@@ -232,6 +236,7 @@ fn full_slot_wakes_on_consume_or_close() {
         }
     }
 }
+#[cfg(any(feature = "host-capture", test))]
 impl Worker {
     #[cfg(any(test, all(feature = "host-capture", feature = "devices")))]
     pub(crate) fn reset_group(&mut self, rate: u32) {
@@ -298,6 +303,8 @@ impl Worker {
         frame.generation = self.combined;
         Some(Ok(frame))
     }
+}
+impl Worker {
     pub fn spawn<S: Source + 'static>(open: impl FnOnce() -> Result<S> + Send + 'static) -> Self {
         Self::spawn_config(open, None)
     }
@@ -435,9 +442,13 @@ impl Worker {
             }
         });
         Self {
+            #[cfg(any(feature = "host-capture", test))]
             extra: Vec::new(),
+            #[cfg(any(feature = "host-capture", test))]
             continuation: None,
+            #[cfg(any(feature = "host-capture", test))]
             generations: [0; 3],
+            #[cfg(any(feature = "host-capture", test))]
             combined: 0,
             host_probe: None,
             permissions: Default::default(),
