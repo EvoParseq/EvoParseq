@@ -668,44 +668,29 @@ impl Session {
                 resources.surfaces.reference_usage()
             };
             for _ in 0..count {
-                let mut list = vk::VideoProfileListInfoKHR::default().profiles(&profiles);
-                let mut info = vk::ImageCreateInfo::default()
-                    .push_next(&mut list)
-                    .flags(if sampled {
-                        vk::ImageCreateFlags::MUTABLE_FORMAT
-                    } else {
-                        vk::ImageCreateFlags::empty()
-                    })
-                    .image_type(vk::ImageType::TYPE_2D)
-                    .format(pixel)
-                    .extent(vk::Extent3D {
-                        width: extent.width,
-                        height: extent.height,
-                        depth: 1,
-                    })
-                    .mip_levels(1)
-                    .array_layers(layers)
-                    .samples(vk::SampleCountFlags::TYPE_1)
-                    .tiling(vk::ImageTiling::OPTIMAL)
-                    .usage(usage);
                 let export = output && direct;
-                let image = if export {
-                    with_export_image(
-                        info,
+                let modifier = if export {
+                    Some(
                         self.direct
                             .as_ref()
                             .context("missing display pool")?
                             .modifier,
-                        |descriptor| unsafe { raw.create_image(descriptor, None) },
-                    )?
+                    )
                 } else {
-                    if graphics_family != context.decode_family {
-                        info = info
-                            .sharing_mode(vk::SharingMode::CONCURRENT)
-                            .queue_family_indices(&families);
-                    }
-                    unsafe { raw.create_image(&info, None)? }
+                    None
                 };
+                let image = DecoderImage {
+                    sampled,
+                    pixel,
+                    extent,
+                    layers,
+                    usage,
+                    families,
+                    modifier,
+                }
+                .create(&profiles, |descriptor| unsafe {
+                    raw.create_image(descriptor, None)
+                })?;
                 let mut allocation = Image {
                     context: context.clone(),
                     image,
@@ -713,19 +698,12 @@ impl Session {
                     view: vk::ImageView::null(),
                 };
                 let requirement = unsafe { raw.get_image_memory_requirements(image) };
-                let alloc = vk::MemoryAllocateInfo::default()
-                    .allocation_size(requirement.size)
-                    .memory_type_index(context.memory_type(
-                        requirement.memory_type_bits,
-                        vk::MemoryPropertyFlags::DEVICE_LOCAL,
-                    )?);
-                let memory = if export {
-                    with_export_memory(alloc, image, |descriptor| unsafe {
-                        raw.allocate_memory(descriptor, None)
-                    })?
-                } else {
-                    unsafe { raw.allocate_memory(&alloc, None)? }
-                };
+                let memory = allocate_image_memory(
+                    requirement,
+                    export.then_some(image),
+                    |bits, flags| context.memory_type(bits, flags),
+                    |descriptor| unsafe { raw.allocate_memory(descriptor, None) },
+                )?;
                 allocation.memory = memory;
                 unsafe { raw.bind_image_memory(image, memory, 0)? };
                 let mut view_usage = vk::ImageViewUsageCreateInfo::default()
@@ -1826,4 +1804,204 @@ fn dma_buf_allocation_preserves_image_parameters_and_memory_requirements() {
         assert_eq!(d.allocation_size, 4096);
         assert_eq!(d.memory_type_index, 3);
     });
+}
+
+struct DecoderImage {
+    sampled: bool,
+    pixel: vk::Format,
+    extent: vk::Extent2D,
+    layers: u32,
+    usage: vk::ImageUsageFlags,
+    families: [u32; 2],
+    modifier: Option<u64>,
+}
+
+impl DecoderImage {
+    fn create<T>(
+        self,
+        profiles: &[vk::VideoProfileInfoKHR<'_>],
+        create: impl FnOnce(&vk::ImageCreateInfo<'_>) -> T,
+    ) -> T {
+        let Self {
+            sampled,
+            pixel,
+            extent,
+            layers,
+            usage,
+            families,
+            modifier,
+        } = self;
+        let mut list = vk::VideoProfileListInfoKHR::default().profiles(profiles);
+        let mut info = vk::ImageCreateInfo::default()
+            .push_next(&mut list)
+            .flags(if sampled {
+                vk::ImageCreateFlags::MUTABLE_FORMAT
+            } else {
+                vk::ImageCreateFlags::empty()
+            })
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(pixel)
+            .extent(vk::Extent3D {
+                width: extent.width,
+                height: extent.height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(layers)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage);
+
+        if let Some(modifier) = modifier {
+            return with_export_image(info, modifier, create);
+        }
+        if families[0] != families[1] {
+            info = info
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(&families);
+        }
+        create(&info)
+    }
+}
+
+#[test]
+fn separate_graphics_queues_share_only_internal_images() {
+    let profiles = [vk::VideoProfileInfoKHR::default()];
+    for pixel in [
+        vk::Format::G8_B8R8_2PLANE_420_UNORM,
+        vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+    ] {
+        for families in [[3, 3], [3, 7]] {
+            for (sampled, layers, modifier) in [
+                (false, 4, None),
+                (true, 1, None),
+                (true, 1, Some(0)),
+                (true, 1, Some(42)),
+            ] {
+                let usage = if sampled {
+                    vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR | vk::ImageUsageFlags::SAMPLED
+                } else {
+                    vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
+                };
+                let extent = vk::Extent2D {
+                    width: 1920,
+                    height: 1088,
+                };
+                let spec = DecoderImage {
+                    sampled,
+                    pixel,
+                    extent,
+                    layers,
+                    usage,
+                    families,
+                    modifier,
+                };
+                let status = spec.create(&profiles, |desc| {
+                    assert!(desc.format == pixel);
+                    assert!(desc.image_type == vk::ImageType::TYPE_2D);
+                    assert_eq!(
+                        (desc.extent.width, desc.extent.height, desc.extent.depth),
+                        (1920, 1088, 1)
+                    );
+                    assert_eq!(desc.array_layers, layers);
+                    assert_eq!(desc.mip_levels, 1);
+                    assert!(desc.samples == vk::SampleCountFlags::TYPE_1);
+                    assert!(!desc.p_next.is_null());
+                    if modifier.is_some() {
+                        assert!(desc.usage == vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR);
+                        assert!(desc.flags.is_empty());
+                        assert!(desc.tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT);
+                        assert!(desc.sharing_mode == vk::SharingMode::EXCLUSIVE);
+                        assert_eq!(desc.queue_family_index_count, 0);
+                    } else {
+                        assert!(desc.usage == usage);
+                        assert_eq!(
+                            desc.flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT),
+                            sampled
+                        );
+                        assert!(desc.tiling == vk::ImageTiling::OPTIMAL);
+                        if families[0] != families[1] {
+                            assert!(desc.sharing_mode == vk::SharingMode::CONCURRENT);
+                            assert_eq!(desc.queue_family_index_count, 2);
+                            // SAFETY: the family indices remain borrowed during create.
+                            assert_eq!(
+                                unsafe {
+                                    std::slice::from_raw_parts(desc.p_queue_family_indices, 2)
+                                },
+                                families
+                            );
+                        } else {
+                            assert!(desc.sharing_mode == vk::SharingMode::EXCLUSIVE);
+                            assert_eq!(desc.queue_family_index_count, 0);
+                        }
+                    }
+                    vk::Result::ERROR_FORMAT_NOT_SUPPORTED
+                });
+                assert!(status == vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
+            }
+        }
+    }
+}
+
+fn allocate_image_memory<T>(
+    requirement: vk::MemoryRequirements,
+    export: Option<vk::Image>,
+    memory_type: impl FnOnce(u32, vk::MemoryPropertyFlags) -> Result<u32>,
+    allocate: impl FnOnce(&vk::MemoryAllocateInfo<'_>) -> std::result::Result<T, vk::Result>,
+) -> Result<T> {
+    let alloc = vk::MemoryAllocateInfo::default()
+        .allocation_size(requirement.size)
+        .memory_type_index(memory_type(
+            requirement.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )?);
+    Ok(match export {
+        Some(image) => with_export_memory(alloc, image, allocate),
+        None => allocate(&alloc),
+    }?)
+}
+
+#[test]
+fn decoder_memory_requires_local_storage_and_propagates_allocation_failure() {
+    let requirement = vk::MemoryRequirements {
+        size: 8192,
+        alignment: 256,
+        memory_type_bits: 0b1010,
+    };
+    for export in [None, Some(vk::Image::null())] {
+        let selected = allocate_image_memory(
+            requirement,
+            export,
+            |bits, flags| {
+                assert_eq!(bits, 0b1010);
+                assert!(flags == vk::MemoryPropertyFlags::DEVICE_LOCAL);
+                Ok(3)
+            },
+            |descriptor| {
+                assert_eq!(descriptor.memory_type_index, 3);
+                assert_eq!(descriptor.allocation_size, 8192);
+                assert_eq!(descriptor.p_next.is_null(), export.is_none());
+                Ok(7)
+            },
+        )
+        .unwrap();
+        assert_eq!(selected, 7);
+        let missing = allocate_image_memory::<()>(
+            requirement,
+            export,
+            |_, _| anyhow::bail!("no local memory"),
+            |_| panic!("allocation without memory type"),
+        );
+        assert_eq!(missing.unwrap_err().to_string(), "no local memory");
+        let rejected = allocate_image_memory::<()>(
+            requirement,
+            export,
+            |_, _| Ok(1),
+            |_| Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
+        );
+        assert!(
+            rejected.unwrap_err().downcast_ref::<vk::Result>()
+                == Some(&vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+        );
+    }
 }
