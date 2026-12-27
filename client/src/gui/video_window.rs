@@ -1031,12 +1031,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     crate::loading_windows::finish(hwnd);
                     SetWindowTextW(
                         hwnd,
-                        wide(if window.primary.strong_count() > 0 {
-                            "EvoParseq · 2"
-                        } else if window.paired() {
-                            "EvoParseq · 1"
-                        } else {
-                            "EvoParseq"
+                        wide(match window.display_stream.load(Ordering::Acquire) {
+                            1 => "EvoParseq · 2",
+                            2 => "EvoParseq · 3",
+                            _ if window.paired() => "EvoParseq · 1",
+                            _ => "EvoParseq",
                         })
                         .as_ptr(),
                     );

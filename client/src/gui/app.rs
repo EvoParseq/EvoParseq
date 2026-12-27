@@ -1254,7 +1254,14 @@ impl App {
                         .as_ref()
                         .is_some_and(|s| s.permissions[2])
                     {
-                        if let Some(mode) = desktop::DISPLAYS[..if cfg!(windows) { 5 } else { 3 }]
+                        if let Some(mode) = desktop::DISPLAYS[..if p
+                            .multiple_displays
+                            .load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            5
+                        } else {
+                            3
+                        }]
                             .iter()
                             .position(|s| *s == label)
                         {

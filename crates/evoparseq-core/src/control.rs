@@ -593,6 +593,7 @@ pub struct Panel {
     pub video: Mutex<Option<LiveVideo>>,
     pub gpus: Mutex<Option<Vec<crate::connection_settings::GpuPreference>>>,
     pub absolute: std::sync::atomic::AtomicBool,
+    pub multiple_displays: std::sync::atomic::AtomicBool,
     pub(crate) inner: Mutex<(State, VecDeque<QueuedState>)>,
     wheel_remainder: Mutex<i32>,
     pub(crate) wake: tokio::sync::Notify,

@@ -269,7 +269,9 @@ async fn receive_attempts(
             endpoint.require_receiver_route(attempt)?;
             let agreed=crate::negotiation::Hello::implemented().negotiate(&crate::negotiation::Hello::decode(&description.hello)?,settings.video.codec as u16)?;
             let datagram=agreed.max_datagram;
-            if let Some(p)=sink.panel(){p.absolute.store(agreed.features.contains(&crate::negotiation::FEATURE_ABSOLUTE),std::sync::atomic::Ordering::Relaxed);}
+            let multi=agreed.features.contains(&crate::negotiation::FEATURE_DISPLAYS);
+            anyhow::ensure!(multi||crate::control::display_count(settings.defaults.display)==1,"host does not support multiple displays");
+            if let Some(p)=sink.panel(){p.multiple_displays.store(multi,std::sync::atomic::Ordering::Release);p.absolute.store(agreed.features.contains(&crate::negotiation::FEATURE_ABSOLUTE),std::sync::atomic::Ordering::Relaxed);}
             plan.selected(attempt)?;
             if attempt==Attempt::Direct && endpoint.selected_route()==Some("Direct"){
                 remember(&endpoint);
@@ -641,6 +643,13 @@ impl HostSession {
         }
         let path = endpoint.report_selection(attempt);
         let expected = crate::control::display_count(stream.display);
+        ensure!(
+            expected == 1
+                || agreed
+                    .features
+                    .contains(&crate::negotiation::FEATURE_DISPLAYS),
+            "unsupported display group"
+        );
         let mut worker = start(stream);
         ensure!(
             worker.extra.len() + 1 == expected,

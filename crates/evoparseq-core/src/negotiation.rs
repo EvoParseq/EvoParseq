@@ -18,6 +18,7 @@ pub const FEATURE_CLIPBOARD: u16 = 9;
 pub const FEATURE_TIMED_AUDIO: u16 = 8;
 pub const FEATURE_LINK: u16 = 10;
 pub const FEATURE_STRIPED_FEC: u16 = 11;
+pub const FEATURE_DISPLAYS: u16 = 12;
 const MAX_ITEMS: usize = 32;
 const MAX_HELLO: usize = 1024;
 
@@ -87,6 +88,11 @@ impl Hello {
                 },
                 Feature {
                     id: FEATURE_STRIPED_FEC,
+                    required: false,
+                },
+                #[cfg(windows)]
+                Feature {
+                    id: FEATURE_DISPLAYS,
                     required: false,
                 },
             ],
@@ -280,7 +286,9 @@ mod tests {
                     FEATURE_TIMED_AUDIO,
                     FEATURE_CLIPBOARD,
                     FEATURE_LINK,
-                    FEATURE_STRIPED_FEC
+                    FEATURE_STRIPED_FEC,
+                    #[cfg(windows)]
+                    FEATURE_DISPLAYS
                 ],
                 max_datagram: 1100
             }
@@ -310,6 +318,8 @@ mod tests {
                 FEATURE_CLIPBOARD,
                 FEATURE_LINK,
                 FEATURE_STRIPED_FEC,
+                #[cfg(windows)]
+                FEATURE_DISPLAYS,
                 700
             ]
         );
@@ -321,14 +331,15 @@ mod tests {
         let wire = h.encode().unwrap();
         assert_eq!(Hello::decode(&wire).unwrap(), h);
         for length in 0..wire.len() {
-            if matches!(length, 74 | 81) {
+            if matches!(length, 74 | 81 | 88) {
                 // All mandatory fields are complete at the legacy boundary.
                 let legacy = Hello::decode(&wire[..length]).unwrap();
                 assert_eq!(legacy.encode().unwrap(), wire[..length]);
                 let agreed = h.negotiate(&legacy, H264).unwrap();
                 assert_eq!(agreed, legacy.negotiate(&h, H264).unwrap());
-                assert_eq!(agreed.features.contains(&FEATURE_LINK), length == 81);
-                assert!(!agreed.features.contains(&FEATURE_STRIPED_FEC));
+                assert_eq!(agreed.features.contains(&FEATURE_LINK), length >= 81);
+                assert_eq!(agreed.features.contains(&FEATURE_STRIPED_FEC), length == 88);
+                assert!(!agreed.features.contains(&FEATURE_DISPLAYS));
             } else if matches!(length, 18 | 25 | 32 | 39 | 46 | 53 | 60 | 67) {
                 let prefix = Hello::decode(&wire[..length]).unwrap();
                 assert!(h.negotiate(&prefix, H264).is_err());

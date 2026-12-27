@@ -1354,7 +1354,14 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
             };
             let display_control: Element<'_, Message> = if permissions[2] {
                 pick_list(
-                    &desktop::DISPLAYS[..if cfg!(windows) { 5 } else { 3 }],
+                    &desktop::DISPLAYS[..if panel
+                        .multiple_displays
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        5
+                    } else {
+                        3
+                    }],
                     Some(display),
                     |s| Message::Display(s.into()),
                 )
