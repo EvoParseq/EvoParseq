@@ -183,7 +183,23 @@ impl Seat {
         }
         if state.input == ABSOLUTE {
             let output = *meters.output.lock().unwrap();
-            if self.guard.filter(output, &mut state) {
+            let count = crate::control::display_count(state.display);
+            let (x, index) = crate::control::split_x(state.x, count);
+            let target = {
+                let group = meters.companions.lock().unwrap();
+                if count != group.len() + 1 {
+                    None
+                } else if index == 0 {
+                    output
+                } else {
+                    *group[index - 1].output.lock().unwrap()
+                }
+            };
+            let point = target.and_then(|rect| physical(rect, x, state.y));
+            // Guard against a missing destination, but keep the primary as the
+            // stable identity so a drag across ready monitors stays pressed.
+            let ready = output.filter(|_| target.is_some() && (count == 1 || point.is_some()));
+            if self.guard.filter(ready, &mut state) {
                 // The VDD and capture bounds exist now; client video dimensions
                 // are not required to deliver this initial mouse activity.
                 activate_mouse(state.input, &mut *self.mouse)?;
@@ -195,27 +211,18 @@ impl Seat {
             }
             let press = state.buttons & !self.previous.buttons != 0;
             if mode_changed
+                || state.display != self.previous.display
                 || state.x != self.previous.x
                 || state.y != self.previous.y
                 || press
                 || state.wheel != self.previous.wheel
             {
-                let (target, x) = {
-                    let group = meters.companions.lock().unwrap();
-                    let count = 1 + group.len();
-                    let (x, index) = crate::control::split_x(state.x, count);
-                    // Never redirect a pointer packet across a topology transition.
-                    let bounds = if count != crate::control::display_count(state.display) {
-                        None
-                    } else if index == 0 {
-                        output
+                if let Some((x, y)) = point.filter(|_| state.x != 0) {
+                    if count > 1 {
+                        self.mouse.move_physical(x, y)?;
                     } else {
-                        *group[index - 1].output.lock().unwrap()
-                    };
-                    (bounds, x)
-                };
-                if let Some((x, y)) = target.and_then(|r| physical(r, x, state.y)) {
-                    absolute_motion(&mut *self.mouse, (x, y), virtual_desktop()?)?;
+                        absolute_motion(&mut *self.mouse, (x, y), virtual_desktop()?)?;
+                    }
                 }
             }
         } else {
@@ -1715,35 +1722,96 @@ mod tests {
         assert!(Seat::open(State::default()).is_err());
     }
 
+    #[derive(Clone, Default)]
+    struct Fake(std::rc::Rc<std::cell::RefCell<Vec<String>>>);
+    impl Keyboard for Fake {
+        fn key(&mut self, key: usize, down: bool) -> Result<()> {
+            self.0.borrow_mut().push(format!("{key:?} {down}"));
+            Ok(())
+        }
+    }
+    impl Mouse for Fake {
+        fn move_physical(&mut self, x: i32, y: i32) -> Result<()> {
+            self.0.borrow_mut().push(format!("pixel {x} {y}"));
+            Ok(())
+        }
+        fn move_abs(&mut self, x: u16, y: u16) -> Result<()> {
+            self.0.borrow_mut().push(format!("absolute {x} {y}"));
+            Ok(())
+        }
+        fn move_rel(&mut self, x: i32, y: i32) -> Result<()> {
+            self.0.borrow_mut().push(format!("move {x} {y}"));
+            Ok(())
+        }
+        fn button(&mut self, b: MouseButton, down: bool) -> Result<()> {
+            self.0.borrow_mut().push(format!("{b:?} {down}"));
+            Ok(())
+        }
+        fn wheel(&mut self, y: i32) -> Result<()> {
+            self.0.borrow_mut().push(format!("wheel {y}"));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn drag_across_virtual_monitors_uses_signed_output_pixels() {
+        let f = Fake::default();
+        let mut seat = Seat {
+            guard: Default::default(),
+            transition: Default::default(),
+            desktop: None,
+            keyboard: Box::new(f.clone()),
+            mouse: Box::new(f.clone()),
+            previous: Default::default(),
+        };
+        let meters = Meters::default();
+        *meters.output.lock().unwrap() = Some([0, 0, 1920, 1080]);
+        let second = Arc::new(Meters::default());
+        *second.output.lock().unwrap() = Some([-1280, -120, 0, 600]);
+        meters.companions.lock().unwrap().push(second.clone());
+        let mut s = State {
+            display: 4,
+            input: ABSOLUTE,
+            x: crate::control::desktop_x(1, 0, 2),
+            y: 1,
+            buttons: 1,
+            ..Default::default()
+        };
+        seat.sync(s, &meters).unwrap();
+        s.x = crate::control::desktop_x(1, 1, 2);
+        seat.sync(s, &meters).unwrap();
+        s.x = u16::MAX;
+        s.y = u16::MAX;
+        s.buttons = 0;
+        seat.sync(s, &meters).unwrap();
+        assert_eq!(
+            *f.0.borrow(),
+            [
+                "move 0 0",
+                "pixel 0 0",
+                "Left true",
+                "pixel -1280 -120",
+                "pixel -1 599",
+                "Left false"
+            ]
+        );
+        f.0.borrow_mut().clear();
+        s.display = 5;
+        s.buttons = 1;
+        s.wheel = 4;
+        seat.sync(s, &meters).unwrap();
+        let third = Arc::new(Meters::default());
+        meters.companions.lock().unwrap().push(third.clone());
+        seat.sync(s, &meters).unwrap();
+        assert!(f.0.borrow().is_empty());
+        *third.output.lock().unwrap() = Some([1920, 80, 3840, 1160]);
+        seat.sync(s, &meters).unwrap();
+        s.buttons = 0;
+        seat.sync(s, &meters).unwrap();
+        assert_eq!(*f.0.borrow(), ["move 0 0", "pixel 3839 1159"]);
+    }
     #[test]
     fn simulated_devices_release_every_held_key_and_button() {
-        use std::{cell::RefCell, rc::Rc};
-        #[derive(Clone, Default)]
-        struct Fake(Rc<RefCell<Vec<String>>>);
-        impl Keyboard for Fake {
-            fn key(&mut self, key: usize, down: bool) -> Result<()> {
-                self.0.borrow_mut().push(format!("{key:?} {down}"));
-                Ok(())
-            }
-        }
-        impl Mouse for Fake {
-            fn move_abs(&mut self, x: u16, y: u16) -> Result<()> {
-                self.0.borrow_mut().push(format!("absolute {x} {y}"));
-                Ok(())
-            }
-            fn move_rel(&mut self, x: i32, y: i32) -> Result<()> {
-                self.0.borrow_mut().push(format!("move {x} {y}"));
-                Ok(())
-            }
-            fn button(&mut self, b: MouseButton, down: bool) -> Result<()> {
-                self.0.borrow_mut().push(format!("{b:?} {down}"));
-                Ok(())
-            }
-            fn wheel(&mut self, y: i32) -> Result<()> {
-                self.0.borrow_mut().push(format!("wheel {y}"));
-                Ok(())
-            }
-        }
         let initial = Fake::default();
         for mode in [0, crate::control::RELATIVE] {
             activate_mouse(mode, &mut initial.clone()).unwrap();
