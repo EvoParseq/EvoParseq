@@ -115,17 +115,27 @@ pub const HANDLE: vk::ExternalMemoryHandleTypeFlags =
     vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
 
 #[derive(Debug)]
-pub(super) struct Stage(pub &'static str);
+pub(super) enum Stage {
+    Unsupported(&'static str),
+    Transient(&'static str),
+}
+impl Stage {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Unsupported(name) | Self::Transient(name) => name,
+        }
+    }
+}
 impl std::fmt::Display for Stage {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.0)
+        f.write_str(self.name())
     }
 }
 pub(super) fn failure(error: &anyhow::Error) -> serde_json::Value {
     // Never log arbitrary error strings, compositor messages or file descriptors.
     let stage = error
         .downcast_ref::<Stage>()
-        .map_or("decoder_setup", |s| s.0);
+        .map_or("decoder_setup", Stage::name);
     let vk_result = error.downcast_ref::<vk::Result>().map(|e| e.as_raw());
     let os_code = error
         .downcast_ref::<std::io::Error>()
@@ -190,11 +200,11 @@ impl Pool {
         let count = query(&mut []);
         if count == 0 {
             result.report_modifiers(&[], usage, None);
-            anyhow::bail!(Stage("no_gpu_modifiers"));
+            anyhow::bail!(Stage::Unsupported("no_gpu_modifiers"));
         }
         let mut values = vec![Default::default(); count];
         let written = query(&mut values);
-        ensure!(written <= count, Stage("modifier_count_changed"));
+        ensure!(written <= count, Stage::Transient("modifier_count_changed"));
         values.truncate(written);
         let selected = result.choose(&values, |modifier| {
             let profiles = [profile];
@@ -227,15 +237,15 @@ impl Pool {
         Ok(result)
     }
     fn connect(connection: &Connection, ten: bool) -> Result<Self> {
-        let (globals, mut queue) =
-            registry_queue_init::<State>(connection).context(Stage("wayland_registry"))?;
+        let (globals, mut queue) = registry_queue_init::<State>(connection)
+            .context(Stage::Transient("wayland_registry"))?;
         let manager: dma::ZwpLinuxDmabufV1 = globals
             .bind(&queue.handle(), 3..=3, ())
-            .context(Stage("wayland_dmabuf_bind"))?;
+            .context(Stage::Transient("wayland_dmabuf_bind"))?;
         let mut state = State::default();
         queue
             .roundtrip(&mut state)
-            .context(Stage("wayland_modifiers"))?;
+            .context(Stage::Transient("wayland_modifiers"))?;
         let format = fourcc(ten);
         Ok(Self {
             queue,
@@ -305,13 +315,13 @@ impl Pool {
                 return Ok(());
             }
         }
-        anyhow::bail!(Stage(if !common {
-            "no_common_modifier"
+        anyhow::bail!(if !common {
+            Stage::Unsupported("no_common_modifier")
         } else if !compatible {
-            "modifier_plane_count"
+            Stage::Unsupported("modifier_plane_count")
         } else {
-            "modifier_not_exportable"
-        }))
+            Stage::Transient("modifier_not_exportable")
+        })
     }
     pub fn register(
         &mut self,
@@ -381,10 +391,10 @@ impl Pool {
     pub fn ready(&mut self) -> Result<()> {
         self.queue
             .roundtrip(&mut self.state)
-            .context(Stage("wayland_import_roundtrip"))?;
+            .context(Stage::Transient("wayland_import_roundtrip"))?;
         ensure!(
             !self.state.buffers.is_empty() && self.state.buffers.iter().all(Option::is_some),
-            Stage("wayland_import_declined")
+            Stage::Transient("wayland_import_declined")
         );
         Ok(())
     }

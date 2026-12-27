@@ -1162,7 +1162,8 @@ fn direct_blockers(
 ) -> Vec<&'static str> {
     [
         (unsupported, "unsupported_stream_format"),
-        (!unsupported && !export, "external_memory_extensions"),
+        // Export is deliberately not requested on unsupported formats. Disabled does not imply driver support is missing.
+        (!export, "external_memory_export_disabled"),
         (!attach, "wayland_surface"),
         (!unique, "shared_context"),
     ]
@@ -1176,13 +1177,16 @@ fn report_all_direct_output_blockers() {
     assert_eq!(
         direct_blockers(false, false, false, false),
         [
-            "external_memory_extensions",
+            "external_memory_export_disabled",
             "wayland_surface",
             "shared_context"
         ]
     );
     assert_eq!(
         direct_blockers(true, false, true, true),
-        ["unsupported_stream_format"]
+        [
+            "unsupported_stream_format",
+            "external_memory_export_disabled"
+        ]
     );
 }

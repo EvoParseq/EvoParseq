@@ -644,9 +644,9 @@ impl Session {
                 pixel,
                 self.ten_bit,
                 vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
-            );
+            )?;
             resources.surfaces.distinct = true;
-            self.direct = Some(pool?);
+            self.direct = Some(pool);
             // Fence completion in the existing single-job path precedes external ownership.
             self.sync = None;
         }
@@ -705,7 +705,7 @@ impl Session {
                 .create(&profiles, |descriptor| unsafe {
                     raw.create_image(descriptor, None)
                 })
-                .context(Stage("image_create"))?;
+                .context(Stage::Transient("image_create"))?;
                 let mut allocation = Image {
                     context: context.clone(),
                     image,
@@ -719,11 +719,11 @@ impl Session {
                     |bits, flags| context.memory_type(bits, flags),
                     |descriptor| unsafe { raw.allocate_memory(descriptor, None) },
                 )
-                .context(Stage("memory_allocate"))?;
+                .context(Stage::Transient("memory_allocate"))?;
                 allocation.memory = memory;
                 unsafe {
                     raw.bind_image_memory(image, memory, 0)
-                        .context(Stage("image_bind"))?
+                        .context(Stage::Transient("image_bind"))?
                 };
                 let mut view_usage = vk::ImageViewUsageCreateInfo::default()
                     .usage(resources.surfaces.view_usage(output));
@@ -746,7 +746,7 @@ impl Session {
                             ),
                         None,
                     )
-                    .context(Stage("view_create"))?
+                    .context(Stage::Transient("view_create"))?
                 };
                 allocation.view = view;
                 let allocation = Arc::new(allocation);
@@ -761,7 +761,7 @@ impl Session {
                         .as_mut()
                         .unwrap()
                         .register(&context.instance, raw, image, memory, self.size)
-                        .context(Stage("dma_buf_register"))?;
+                        .context(Stage::Transient("dma_buf_register"))?;
                     continue;
                 }
                 if !sampled {
@@ -1687,16 +1687,7 @@ fn open_session<T>(
             Ok(session) => return Ok(session),
             Err(error) => error,
         };
-        if matches!(
-            error.downcast_ref::<Stage>().map(|stage| stage.0),
-            Some(
-                "distinct_unavailable"
-                    | "video_layout_unavailable"
-                    | "no_common_modifier"
-                    | "modifier_plane_count"
-                    | "no_gpu_modifiers"
-            )
-        ) {
+        if matches!(error.downcast_ref::<Stage>(), Some(Stage::Unsupported(_))) {
             blocked.store(true, Ordering::Relaxed);
         }
         crate::event_log::record("INFO", "zero_copy_fallback", super::direct::failure(&error));
@@ -1718,7 +1709,7 @@ fn direct_failure_does_not_repeat_or_override_normal_rendering() {
     }
     assert!(
         !open_session(true, &blocked, false, |d| {
-            anyhow::ensure!(!d, Stage("wayland_registry"));
+            anyhow::ensure!(!d, Stage::Transient("wayland_registry"));
             Ok(false)
         })
         .unwrap()
@@ -1728,7 +1719,7 @@ fn direct_failure_does_not_repeat_or_override_normal_rendering() {
         assert_eq!(
             open_session(true, &blocked, false, |d| {
                 calls.push(d);
-                anyhow::ensure!(!d, Stage("no_common_modifier"));
+                anyhow::ensure!(!d, Stage::Unsupported("no_common_modifier"));
                 Ok(7)
             })
             .unwrap(),
@@ -1751,18 +1742,18 @@ fn validate_export(
 ) -> Result<()> {
     ensure!(
         flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT),
-        Stage("distinct_unavailable")
+        Stage::Unsupported("distinct_unavailable")
     );
     ensure!(
         formats()
-            .context(Stage("video_format_query"))?
+            .context(Stage::Transient("video_format_query"))?
             .iter()
             .any(|f| f.format == pixel
                 && f.image_type == vk::ImageType::TYPE_2D
                 && f.image_tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT
                 && f.image_usage_flags
                     .contains(vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR)),
-        Stage("video_layout_unavailable")
+        Stage::Unsupported("video_layout_unavailable")
     );
     Ok(())
 }
