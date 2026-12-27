@@ -89,8 +89,9 @@ impl Parent {
         })
     }
 }
+type OriginalGeometry = ((u32, u32), [i32; 4], i32);
 pub struct Native {
-    original: bool,
+    original: Option<OriginalGeometry>,
     pub connection: Connection,
     pub handles: Arc<Handles>,
     pub source: (u32, u32),
@@ -355,7 +356,7 @@ impl Native {
             crate::wayland_keys::Shortcuts::new(connection.clone(), state.target.clone()).ok();
         crate::clipboard::attach(&state.window, &connection);
         Ok(Self {
-            original: false,
+            original: None,
             presentation,
             idle,
             inhibitor: None,
@@ -419,24 +420,25 @@ impl Native {
         })
         .rect()
         .ok_or_else(|| anyhow::anyhow!("empty display"))?;
-        let viewport = self.viewport.as_ref().unwrap();
-        viewport.set_source(0., 0., self.source.0 as f64, self.source.1 as f64);
-        viewport.set_destination(r - l, b - t);
-        self.child
-            .as_ref()
-            .unwrap()
-            .set_position(l, t + layout.caption() as i32);
-        self.state.target.commit();
+        let geometry = (self.source, [l, t, r, b], layout.caption() as i32);
+        if self.original != Some(geometry) {
+            let viewport = self.viewport.as_ref().unwrap();
+            viewport.set_source(0., 0., self.source.0 as f64, self.source.1 as f64);
+            viewport.set_destination(r - l, b - t);
+            self.child.as_ref().unwrap().set_position(l, t + geometry.2);
+            self.state.target.commit();
+            self.original = Some(geometry);
+        }
         self.before_present(crate::event_log::enabled());
         let surface = &self.handles.surface;
         surface.attach(Some(buffer), 0, 0);
         surface.damage(0, 0, i32::MAX, i32::MAX);
         surface.commit();
-        self.original = true;
+
         Ok(())
     }
     pub(super) fn restore_rendering(&mut self) {
-        if self.original
+        if self.original.is_some()
             && let Some(layout) = self.state.layout
         {
             let vp = self.viewport.as_ref().unwrap();
@@ -448,7 +450,7 @@ impl Native {
                 .unwrap()
                 .set_position(0, layout.caption() as i32);
             self.state.target.commit();
-            self.original = false;
+            self.original = None;
         }
     }
     pub fn buffer_size(&self) -> (u32, u32) {
@@ -466,18 +468,18 @@ impl Native {
             let l = *self.state.window.layout.lock().unwrap();
             self.state.layout = Some(l);
             let size = l.video_size();
-            if self.state.size != size {
+            if self.state.size != size && self.original.is_none() {
                 if let Some(viewport) = &self.viewport {
                     viewport.set_destination(size.0 as i32, size.1 as i32);
                     self.handles.surface.commit();
                 }
-                self.state.size = size;
             }
-            if self.fullscreen != l.fullscreen {
+            self.state.size = size;
+            if self.fullscreen != l.fullscreen && self.original.is_none() {
                 child.set_position(0, l.caption() as i32);
                 self.state.target.commit();
-                self.fullscreen = l.fullscreen;
             }
+            self.fullscreen = l.fullscreen;
         }
         self.queue.dispatch_pending(&mut self.state)?;
         self.state

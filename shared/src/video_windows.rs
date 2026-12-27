@@ -2879,10 +2879,18 @@ impl Session {
                             "decoder texture cannot be displayed directly"
                         )),
                     };
-                    let shown=result.map_err(|e|{
- crate::event_log::record("INFO","native_direct_rejected",serde_json::json!({"flags":desc.MiscFlags,"bind":desc.BindFlags,"displayable":space.is_some()}));
- presentation_error=Some(unavailable("video-zero-copy-process"));e
-})?;
+                    let shown = result.inspect_err(|_| {
+                        crate::event_log::record(
+                            "INFO",
+                            "native_direct_rejected",
+                            serde_json::json!({
+                                "flags": desc.MiscFlags,
+                                "bind": desc.BindFlags,
+                                "displayable": space.is_some()
+                            }),
+                        );
+                        presentation_error = Some(unavailable("video-zero-copy-process"));
+                    })?;
                     update(shared, |s| {
                         s.frames_decoded += 1;
                         s.gpu_surface_output = true;

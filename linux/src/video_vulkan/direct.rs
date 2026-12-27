@@ -251,10 +251,21 @@ impl Pool {
         );
         Ok(())
     }
-    pub fn select(&mut self) -> Result<()> {
+    pub fn select(&mut self, context: &Context) -> Result<()> {
         self.queue.dispatch_pending(&mut self.state)?;
-        self.slot = next_slot(&self.state.busy, self.slot + 1)
-            .context("decoder surfaces held by compositor")?;
+        let Some(slot) = next_slot(&self.state.busy, self.slot + 1) else {
+            // Bounded recovery via the existing keyframe path. Never wait for wl_buffer.release.
+            context
+                .blocked
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            crate::event_log::record(
+                "INFO",
+                "zero_copy_fallback",
+                serde_json::json!({"stage":"display_busy"}),
+            );
+            return Err(super::RejectedPicture(-1).into());
+        };
+        self.slot = slot;
         Ok(())
     }
     pub fn take(&mut self) -> Option<&wl_buffer::WlBuffer> {
