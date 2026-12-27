@@ -409,26 +409,31 @@ impl Native {
     pub(super) fn can_attach(&self) -> bool {
         self.child.is_some() && self.viewport.is_some()
     }
-    pub(super) fn attach_original(&mut self, buffer: &wl_buffer::WlBuffer) -> Result<()> {
+    fn update_original(&mut self, source: (u32, u32)) -> Result<bool> {
         let layout = self
             .state
             .layout
             .ok_or_else(|| anyhow::anyhow!("missing video layout"))?;
         let [l, t, r, b] = (crate::viewport::Viewport {
-            source: self.source,
+            source,
             client: layout.video_size(),
         })
         .rect()
         .ok_or_else(|| anyhow::anyhow!("empty display"))?;
-        let geometry = (self.source, [l, t, r, b], layout.caption() as i32);
+        let geometry = (source, [l, t, r, b], layout.caption() as i32);
         if self.original != Some(geometry) {
             let viewport = self.viewport.as_ref().unwrap();
-            viewport.set_source(0., 0., self.source.0 as f64, self.source.1 as f64);
+            viewport.set_source(0., 0., source.0 as f64, source.1 as f64);
             viewport.set_destination(r - l, b - t);
             self.child.as_ref().unwrap().set_position(l, t + geometry.2);
             self.state.target.commit();
             self.original = Some(geometry);
+            return Ok(true);
         }
+        Ok(false)
+    }
+    pub(super) fn attach_original(&mut self, buffer: &wl_buffer::WlBuffer) -> Result<()> {
+        self.update_original(self.source)?;
         self.before_present(crate::event_log::enabled());
         let surface = &self.handles.surface;
         surface.attach(Some(buffer), 0, 0);
@@ -464,10 +469,17 @@ impl Native {
     }
     pub fn dispatch(&mut self) -> Result<()> {
         self.state.source = self.source;
-        if let Some(child) = &self.child {
+        if self.child.is_some() {
             let l = *self.state.window.layout.lock().unwrap();
             self.state.layout = Some(l);
             let size = l.video_size();
+            // Resize the attached buffer even if a static desktop sends no new frame.
+            if let Some((source, ..)) = self.original
+                && (self.state.size != size || self.fullscreen != l.fullscreen)
+                && self.update_original(source)?
+            {
+                self.handles.surface.commit();
+            }
             if self.state.size != size && self.original.is_none() {
                 if let Some(viewport) = &self.viewport {
                     viewport.set_destination(size.0 as i32, size.1 as i32);
@@ -475,7 +487,10 @@ impl Native {
                 }
             }
             self.state.size = size;
-            if self.fullscreen != l.fullscreen && self.original.is_none() {
+            if self.fullscreen != l.fullscreen
+                && self.original.is_none()
+                && let Some(child) = &self.child
+            {
                 child.set_position(0, l.caption() as i32);
                 self.state.target.commit();
             }
