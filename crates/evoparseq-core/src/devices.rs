@@ -47,20 +47,25 @@ fn absolute_coordinates(rect: [i32; 4], point: (i32, i32)) -> Option<(u16, u16)>
         axis(rect[1], rect[3], point.1)?,
     ))
 }
+fn in_physical_coordinates<T>(action: impl FnOnce() -> Result<T>) -> Result<T> {
+    use windows::Win32::UI::HiDpi::*;
+    let previous = unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE) };
+    ensure!(
+        !previous.0.is_null(),
+        "cannot enter physical input DPI context"
+    );
+    let result = action();
+    let restored = unsafe { SetThreadDpiAwarenessContext(previous) };
+    ensure!(!restored.0.is_null(), "cannot restore input DPI context");
+    result
+}
 fn virtual_desktop() -> Result<[i32; 4]> {
-    use windows::Win32::UI::{HiDpi::*, WindowsAndMessaging::*};
-    unsafe {
-        let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE);
-        ensure!(
-            !previous.0.is_null(),
-            "cannot obtain physical input desktop bounds"
-        );
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    in_physical_coordinates(|| unsafe {
         let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
         let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
         let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-        let restored = SetThreadDpiAwarenessContext(previous);
-        ensure!(!restored.0.is_null(), "cannot restore input DPI context");
         ensure!(
             width > 0 && height > 0,
             "input desktop bounds are unavailable"
@@ -73,7 +78,7 @@ fn virtual_desktop() -> Result<[i32; 4]> {
             y.checked_add(height)
                 .ok_or_else(|| anyhow::anyhow!("desktop height overflow"))?,
         ])
-    }
+    })
 }
 fn absolute_motion(mouse: &mut dyn Mouse, point: (i32, i32), desktop: [i32; 4]) -> Result<()> {
     let (x, y) = absolute_coordinates(desktop, point)
@@ -195,7 +200,7 @@ impl Seat {
                     *group[index - 1].output.lock().unwrap()
                 }
             };
-            let point = target.and_then(|rect| physical(rect, x, state.y));
+            let mut point = target.and_then(|rect| physical(rect, x, state.y));
             // Guard against a missing destination, but keep the primary as the
             // stable identity so a drag across ready monitors stays pressed.
             let ready = output.filter(|_| target.is_some() && (count == 1 || point.is_some()));
@@ -207,6 +212,8 @@ impl Seat {
             // Consume cumulative wheel updates without injecting them while
             // the pointer has no valid destination, including focus loss.
             if state.x == 0 {
+                // The guard can cancel an otherwise valid target during a drag.
+                point = None;
                 self.previous.wheel = state.wheel;
             }
             let press = state.buttons & !self.previous.buttons != 0;
@@ -217,7 +224,7 @@ impl Seat {
                 || press
                 || state.wheel != self.previous.wheel
             {
-                if let Some((x, y)) = point.filter(|_| state.x != 0) {
+                if let Some((x, y)) = point {
                     if count > 1 {
                         self.mouse.move_physical(x, y)?;
                         meters.pointer_output.store(index as u8, Ordering::Release);
@@ -1646,6 +1653,8 @@ mod tests {
         unsafe {
             use windows::Win32::UI::HiDpi::GetThreadDpiAwarenessContext;
             let before = GetThreadDpiAwarenessContext();
+            assert!(in_physical_coordinates::<()>(|| anyhow::bail!("injection failed")).is_err());
+            assert_eq!(GetThreadDpiAwarenessContext(), before);
             let bounds = virtual_desktop();
             assert_eq!(GetThreadDpiAwarenessContext(), before);
             if let Ok(rect) = bounds {

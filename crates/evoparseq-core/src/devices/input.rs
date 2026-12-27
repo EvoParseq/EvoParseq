@@ -173,10 +173,12 @@ impl Endpoint {
 impl Mouse for Endpoint {
     fn move_physical(&mut self, x: i32, y: i32) -> Result<()> {
         // The HID absolute report has no virtual-desktop selector.
-        unsafe {
-            windows::Win32::UI::WindowsAndMessaging::SetPhysicalCursorPos(x, y)?;
-        }
-        Ok(())
+        super::in_physical_coordinates(|| {
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::SetPhysicalCursorPos(x, y)?;
+            }
+            Ok(())
+        })
     }
     fn move_abs(&mut self, x: u16, y: u16) -> Result<()> {
         self.submit(absolute(x, y))

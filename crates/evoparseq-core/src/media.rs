@@ -198,6 +198,8 @@ pub struct Worker {
     generations: [u32; 3],
     #[cfg(any(feature = "host-capture", test))]
     combined: u32,
+    #[cfg(any(test, all(feature = "host-capture", feature = "devices")))]
+    group_mode: Option<u8>,
     pub host_probe: Option<bool>,
     pub permissions: crate::control::Permissions,
     pub meters: Arc<Meters>,
@@ -248,7 +250,10 @@ impl Worker {
         mut open: impl FnMut(crate::config::Stream) -> Self,
     ) {
         let count = crate::control::display_count(mode) - 1;
-        if self.extra.len() == count {
+        // Called on every idle turn. Preserve an unchanged group, but reset the
+        // reference epoch even for a same-size explicit display mode change.
+        let previous = self.group_mode.replace(mode);
+        if self.extra.len() == count && previous.is_none_or(|old| old == mode) {
             return;
         }
         self.extra.truncate(count);
@@ -260,6 +265,9 @@ impl Worker {
                 encoder: self.meters.encoder.clone(),
                 port_mapping: false,
             }));
+        }
+        if usize::from(self.meters.pointer_output.load(Ordering::Acquire)) > count {
+            self.meters.pointer_output.store(0, Ordering::Release);
         }
         self.generations.fill(0);
         self.combined = self.combined.wrapping_add(1);
@@ -471,6 +479,8 @@ impl Worker {
             generations: [0; 3],
             #[cfg(any(feature = "host-capture", test))]
             combined: 0,
+            #[cfg(any(test, all(feature = "host-capture", feature = "devices")))]
+            group_mode: None,
             host_probe: None,
             permissions: Default::default(),
             meters: Default::default(),
@@ -794,6 +804,18 @@ mod tests {
         };
         let mut group = create();
         assert_eq!(group.receive().await.unwrap().unwrap().output_index, 0);
+        group.resize_group(0, Default::default(), 60_000_000, |_| panic!());
+        group.generations[0] = 42;
+        group.continuation = Some(0);
+        let epoch = group.combined;
+        group.resize_group(2, Default::default(), 60_000_000, |_| {
+            panic!("single screen")
+        });
+        assert_eq!(group.combined, epoch.wrapping_add(1));
+        assert_eq!(group.generations, [0; 3]);
+        assert!(group.continuation.is_none());
+        group.resize_group(2, Default::default(), 60_000_000, |_| panic!());
+        assert_eq!(group.combined, epoch.wrapping_add(1));
         for (mode, n) in [(4, 2), (5, 3), (4, 2), (2, 1), (5, 3)] {
             let before = group.combined;
             group.generations.fill(7);
