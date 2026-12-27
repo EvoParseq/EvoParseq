@@ -10,7 +10,7 @@ use std::{
     net::IpAddr,
     ptr::{addr_of, null, null_mut},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         Arc, OnceLock,
     },
     time::{Duration, Instant},
@@ -117,6 +117,34 @@ struct Events {
     guid: GUID,
     seen: AtomicBool,
     connected: AtomicBool,
+    completed: AtomicU32,
+    failed: AtomicU32,
+}
+
+impl Events {
+    fn new(guid: GUID) -> Self {
+        Self {
+            guid,
+            seen: AtomicBool::new(false),
+            connected: AtomicBool::new(false),
+            completed: AtomicU32::new(0),
+            failed: AtomicU32::new(0),
+        }
+    }
+
+    // The ACK path consumes the existing coalesced edge independently.
+    // Counts describe notifications, not the number or duration of RF scans.
+    fn take_counts(&self) -> Option<(u32, u32)> {
+        let take = |counter: &AtomicU32| {
+            if counter.load(Ordering::Relaxed) == 0 {
+                0
+            } else {
+                counter.swap(0, Ordering::Relaxed)
+            }
+        };
+        let counts = (take(&self.completed), take(&self.failed));
+        (counts != (0, 0)).then_some(counts)
+    }
 }
 fn same(a: GUID, b: GUID) -> bool {
     a.data1 == b.data1 && a.data2 == b.data2 && a.data3 == b.data3 && a.data4 == b.data4
@@ -131,12 +159,11 @@ unsafe extern "system" fn notify(data: *mut L2_NOTIFICATION_DATA, ctx: *mut c_vo
     }
     if d.NotificationCode == wlan_notification_acm_connection_complete as u32 {
         events.connected.store(true, Ordering::Relaxed);
-    } else if [
-        wlan_notification_acm_scan_complete as u32,
-        wlan_notification_acm_scan_fail as u32,
-    ]
-    .contains(&d.NotificationCode)
-    {
+    } else if d.NotificationCode == wlan_notification_acm_scan_complete as u32 {
+        events.completed.fetch_add(1, Ordering::Relaxed);
+        events.seen.store(true, Ordering::Relaxed);
+    } else if d.NotificationCode == wlan_notification_acm_scan_fail as u32 {
+        events.failed.fetch_add(1, Ordering::Relaxed);
         events.seen.store(true, Ordering::Relaxed);
     }
 }
@@ -158,11 +185,7 @@ impl Listener {
             if (api.open)(2, null(), &mut version, &mut handle) != 0 {
                 return None;
             }
-            let events = Arc::new(Events {
-                guid,
-                seen: AtomicBool::new(false),
-                connected: AtomicBool::new(false),
-            });
+            let events = Arc::new(Events::new(guid));
             let ctx = Arc::into_raw(events.clone());
             let registered = (api.register)(
                 handle,
@@ -208,10 +231,18 @@ impl Listener {
         }
     }
 
+    fn report_scans(&self) {
+        if let Some((completed, failed)) = self.events.take_counts() {
+            log::info!(target:crate::diagnostics::TARGET,
+                "wifi_scan_summary completed={completed} failed={failed} last_media_request_status={:?}", self.last_result);
+        }
+    }
+
     // Called only by the existing blocking sampler. Windows clears media mode
     // on disconnect. Reassert periodically for silent roams (no MSM/location
     // permission), or on the next sample after an ACM connection notification.
     fn refresh(&mut self, now: Instant) -> bool {
+        self.report_scans();
         let reconnected = self.events.connected.swap(false, Ordering::Relaxed);
         if self.last_result.is_some() && !reconnected && now < self.next_refresh {
             return true;
@@ -251,6 +282,7 @@ impl Drop for Listener {
                 drop(Arc::from_raw(Arc::as_ptr(&self.events)));
             }
         }
+        self.report_scans();
     }
 }
 
@@ -336,16 +368,14 @@ mod tests {
         let mut data: L2_NOTIFICATION_DATA = unsafe { std::mem::zeroed() };
         data.NotificationSource = WLAN_NOTIFICATION_SOURCE_ACM;
         data.NotificationCode = wlan_notification_acm_scan_complete as u32;
-        let events = Events {
-            guid: data.InterfaceGuid,
-            seen: AtomicBool::new(false),
-            connected: AtomicBool::new(false),
-        };
+        let events = Events::new(data.InterfaceGuid);
         let ctx = (&raw const events).cast_mut().cast();
         unsafe {
             notify(&mut data, ctx);
         }
         assert!(events.seen.swap(false, Ordering::Relaxed));
+        assert_eq!(events.take_counts(), Some((1, 0)));
+        assert_eq!(events.take_counts(), None);
         data.InterfaceGuid.data1 = 1;
         unsafe {
             notify(&mut data, ctx);
@@ -364,15 +394,20 @@ mod tests {
         }
         assert!(!events.seen.load(Ordering::Relaxed));
         data.NotificationCode = wlan_notification_acm_scan_fail as u32;
+        assert_eq!(events.take_counts(), None);
         unsafe {
             notify(&mut data, ctx);
+            notify(&mut data, ctx);
+            data.NotificationCode = wlan_notification_acm_scan_complete as u32;
+            notify(&mut data, ctx);
         }
+        assert_eq!(events.take_counts(), Some((1, 2)));
+        assert_eq!(events.take_counts(), None);
         assert!(events.seen.load(Ordering::Relaxed));
     }
 
     #[test]
     fn registration_owns_callback_until_close_and_releases_on_error() {
-        use std::sync::atomic::AtomicU32;
         static CLOSED: AtomicU32 = AtomicU32::new(0);
         unsafe extern "system" fn open(
             _: u32,
@@ -434,7 +469,6 @@ mod tests {
 
     #[test]
     fn media_is_scoped_to_the_selected_handle_and_rearmed_off_the_ack_path() {
-        use std::sync::atomic::AtomicU32;
         static STATUS: AtomicU32 = AtomicU32::new(0);
         static ENABLED: AtomicU32 = AtomicU32::new(0);
         static RELEASED: AtomicU32 = AtomicU32::new(0);
