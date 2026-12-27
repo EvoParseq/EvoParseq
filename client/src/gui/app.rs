@@ -541,6 +541,10 @@ impl App {
             Message::Started,
         ))
     }
+    #[cfg(target_os = "linux")]
+    pub(super) fn secondary(&self, id: window::Id) -> Option<&Arc<platform::Window>> {
+        self.active.as_ref()?.secondary(id)
+    }
     fn tick(&mut self) -> Task<Message> {
         if self
             .size_changed
@@ -590,6 +594,8 @@ impl App {
                 }
             }
             if let Some(result) = active.finished() {
+                #[cfg(target_os = "linux")]
+                let children = Task::batch(active.ids().map(window::close));
                 self.active = None;
                 #[cfg(target_os = "linux")]
                 {
@@ -608,7 +614,11 @@ impl App {
                     [self.overlay.take(), self.flyout.take()]
                         .into_iter()
                         .flatten()
-                        .map(window::close),
+                        .map(window::close)
+                        .chain([
+                            #[cfg(target_os = "linux")]
+                            children,
+                        ]),
                 );
             }
         }
@@ -619,7 +629,27 @@ impl App {
             return Task::none();
         };
         #[cfg(target_os = "linux")]
-        return self.resize_overlay();
+        {
+            let session = self.active.as_mut().unwrap();
+            let mut opening = Vec::new();
+            let mut closing = Vec::new();
+            if let Err(e) = session.reconcile(
+                || {
+                    let (id, task) = window::open(stream_settings());
+                    opening.push(task.map(Message::Opened));
+                    id
+                },
+                |id| closing.push(window::close(id)),
+            ) {
+                self.error(e);
+            }
+            return Task::batch(
+                opening
+                    .into_iter()
+                    .chain(closing)
+                    .chain([self.resize_overlay()]),
+            );
+        }
         #[cfg(windows)]
         {
             platform::track(&_active.window, self.overlay_handle, self.flyout_handle);
@@ -900,9 +930,9 @@ impl App {
             #[cfg(any(windows, test))]
             Message::Ignore => {}
             #[cfg(target_os = "linux")]
-            Message::Opened(id) if self.overlay == Some(id) => {
+            Message::Opened(id) if self.overlay == Some(id) || self.secondary(id).is_some() => {
                 if let Some(active) = &self.active {
-                    let stream = active.window.clone();
+                    let stream = self.secondary(id).unwrap_or(&active.window).clone();
                     return Task::batch([
                         window::run(id, move |w| stream.attach(w)).map(|_| Message::Tick),
                         window::size(id).map(move |size| Message::Resized(id, size)),
@@ -947,6 +977,14 @@ impl App {
             }
             #[cfg(target_os = "linux")]
             Message::Close(id) if self.overlay == Some(id) => self.disconnect(),
+            #[cfg(target_os = "linux")]
+            Message::Close(id) if self.secondary(id).is_some() => {
+                if let Some(active) = &self.active {
+                    if let Some(w) = active.secondary(id) {
+                        active.reduce(w.index);
+                    }
+                }
+            }
             Message::Close(id)
                 if id != self.main && self.overlay != Some(id) && self.flyout != Some(id) => {}
             Message::Close(id) => {
@@ -979,6 +1017,13 @@ impl App {
             Message::MoveWindow(id) => return window::drag(id),
             #[cfg(target_os = "linux")]
             Message::StreamScale(id, scale) => {
+                if let Some(child) = self.secondary(id) {
+                    if scale.is_finite() && scale > 0. {
+                        child.layout.lock().unwrap().scale = scale;
+                        child.wake.notify_one();
+                    }
+                    return Task::none();
+                }
                 if self.overlay == Some(id) && scale.is_finite() && scale > 0. {
                     self.layout.scale = scale;
                     return self.resize_overlay();
@@ -986,6 +1031,15 @@ impl App {
             }
             #[cfg(target_os = "linux")]
             Message::Resized(id, size) => {
+                if let Some(child) = self.secondary(id) {
+                    if size.width > 0. && size.height > 0. {
+                        child.layout.lock().unwrap().size = size;
+                        child.wake.notify_one();
+                        return window::scale_factor(id)
+                            .map(move |scale| Message::StreamScale(id, scale));
+                    }
+                    return Task::none();
+                }
                 if self.overlay == Some(id) && size.width > 0. && size.height > 0. {
                     self.layout.size = size;
                     return Task::batch([

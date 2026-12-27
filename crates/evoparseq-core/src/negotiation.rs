@@ -90,7 +90,7 @@ impl Hello {
                     id: FEATURE_STRIPED_FEC,
                     required: false,
                 },
-                #[cfg(windows)]
+                #[cfg(any(windows, all(target_os = "linux", feature = "linux-client")))]
                 Feature {
                     id: FEATURE_DISPLAYS,
                     required: false,
@@ -287,7 +287,7 @@ mod tests {
                     FEATURE_CLIPBOARD,
                     FEATURE_LINK,
                     FEATURE_STRIPED_FEC,
-                    #[cfg(windows)]
+                    #[cfg(any(windows, all(target_os = "linux", feature = "linux-client")))]
                     FEATURE_DISPLAYS
                 ],
                 max_datagram: 1100
@@ -318,7 +318,7 @@ mod tests {
                 FEATURE_CLIPBOARD,
                 FEATURE_LINK,
                 FEATURE_STRIPED_FEC,
-                #[cfg(windows)]
+                #[cfg(any(windows, all(target_os = "linux", feature = "linux-client")))]
                 FEATURE_DISPLAYS,
                 700
             ]

@@ -217,7 +217,8 @@ fn resize_edges<'a>(id: iced::window::Id, body: Element<'a, Message>) -> Element
 }
 #[cfg(target_os = "linux")]
 fn stream<'a>(app: &'a App, p: Palette, id: iced::window::Id) -> Element<'a, Message> {
-    let layout = app.layout;
+    let secondary = app.secondary(id);
+    let layout = secondary.map_or(app.layout, |w| *w.layout.lock().unwrap());
     let mut base = column![].width(Length::Fill).height(Length::Fill);
     if !layout.fullscreen {
         let drag = mouse_area(
@@ -245,8 +246,9 @@ fn stream<'a>(app: &'a App, p: Palette, id: iced::window::Id) -> Element<'a, Mes
     if let Some(frame) = app
         .active
         .as_ref()
-        .filter(|s| !s.window.ready())
-        .and_then(|s| s.window.loading.frame(std::time::Instant::now()))
+        .map(|s| secondary.unwrap_or(&s.window))
+        .filter(|w| !w.ready())
+        .and_then(|w| w.loading.frame(std::time::Instant::now()))
     {
         use crate::stream_loading::{FONT_SIZE, TEXT_OFFSET};
         let tile = iced::widget::canvas(super::icons::Startup(frame))
@@ -305,6 +307,10 @@ fn stream<'a>(app: &'a App, p: Palette, id: iced::window::Id) -> Element<'a, Mes
 }
 pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
     let p = Palette::new(app.book.appearance);
+    #[cfg(target_os = "linux")]
+    if app.secondary(id).is_some() {
+        return stream(app, p, id);
+    }
     if app.overlay == Some(id) {
         #[cfg(target_os = "linux")]
         return stream(app, p, id);
@@ -1125,7 +1131,7 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                 ),
                 choice(
                     "Display",
-                    desktop::DISPLAYS.iter().take(if cfg!(windows){5}else{3}).map(|s| s.to_string()).collect(),
+                    desktop::DISPLAYS.iter().map(|s| s.to_string()).collect(),
                     desktop::display_label(app.edit.defaults.display).to_string(),
                     Message::DefaultDisplay,
                     enabled,
