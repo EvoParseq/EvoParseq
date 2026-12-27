@@ -280,7 +280,7 @@ impl State {
         ensure!(
             b.len() == 42
                 && matches!(b[0], 0 | ABSOLUTE | RELATIVE)
-                && matches!(b[1], 0 | 2 | 3 | 4)
+                && matches!(b[1], 0 | 2..=4)
                 && b[2] <= 3
                 && b[3] < 8,
             "invalid controls"

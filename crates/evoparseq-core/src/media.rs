@@ -234,7 +234,7 @@ fn full_slot_wakes_on_consume_or_close() {
 impl Worker {
     pub(crate) fn set_rate(&self, rate: u32) {
         let each = if let Some(other) = &self.second {
-            let half = (rate / 2).max(100_000);
+            let half = rate / 2;
             other.bitrate.store(half, Ordering::Relaxed);
             half
         } else {
@@ -265,7 +265,12 @@ impl Worker {
                 b=other.frames.recv()=>(true,b),
             },
         };
-        let mut frame = match next? {
+        // The negotiated topology is atomic. Continuing with one output could route HID to an invisible desktop.
+        let mut frame = match next.unwrap_or_else(|| {
+            Err(anyhow::anyhow!(
+                "paired display capture closed (secondary={second})"
+            ))
+        }) {
             Ok(frame) => frame,
             Err(err) => return Some(Err(err)),
         };

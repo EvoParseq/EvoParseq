@@ -105,7 +105,7 @@ pub async fn receive(settings: &Settings, output: &Path) -> Result<()> {
 /// clients feed their existing decoder; no decoded pixels cross this boundary.
 pub trait VideoSink {
     fn select_display(&mut self, second: bool) -> Result<()> {
-        ensure!(!second, "unexpected companion video");
+        anyhow::ensure!(!second, "unexpected companion video");
         Ok(())
     }
     fn configuration_changed(&mut self) {}
@@ -618,7 +618,12 @@ impl HostSession {
             remember(endpoint);
         }
         let path = endpoint.report_selection(attempt);
+        let paired = stream.display == crate::control::DUAL;
         let mut worker = start(stream);
+        ensure!(
+            !paired || worker.second.is_some(),
+            "host refused paired display capture"
+        );
         worker.host_probe = path.map(|p| p.predicted);
         tokio::select! {
             biased;
