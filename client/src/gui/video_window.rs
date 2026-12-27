@@ -372,7 +372,9 @@ impl Window {
         self.panel.change(|s| s.desktop_pointer = target);
     }
     unsafe fn select_cursor(&self) {
-        if self.released_input.lock().unwrap().is_some() {
+        if self.released_input.lock().unwrap().is_some()
+            && !(self.paired() && self.panel.state().buttons & 1 != 0)
+        {
             SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
             return;
         }
@@ -804,6 +806,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 window.capture.lock().unwrap().cursor_changed(window);
                 window.synchronize_relative_cursor();
                 window.update_desktop_pointer();
+                // Captured drags keep their original HWND even over another output.
+                if window.paired()
+                    && GetForegroundWindow() == hwnd
+                    && window.panel.state().buttons != 0
+                    && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture() == hwnd
+                {
+                    window.select_cursor();
+                    return 0;
+                }
                 let mut p = POINT::default();
                 if GetForegroundWindow() == hwnd
                     && GetCursorPos(&mut p) != 0

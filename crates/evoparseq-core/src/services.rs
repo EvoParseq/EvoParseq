@@ -316,6 +316,7 @@ pub struct Host {
     motor_seen: bool,
     last_pad: Option<u32>,
     input_enabled: bool,
+    absolute_drag: bool,
     pub(crate) load: crate::load::Latest,
     last: Option<u32>,
     cursor_feedback: crate::cursor::Feedback,
@@ -387,6 +388,7 @@ impl Host {
             return Ok(());
         }
         let s = State::decode(bytes)?.allowed(worker.permissions);
+        self.absolute_drag = s.input == crate::control::ABSOLUTE && s.buttons & 1 != 0;
         if self.input_enabled != (s.input != 0) {
             self.input_enabled = s.input != 0;
             self.last_pad = Some(seq);
@@ -482,6 +484,7 @@ impl Host {
             crate::cursor::Sample,
             Option<Arc<crate::cursor_image::Image>>,
         )> = None;
+        let driver_hidden = native.as_ref().is_some_and(|(s, _)| s.code == Some(0));
         let native = visible_pointer(native, multiple, || {
             self.cursor.read(now, crate::cursor::sample)
         });
@@ -492,7 +495,12 @@ impl Host {
         let composition = if native.is_some() {
             2
         } else {
-            source.cursor_composition.load(Ordering::Acquire)
+            drag_composition(
+                self.absolute_drag && multiple && driver_hidden,
+                cursor,
+                bounds,
+                source.cursor_composition.load(Ordering::Acquire),
+            )
         };
         #[cfg(windows)]
         let standard = native
@@ -1085,5 +1093,73 @@ fn pointer_follows_the_selected_display_and_its_composition() {
     assert_eq!(
         visible_pointer(Some((visible, 42)), true, || panic!()),
         Some((visible, 42))
+    );
+}
+
+// A VDD can withdraw its cursor plane while Windows still shows the
+// pointer over that output during a window move. Prefer the host cursor
+// only for that drag, never on a handoff to an adjacent output.
+#[cfg(any(feature = "host-capture", test))]
+fn drag_composition(
+    drag_without_plane: bool,
+    cursor: crate::cursor::Sample,
+    bounds: Option<[i32; 4]>,
+    fallback: u8,
+) -> u8 {
+    if drag_without_plane
+        && cursor.code.is_some_and(|n| n != 0)
+        && crate::cursor::normalized(cursor.position, bounds).is_some()
+    {
+        1
+    } else {
+        fallback
+    }
+}
+#[test]
+fn dragged_window_only_suppresses_duplicate_on_owning_output() {
+    use crate::cursor::Sample;
+    let bounds = Some([-1920, 0, 0, 1080]);
+    let cursor = Sample {
+        position: Some((-1, 100)),
+        ..Sample::new(true, Some(1))
+    };
+    assert_eq!(drag_composition(true, cursor, bounds, 2), 1);
+    assert_eq!(drag_composition(false, cursor, bounds, 2), 2);
+    assert_eq!(drag_composition(true, cursor, None, 0), 0);
+    assert_eq!(
+        drag_composition(
+            true,
+            Sample {
+                position: Some((0, 100)),
+                ..cursor
+            },
+            bounds,
+            2
+        ),
+        2
+    );
+    assert_eq!(
+        drag_composition(
+            true,
+            Sample {
+                code: Some(0),
+                ..cursor
+            },
+            bounds,
+            2
+        ),
+        2
+    );
+    assert_eq!(
+        drag_composition(
+            true,
+            Sample {
+                position: None,
+                ..cursor
+            },
+            bounds,
+            2
+        ),
+        2
     );
 }
