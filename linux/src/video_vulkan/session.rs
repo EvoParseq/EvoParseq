@@ -1487,7 +1487,9 @@ impl Session {
                             },
                         )
                         .old_layout(
-                            if direct_slot.is_some()
+                            if self.direct.as_ref().is_some_and(|p| p.initialized[slot]) {
+                                vk::ImageLayout::GENERAL
+                            } else if direct_slot.is_some()
                                 || self.full_chroma && !resources.reference_initialized[slot]
                             {
                                 vk::ImageLayout::UNDEFINED

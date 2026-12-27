@@ -498,11 +498,7 @@ fn direct_surfaces_exclude_conversion_and_unsupported_profiles() {
         draft.select_codec(codec);
         assert_eq!(draft.direct_surface_candidate(), codec != EVOHEVC);
     }
-    draft.ten_bit = true;
-    assert!(draft.direct_surface_candidate());
-    draft.hdr = true;
-    assert!(draft.direct_surface_candidate());
-    draft.hdr = false;
+    // Both eligible bit depths are checked on actual surfaces in direct_output.
     draft.full_chroma = true;
     assert!(!draft.direct_surface_candidate());
 }

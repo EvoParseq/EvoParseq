@@ -834,7 +834,9 @@ pub fn run(
                         surface,
                         &mut native,
                         |surface, native| {
-                            if let Some(shown) = decoder.present_direct(native)? {
+                            if let Some(shown) =
+                                decoder.present_direct(|b| native.attach_original(b))?
+                            {
                                 return Ok(shown);
                             }
                             native.restore_rendering();

@@ -553,7 +553,7 @@ impl Decoder {
     }
     pub(crate) fn present_direct(
         &mut self,
-        native: &mut crate::wayland::Native,
+        attach: impl FnOnce(&wayland_client::protocol::wl_buffer::WlBuffer) -> Result<()>,
     ) -> Result<Option<bool>> {
         let Some(pool) = self.session.as_mut().and_then(|s| s.direct.as_mut()) else {
             return Ok(None);
@@ -562,7 +562,7 @@ impl Decoder {
             return Ok(Some(false));
         };
         let start = std::time::Instant::now();
-        native.attach_original(buffer)?;
+        attach(buffer)?;
         self.present_call.record(start.elapsed());
         self.presented += 1;
         Ok(Some(true))

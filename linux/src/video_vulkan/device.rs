@@ -4,9 +4,9 @@ use ash::vk;
 use std::{ffi::CStr, sync::Arc};
 
 pub struct Context {
-    pub(super) export_enabled: bool,
+    pub(crate) export_enabled: bool,
     pub(super) blocked: std::sync::atomic::AtomicBool,
-    pub(super) direct: Option<wayland_client::Connection>,
+    pub(crate) direct: Option<wayland_client::Connection>,
     pub adapter_name: String,
     pub instance: ash::Instance,
     pub raw: ash::Device,
