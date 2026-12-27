@@ -628,26 +628,14 @@ impl Session {
                 .bind_video_session_memory(resources.session, &bindings)?
         };
         if direct {
-            let validation = validate_export(decode_caps.flags, pixel, || unsafe {
+            validate_export(decode_caps.flags, pixel, || unsafe {
                 crate::video_profile::formats(
                     &video,
                     context.physical,
                     &profile,
                     vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
                 )
-            });
-            // An unsupported layout may still expose useful modifier information.
-            // Only probe that case for diagnostics. Never submit a reference to Wayland.
-            let combined = !decode_caps
-                .flags
-                .contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT);
-            if validation.is_err() && !crate::event_log::enabled() {
-                return validation;
-            }
-            let mut usage = vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR;
-            if combined {
-                usage |= vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR;
-            }
+            })?;
             let pool = super::direct::Pool::new(
                 context.direct.as_ref().context("missing display")?,
                 &context.instance,
@@ -655,18 +643,8 @@ impl Session {
                 profile,
                 pixel,
                 self.ten_bit,
-                usage,
+                vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
             );
-            if let Err(error) = validation {
-                if let Err(probe) = pool {
-                    crate::event_log::record(
-                        "INFO",
-                        "zero_copy_probe_failure",
-                        super::direct::failure(&probe),
-                    );
-                }
-                return Err(error);
-            }
             resources.surfaces.distinct = true;
             self.direct = Some(pool?);
             // Fence completion in the existing single-job path precedes external ownership.
@@ -1709,7 +1687,18 @@ fn open_session<T>(
             Ok(session) => return Ok(session),
             Err(error) => error,
         };
-        blocked.store(true, Ordering::Relaxed);
+        if matches!(
+            error.downcast_ref::<Stage>().map(|stage| stage.0),
+            Some(
+                "distinct_unavailable"
+                    | "video_layout_unavailable"
+                    | "no_common_modifier"
+                    | "modifier_plane_count"
+                    | "no_gpu_modifiers"
+            )
+        ) {
+            blocked.store(true, Ordering::Relaxed);
+        }
         crate::event_log::record("INFO", "zero_copy_fallback", super::direct::failure(&error));
     }
     allocate(false)
@@ -1727,12 +1716,19 @@ fn direct_failure_does_not_repeat_or_override_normal_rendering() {
             expected
         );
     }
+    assert!(
+        !open_session(true, &blocked, false, |d| {
+            anyhow::ensure!(!d, Stage("wayland_registry"));
+            Ok(false)
+        })
+        .unwrap()
+    );
     let mut calls = Vec::new();
     for _ in 0..2 {
         assert_eq!(
             open_session(true, &blocked, false, |d| {
                 calls.push(d);
-                anyhow::ensure!(!d, "no export");
+                anyhow::ensure!(!d, Stage("no_common_modifier"));
                 Ok(7)
             })
             .unwrap(),

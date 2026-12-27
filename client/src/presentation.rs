@@ -428,11 +428,7 @@ fn stats_groups_at(
                 ),
                 metric(
                     "Zero copy",
-                    client.and_then(|c| {
-                        c.zero_copy_status
-                            .clone()
-                            .or_else(|| c.decoder.map(|_| "Off".into()))
-                    }),
+                    client.and_then(|c| c.zero_copy_label().map(String::from)),
                     "",
                 ),
                 metric(
@@ -792,7 +788,7 @@ mod tests {
         client.zero_copy_status = Some("Active · NV12".into());
         assert_eq!(
             metric(stats_groups(&panel, None, Some(&client)), "Zero copy").value,
-            "Active · NV12"
+            "Active"
         );
         client.decoder_initialized = true;
         host.pad_protocol = Some(true);

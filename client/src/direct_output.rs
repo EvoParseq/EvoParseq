@@ -52,7 +52,24 @@ pub struct Presenter {
     _handle: OwnedHandle,
     buffers: Vec<Slot<ID3D11Texture2D, IPresentationBuffer, Lease>>,
 }
+fn decline_initial_surface(flags: u32, empty: bool) -> bool {
+    empty && flags & D3D11_RESOURCE_MISC_SHARED_DISPLAYABLE.0 as u32 == 0
+}
+#[test]
+fn keep_registered_buffers_and_only_decline_incompatible_first_output() {
+    for flags in [0, 0x900] {
+        assert!(decline_initial_surface(flags, true));
+        assert!(!decline_initial_surface(flags, false));
+    }
+    assert!(!decline_initial_surface(
+        D3D11_RESOURCE_MISC_SHARED_DISPLAYABLE.0 as u32,
+        true
+    ));
+}
 impl Presenter {
+    pub(crate) fn decline_initial(&self, desc: &D3D11_TEXTURE2D_DESC) -> bool {
+        decline_initial_surface(desc.MiscFlags, self.buffers.is_empty())
+    }
     pub fn new(device: &ID3D11Device, hwnd: HWND) -> Result<Self> {
         // SAFETY: live device, texture and HWND on the owning video thread.
         unsafe {

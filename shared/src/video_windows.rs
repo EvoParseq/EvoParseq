@@ -2678,7 +2678,13 @@ impl Session {
             || request_displayable(decoder.GetOutputStreamAttributes(0)),
         )?;
         #[cfg(evoparseq_product)]
-        let zero_copy_status = direct.as_ref().map(|_| String::from("Starting"));
+        let zero_copy_status = _zero_copy.then(|| {
+            String::from(if direct.is_some() {
+                "Starting"
+            } else {
+                "GPU rendering"
+            })
+        });
         let input = api("video-input-type-create", MFCreateMediaType())?;
         api(
             "video-input-major",
@@ -3399,6 +3405,25 @@ impl Session {
                 s.color_matrix = matrix;
                 s.nominal_range = nominal;
             });
+            #[cfg(evoparseq_product)]
+            if self
+                .direct
+                .as_ref()
+                .is_some_and(|p| p.decline_initial(&texture_desc))
+            {
+                // MF ignored the displayable allocation hint. No surface is leased yet.
+                // Present this same sample through the existing renderer without losing the IDR.
+                self.direct = None;
+                self.zero_copy_status = Some("GPU rendering".into());
+                update(shared, |s| {
+                    s.zero_copy_status = Some("GPU rendering".into())
+                });
+                crate::event_log::record(
+                    "INFO",
+                    "zero_copy_fallback",
+                    serde_json::json!({"stage":"missing_displayable","flags":texture_desc.MiscFlags,"bind":texture_desc.BindFlags}),
+                );
+            }
             #[cfg(evoparseq_product)]
             if let Some(presenter) = self.direct.as_mut() {
                 let renderer = self.renderer.as_ref().unwrap();

@@ -741,26 +741,24 @@ pub fn run(
         Err(e) => return Err(e),
     };
     let mut native = wayland::Native::new(window.clone(), requested, Some(parent))?;
-    if let Some(ctx) = Arc::get_mut(&mut context)
-        && ctx.export_enabled
-        && native.can_attach()
-    {
-        ctx.direct = Some(native.connection.clone());
-    } else if zero_copy {
-        let stage = if video.hdr || video.full_chroma {
-            "unsupported_stream_format"
-        } else if !context.export_enabled {
-            "external_memory_extensions"
-        } else if !native.can_attach() {
-            "wayland_surface"
-        } else {
-            "shared_context"
-        };
-        crate::event_log::record(
-            "INFO",
-            "zero_copy_fallback",
-            serde_json::json!({"stage":stage}),
+    if zero_copy {
+        let export = context.export_enabled;
+        let unique = Arc::get_mut(&mut context);
+        let stages = direct_blockers(
+            video.hdr || video.full_chroma,
+            export,
+            native.can_attach(),
+            unique.is_some(),
         );
+        if let Some(stage) = stages.first() {
+            crate::event_log::record(
+                "INFO",
+                "zero_copy_fallback",
+                serde_json::json!({"stage":stage,"blockers":stages}),
+            );
+        } else if let Some(ctx) = unique {
+            ctx.direct = Some(native.connection.clone());
+        }
     }
     let mut surface = video_surface(&instance, &native, video.hdr)?;
     let mut config = configure_surface(
@@ -809,19 +807,18 @@ pub fn run(
                 let mut snapshot = queue_snapshot(&window, decoder.decoded, now);
                 decoder.snapshot(&mut snapshot);
                 let catch_ups = snapshot.adaptive_display_catch_up_activations;
-                let presentation = if crate::event_log::enabled() {
-                    Some(snapshot.zero_copy_status.clone().unwrap_or_else(|| {
-                        String::from(if !zero_copy {
-                            "Off"
-                        } else if snapshot.decoder_initialized {
+                if zero_copy && snapshot.zero_copy_status.is_none() {
+                    snapshot.zero_copy_status = Some(
+                        if snapshot.decoder_initialized {
                             "GPU rendering"
                         } else {
                             "Starting"
-                        })
-                    }))
-                } else {
-                    None
-                };
+                        }
+                        .into(),
+                    );
+                }
+                let presentation = crate::event_log::enabled()
+                    .then(|| snapshot.zero_copy_label().unwrap_or("Off"));
                 stats.publish(&window, now, snapshot);
                 if let Some(presentation) = presentation {
                     let mut data = session_sample(&window, extent, native.size, native.source);
@@ -831,7 +828,7 @@ pub fn run(
                         context.decode_status,
                         context.timeline_sync,
                         decoder.acquire_timeouts,
-                        (zero_copy, &presentation),
+                        (zero_copy, presentation),
                     );
                     crate::event_log::record("INFO", "linux_session_sample", data);
                 }
@@ -1155,4 +1152,37 @@ fn restart_before_or_during_submission_never_presents_or_acknowledges_the_old_id
     .unwrap_err();
     assert_eq!(error.to_string(), "decoder failure");
     assert!(window.frames.lock().unwrap().report.waiting_for_idr);
+}
+
+fn direct_blockers(
+    unsupported: bool,
+    export: bool,
+    attach: bool,
+    unique: bool,
+) -> Vec<&'static str> {
+    [
+        (unsupported, "unsupported_stream_format"),
+        (!unsupported && !export, "external_memory_extensions"),
+        (!attach, "wayland_surface"),
+        (!unique, "shared_context"),
+    ]
+    .into_iter()
+    .filter_map(|(blocked, stage)| blocked.then_some(stage))
+    .collect()
+}
+#[test]
+fn report_all_direct_output_blockers() {
+    assert!(direct_blockers(false, true, true, true).is_empty());
+    assert_eq!(
+        direct_blockers(false, false, false, false),
+        [
+            "external_memory_extensions",
+            "wayland_surface",
+            "shared_context"
+        ]
+    );
+    assert_eq!(
+        direct_blockers(true, false, true, true),
+        ["unsupported_stream_format"]
+    );
 }
