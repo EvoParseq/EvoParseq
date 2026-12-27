@@ -87,8 +87,15 @@ impl Window {
         }
         Ok(())
     }
+    pub(crate) fn group_size(&self) -> usize {
+        if self.panel.multiple_displays.load(Ordering::Acquire) {
+            evoparseq_core::control::display_count(self.panel.state().display)
+        } else {
+            1
+        }
+    }
     pub(crate) fn paired(&self) -> bool {
-        evoparseq_core::control::display_count(self.panel.state().display) > 1
+        self.group_size() > 1
     }
     pub(crate) fn update_group(&self) {
         unsafe {
@@ -1070,6 +1077,12 @@ mod tests {
     #[test]
     fn overlay_resizes_the_group_on_its_ui_thread() {
         let window = Window::create_native().unwrap();
+        window.panel.change(|s| s.display = 5);
+        assert_eq!(window.group_size(), 1);
+        window
+            .panel
+            .multiple_displays
+            .store(true, Ordering::Release);
         for (mode, n) in [(2, 1), (4, 2), (5, 3), (4, 2), (2, 1), (5, 3)] {
             window.panel.change(|s| s.display = mode);
             window.show_group(n).unwrap();
@@ -1078,6 +1091,18 @@ mod tests {
                 if let Some(other) = slot.get() {
                     assert_eq!(other.display_stream.load(Ordering::Acquire), i + 1);
                     assert!(Arc::ptr_eq(&window.panel, &other.panel));
+                    if i + 1 < n {
+                        *other.video_report.lock().unwrap() = Some(Snapshot {
+                            width: Some(1920),
+                            height: Some(1080),
+                            ..Default::default()
+                        });
+                        let (x, y) =
+                            unsafe { map_pointer(other, other.handle(), WM_MOUSEMOVE, 0, true) }
+                                .unwrap();
+                        assert_eq!(evoparseq_core::control::split_x(x, n), (1, i + 1));
+                        assert_eq!(y, 1);
+                    }
                     assert_eq!(unsafe { IsWindowVisible(other.handle()) } != 0, i + 1 < n);
                 } else {
                     assert!(i + 1 >= n);

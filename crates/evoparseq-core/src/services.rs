@@ -721,6 +721,9 @@ impl Receiver {
                             .is_some_and(|p| p.task.live.load(Ordering::Relaxed)),
                         Ordering::Relaxed,
                     );
+                    if !report.permissions[2] && panel.multiple_displays.load(Ordering::Acquire) {
+                        panel.negotiate_displays(false);
+                    }
                     *panel.stats.lock().unwrap() = Some(report);
                 }
             }
@@ -992,7 +995,11 @@ mod tests {
         };
         let payload = crate::control::status_bytes(&report).unwrap();
         assert!(payload.len() <= 544);
+        panel.negotiate_displays(true);
+        panel.change(|s| s.display = 5);
         receiver.receive(h, &payload).unwrap();
+        assert_eq!(panel.state().display, 2);
+        assert!(!panel.multiple_displays.load(Ordering::Acquire));
         assert_eq!(
             panel.host_load.get(std::time::Instant::now()).unwrap().load,
             load

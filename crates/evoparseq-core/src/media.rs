@@ -239,7 +239,27 @@ fn full_slot_wakes_on_consume_or_close() {
 #[cfg(any(feature = "host-capture", test))]
 impl Worker {
     #[cfg(any(test, all(feature = "host-capture", feature = "devices")))]
-    pub(crate) fn reset_group(&mut self, rate: u32) {
+    pub(crate) fn resize_group(
+        &mut self,
+        mode: u8,
+        video: crate::config::Video,
+        rate: u32,
+        mut open: impl FnMut(crate::config::Stream) -> Self,
+    ) {
+        let count = crate::control::display_count(mode) - 1;
+        if self.extra.len() == count {
+            return;
+        }
+        self.extra.truncate(count);
+        while self.extra.len() < count {
+            self.extra.push(open(crate::config::Stream {
+                display: 2,
+                video,
+                slice_rows: self.meters.slice_rows.load(Ordering::Relaxed),
+                encoder: self.meters.encoder.clone(),
+                port_mapping: false,
+            }));
+        }
         self.generations.fill(0);
         self.combined = self.combined.wrapping_add(1);
         self.continuation = None;
@@ -773,15 +793,18 @@ mod tests {
         };
         let mut group = create();
         assert_eq!(group.receive().await.unwrap().unwrap().output_index, 0);
-        for n in [2, 3, 2, 1, 3] {
+        for (mode, n) in [(4, 2), (5, 3), (4, 2), (2, 1), (5, 3)] {
             let before = group.combined;
-            group.extra.truncate(n - 1);
-            while group.extra.len() < n - 1 {
-                group.extra.push(create());
-            }
             group.generations.fill(7);
             group.meters.av1_full.store(true, Ordering::Relaxed);
-            group.reset_group(60_000_000);
+            group.resize_group(mode, Default::default(), 60_000_000, |request| {
+                assert_eq!(request.display, 2);
+                assert!(!request.port_mapping);
+                create()
+            });
+            group.resize_group(mode, Default::default(), 60_000_000, |_| {
+                panic!("reopened unchanged display")
+            });
             assert_eq!(group.generations, [0; 3]);
             assert_eq!(group.combined, before + 1);
             assert_eq!(group.meters.companions.lock().unwrap().len(), n - 1);

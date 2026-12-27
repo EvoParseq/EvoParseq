@@ -401,22 +401,7 @@ fn capture(mut stream: crate::config::Stream) -> Worker {
 }
 #[cfg(all(feature = "host-capture", feature = "devices"))]
 fn resize_group(worker: &mut Worker, mode: u8, video: Video, rate: u32) {
-    let count = crate::control::display_count(mode) - 1;
-    if worker.extra.len() == count {
-        return;
-    }
-    worker.extra.truncate(count);
-    while worker.extra.len() < count {
-        let stream = crate::config::Stream {
-            display: 2,
-            video,
-            slice_rows: worker.meters.slice_rows.load(Ordering::Relaxed),
-            encoder: worker.meters.encoder.clone(),
-            port_mapping: false,
-        };
-        worker.extra.push(capture_one(stream));
-    }
-    worker.reset_group(rate);
+    worker.resize_group(mode, video, rate, capture_one);
 }
 #[cfg(feature = "host-capture")]
 fn capture_one(stream: crate::config::Stream) -> Worker {

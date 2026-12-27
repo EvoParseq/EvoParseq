@@ -145,7 +145,7 @@ pub fn run(
             loop{tick.tick().await;
                 if window.closing.load(Ordering::Acquire){return Ok(())}
                 let shape=window.panel.stats.lock().unwrap().as_ref().map(|s|crate::session_controls::cursor_signature(s,window.panel.cursor_ack.load(Ordering::Acquire)));
-let next=evoparseq_core::control::display_count(window.panel.state().display);
+let next=window.group_size();
  if next!=count{window.update_group();count=next;}
  for (i,p) in others.iter().enumerate(){p.sync(if i+1<count{window.companions[i].get()}else{None})?;}
  if shape!=cursor {cursor=shape;window.refresh_cursor();for w in window.companions.iter().filter_map(|s|s.get()){w.refresh_cursor();}}
@@ -196,6 +196,30 @@ let next=evoparseq_core::control::display_count(window.panel.state().display);
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn readding_an_output_requires_a_fresh_decoder_and_keyframe() {
+        use session::VideoSink;
+        let window = Window::create_native().unwrap();
+        let other = Output::default();
+        let mut video = sink(None, Some(&other), Default::default(), window.panel.clone());
+        assert!(!video.request_idr());
+        for _ in 0..2 {
+            other.sync(Some(&window)).unwrap();
+            assert!(video.request_idr());
+            other.sync(Some(&window)).unwrap();
+            assert!(!other.key.get());
+            video.configuration_changed();
+            other.sync(None).unwrap();
+            assert!(other.current.borrow().is_none());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while other.retiring.borrow().is_some() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+                other.sync(None).unwrap();
+            }
+        }
+        window.close();
+    }
     #[test]
     fn streams_are_isolated() {
         use session::VideoSink;
