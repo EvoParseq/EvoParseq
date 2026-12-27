@@ -626,7 +626,9 @@ impl Session {
             })?;
             resources.surfaces.distinct = true;
             self.direct = Some(super::direct::Pool::new(
-                context,
+                context.direct.as_ref().context("missing display")?,
+                &context.instance,
+                context.physical,
                 profile,
                 pixel,
                 self.ten_bit,
@@ -757,10 +759,13 @@ impl Session {
                 };
                 images.extend((0..layers).map(|_| allocation.clone()));
                 if export {
-                    self.direct
-                        .as_mut()
-                        .unwrap()
-                        .register(context, image, memory, self.size)?;
+                    self.direct.as_mut().unwrap().register(
+                        &context.instance,
+                        raw,
+                        image,
+                        memory,
+                        self.size,
+                    )?;
                     continue;
                 }
                 if !sampled {

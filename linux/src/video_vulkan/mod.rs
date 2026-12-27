@@ -510,14 +510,12 @@ impl Decoder {
         } else {
             "Vulkan / FIFO requested, maximum frame latency 1 requested"
         });
+        let pool = self.session.as_ref().and_then(|s| s.direct.as_ref());
         describe_output(
             report,
             self.context.direct.is_some(),
-            self.session
-                .as_ref()
-                .filter(|s| s.direct.is_some())
-                .and_then(|_| self.frame_size()),
-            self.presented > 0,
+            pool.and_then(|_| self.frame_size()),
+            pool.is_some_and(|p| p.presented),
         );
         if let Some(frame) = &self.frame {
             report.width = Some(frame.size.0);
@@ -544,14 +542,9 @@ impl Decoder {
         let Some(pool) = self.session.as_mut().and_then(|s| s.direct.as_mut()) else {
             return Ok(None);
         };
-        let Some(buffer) = pool.take() else {
-            return Ok(Some(false));
-        };
-        let start = std::time::Instant::now();
-        attach(buffer)?;
-        self.present_call.record(start.elapsed());
-        self.presented += 1;
-        Ok(Some(true))
+        let shown = pool.present(&mut self.present_call, attach)?;
+        self.presented += u64::from(shown);
+        Ok(Some(shown))
     }
     pub(crate) fn present_with(
         &mut self,

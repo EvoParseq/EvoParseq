@@ -1,6 +1,6 @@
 //! Import only decoder-owned, two-plane DMA-BUFs. No staging, pixel access or shader.
-use super::device::Context;
-use anyhow::{Context as _, Result, ensure};
+
+use anyhow::{Result, ensure};
 use ash::vk;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use wayland_client::{
@@ -96,6 +96,7 @@ pub(super) struct Pool {
     pub modifier: u64,
     pub slot: usize,
     pub initialized: Vec<bool>,
+    pub(super) presented: bool,
 }
 impl Drop for Pool {
     fn drop(&mut self) {
@@ -114,12 +115,13 @@ pub const HANDLE: vk::ExternalMemoryHandleTypeFlags =
     vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
 impl Pool {
     pub fn new(
-        c: &Context,
+        connection: &Connection,
+        instance: &ash::Instance,
+        physical: vk::PhysicalDevice,
         profile: vk::VideoProfileInfoKHR<'_>,
         pixel: vk::Format,
         ten: bool,
     ) -> Result<Self> {
-        let connection = c.direct.as_ref().context("missing display")?;
         Self::negotiate(
             connection,
             ten,
@@ -131,8 +133,8 @@ impl Pool {
                     mods = mods.drm_format_modifier_properties(values);
                 }
                 unsafe {
-                    c.instance.get_physical_device_format_properties2(
-                        c.physical,
+                    instance.get_physical_device_format_properties2(
+                        physical,
                         pixel,
                         &mut vk::FormatProperties2::default().push_next(&mut mods),
                     )
@@ -140,9 +142,9 @@ impl Pool {
                 mods.drm_format_modifier_count as usize
             },
             |info, props| unsafe {
-                c.instance
+                instance
                     .get_physical_device_image_format_properties2(
-                        c.physical,
+                        physical,
                         info,
                         &mut vk::ImageFormatProperties2::default().push_next(props),
                     )
@@ -207,6 +209,7 @@ impl Pool {
             modifier: 0,
             slot: 0,
             initialized: vec![],
+            presented: false,
         })
     }
     fn choose(
@@ -228,12 +231,13 @@ impl Pool {
     }
     pub fn register(
         &mut self,
-        c: &Context,
+        instance: &ash::Instance,
+        device: &ash::Device,
         image: vk::Image,
         memory: vk::DeviceMemory,
         size: (u32, u32),
     ) -> Result<()> {
-        let api = ash::khr::external_memory_fd::Device::new(&c.instance, &c.raw);
+        let api = ash::khr::external_memory_fd::Device::new(instance, device);
         // SAFETY: Vulkan transfers a fresh descriptor to the caller on success.
         let fd = unsafe {
             OwnedFd::from_raw_fd(
@@ -249,7 +253,7 @@ impl Pool {
             vk::ImageAspectFlags::MEMORY_PLANE_1_EXT,
         ]
         .map(|aspect| unsafe {
-            c.raw.get_image_subresource_layout(
+            device.get_image_subresource_layout(
                 image,
                 vk::ImageSubresource::default().aspect_mask(aspect),
             )
@@ -313,11 +317,23 @@ impl Pool {
         self.slot = slot;
         Ok(())
     }
-    pub fn take(&mut self) -> Option<&wl_buffer::WlBuffer> {
-        if std::mem::replace(&mut self.state.busy[self.slot], true) {
-            return None;
+    pub(super) fn present(
+        &mut self,
+        timing: &mut crate::video_output::Timing,
+        attach: impl FnOnce(&wl_buffer::WlBuffer) -> Result<()>,
+    ) -> Result<bool> {
+        if self.state.busy[self.slot] {
+            return Ok(false);
         }
-        self.state.buffers[self.slot].as_ref()
+        let Some(buffer) = self.state.buffers[self.slot].as_ref() else {
+            anyhow::bail!("missing imported buffer")
+        };
+        let start = std::time::Instant::now();
+        attach(buffer)?;
+        self.state.busy[self.slot] = true;
+        self.presented = true;
+        timing.record(start.elapsed());
+        Ok(true)
     }
 }
 #[test]
