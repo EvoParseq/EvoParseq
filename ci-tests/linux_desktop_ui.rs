@@ -223,3 +223,33 @@ fn active_stream_uses_the_desktop_bar_flyouts_and_compact_dimensions() {
     assert!(!app.quitting);
     assert!(stream.take_parent().is_err());
 }
+
+#[test]
+fn secondary_windows_wait_for_attachment_and_retire_without_the_primary() {
+    use std::sync::atomic::Ordering;
+    let mut app = App::fixture(PathBuf::new(), Book::default(), window::Id::unique());
+    let session = platform::Session::fixture();
+    let w = session.window.clone();
+    w.panel.configure(Default::default()).unwrap();
+    let result = Arc::new(std::sync::Mutex::new(Some(Ok(session))));
+    let _ = app.update(Message::Started(result));
+    w.panel.multiple_displays.store(true, Ordering::Release);
+    w.panel.change(|s| s.display = 5);
+    let _ = app.tick();
+    let ids: Vec<_> = app.active.as_ref().unwrap().ids().collect();
+    assert_eq!(ids.len(), 2);
+    for (i, &id) in ids.iter().enumerate() {
+        assert!(w.child(i + 1).is_none());
+        let _ = app.update(Message::Opened(id));
+        let _ = app.update(Message::Resized(id, iced::Size::new(960., 600.)));
+        let _ = app.update(Message::StreamScale(id, 1.25));
+        let _ = view::view(&app, id);
+        let child = app.secondary(id).unwrap();
+        assert_eq!(child.layout.lock().unwrap().scale, 1.25);
+        assert_eq!(child.index, i + 1);
+    }
+    let _ = app.update(Message::Close(ids[0]));
+    assert_eq!(w.count(), 1);
+    let _ = app.tick();
+    assert!(!w.closing.load(Ordering::Acquire));
+}

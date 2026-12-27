@@ -30,7 +30,7 @@ fn target<'a>(
             .filter(|w| !w.closing.load(Ordering::Acquire))
     }
 }
-fn sink(
+pub(crate) fn sink(
     window: &Window,
     codec: evoparseq_core::config::VideoCodec,
 ) -> impl session::VideoSink + '_ {
@@ -38,6 +38,17 @@ fn sink(
         outputs: std::array::from_fn(|i| output_sink(window, i, codec)),
         index: 0,
     }
+}
+fn initial_request(window: &Window, now: Instant) -> bool {
+    if !window.initial_key.load(Ordering::Acquire) {
+        return false;
+    }
+    let mut next = window.next_key.lock().unwrap();
+    if next.is_some_and(|at| now < at) {
+        return false;
+    }
+    *next = Some(now + Duration::from_secs(1));
+    true
 }
 fn output_sink(
     window: &Window,
@@ -50,6 +61,8 @@ fn output_sink(
         move |bytes: &[u8], info: PacketInfo, at| {
             let child = window.child(index);
             let Some(window) = target(window, index, &child) else {
+                // Retired or not attached. Returning false would force recovery
+                // of every live output. The new surface requests its own IDR.
                 return true;
             };
             let mut queue = window.frames.lock().unwrap();
@@ -58,6 +71,9 @@ fn output_sink(
             let accepted =
                 queue.submit_native_codec(buffer, info.idr, info.parameters, 0, info.codec);
             if accepted {
+                if index != 0 && info.idr {
+                    window.initial_key.store(false, Ordering::Release);
+                }
                 queue.set_last_packet(0, info.picture);
                 queue.schedule_last(at);
             }
@@ -70,7 +86,7 @@ fn output_sink(
             let Some(window) = target(window, index, &child) else {
                 return false;
             };
-            if window.initial_key.swap(false, Ordering::AcqRel) {
+            if index != 0 && initial_request(window, Instant::now()) {
                 return true;
             }
             window
@@ -780,7 +796,7 @@ pub fn run(
         let outcome = worker
             .join()
             .map_err(|_| anyhow::anyhow!("Session worker failed"))?;
-        result.and(outcome)
+        outcome.and(result)
     } else {
         result
     }
@@ -795,6 +811,11 @@ pub(crate) fn render<T>(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let parent = match window.take_parent() {
+        Ok(p) => p,
+        Err(_) if window.closing.load(Ordering::Acquire) => return Ok(()),
+        Err(e) => return Err(e),
+    };
     let instance = platform::instance();
     let requested = (video.width, video.height);
     let context = video_vulkan::create_for(
@@ -803,11 +824,6 @@ pub(crate) fn render<T>(
         video.codec == evoparseq_core::config::VideoCodec::Av1,
         video.is_10bit(),
     )?;
-    let parent = match window.take_parent() {
-        Ok(p) => p,
-        Err(_) if window.closing.load(Ordering::Acquire) => return Ok(()),
-        Err(e) => return Err(e),
-    };
     let mut native = wayland::Native::new(window.clone(), requested, Some(parent))?;
     let mut surface = video_surface(&instance, &native, video.hdr)?;
     let mut config = configure_surface(

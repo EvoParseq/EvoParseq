@@ -104,6 +104,7 @@ pub struct Window {
     pub index: usize,
     children: [Mutex<Option<Arc<Window>>>; 2],
     pub initial_key: AtomicBool,
+    pub next_key: Mutex<Option<std::time::Instant>>,
     pub loading: crate::stream_loading::Loading,
     pub layout: Mutex<crate::stream_layout::Layout>,
     parent: Mutex<Option<Result<crate::stream::wayland::Parent>>>,
@@ -129,6 +130,7 @@ impl Window {
             index: 0,
             children: Default::default(),
             initial_key: Default::default(),
+            next_key: Default::default(),
             loading: crate::stream_loading::Loading::new(std::time::Instant::now()),
             panel,
             layout: Default::default(),
@@ -325,6 +327,8 @@ impl Session {
         self.extra.iter().flatten().map(|e| e.id)
     }
     pub fn reduce(&self, index: usize) {
+        // The wire layout always retains a contiguous prefix. Removing display
+        // two therefore also retires display three, never the primary.
         self.window.panel.change(|s| {
             if evoparseq_core::control::display_count(s.display) > index {
                 s.display = if index == 2 { 4 } else { 2 };
@@ -336,8 +340,8 @@ impl Session {
         mut open: impl FnMut() -> iced::window::Id,
         mut close: impl FnMut(iced::window::Id),
     ) -> Result<()> {
-        let count = self.window.count();
         for index in 1..=2 {
+            let count = self.window.count();
             let slot = &mut self.extra[index - 1];
             if let Some(extra) = slot {
                 if index >= count || self.window.closing.load(Ordering::Acquire) {
@@ -356,8 +360,12 @@ impl Session {
                         .and_then(|r| r);
                     if result.is_err() {
                         self.reduce(index);
+                        crate::event_log::record(
+                            "WARN",
+                            "secondary_display_failed",
+                            serde_json::json!({"display_index":index}),
+                        );
                     }
-                    result?;
                 } else if extra.window.controls() != self.window.controls() {
                     *extra.window.controls.lock().unwrap() = self.window.controls();
                     extra.window.refresh_capture();
@@ -376,11 +384,18 @@ impl Session {
                 child.index = index;
                 *child.controls.get_mut().unwrap() = self.window.controls();
                 let window = Arc::new(child);
+                let primary = self.window.clone();
                 let output = window.clone();
                 let worker = std::thread::Builder::new()
                     .name(format!("evoparseq-display-{index}"))
-                    .spawn(move || crate::stream::render(output, video, gpu, || Ok(())))?;
-                *self.window.children[index - 1].lock().unwrap() = Some(window.clone());
+                    .spawn(move || {
+                        crate::stream::render(output.clone(), video, gpu, || {
+                            if !output.closing.load(Ordering::Acquire) {
+                                *primary.children[index - 1].lock().unwrap() = Some(output);
+                            }
+                            Ok(())
+                        })
+                    })?;
                 *slot = Some(Extra {
                     id: open(),
                     window,
@@ -438,4 +453,41 @@ fn display_lifecycle_is_negotiated_and_separate() {
     assert_eq!(w.count(), 2);
     session.reduce(1);
     assert_eq!(w.count(), 1);
+}
+
+#[test]
+fn secondary_decoder_requests_a_key_until_its_own_first_idr() {
+    use evoparseq_core::session::VideoSink;
+    let primary = Window::new(Default::default());
+    primary
+        .panel
+        .multiple_displays
+        .store(true, Ordering::Release);
+    primary.panel.change(|s| s.display = 4);
+    let mut child = Window::new(primary.panel.clone());
+    child.index = 1;
+    let child = Arc::new(child);
+    let data = include_bytes!("../tests/data/h264-40-frames.bin");
+    let len = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
+    let frame = &data[4..4 + len];
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut sink = crate::stream::sink(&primary, evoparseq_core::config::VideoCodec::H264);
+    assert!(sink.select_display(3).is_err());
+    sink.select_display(1).unwrap();
+    assert!(runtime.block_on(sink.frame(frame)).unwrap());
+    assert!(!sink.request_idr());
+    child.initial_key.store(true, Ordering::Release);
+    *primary.children[0].lock().unwrap() = Some(child.clone());
+    assert!(sink.request_idr());
+    assert!(!sink.request_idr());
+    *child.next_key.lock().unwrap() = Some(std::time::Instant::now());
+    assert!(sink.request_idr());
+    assert!(runtime.block_on(sink.frame(frame)).unwrap());
+    assert!(!child.initial_key.load(Ordering::Acquire));
+    assert_eq!(child.frames.lock().unwrap().report.queue_depth, 1);
+    assert_eq!(primary.frames.lock().unwrap().report.queue_depth, 0);
+    child.request_stop();
+    assert!(!sink.request_idr());
 }

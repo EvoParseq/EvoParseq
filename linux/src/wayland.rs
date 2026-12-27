@@ -951,7 +951,19 @@ events!(wl_pointer, WlPointer, |s, pointer, event, _q| {
         s.position = Some((*surface_x, *surface_y));
     }
     let current = panel.state();
-    let (local, point) = pointer_target(s, current.input, current.buttons);
+    // A second button pressed on local chrome is not part of a remote drag.
+    let new_press = matches!(
+        &event,
+        wl_pointer::Event::Button {
+            state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+            ..
+        }
+    );
+    let (local, point) = pointer_target(
+        s,
+        current.input,
+        if new_press { 0 } else { current.buttons },
+    );
     s.local = local;
     let release = matches!(
         &event,
