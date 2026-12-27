@@ -466,12 +466,11 @@ impl Host {
         r: &Repair,
     ) -> Option<(u32, Stats)> {
         self.last?;
-        #[cfg(all(feature = "devices", windows))]
-        let bounds = *worker.meters.output.lock().unwrap();
+        let (source, multiple) = pointer_source(&worker.meters);
+        let bounds = *source.output.lock().unwrap();
         #[cfg(all(feature = "devices", windows))]
         let native = bounds.and_then(|bounds| {
-            worker
-                .meters
+            source
                 .driver_pointer
                 .lock()
                 .unwrap()
@@ -481,8 +480,11 @@ impl Host {
         #[cfg(not(all(feature = "devices", windows)))]
         let native: Option<(
             crate::cursor::Sample,
-            Option<std::sync::Arc<crate::cursor_image::Image>>,
+            Option<Arc<crate::cursor_image::Image>>,
         )> = None;
+        let native = visible_pointer(native, multiple, || {
+            self.cursor.read(now, crate::cursor::sample)
+        });
         let cursor = native
             .as_ref()
             .map(|(s, _)| *s)
@@ -490,7 +492,7 @@ impl Host {
         let composition = if native.is_some() {
             2
         } else {
-            worker.meters.cursor_composition.load(Ordering::Acquire)
+            source.cursor_composition.load(Ordering::Acquire)
         };
         #[cfg(windows)]
         let standard = native
@@ -598,10 +600,7 @@ impl Host {
                     2 => Some(false),
                     _ => None,
                 },
-                cursor_position: crate::cursor::normalized(
-                    cursor.position,
-                    *worker.meters.output.lock().unwrap(),
-                ),
+                cursor_position: crate::cursor::normalized(cursor.position, bounds),
                 cursor: cursor.code,
                 cursor_shape: cursor.shape,
                 cursor_revision: self.custom.as_ref().map(|(revision, _, _)| *revision),
@@ -1023,4 +1022,68 @@ mod tests {
             )
             .is_err());
     }
+}
+
+// Snapshot the owner before locking its pointer channel. A removed output
+// must not keep supplying hidden/embedded status to a surviving window.
+#[cfg(any(feature = "host-capture", test))]
+fn pointer_source(root: &Arc<crate::media::Meters>) -> (Arc<crate::media::Meters>, bool) {
+    let peers = root.companions.lock().unwrap();
+    let index = usize::from(root.pointer_output.load(Ordering::Acquire));
+    let source = index
+        .checked_sub(1)
+        .and_then(|i| peers.get(i))
+        .unwrap_or(root);
+    (source.clone(), !peers.is_empty())
+}
+#[cfg(any(feature = "host-capture", test))]
+fn visible_pointer<T>(
+    native: Option<(crate::cursor::Sample, T)>,
+    multiple: bool,
+    system: impl FnOnce() -> crate::cursor::Sample,
+) -> Option<(crate::cursor::Sample, T)> {
+    // A monitor can report hidden during handoff while the global cursor is visible.
+    if multiple
+        && native.as_ref().is_some_and(|(s, _)| s.code == Some(0))
+        && system().code.is_some_and(|code| code != 0)
+    {
+        return None;
+    }
+    native
+}
+#[test]
+fn pointer_follows_the_selected_display_and_its_composition() {
+    use crate::{cursor::Sample, media::Meters};
+    let root = Arc::new(Meters::default());
+    let second = Arc::new(Meters::default());
+    let third = Arc::new(Meters::default());
+    second.set_cursor_composition(1);
+    third.set_cursor_composition(2);
+    root.companions
+        .lock()
+        .unwrap()
+        .extend([second.clone(), third.clone()]);
+    assert!(Arc::ptr_eq(&pointer_source(&root).0, &root));
+    for (index, expected) in [(1, &second), (2, &third)] {
+        root.pointer_output.store(index, Ordering::Release);
+        let (source, multi) = pointer_source(&root);
+        assert!(multi && Arc::ptr_eq(&source, expected));
+        assert_eq!(source.cursor_composition.load(Ordering::Acquire), index);
+    }
+    root.companions.lock().unwrap().clear();
+    let (source, multi) = pointer_source(&root);
+    assert!(!multi && Arc::ptr_eq(&source, &root));
+    let hidden = Some((Sample::new(false, None), 0));
+    let visible = Sample::new(true, Some(1));
+    assert_eq!(visible_pointer(hidden, true, || visible), None);
+    assert_eq!(visible_pointer(hidden, false, || panic!()), hidden);
+    assert_eq!(
+        visible_pointer(hidden, true, || Sample::new(false, None)),
+        hidden
+    );
+    assert_eq!(visible_pointer(hidden, true, Sample::default), hidden);
+    assert_eq!(
+        visible_pointer(Some((visible, 42)), true, || panic!()),
+        Some((visible, 42))
+    );
 }

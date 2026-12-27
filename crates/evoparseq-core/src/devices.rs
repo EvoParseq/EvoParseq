@@ -220,6 +220,7 @@ impl Seat {
                 if let Some((x, y)) = point.filter(|_| state.x != 0) {
                     if count > 1 {
                         self.mouse.move_physical(x, y)?;
+                        meters.pointer_output.store(index as u8, Ordering::Release);
                     } else {
                         absolute_motion(&mut *self.mouse, (x, y), virtual_desktop()?)?;
                     }
@@ -1780,6 +1781,7 @@ mod tests {
         seat.sync(s, &meters).unwrap();
         s.x = crate::control::desktop_x(1, 1, 2);
         seat.sync(s, &meters).unwrap();
+        assert_eq!(meters.pointer_output.load(Ordering::Acquire), 1);
         s.x = u16::MAX;
         s.y = u16::MAX;
         s.buttons = 0;

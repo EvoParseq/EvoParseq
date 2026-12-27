@@ -110,6 +110,7 @@ pub struct Meters {
     pub encoder: Option<crate::connection_settings::GpuPreference>,
     pub active_gpu: std::sync::Mutex<Option<u64>>,
     pub companions: std::sync::Mutex<Vec<Arc<Meters>>>,
+    pub pointer_output: std::sync::atomic::AtomicU8,
     pub requested_group: std::sync::atomic::AtomicU8,
     pub output: std::sync::Mutex<Option<[i32; 4]>>,
     pub desired: std::sync::atomic::AtomicU8,
