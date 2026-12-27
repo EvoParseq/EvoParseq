@@ -3,13 +3,13 @@
 #[cfg(windows)]
 mod amf_decode;
 #[cfg(windows)]
-mod direct_output;
-#[cfg(windows)]
 pub mod branding;
 #[path = "../../shared/src/cloudflare_api.rs"]
 mod cloudflare_api;
 #[path = "../../shared/src/codec_initialization.rs"]
 pub mod codec_initialization;
+#[cfg(windows)]
+mod direct_output;
 #[cfg(windows)]
 pub mod hevc_compute;
 #[cfg(windows)]

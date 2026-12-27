@@ -1575,7 +1575,7 @@ fn run(
                 return Err(error);
             }
             #[cfg(evoparseq_product)]
-            if session.as_ref().is_some_and(|s| s.direct.is_some()) {
+            if error.stage == "video-zero-copy-process" {
                 zero_failed = true;
                 zero_fallback = Some("Unavailable · normal GPU rendering".into());
             }
@@ -3283,8 +3283,15 @@ impl Session {
                     matrix,
                     nominal,
                 );
-                let result = space
-                    .and_then(|space| presenter.submit(sample, &texture, source, size, space).ok());
+                let result = space.and_then(|space| {
+                    presenter
+                        .submit(sample, &texture, source, size, space)
+                        .map_err(|error| {
+                            log::warn!("direct presentation failed: {error}");
+                            error
+                        })
+                        .ok()
+                });
                 if let Some(shown) = result {
                     update(shared, |s| {
                         if shown {

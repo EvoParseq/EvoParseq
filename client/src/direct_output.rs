@@ -126,7 +126,9 @@ impl Presenter {
                 });
                 self.buffers.last_mut().unwrap()
             };
-            ensure!(slot.sample.is_none(), "decoder returned a busy surface");
+            if slot.sample.is_some() {
+                return Ok(false);
+            }
             self.surface.SetSourceRect(&source)?;
             self.surface.SetColorSpace(space)?;
             self.surface.SetLetterboxingMargins(
@@ -136,6 +138,8 @@ impl Presenter {
                 (client.1 as i32 - target[3]) as f32,
             )?;
             self.surface.SetTransform(&PresentationTransform {
+                M31: target[0] as f32,
+                M32: target[1] as f32,
                 M11: (target[2] - target[0]) as f32 / width as f32,
                 M22: (target[3] - target[1]) as f32 / height as f32,
                 ..Default::default()
