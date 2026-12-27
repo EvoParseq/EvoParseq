@@ -45,6 +45,34 @@ pub fn input_mode(index: usize) -> Option<u8> {
     .get(index)
     .copied()
 }
+#[test]
+fn zero_copy_labels_are_shared_and_never_expose_backend_errors() {
+    let mut s = crate::video_output::Snapshot::default();
+    assert_eq!(s.zero_copy_label(), None);
+    for (raw, label) in [
+        ("Starting", "Starting"),
+        ("Active · NV12", "Active"),
+        ("Active · P010", "Active"),
+        ("Active", "Active"),
+        ("GPU rendering", "GPU rendering"),
+        ("Unavailable · normal GPU rendering", "GPU rendering"),
+        ("Fallback: private details", "GPU rendering"),
+    ] {
+        s.zero_copy_status = Some(raw.into());
+        assert_eq!(s.zero_copy_label(), Some(label));
+    }
+}
+impl crate::video_output::Snapshot {
+    /// Keep diagnostic detail local to the backend and use the same public vocabulary everywhere.
+    pub fn zero_copy_label(&self) -> Option<&'static str> {
+        match self.zero_copy_status.as_deref() {
+            Some("Active" | "Active · NV12" | "Active · P010") => Some("Active"),
+            Some("Starting") => Some("Starting"),
+            Some(_) => Some("GPU rendering"),
+            None => self.decoder.map(|_| "Off"),
+        }
+    }
+}
 pub fn local_metrics(snapshot: &crate::video_output::Snapshot) -> String {
     let t = &snapshot.local_timing;
     let ms = |m: &crate::video_output::Timing| {

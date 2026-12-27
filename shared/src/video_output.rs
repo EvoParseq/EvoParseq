@@ -350,33 +350,7 @@ pub struct GapSample {
     pub skipped_total: u64,
     pub audio_wait_total: u64,
 }
-#[test]
-fn zero_copy_labels_are_shared_and_never_expose_backend_errors() {
-    let mut s = Snapshot::default();
-    assert_eq!(s.zero_copy_label(), None);
-    for (raw, label) in [
-        ("Starting", "Starting"),
-        ("Active · NV12", "Active"),
-        ("Active · P010", "Active"),
-        ("Active", "Active"),
-        ("GPU rendering", "GPU rendering"),
-        ("Unavailable · normal GPU rendering", "GPU rendering"),
-        ("Fallback: private details", "GPU rendering"),
-    ] {
-        s.zero_copy_status = Some(raw.into());
-        assert_eq!(s.zero_copy_label(), Some(label));
-    }
-}
 impl Snapshot {
-    /// Keep diagnostic detail local to the backend and use the same public vocabulary everywhere.
-    pub fn zero_copy_label(&self) -> Option<&'static str> {
-        match self.zero_copy_status.as_deref() {
-            Some("Active" | "Active · NV12" | "Active · P010") => Some("Active"),
-            Some("Starting") => Some("Starting"),
-            Some(_) => Some("GPU rendering"),
-            None => self.decoder.map(|_| "Off"),
-        }
-    }
     pub fn record_present_gap(&mut self, interval: Duration, refreshing: bool) {
         self.local_timing.present_interval.record(interval);
         if interval >= Duration::from_millis(25) {

@@ -62,6 +62,7 @@ mod tests {
     #[test]
     fn decoder_sample_excludes_private_strings_and_preserves_unknowns() {
         let mut s = crate::video_output::Snapshot {
+            zero_copy_status: Some("Fallback: PrivateUser".into()),
             adapter: Some("PrivateUser".into()),
             decoder_fallback: Some("PrivateUser".into()),
             failure_hresult: Some("PrivateUser".into()),
@@ -82,6 +83,7 @@ mod tests {
         assert_eq!(gap["last_av1_present_gap"]["since_arrival_us"], 7000);
         assert_eq!(sample["refresh_active_at_gap_end"], 0);
         assert!(!sample.to_string().contains("PrivateUser"));
+        assert_eq!(sample["zero_copy_status"], "GPU rendering");
         assert_eq!(sample["fallback"], true);
         assert!(sample["hardware"].is_null());
         for key in ["vpl_submit", "vpl_sync", "audio_wait"] {
