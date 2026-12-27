@@ -427,6 +427,15 @@ fn stats_groups_at(
                     "",
                 ),
                 metric(
+                    "Zero copy",
+                    client.and_then(|c| {
+                        c.zero_copy_status
+                            .clone()
+                            .or_else(|| c.decoder.map(|_| "Off".into()))
+                    }),
+                    "",
+                ),
+                metric(
                     "Decoder fallback",
                     client.and_then(|c| {
                         c.decoder.map(|_| {
@@ -775,6 +784,15 @@ mod tests {
             )
             .value,
             "No"
+        );
+        assert_eq!(
+            metric(stats_groups(&panel, None, Some(&client)), "Zero copy").value,
+            "Off"
+        );
+        client.zero_copy_status = Some("Active · NV12".into());
+        assert_eq!(
+            metric(stats_groups(&panel, None, Some(&client)), "Zero copy").value,
+            "Active · NV12"
         );
         client.decoder_initialized = true;
         host.pad_protocol = Some(true);

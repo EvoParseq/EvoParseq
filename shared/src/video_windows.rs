@@ -945,9 +945,9 @@ fn run(
     let mut zero_failed = false;
     let mut zero_fallback = None;
     let vsr_quality = window.ai_upscale_quality();
-    #[cfg(feature = "vendor-video")]
+    #[cfg(any(feature = "vendor-video", evoparseq_product))]
     let zero_requested = window.zero_copy() && vsr_quality == 0;
-    #[cfg(not(feature = "vendor-video"))]
+    #[cfg(not(any(feature = "vendor-video", evoparseq_product)))]
     let zero_requested = false;
     loop {
         let retry_display = session.as_ref().is_some_and(Session::has_pending_display);
@@ -1314,6 +1314,29 @@ fn run(
                     ),
                 )
             };
+            #[cfg(evoparseq_product)]
+            let created =
+                if created.is_err() && zero_requested && !zero_failed && frame.rotation == 0 {
+                    zero_failed = true;
+                    zero_fallback = Some("Unavailable on this decoder".into());
+                    unsafe {
+                        Session::create(
+                            HWND(hwnd as *mut _),
+                            (verify_synthetic_pixels, window.as_ref()),
+                            preferred_gpu,
+                            (frame.codec, &frame.bytes, None),
+                            hevc,
+                            surface_generation,
+                            (
+                                !vendor_failed && !verify_synthetic_pixels,
+                                false,
+                                presentation_mode,
+                            ),
+                        )
+                    }
+                } else {
+                    created
+                };
             let mut native = match created {
                 Ok(native) => native,
                 Err(error)
@@ -1551,7 +1574,12 @@ fn run(
             ) {
                 return Err(error);
             }
-            if error.stage == "video-zero-copy-process" {
+            #[cfg(evoparseq_product)]
+            if session.as_ref().is_some_and(|s| s.direct.is_some()) {
+                zero_failed = true;
+                zero_fallback = Some("Unavailable · normal GPU rendering".into());
+            }
+            if !cfg!(evoparseq_product) && error.stage == "video-zero-copy-process" {
                 zero_failed = true;
                 vendor_failed = true;
                 vendor_fallback = Some(
@@ -1959,6 +1987,8 @@ enum Hardware {
 }
 struct Session {
     #[cfg(evoparseq_product)]
+    direct: Option<crate::direct_output::Presenter>,
+    #[cfg(evoparseq_product)]
     hardware: Option<Hardware>,
     hevc: Option<crate::video_stream::HevcConfiguration>,
     rotation: u8,
@@ -2006,6 +2036,10 @@ impl Session {
             }
             // Retire cached decoder views before replacing its reference pool. RGB
             // effect textures and the SDK instance stay on the original device.
+            #[cfg(evoparseq_product)]
+            if self.direct.is_some() {
+                return Ok(false);
+            }
             let renderer = self.renderer.as_mut().unwrap();
             renderer.processor = None;
             renderer.pending_present = false;
@@ -2365,7 +2399,9 @@ impl Session {
             let (width, height) = hevc.map_or((request.width, request.height), |h| {
                 (h.visible_width, h.visible_height)
             });
-            let hardware = if compute {
+            let hardware = if _zero_copy && !compute && !request.full_chroma {
+                None
+            } else if compute {
                 let label = crate::desktop::compute_decoder(vendor)
                     .ok_or_else(|| unavailable("video-evohevc-adapter"))?;
                 if codec != crate::video_stream::Codec::Hevc
@@ -2413,6 +2449,7 @@ impl Session {
             };
             if hardware.is_some() {
                 return Ok(Self {
+                    direct: None,
                     hardware,
                     hevc,
                     rotation: 0,
@@ -2491,6 +2528,24 @@ impl Session {
             "video-decoder-set-manager",
             decoder.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize),
         )?;
+        #[cfg(evoparseq_product)]
+        let direct = if _zero_copy && !compute && !request.full_chroma && !verify_synthetic_pixels {
+            let presenter = crate::direct_output::Presenter::new(&renderer.device, hwnd)
+                .map_err(|_| unavailable("video-direct-manager"))?;
+            let attributes = api(
+                "video-direct-attributes",
+                decoder.GetOutputStreamAttributes(0),
+            )?;
+            api(
+                "video-direct-allocate",
+                attributes.SetUINT32(&MF_SA_D3D11_ALLOCATE_DISPLAYABLE_RESOURCES, 1),
+            )?;
+            Some(presenter)
+        } else {
+            None
+        };
+        #[cfg(evoparseq_product)]
+        let zero_copy_status = direct.as_ref().map(|_| String::from("Starting"));
         let input = api("video-input-type-create", MFCreateMediaType())?;
         api(
             "video-input-major",
@@ -2560,6 +2615,8 @@ impl Session {
             low_latency_request_accepted,
             #[cfg(evoparseq_product)]
             hardware: None,
+            #[cfg(evoparseq_product)]
+            direct,
             decoder: Some(decoder),
             #[cfg(feature = "vendor-video")]
             vendor: None,
@@ -3204,6 +3261,60 @@ impl Session {
                 s.color_matrix = matrix;
                 s.nominal_range = nominal;
             });
+            #[cfg(evoparseq_product)]
+            if let Some(presenter) = self.direct.as_mut() {
+                let renderer = self.renderer.as_ref().unwrap();
+                let size = renderer.compute_size()?;
+                if size.0 == 0
+                    || size.1 == 0
+                    || shared
+                        .0
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .should_skip_display()
+                {
+                    update(shared, |s| s.display_updates_skipped += 1);
+                    continue;
+                }
+                let space = crate::direct_output::color_space(
+                    &texture_desc,
+                    subresource,
+                    renderer.hdr,
+                    matrix,
+                    nominal,
+                );
+                let result = space
+                    .and_then(|space| presenter.submit(sample, &texture, source, size, space).ok());
+                if let Some(shown) = result {
+                    update(shared, |s| {
+                        if shown {
+                            s.frames_presented += 1;
+                            if s.renderer != Some("Original decoder surface") {
+                                s.renderer = Some("Original decoder surface");
+                                s.presentation_mode = Some("Windows Presentation API");
+                                s.zero_copy_status = Some(
+                                    if self.ten_bit {
+                                        "Active · P010"
+                                    } else {
+                                        "Active · NV12"
+                                    }
+                                    .into(),
+                                );
+                            }
+                        } else {
+                            s.presentations_busy += 1;
+                        }
+                    });
+                    if shown {
+                        window.set_video_ready_for(self.surface_generation, true);
+                    }
+                    continue;
+                }
+                update(shared, |s| {
+                    s.zero_copy_status = Some("Surface unavailable".into())
+                });
+                return Err(unavailable("video-zero-copy-process"));
+            }
             let presented = self.renderer.as_mut().unwrap().present_ready(
                 &texture,
                 subresource,
@@ -3242,6 +3353,8 @@ impl Drop for Session {
                 .unwrap_or_else(|e| e.into_inner())
                 .begin_native_call(NativeOperation::Release, Instant::now());
         }
+        #[cfg(evoparseq_product)]
+        drop(self.direct.take());
         unsafe {
             if let Some(decoder) = &self.decoder {
                 let _ = decoder.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);

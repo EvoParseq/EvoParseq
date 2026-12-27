@@ -137,6 +137,7 @@ pub enum Message {
     DefaultAudio(bool),
     Hdr(bool),
     TenBit(bool),
+    ZeroCopy(bool),
     FullChroma(bool),
     VideoCodec(String),
     DefaultCodec(String),
@@ -525,13 +526,23 @@ impl App {
         }
         self.throughput = None;
         self.edit.error = None;
+        #[cfg(windows)]
+        let zero_copy = self.book.zero_copy
+            && desktop::VideoDraft::from_video(settings.video).direct_surface_candidate();
         let decoder = self.book.decoder.clone();
         let network = self.book.network.clone();
         let turn = self.turn.clone();
         Ok(Task::perform(
             async move {
                 let result = tokio::task::spawn_blocking(move || {
-                    platform::Session::start(settings, network, turn, decoder)
+                    platform::Session::start(
+                        settings,
+                        network,
+                        turn,
+                        decoder,
+                        #[cfg(windows)]
+                        zero_copy,
+                    )
                 })
                 .await
                 .map_err(|e| e.to_string())
@@ -648,6 +659,7 @@ impl App {
                 | Message::DefaultAudio(_)
                 | Message::Hdr(_)
                 | Message::TenBit(_)
+                | Message::ZeroCopy(_)
                 | Message::FullChroma(_)
                 | Message::VideoCodec(_)
                 | Message::DefaultCodec(_)
@@ -676,6 +688,7 @@ impl App {
                     self.edit.video.full_chroma = false;
                 }
             }
+            Message::ZeroCopy(on) => self.edit.zero_copy = on,
             Message::FullChroma(on) => {
                 self.edit.video.full_chroma = on;
                 if on {
@@ -1587,6 +1600,7 @@ mod tests {
             Message::DefaultInput("HID absolute".into()),
             Message::DefaultAudio(true),
             Message::VideoCodec("HEVC".into()),
+            Message::ZeroCopy(true),
             Message::FullChroma(true),
             Message::TenBit(true),
             Message::Hdr(true),
@@ -1599,6 +1613,7 @@ mod tests {
             let _ = app.update(event);
         }
         let saved = Book::load(&app.path).unwrap();
+        assert!(saved.zero_copy);
         assert_eq!(saved.decoder.as_ref(), Some(&local));
         assert_eq!(saved.hosts[0].encoder.as_ref(), Some(&gpu));
         assert_eq!(saved.defaults.display, 2);

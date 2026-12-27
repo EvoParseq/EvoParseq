@@ -117,6 +117,8 @@ impl Host {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Book {
+    #[serde(default)]
+    pub zero_copy: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decoder: Option<crate::connection_settings::GpuPreference>,
     #[serde(default)]
@@ -140,6 +142,7 @@ pub struct Book {
 impl Default for Book {
     fn default() -> Self {
         Self {
+            zero_copy: false,
             decoder: None,
             controls: Default::default(),
             defaults: Default::default(),

@@ -31,6 +31,7 @@ const CAPTURE_CHANGED: u32 = WM_APP + 16;
 const DESTROY: u32 = WM_APP + 11;
 pub struct Window {
     decoder: Option<GpuPreference>,
+    zero_copy: bool,
     pub panel: Arc<evoparseq_core::control::Panel>,
     pub local: Mutex<String>,
     pub overlay_collapsed: AtomicBool,
@@ -58,13 +59,21 @@ impl Window {
     pub fn create_native() -> Result<Arc<Self>> {
         Self::create_for_gpu(None)
     }
+    #[cfg(any(test, feature = "ui-preview"))]
     pub fn create_for_gpu(decoder: Option<GpuPreference>) -> Result<Arc<Self>> {
+        Self::create_with_output(decoder, false)
+    }
+    pub fn create_with_output(
+        decoder: Option<GpuPreference>,
+        zero_copy: bool,
+    ) -> Result<Arc<Self>> {
         // State::default remains the fail-safe released/off state. Only a new
         // product session requests input; host authorization still gates use.
         let panel = Arc::new(evoparseq_core::control::Panel::default());
         panel.change(|s| s.input = evoparseq_core::control::ABSOLUTE);
         let window = Arc::new(Self {
             decoder,
+            zero_copy,
             panel,
             local: Default::default(),
             overlay_collapsed: AtomicBool::new(false),
@@ -420,7 +429,7 @@ impl Window {
         false
     }
     pub fn zero_copy(&self) -> bool {
-        false
+        self.zero_copy
     }
     pub fn direct_presentation_allowed(&self) -> bool {
         true
