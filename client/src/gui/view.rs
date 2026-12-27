@@ -1125,7 +1125,7 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                 ),
                 choice(
                     "Display",
-                    desktop::DISPLAYS.iter().map(|s| s.to_string()).collect(),
+                    desktop::DISPLAYS.iter().take(if cfg!(windows){4}else{3}).map(|s| s.to_string()).collect(),
                     desktop::display_label(app.edit.defaults.display).to_string(),
                     Message::DefaultDisplay,
                     enabled,
@@ -1352,17 +1352,23 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
             } else {
                 text("Not permitted by host").size(13).color(p.muted).into()
             };
-            let display_control: Element<'_, Message> = if permissions[2] {
-                pick_list(desktop::DISPLAYS, Some(display), |s| {
-                    Message::Display(s.into())
-                })
-                .padding(10)
-                .style(|theme, status| Palette::for_theme(theme).pick(status))
-                .menu_style(|theme| Palette::for_theme(theme).menu())
-                .into()
-            } else {
-                text("Not permitted by host").size(13).color(p.muted).into()
-            };
+            let display_control: Element<'_, Message> =
+                if state.display == evoparseq_core::control::DUAL {
+                    text("Two virtual displays · reconnect to change")
+                        .size(13)
+                        .color(p.muted)
+                        .into()
+                } else if permissions[2] {
+                    pick_list(&desktop::DISPLAYS[..3], Some(display), |s| {
+                        Message::Display(s.into())
+                    })
+                    .padding(10)
+                    .style(|theme, status| Palette::for_theme(theme).pick(status))
+                    .menu_style(|theme| Palette::for_theme(theme).menu())
+                    .into()
+                } else {
+                    text("Not permitted by host").size(13).color(p.muted).into()
+                };
             let audio =
                 toggler(state.audio).on_toggle_maybe(permissions[1].then_some(Message::Audio));
             body = body.push(

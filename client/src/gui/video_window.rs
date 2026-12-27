@@ -30,6 +30,8 @@ const OVERLAY_CHANGED: u32 = WM_APP + 14;
 const CAPTURE_CHANGED: u32 = WM_APP + 16;
 const DESTROY: u32 = WM_APP + 11;
 pub struct Window {
+    pub(crate) companion: std::sync::OnceLock<Arc<Window>>,
+    primary: std::sync::Weak<Window>,
     decoder: Option<GpuPreference>,
     pub panel: Arc<evoparseq_core::control::Panel>,
     pub local: Mutex<String>,
@@ -59,12 +61,34 @@ impl Window {
         Self::create_for_gpu(None)
     }
     pub fn create_for_gpu(decoder: Option<GpuPreference>) -> Result<Arc<Self>> {
+        Self::create_output(decoder, None)
+    }
+    pub fn add_companion(self: &Arc<Self>) -> Result<()> {
+        let other = Self::create_output(self.decoder.clone(), Some(self))?;
+        self.companion
+            .set(other)
+            .map_err(|_| anyhow::anyhow!("duplicate display"))
+    }
+    pub(crate) fn paired(&self) -> bool {
+        self.companion.get().is_some() || self.primary.strong_count() > 0
+    }
+    fn create_output(
+        decoder: Option<GpuPreference>,
+        owner: Option<&Arc<Self>>,
+    ) -> Result<Arc<Self>> {
         // State::default remains the fail-safe released/off state. Only a new
         // product session requests input; host authorization still gates use.
-        let panel = Arc::new(evoparseq_core::control::Panel::default());
-        panel.change(|s| s.input = evoparseq_core::control::ABSOLUTE);
+        let panel = if let Some(primary) = owner {
+            primary.panel.clone()
+        } else {
+            let panel = Arc::new(evoparseq_core::control::Panel::default());
+            panel.change(|s| s.input = evoparseq_core::control::ABSOLUTE);
+            panel
+        };
         let window = Arc::new(Self {
             decoder,
+            companion: Default::default(),
+            primary: owner.map(Arc::downgrade).unwrap_or_default(),
             panel,
             local: Default::default(),
             overlay_collapsed: AtomicBool::new(false),
@@ -80,7 +104,7 @@ impl Window {
             handle: AtomicUsize::new(0),
             surface: AtomicUsize::new(0),
             closing: AtomicBool::new(false),
-            display_stream: AtomicUsize::new(0),
+            display_stream: AtomicUsize::new(usize::from(owner.is_some())),
             video_report: Mutex::new(None),
             generation: Mutex::new(0),
             ready: AtomicBool::new(false),
@@ -114,7 +138,9 @@ impl Window {
             );
             ensure!(!hwnd.is_null(), "Cannot create video window");
             window.handle.store(hwnd as usize, Ordering::Release);
-            window.panel.clipboard_window(hwnd as usize);
+            if owner.is_none() {
+                window.panel.clipboard_window(hwnd as usize);
+            }
             super::platform::suppress_border(hwnd);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::into_raw(window.clone()) as isize);
             let surface_class = wide("EvoParseq.VideoSurface");
@@ -427,6 +453,9 @@ impl Window {
     }
     /// Only call after the decoder has released its resources (or without one).
     pub fn close(&self) {
+        if let Some(other) = self.companion.get() {
+            other.close();
+        }
         self.panel.release();
         self.closing.store(true, Ordering::Release);
         unsafe {
@@ -452,6 +481,9 @@ impl Window {
         }
     }
     pub fn request_stop(&self) {
+        if let Some(primary) = self.primary.upgrade() {
+            primary.request_stop();
+        }
         self.closing.store(true, Ordering::Release);
     }
     unsafe fn toggle_fullscreen(&self) {
@@ -561,6 +593,23 @@ unsafe fn map_pointer(
     if msg == WM_MOUSEWHEEL && ScreenToClient(hwnd, &mut p) == 0 {
         return None;
     }
+    // Win32 keeps delivering a captured drag to its starting HWND, even
+    // over the companion. Map that screen point without transferring capture.
+    if drag && window.paired() {
+        let mut screen = p;
+        if ClientToScreen(hwnd, &mut screen) != 0 {
+            if let Some(peer) = window
+                .companion
+                .get()
+                .cloned()
+                .or_else(|| window.primary.upgrade())
+            {
+                if let Some(point) = map_pointer_screen(&peer, peer.handle(), screen) {
+                    return Some(point);
+                }
+            }
+        }
+    }
     let mut rect = RECT::default();
     if GetClientRect(hwnd, &mut rect) == 0 {
         return None;
@@ -575,6 +624,19 @@ unsafe fn map_pointer(
         (p.x.try_into().ok()?, p.y.try_into().ok()?),
         drag,
     )
+    .map(|(x, y)| {
+        if window.paired() {
+            (
+                evoparseq_core::control::desktop_x(
+                    x,
+                    window.display_stream.load(Ordering::Acquire) == 1,
+                ),
+                y,
+            )
+        } else {
+            (x, y)
+        }
+    })
 }
 
 unsafe extern "system" fn surface_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -938,7 +1000,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             READY => {
                 if wp != 0 {
                     crate::loading_windows::finish(hwnd);
-                    SetWindowTextW(hwnd, wide("EvoParseq").as_ptr());
+                    SetWindowTextW(
+                        hwnd,
+                        wide(if window.primary.strong_count() > 0 {
+                            "EvoParseq · 2"
+                        } else if window.paired() {
+                            "EvoParseq · 1"
+                        } else {
+                            "EvoParseq"
+                        })
+                        .as_ptr(),
+                    );
                     window.refresh_capture();
                     window.refresh_cursor();
                 }

@@ -39,6 +39,7 @@ pub trait Source {
 }
 #[derive(Debug)]
 pub struct Frame {
+    pub secondary: bool,
     pub ready_at: Option<std::time::Instant>,
     pub timestamp_us: Option<u64>,
     pub bytes: Vec<u8>,
@@ -108,6 +109,7 @@ pub struct Meters {
     pub slice_rows: AtomicU32,
     pub encoder: Option<crate::connection_settings::GpuPreference>,
     pub active_gpu: std::sync::Mutex<Option<u64>>,
+    pub companion: std::sync::OnceLock<Arc<Meters>>,
     pub output: std::sync::Mutex<Option<[i32; 4]>>,
     pub desired: std::sync::atomic::AtomicU8,
     pub active: std::sync::atomic::AtomicU8,
@@ -186,6 +188,10 @@ impl CaptureProgress {
     }
 }
 pub struct Worker {
+    pub(crate) second: Option<Box<Worker>>,
+    continuation: Option<bool>,
+    generations: [u32; 2],
+    combined: u32,
     pub host_probe: Option<bool>,
     pub permissions: crate::control::Permissions,
     pub meters: Arc<Meters>,
@@ -226,6 +232,59 @@ fn full_slot_wakes_on_consume_or_close() {
     }
 }
 impl Worker {
+    pub(crate) fn set_rate(&self, rate: u32) {
+        let each = if let Some(other) = &self.second {
+            let half = (rate / 2).max(100_000);
+            other.bitrate.store(half, Ordering::Relaxed);
+            half
+        } else {
+            rate
+        };
+        self.bitrate.store(each, Ordering::Relaxed);
+    }
+    pub(crate) fn refresh_both(&self) {
+        self.force.store(true, Ordering::Release);
+        if let Some(other) = &self.second {
+            if self.meters.av1_full.load(Ordering::Acquire) {
+                other.meters.av1_full.store(true, Ordering::Release);
+            }
+            other.force.store(true, Ordering::Release);
+        }
+    }
+    // Preserve each picture's slice order. Between pictures either output
+    // may progress while the other desktop is idle. No forwarding queue.
+    pub(crate) async fn receive(&mut self) -> Option<Result<Frame>> {
+        let Some(other) = &mut self.second else {
+            return self.frames.recv().await;
+        };
+        let (second, next) = match self.continuation {
+            Some(true) => (true, other.frames.recv().await),
+            Some(false) => (false, self.frames.recv().await),
+            None => tokio::select! {
+                a=self.frames.recv()=>(false,a),
+                b=other.frames.recv()=>(true,b),
+            },
+        };
+        let mut frame = match next? {
+            Ok(frame) => frame,
+            Err(err) => return Some(Err(err)),
+        };
+        self.continuation = matches!(
+            crate::subframe::flags(&frame.bytes),
+            Ok(Some((_, false, _)))
+        )
+        .then_some(second);
+        let index = usize::from(second);
+        if self.generations[index] != frame.generation {
+            self.generations[index] = frame.generation;
+            self.combined = self.combined.wrapping_add(1);
+            self.refresh_both();
+        }
+        frame.secondary = second;
+        frame.generation = self.combined;
+        Some(Ok(frame))
+    }
+
     pub fn spawn<S: Source + 'static>(open: impl FnOnce() -> Result<S> + Send + 'static) -> Self {
         Self::spawn_config(open, None)
     }
@@ -341,6 +400,7 @@ impl Worker {
                         if tx
                             .blocking_send(Ok(Frame {
                                 ready_at: (runtime.is_some() && log::log_enabled!(target:crate::diagnostics::TARGET,log::Level::Info)).then(std::time::Instant::now),
+                                secondary: false,
                                 timestamp_us: source.timestamp_us(),
                                 bytes,
                                 configuration: current,
@@ -362,6 +422,10 @@ impl Worker {
             }
         });
         Self {
+            second: None,
+            continuation: None,
+            generations: [0; 2],
+            combined: 0,
             host_probe: None,
             permissions: Default::default(),
             meters: Default::default(),

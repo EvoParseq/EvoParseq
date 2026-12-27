@@ -1254,7 +1254,8 @@ impl App {
                         .as_ref()
                         .is_some_and(|s| s.permissions[2])
                     {
-                        if let Some(mode) = desktop::DISPLAYS.iter().position(|s| *s == label) {
+                        if let Some(mode) = desktop::DISPLAYS[..3].iter().position(|s| *s == label)
+                        {
                             p.change(|s| s.display = desktop::display_mode(mode).unwrap())
                         }
                     }

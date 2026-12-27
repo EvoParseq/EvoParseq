@@ -781,6 +781,12 @@ impl Session {
                             video: settings.video,
                             slice_rows: settings.slice_rows,
                         })?;
+                        if settings.defaults.display == evoparseq_core::control::DUAL {
+                            if let Err(e) = window.add_companion() {
+                                window.close();
+                                return Err(e);
+                            }
+                        }
                         if ready.send(window.clone()).is_err() {
                             window.close();
                             return Ok(());

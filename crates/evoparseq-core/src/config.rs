@@ -182,7 +182,7 @@ impl From<Video> for Stream {
 impl Stream {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            matches!(self.display, 0 | 2 | 3),
+            matches!(self.display, 0 | 2 | 3 | 4),
             "invalid initial display mode"
         );
         self.video.validate()?;
