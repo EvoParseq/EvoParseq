@@ -1,6 +1,6 @@
 //! Import only decoder-owned, two-plane DMA-BUFs. No staging, pixel access or shader.
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use ash::vk;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use wayland_client::{
@@ -113,6 +113,25 @@ fn fourcc(ten: bool) -> u32 {
 }
 pub const HANDLE: vk::ExternalMemoryHandleTypeFlags =
     vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+
+#[derive(Debug)]
+pub(super) struct Stage(pub &'static str);
+impl std::fmt::Display for Stage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+pub(super) fn failure(error: &anyhow::Error) -> serde_json::Value {
+    // Never log arbitrary error strings, compositor messages or file descriptors.
+    let stage = error
+        .downcast_ref::<Stage>()
+        .map_or("decoder_setup", |s| s.0);
+    let vk_result = error.downcast_ref::<vk::Result>().map(|e| e.as_raw());
+    let os_code = error
+        .downcast_ref::<std::io::Error>()
+        .and_then(|e| e.raw_os_error());
+    serde_json::json!({"stage":stage,"vk_result":vk_result,"os_code":os_code})
+}
 impl Pool {
     pub fn new(
         connection: &Connection,
@@ -121,12 +140,14 @@ impl Pool {
         profile: vk::VideoProfileInfoKHR<'_>,
         pixel: vk::Format,
         ten: bool,
+        usage: vk::ImageUsageFlags,
     ) -> Result<Self> {
         Self::negotiate(
             connection,
             ten,
             pixel,
             profile,
+            usage,
             |values| {
                 let mut mods = vk::DrmFormatModifierPropertiesListEXT::default();
                 if !values.is_empty() {
@@ -157,6 +178,7 @@ impl Pool {
         ten: bool,
         pixel: vk::Format,
         profile: vk::VideoProfileInfoKHR<'_>,
+        usage: vk::ImageUsageFlags,
         mut query: impl FnMut(&mut [vk::DrmFormatModifierPropertiesEXT]) -> usize,
         mut check: impl FnMut(
             &vk::PhysicalDeviceImageFormatInfo2<'_>,
@@ -164,14 +186,17 @@ impl Pool {
         ) -> bool,
     ) -> Result<Self> {
         let mut result = Self::connect(connection, ten)?;
-        let usage = vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR;
+
         let count = query(&mut []);
-        ensure!(count > 0, "no modifiers");
+        if count == 0 {
+            result.report_modifiers(&[], usage, None);
+            anyhow::bail!(Stage("no_gpu_modifiers"));
+        }
         let mut values = vec![Default::default(); count];
         let written = query(&mut values);
-        ensure!(written <= count, "modifier count changed");
+        ensure!(written <= count, Stage("modifier_count_changed"));
         values.truncate(written);
-        result.choose(&values, |modifier| {
+        let selected = result.choose(&values, |modifier| {
             let profiles = [profile];
             let mut list = vk::VideoProfileListInfoKHR::default().profiles(&profiles);
             let mut modifier_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
@@ -192,14 +217,25 @@ impl Pool {
                     .external_memory_properties
                     .external_memory_features
                     .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
-        })?;
+        });
+        result.report_modifiers(
+            &values,
+            usage,
+            selected.as_ref().ok().map(|_| result.modifier),
+        );
+        selected?;
         Ok(result)
     }
     fn connect(connection: &Connection, ten: bool) -> Result<Self> {
-        let (globals, mut queue) = registry_queue_init::<State>(connection)?;
-        let manager: dma::ZwpLinuxDmabufV1 = globals.bind(&queue.handle(), 3..=3, ())?;
+        let (globals, mut queue) =
+            registry_queue_init::<State>(connection).context(Stage("wayland_registry"))?;
+        let manager: dma::ZwpLinuxDmabufV1 = globals
+            .bind(&queue.handle(), 3..=3, ())
+            .context(Stage("wayland_dmabuf_bind"))?;
         let mut state = State::default();
-        queue.roundtrip(&mut state)?;
+        queue
+            .roundtrip(&mut state)
+            .context(Stage("wayland_modifiers"))?;
         let format = fourcc(ten);
         Ok(Self {
             queue,
@@ -212,22 +248,70 @@ impl Pool {
             presented: false,
         })
     }
+    fn report_modifiers(
+        &self,
+        values: &[vk::DrmFormatModifierPropertiesEXT],
+        usage: vk::ImageUsageFlags,
+        selected: Option<u64>,
+    ) {
+        if crate::event_log::enabled() {
+            crate::event_log::record(
+                "INFO",
+                "zero_copy_modifiers",
+                self.modifiers(values, usage, selected),
+            );
+        }
+    }
+    fn modifiers(
+        &self,
+        values: &[vk::DrmFormatModifierPropertiesEXT],
+        usage: vk::ImageUsageFlags,
+        selected: Option<u64>,
+    ) -> serde_json::Value {
+        let hex = |m: u64| format!("{m:016x}");
+        let wayland = self
+            .state
+            .modifiers
+            .iter()
+            .filter(|(f, _)| *f == self.format)
+            .map(|(_, m)| hex(*m))
+            .take(64)
+            .collect::<Vec<_>>();
+        let gpu=values.iter().take(64).map(|m|serde_json::json!({
+            "modifier":hex(m.drm_format_modifier),"planes":m.drm_format_modifier_plane_count,
+            "wayland_match":self.state.modifiers.contains(&(self.format,m.drm_format_modifier))
+        })).collect::<Vec<_>>();
+        serde_json::json!({"fourcc":self.format,"usage":usage.as_raw(),"gpu":gpu,"gpu_count":values.len(),"wayland":wayland,"wayland_count":self.state.modifiers.iter().filter(|(f,_)|*f==self.format).count(),"selected":selected.map(hex)})
+    }
     fn choose(
         &mut self,
         values: &[vk::DrmFormatModifierPropertiesEXT],
         mut exportable: impl FnMut(u64) -> bool,
     ) -> Result<()> {
+        let mut common = false;
+        let mut compatible = false;
         for m in values {
             let modifier = m.drm_format_modifier;
-            if m.drm_format_modifier_plane_count == 2
-                && self.state.modifiers.contains(&(self.format, modifier))
-                && exportable(modifier)
-            {
+            if !self.state.modifiers.contains(&(self.format, modifier)) {
+                continue;
+            }
+            common = true;
+            if m.drm_format_modifier_plane_count != 2 {
+                continue;
+            }
+            compatible = true;
+            if exportable(modifier) {
                 self.modifier = modifier;
                 return Ok(());
             }
         }
-        anyhow::bail!("no common display modifier")
+        anyhow::bail!(Stage(if !common {
+            "no_common_modifier"
+        } else if !compatible {
+            "modifier_plane_count"
+        } else {
+            "modifier_not_exportable"
+        }))
     }
     pub fn register(
         &mut self,
@@ -295,10 +379,12 @@ impl Pool {
         Ok(())
     }
     pub fn ready(&mut self) -> Result<()> {
-        self.queue.roundtrip(&mut self.state)?;
+        self.queue
+            .roundtrip(&mut self.state)
+            .context(Stage("wayland_import_roundtrip"))?;
         ensure!(
             !self.state.buffers.is_empty() && self.state.buffers.iter().all(Option::is_some),
-            "compositor declined decoder surfaces"
+            Stage("wayland_import_declined")
         );
         Ok(())
     }

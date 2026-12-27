@@ -321,8 +321,10 @@ impl PlaybackStats {
         status: bool,
         timeline: bool,
         timeouts: u64,
+        zero_copy: (bool, &str),
     ) -> serde_json::Value {
         serde_json::json!({
+        "zero_copy_requested":zero_copy.0,"zero_copy_status":zero_copy.1,
         "catch_up_activations":catch_ups,
         "picture_status_supported":status,
         "timeline_sync":timeline,
@@ -432,7 +434,9 @@ fn completed_job_failure_at_any_slot_boundary_stops_presentation() {
             stats.display.local_timing.decoder_slot_wait.count,
             u64::from(step == 2 || step == 3)
         );
-        let sample = stats.vulkan_sample(2, true, false, 3);
+        let sample = stats.vulkan_sample(2, true, false, 3, (true, "GPU rendering"));
+        assert_eq!(sample["zero_copy_status"], "GPU rendering");
+        assert_eq!(sample["zero_copy_requested"], true);
         assert_eq!(sample["acquire_timeouts"], 3);
         assert_eq!(sample["catch_up_activations"], 2);
         assert_eq!(sample["picture_status_supported"], true);
@@ -742,6 +746,21 @@ pub fn run(
         && native.can_attach()
     {
         ctx.direct = Some(native.connection.clone());
+    } else if zero_copy {
+        let stage = if video.hdr || video.full_chroma {
+            "unsupported_stream_format"
+        } else if !context.export_enabled {
+            "external_memory_extensions"
+        } else if !native.can_attach() {
+            "wayland_surface"
+        } else {
+            "shared_context"
+        };
+        crate::event_log::record(
+            "INFO",
+            "zero_copy_fallback",
+            serde_json::json!({"stage":stage}),
+        );
     }
     let mut surface = video_surface(&instance, &native, video.hdr)?;
     let mut config = configure_surface(
@@ -790,8 +809,21 @@ pub fn run(
                 let mut snapshot = queue_snapshot(&window, decoder.decoded, now);
                 decoder.snapshot(&mut snapshot);
                 let catch_ups = snapshot.adaptive_display_catch_up_activations;
+                let presentation = if crate::event_log::enabled() {
+                    Some(snapshot.zero_copy_status.clone().unwrap_or_else(|| {
+                        String::from(if !zero_copy {
+                            "Off"
+                        } else if snapshot.decoder_initialized {
+                            "GPU rendering"
+                        } else {
+                            "Starting"
+                        })
+                    }))
+                } else {
+                    None
+                };
                 stats.publish(&window, now, snapshot);
-                if crate::event_log::enabled() {
+                if let Some(presentation) = presentation {
                     let mut data = session_sample(&window, extent, native.size, native.source);
                     data["wayland"] = native.sample();
                     data["vulkan"] = stats.vulkan_sample(
@@ -799,6 +831,7 @@ pub fn run(
                         context.decode_status,
                         context.timeline_sync,
                         decoder.acquire_timeouts,
+                        (zero_copy, &presentation),
                     );
                     crate::event_log::record("INFO", "linux_session_sample", data);
                 }

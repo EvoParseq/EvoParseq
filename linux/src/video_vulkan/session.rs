@@ -1,4 +1,4 @@
-use super::{device::Context, parameters};
+use super::{device::Context, direct::Stage, parameters};
 use anyhow::{Context as _, Result, ensure};
 use ash::vk::{self, native as n};
 use lowlat_decode::h264::{Job, dpb::MAX_FRAMES, pps::Pps, sps::Sps};
@@ -534,6 +534,18 @@ impl Session {
         let min_bitstream_buffer_size_alignment = caps.min_bitstream_buffer_size_alignment;
         let std_header_version = caps.std_header_version;
         let flags = caps.flags;
+        if direct && crate::event_log::enabled() {
+            let combined = vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+                | vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR;
+            let info = dpb_report(decode_caps.flags, flags, pixel, || unsafe {
+                crate::video_profile::formats(&video, context.physical, &profile, combined)
+            });
+            crate::event_log::record(
+                "INFO",
+                "zero_copy_capabilities",
+                serde_json::json!({"codec":if av1{"AV1"}else if hevc{"HEVC"}else{"H264"},"ten_bit":self.ten_bit,"max_slots":max_dpb_slots,"max_references":max_active_reference_pictures,"dpb":info}),
+            );
+        }
         resources.surfaces = crate::video_profile::original_surfaces(
             flags,
             max_dpb_slots,
@@ -616,23 +628,47 @@ impl Session {
                 .bind_video_session_memory(resources.session, &bindings)?
         };
         if direct {
-            validate_export(decode_caps.flags, pixel, || unsafe {
+            let validation = validate_export(decode_caps.flags, pixel, || unsafe {
                 crate::video_profile::formats(
                     &video,
                     context.physical,
                     &profile,
                     vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
                 )
-            })?;
-            resources.surfaces.distinct = true;
-            self.direct = Some(super::direct::Pool::new(
+            });
+            // An unsupported layout may still expose useful modifier information.
+            // Only probe that case for diagnostics. Never submit a reference to Wayland.
+            let combined = !decode_caps
+                .flags
+                .contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT);
+            if validation.is_err() && !crate::event_log::enabled() {
+                return validation;
+            }
+            let mut usage = vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR;
+            if combined {
+                usage |= vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR;
+            }
+            let pool = super::direct::Pool::new(
                 context.direct.as_ref().context("missing display")?,
                 &context.instance,
                 context.physical,
                 profile,
                 pixel,
                 self.ten_bit,
-            )?);
+                usage,
+            );
+            if let Err(error) = validation {
+                if let Err(probe) = pool {
+                    crate::event_log::record(
+                        "INFO",
+                        "zero_copy_probe_failure",
+                        super::direct::failure(&probe),
+                    );
+                }
+                return Err(error);
+            }
+            resources.surfaces.distinct = true;
+            self.direct = Some(pool?);
             // Fence completion in the existing single-job path precedes external ownership.
             self.sync = None;
         }
@@ -690,7 +726,8 @@ impl Session {
                 }
                 .create(&profiles, |descriptor| unsafe {
                     raw.create_image(descriptor, None)
-                })?;
+                })
+                .context(Stage("image_create"))?;
                 let mut allocation = Image {
                     context: context.clone(),
                     image,
@@ -703,9 +740,13 @@ impl Session {
                     export.then_some(image),
                     |bits, flags| context.memory_type(bits, flags),
                     |descriptor| unsafe { raw.allocate_memory(descriptor, None) },
-                )?;
+                )
+                .context(Stage("memory_allocate"))?;
                 allocation.memory = memory;
-                unsafe { raw.bind_image_memory(image, memory, 0)? };
+                unsafe {
+                    raw.bind_image_memory(image, memory, 0)
+                        .context(Stage("image_bind"))?
+                };
                 let mut view_usage = vk::ImageViewUsageCreateInfo::default()
                     .usage(resources.surfaces.view_usage(output));
                 let view = unsafe {
@@ -726,7 +767,8 @@ impl Session {
                                     .layer_count(layers),
                             ),
                         None,
-                    )?
+                    )
+                    .context(Stage("view_create"))?
                 };
                 allocation.view = view;
                 let allocation = Arc::new(allocation);
@@ -737,13 +779,11 @@ impl Session {
                 };
                 images.extend((0..layers).map(|_| allocation.clone()));
                 if export {
-                    self.direct.as_mut().unwrap().register(
-                        &context.instance,
-                        raw,
-                        image,
-                        memory,
-                        self.size,
-                    )?;
+                    self.direct
+                        .as_mut()
+                        .unwrap()
+                        .register(&context.instance, raw, image, memory, self.size)
+                        .context(Stage("dma_buf_register"))?;
                     continue;
                 }
                 if !sampled {
@@ -1665,15 +1705,12 @@ fn open_session<T>(
 ) -> Result<T> {
     use std::sync::atomic::Ordering;
     if requested && !full_chroma && !blocked.load(Ordering::Relaxed) {
-        if let Ok(session) = allocate(true) {
-            return Ok(session);
-        }
+        let error = match allocate(true) {
+            Ok(session) => return Ok(session),
+            Err(error) => error,
+        };
         blocked.store(true, Ordering::Relaxed);
-        crate::event_log::record(
-            "INFO",
-            "zero_copy_fallback",
-            serde_json::json!({"stage":"dma_buf_negotiation"}),
-        );
+        crate::event_log::record("INFO", "zero_copy_fallback", super::direct::failure(&error));
     }
     allocate(false)
 }
@@ -1718,15 +1755,18 @@ fn validate_export(
 ) -> Result<()> {
     ensure!(
         flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT),
-        "no independent decode output"
+        Stage("distinct_unavailable")
     );
     ensure!(
-        formats()?.iter().any(|f| f.format == pixel
-            && f.image_type == vk::ImageType::TYPE_2D
-            && f.image_tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT
-            && f.image_usage_flags
-                .contains(vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR)),
-        "no video DMA-BUF layout"
+        formats()
+            .context(Stage("video_format_query"))?
+            .iter()
+            .any(|f| f.format == pixel
+                && f.image_type == vk::ImageType::TYPE_2D
+                && f.image_tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT
+                && f.image_usage_flags
+                    .contains(vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR)),
+        Stage("video_layout_unavailable")
     );
     Ok(())
 }
@@ -2004,4 +2044,91 @@ fn decoder_memory_requires_local_storage_and_propagates_allocation_failure() {
                 == Some(&vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
         );
     }
+}
+
+// A coincident image remains decoder-owned while it can be referenced.
+// A successful format query alone cannot release that ownership.
+fn dpb_report(
+    flags: vk::VideoDecodeCapabilityFlagsKHR,
+    caps: vk::VideoCapabilityFlagsKHR,
+    pixel: vk::Format,
+    query: impl FnOnce() -> Result<Vec<vk::VideoFormatPropertiesKHR<'static>>>,
+) -> serde_json::Value {
+    let coincide = flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE);
+    let distinct = flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT);
+    let result = coincide.then(query);
+    let formats = result.as_ref().and_then(|r| r.as_ref().ok());
+    let usage =
+        vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR | vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR;
+    let supports = |tiling| {
+        formats.map(|items| {
+            items.iter().any(|f| {
+                f.format == pixel
+                    && f.image_type == vk::ImageType::TYPE_2D
+                    && f.image_usage_flags.contains(usage)
+                    && f.image_tiling == tiling
+            })
+        })
+    };
+    serde_json::json!({"distinct":distinct,"coincide":coincide,
+        "separate_reference_images":caps.contains(vk::VideoCapabilityFlagsKHR::SEPARATE_REFERENCE_IMAGES),
+        "combined_optimal":supports(vk::ImageTiling::OPTIMAL),
+        "combined_drm":supports(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT),
+        "combined_query_failed":result.as_ref().is_some_and(|r|r.is_err()),
+        "combined_vk_result":result.and_then(|r|r.err()).and_then(|e|e.downcast_ref::<vk::Result>().map(|r|r.as_raw())),
+        "coincide_direct":false,"coincide_constraint":"reference_ownership"})
+}
+#[test]
+fn shared_reference_support_is_not_direct_presentation() {
+    let pixel = vk::Format::G8_B8R8_2PLANE_420_UNORM;
+    let same = vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE;
+    let distinct = vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT;
+    let usage =
+        vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR | vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR;
+    let image = vk::VideoFormatPropertiesKHR::default()
+        .format(pixel)
+        .image_type(vk::ImageType::TYPE_2D)
+        .image_usage_flags(usage);
+    let info = dpb_report(same, Default::default(), pixel, || {
+        Ok(vec![image.image_tiling(vk::ImageTiling::OPTIMAL)])
+    });
+    assert_eq!(info["coincide"], true);
+    assert_eq!(info["distinct"], false);
+    assert_eq!(info["combined_optimal"], true);
+    assert_eq!(info["combined_drm"], false);
+    let both = dpb_report(
+        same | distinct,
+        vk::VideoCapabilityFlagsKHR::SEPARATE_REFERENCE_IMAGES,
+        pixel,
+        || {
+            Ok(vec![
+                image.image_tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT),
+            ])
+        },
+    );
+    assert_eq!(both["combined_drm"], true);
+    assert_eq!(both["separate_reference_images"], true);
+    assert_eq!(both["coincide_direct"], false);
+    let missing = dpb_report(distinct, Default::default(), pixel, || panic!());
+    assert!(missing["combined_drm"].is_null());
+    let error = dpb_report(same, Default::default(), pixel, || {
+        Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED.into())
+    });
+    assert_eq!(error["combined_query_failed"], true);
+    assert!(error["combined_optimal"].is_null());
+    assert_eq!(
+        error["combined_vk_result"],
+        vk::Result::ERROR_FORMAT_NOT_SUPPORTED.as_raw()
+    );
+    for (flags, stage) in [
+        (same, "distinct_unavailable"),
+        (distinct, "video_layout_unavailable"),
+    ] {
+        let error = validate_export(flags, pixel, || Ok(vec![])).unwrap_err();
+        assert_eq!(super::direct::failure(&error)["stage"], stage);
+    }
+    let error = validate_export(distinct, pixel, || anyhow::bail!("private details")).unwrap_err();
+    let data = super::direct::failure(&error);
+    assert_eq!(data["stage"], "video_format_query");
+    assert!(!data.to_string().contains("private"));
 }

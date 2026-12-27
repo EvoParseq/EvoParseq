@@ -112,6 +112,7 @@ fn import_release_and_rejection() {
             Default::default(),
             pixel,
             ten,
+            vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
         )
         .unwrap();
         assert_eq!(pool.modifier, MOD);
@@ -125,6 +126,24 @@ fn import_release_and_rejection() {
         let options = [candidate(0, 2), candidate(MOD, 1), candidate(MOD, 2)];
         assert!(pool.choose(&options, |_| false).is_err());
         pool.choose(&options, |m| m == MOD).unwrap();
+        let info = pool.modifiers(
+            &options,
+            vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
+            Some(MOD),
+        );
+        assert_eq!(info["gpu_count"], 3);
+        assert_eq!(info["wayland_count"], 1);
+        assert_eq!(info["gpu"][0]["wayland_match"], false);
+        assert_eq!(info["gpu"][1]["planes"], 1);
+        assert_eq!(info["selected"], info["wayland"][0]);
+        for (candidates, stage) in [
+            (&options[..1], "no_common_modifier"),
+            (&options[..2], "modifier_plane_count"),
+            (&options[..], "modifier_not_exportable"),
+        ] {
+            let error = pool.choose(candidates, |_| false).unwrap_err();
+            assert_eq!(failure(&error)["stage"], stage);
+        }
         let fd: OwnedFd = std::fs::File::open("/dev/null").unwrap().into();
         let layouts = [0, 2048 * 1088].map(|offset| {
             vk::SubresourceLayout::default()
