@@ -233,6 +233,16 @@ fn full_slot_wakes_on_consume_or_close() {
     }
 }
 impl Worker {
+    #[cfg(any(test, all(feature = "host-capture", feature = "devices")))]
+    pub(crate) fn reset_group(&mut self, rate: u32) {
+        self.generations.fill(0);
+        self.combined = self.combined.wrapping_add(1);
+        self.continuation = None;
+        *self.meters.companions.lock().unwrap() =
+            self.extra.iter().map(|w| w.meters.clone()).collect();
+        self.set_rate(rate);
+        self.refresh_all();
+    }
     pub(crate) fn set_rate(&self, rate: u32) {
         let each = (rate / (1 + self.extra.len() as u32)).max(1);
         for w in std::iter::once(self).chain(&self.extra) {
@@ -270,15 +280,16 @@ impl Worker {
             Ok(f) => f,
             Err(e) => return Some(Err(e)),
         };
-        if self.extra.is_empty() {
-            return Some(Ok(frame));
-        }
+
         self.continuation = matches!(
             crate::subframe::flags(&frame.bytes),
             Ok(Some((_, false, _)))
         )
         .then_some(index);
-        if self.generations[index] != frame.generation {
+        if self.extra.is_empty() && self.combined == self.generations[0] {
+            self.combined = frame.generation;
+            self.generations[0] = frame.generation;
+        } else if self.generations[index] != frame.generation {
             self.generations[index] = frame.generation;
             self.combined = self.combined.wrapping_add(1);
             self.refresh_all();
@@ -734,6 +745,46 @@ mod tests {
     impl Drop for Saturating {
         fn drop(&mut self) {
             self.dropped.store(true, Ordering::Relaxed);
+        }
+    }
+    #[tokio::test]
+    async fn resizing_resets_each_reference_and_preserves_budget() {
+        let create = || {
+            let mut worker = Worker::spawn(|| {
+                Ok(Saturating {
+                    produced: Default::default(),
+                    dropped: Default::default(),
+                })
+            });
+            // Isolate rate commands from the background consumer.
+            worker.bitrate = Default::default();
+            worker
+        };
+        let mut group = create();
+        assert_eq!(group.receive().await.unwrap().unwrap().output_index, 0);
+        for n in [2, 3, 2, 1, 3] {
+            let before = group.combined;
+            group.extra.truncate(n - 1);
+            while group.extra.len() < n - 1 {
+                group.extra.push(create());
+            }
+            group.generations.fill(7);
+            group.meters.av1_full.store(true, Ordering::Relaxed);
+            group.reset_group(60_000_000);
+            assert_eq!(group.generations, [0; 3]);
+            assert_eq!(group.combined, before + 1);
+            assert_eq!(group.meters.companions.lock().unwrap().len(), n - 1);
+            for w in std::iter::once(&group).chain(&group.extra) {
+                assert_eq!(w.bitrate.load(Ordering::Relaxed), 60_000_000 / n as u32);
+                assert!(w.meters.av1_full.load(Ordering::Relaxed));
+            }
+            for index in 0..n {
+                group.continuation = Some(index);
+                let frame = group.receive().await.unwrap().unwrap();
+                assert_eq!(frame.output_index, index);
+                assert_eq!(frame.generation, before + 1);
+            }
+            assert!(group.receive().await.unwrap().unwrap().output_index < n);
         }
     }
     #[test]

@@ -124,7 +124,7 @@ impl Settings {
         validate_peers(&self.peer, &self.peers)?;
         if let Some(relays) = &self.relays {
             ensure!(
-                (2..=5).contains(&relays.len()),
+                (2..=4).contains(&relays.len()),
                 "configure two to four Nostr relays"
             );
             for relay in relays {

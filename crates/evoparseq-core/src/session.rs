@@ -407,10 +407,7 @@ fn resize_group(worker: &mut Worker, mode: u8, video: Video, rate: u32) {
         };
         worker.extra.push(capture_one(stream));
     }
-    *worker.meters.companions.lock().unwrap() =
-        worker.extra.iter().map(|w| w.meters.clone()).collect();
-    worker.set_rate(rate);
-    worker.refresh_all();
+    worker.reset_group(rate);
 }
 #[cfg(feature = "host-capture")]
 fn capture_one(stream: crate::config::Stream) -> Worker {

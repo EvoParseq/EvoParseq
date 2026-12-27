@@ -1069,6 +1069,28 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 mod tests {
     use super::*;
     #[test]
+    fn overlay_resizes_the_group_on_its_ui_thread() {
+        let window = Window::create_native().unwrap();
+        for (mode, n) in [(2, 1), (4, 2), (5, 3), (4, 2), (2, 1), (5, 3)] {
+            window.panel.change(|s| s.display = mode);
+            window.show_group(n).unwrap();
+            assert_eq!(window.paired(), n > 1);
+            for (i, slot) in window.companions.iter().enumerate() {
+                if let Some(other) = slot.get() {
+                    assert_eq!(other.display_stream.load(Ordering::Acquire), i + 1);
+                    assert!(Arc::ptr_eq(&window.panel, &other.panel));
+                    assert_eq!(unsafe { IsWindowVisible(other.handle()) } != 0, i + 1 < n);
+                } else {
+                    assert!(i + 1 >= n);
+                }
+            }
+        }
+        window.close();
+        for other in window.companions.iter().filter_map(|s| s.get()) {
+            assert!(other.handle().is_null());
+        }
+    }
+    #[test]
     fn native_video_surface_generation_fullscreen_and_close_keep_ui_ownership() {
         unsafe {
             let window = Window::create_native().unwrap();

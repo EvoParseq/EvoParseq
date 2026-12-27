@@ -201,19 +201,16 @@ impl Seat {
                 || state.wheel != self.previous.wheel
             {
                 let (target, x) = {
-                    let (x, index) = crate::control::split_x(
-                        state.x,
-                        crate::control::display_count(state.display),
-                    );
-                    let bounds = if index == 0 {
+                    let group = meters.companions.lock().unwrap();
+                    let count = 1 + group.len();
+                    let (x, index) = crate::control::split_x(state.x, count);
+                    // Never redirect a pointer packet across a topology transition.
+                    let bounds = if count != crate::control::display_count(state.display) {
+                        None
+                    } else if index == 0 {
                         output
                     } else {
-                        meters
-                            .companions
-                            .lock()
-                            .unwrap()
-                            .get(index - 1)
-                            .and_then(|m| *m.output.lock().unwrap())
+                        *group[index - 1].output.lock().unwrap()
                     };
                     (bounds, x)
                 };
