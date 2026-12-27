@@ -23,7 +23,7 @@ macro_rules! call {
 }
 
 /// All AMF reference-counted C objects inherit the AMFInterface prefix.
-struct Owned<T>(*mut T);
+pub(crate) struct Owned<T>(*mut T);
 impl<T> Owned<T> {
     fn new(raw: *mut T) -> Result<Self> {
         ensure!(!raw.is_null(), "AMF returned a null object");
@@ -161,7 +161,7 @@ impl Decoder {
     pub(super) unsafe fn decode(
         &mut self,
         bytes: &[u8],
-        consume: impl FnOnce(&ID3D11Texture2D, u32, u32) -> Result<()>,
+        consume: impl FnOnce(&ID3D11Texture2D, u32, u32, crate::direct_output::Lease) -> Result<()>,
     ) -> Result<()> {
         let mut input = null_mut();
         check(
@@ -227,6 +227,7 @@ impl Decoder {
             texture,
             call!(plane, GetWidth) as u32,
             call!(plane, GetHeight) as u32,
+            crate::direct_output::Lease::Amd { _surface: surface },
         )
     }
 }
@@ -322,8 +323,9 @@ mod tests {
             (&[1; 8], "submit"),
             (&[9; 8], "stalled"),
         ] {
-            let err = unsafe { decoder.decode(bytes, |_, _, _| panic!("unexpected presentation")) }
-                .unwrap_err();
+            let err =
+                unsafe { decoder.decode(bytes, |_, _, _, _| panic!("unexpected presentation")) }
+                    .unwrap_err();
             assert!(err.to_string().contains(step));
         }
         assert_eq!(RELEASED.load(Ordering::Relaxed), 3);

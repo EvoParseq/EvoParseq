@@ -24,10 +24,23 @@ impl Drop for OwnedHandle {
     }
 }
 
+// The presenter is the first field of the decoder session, so every retained
+// vendor lease is released on the same thread before the decoder is dropped.
+pub(crate) enum Lease {
+    Media {
+        _sample: IMFSample,
+    },
+    Intel {
+        _frame: crate::vpl_decode::Lease,
+    },
+    Amd {
+        _surface: crate::amf_decode::Owned<evoparseq_native_decode_sys::amf::AMFSurface>,
+    },
+}
 struct Slot {
     resource: ID3D11Texture2D,
     buffer: IPresentationBuffer,
-    sample: Option<IMFSample>,
+    sample: Option<Lease>,
 }
 pub struct Presenter {
     manager: IPresentationManager,
@@ -45,6 +58,9 @@ impl Presenter {
         unsafe {
             // Resolve only the Windows 11 entry point dynamically. Older systems
             // must still start and use the unchanged DXGI renderer.
+            // Calling the linked composition API loads dcomp before symbol lookup.
+            let dxgi: IDXGIDevice = device.cast()?;
+            let composition: IDCompositionDesktopDevice = DCompositionCreateDevice2(&dxgi)?;
             let module = GetModuleHandleW(w!("dcomp.dll"))?;
             let symbol = GetProcAddress(module, s!("CreatePresentationFactory"))
                 .context("Windows Presentation API unavailable")?;
@@ -62,8 +78,7 @@ impl Presenter {
             let handle = OwnedHandle(DCompositionCreateSurfaceHandle(0x001f0003, None)?);
             let surface = manager.CreatePresentationSurface(handle.0)?;
             surface.SetAlphaMode(DXGI_ALPHA_MODE_IGNORE)?;
-            let dxgi: IDXGIDevice = device.cast()?;
-            let composition: IDCompositionDesktopDevice = DCompositionCreateDevice2(&dxgi)?;
+
             let target = composition.CreateTargetForHwnd(hwnd, true)?;
             let visual = composition.CreateVisual()?;
             let content = composition.CreateSurfaceFromHandle(handle.0)?;
@@ -85,7 +100,7 @@ impl Presenter {
 
     pub fn submit(
         &mut self,
-        sample: IMFSample,
+        sample: Lease,
         texture: &ID3D11Texture2D,
         source: RECT,
         client: (u32, u32),

@@ -943,6 +943,10 @@ fn run(
     let mut vendor_failed = false;
     let mut vendor_fallback = None;
     let mut zero_failed = false;
+    #[cfg(evoparseq_product)]
+    let mut try_mf_surface = false;
+    #[cfg(not(evoparseq_product))]
+    let try_mf_surface = false;
     let mut zero_fallback = None;
     let vsr_quality = window.ai_upscale_quality();
     #[cfg(any(feature = "vendor-video", evoparseq_product))]
@@ -1308,7 +1312,7 @@ fn run(
                     hevc,
                     surface_generation,
                     (
-                        !vendor_failed && !verify_synthetic_pixels,
+                        !vendor_failed && !verify_synthetic_pixels && !try_mf_surface,
                         zero_requested && !zero_failed && frame.rotation == 0,
                         presentation_mode,
                     ),
@@ -1575,7 +1579,12 @@ fn run(
                 return Err(error);
             }
             #[cfg(evoparseq_product)]
-            if error.stage == "video-zero-copy-process" {
+            if error.stage == "video-zero-copy-process"
+                && session.as_ref().is_some_and(|s| s.hardware.is_some())
+            {
+                try_mf_surface = true;
+            } else if error.stage == "video-zero-copy-process" {
+                try_mf_surface = false;
                 zero_failed = true;
                 zero_fallback = Some("Unavailable · normal GPU rendering".into());
             }
@@ -2399,9 +2408,7 @@ impl Session {
             let (width, height) = hevc.map_or((request.width, request.height), |h| {
                 (h.visible_width, h.visible_height)
             });
-            let hardware = if _zero_copy && !compute && !request.full_chroma {
-                None
-            } else if compute {
+            let hardware = if compute {
                 let label = crate::desktop::compute_decoder(vendor)
                     .ok_or_else(|| unavailable("video-evohevc-adapter"))?;
                 if codec != crate::video_stream::Codec::Hevc
@@ -2448,8 +2455,21 @@ impl Session {
                 })
             };
             if hardware.is_some() {
+                let direct =
+                    if _zero_copy && !compute && !request.full_chroma && !verify_synthetic_pixels {
+                        Some(
+                            crate::direct_output::Presenter::new(&renderer.device, hwnd)
+                                .map_err(|_| unavailable("video-direct-manager"))?,
+                        )
+                    } else {
+                        None
+                    };
+                let zero_copy_status = direct
+                    .as_ref()
+                    .map(|_| "Starting".to_string())
+                    .or(zero_copy_status);
                 return Ok(Self {
-                    direct: None,
+                    direct,
                     hardware,
                     hevc,
                     rotation: 0,
@@ -2809,81 +2829,138 @@ impl Session {
                 return Ok(());
             }
             let mut presentation_error = None;
-            let consume =
-                |texture: &ID3D11Texture2D, width: u32, height: u32| -> anyhow::Result<()> {
-                    let ready = Instant::now();
-                    let mut desc = D3D11_TEXTURE2D_DESC::default();
-                    texture.GetDesc(&mut desc);
-                    anyhow::ensure!(
-                        texture.GetDevice()?.as_raw() == renderer.device.as_raw()
-                            && desc.CPUAccessFlags == 0
-                            && desc.ArraySize == 1
-                            && desc.Format
-                                == if self.hevc.is_some_and(|h| h.chroma == 3) {
-                                    DXGI_FORMAT_AYUV
-                                } else if self.ten_bit {
-                                    DXGI_FORMAT_P010
-                                } else {
-                                    DXGI_FORMAT_NV12
-                                }
-                            && width > 0
-                            && height > 0
-                            && width <= desc.Width
-                            && height <= desc.Height,
-                        "invalid decoder surface"
-                    );
-                    let height = av1_visible_height(renderer.av1_1080, width, height);
-                    let source = RECT {
-                        left: 0,
-                        top: 0,
-                        right: width as i32,
-                        bottom: height as i32,
+            let consume = |texture: &ID3D11Texture2D,
+                           width: u32,
+                           height: u32,
+                           lease: crate::direct_output::Lease|
+             -> anyhow::Result<()> {
+                let ready = Instant::now();
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                texture.GetDesc(&mut desc);
+                anyhow::ensure!(
+                    texture.GetDevice()?.as_raw() == renderer.device.as_raw()
+                        && desc.CPUAccessFlags == 0
+                        && desc.ArraySize == 1
+                        && desc.Format
+                            == if self.hevc.is_some_and(|h| h.chroma == 3) {
+                                DXGI_FORMAT_AYUV
+                            } else if self.ten_bit {
+                                DXGI_FORMAT_P010
+                            } else {
+                                DXGI_FORMAT_NV12
+                            }
+                        && width > 0
+                        && height > 0
+                        && width <= desc.Width
+                        && height <= desc.Height,
+                    "invalid decoder surface"
+                );
+                let height = av1_visible_height(renderer.av1_1080, width, height);
+                let source = RECT {
+                    left: 0,
+                    top: 0,
+                    right: width as i32,
+                    bottom: height as i32,
+                };
+                let color = crate::video_color::processor_color(Some(1), Some(2));
+                if let Some(direct) = self.direct.as_mut() {
+                    let size = renderer.compute_size().map_err(|e| {
+                        presentation_error = Some(e);
+                        anyhow::anyhow!("viewport unavailable")
+                    })?;
+                    let space =
+                        crate::direct_output::color_space(&desc, 0, renderer.hdr, None, Some(2));
+                    let result = match space {
+                        Some(space) if size.0 > 0 && size.1 > 0 => {
+                            direct.submit(lease, texture, source, size, space)
+                        }
+                        Some(_) => Ok(false),
+                        None => Err(anyhow::anyhow!(
+                            "decoder texture cannot be displayed directly"
+                        )),
                     };
-                    let color = crate::video_color::processor_color(Some(1), Some(2));
-                    // AMF/oneVPL may have freed a DXGI slot during decode.
-                    // Retry the existing RGB backbuffer only with playout slack.
-                    if renderer.pending_present && retry_after_work(shared, frame) {
-                        renderer
-                            .retry_output(shared, window, generation, false)
-                            .map_err(|e| {
-                                presentation_error = Some(e);
-                                anyhow::anyhow!("presentation retry failed")
-                            })?;
-                    }
-                    let presented = renderer
-                        .present_ready(texture, 0, source, color, shared, window, ready)
-                        .map_err(|e| {
-                            presentation_error = Some(e);
-                            anyhow::anyhow!("presentation failed")
-                        })?;
+                    let shown=result.map_err(|e|{
+ crate::event_log::record("INFO","native_direct_rejected",serde_json::json!({"flags":desc.MiscFlags,"bind":desc.BindFlags,"displayable":space.is_some()}));
+ presentation_error=Some(unavailable("video-zero-copy-process"));e
+})?;
                     update(shared, |s| {
+                        s.frames_decoded += 1;
+                        s.gpu_surface_output = true;
+                        s.d3d11_decoder_surface = Some(true);
+                        s.width = Some(width);
+                        s.height = Some(height);
+                        s.decoded_bit_depth = Some(if self.ten_bit { 10 } else { 8 });
+                        s.decoded_chroma = Some("4:2:0");
                         s.local_timing
                             .decoder_residence
                             .record(ready.duration_since(start));
-                        s.frames_decoded += 1;
-                        s.gpu_surface_output = true;
-                        s.d3d11_decoder_surface =
-                            Some(desc.BindFlags & D3D11_BIND_DECODER.0 as u32 != 0);
-                        s.width = Some(width);
-                        s.height = Some(height);
-                        s.nominal_range = Some(2);
-                        s.decoded_bit_depth = Some(if self.ten_bit { 10 } else { 8 });
-                        s.decoded_chroma = Some(if matches!(desc.Format, DXGI_FORMAT_AYUV) {
-                            "4:4:4"
+                        if shown {
+                            s.frames_presented += 1;
+                            if s.renderer != Some("Original decoder surface") {
+                                s.renderer = Some("Original decoder surface");
+                                s.presentation_mode = Some("Windows Presentation API");
+                                s.zero_copy_status = Some(
+                                    if self.ten_bit {
+                                        "Active · P010"
+                                    } else {
+                                        "Active · NV12"
+                                    }
+                                    .into(),
+                                );
+                            }
                         } else {
-                            "4:2:0"
-                        });
-                        match presented {
-                            Presentation::Presented => s.frames_presented += 1,
-                            Presentation::Busy => s.presentations_busy += 1,
-                            Presentation::NotVisible => s.presentations_not_visible += 1,
+                            s.presentations_busy += 1;
                         }
                     });
-                    if presented == Presentation::Presented {
+                    if shown {
                         window.set_video_ready_for(generation, true);
                     }
-                    Ok(())
-                };
+                    return Ok(());
+                }
+                // AMF/oneVPL may have freed a DXGI slot during decode.
+                // Retry the existing RGB backbuffer only with playout slack.
+                if renderer.pending_present && retry_after_work(shared, frame) {
+                    renderer
+                        .retry_output(shared, window, generation, false)
+                        .map_err(|e| {
+                            presentation_error = Some(e);
+                            anyhow::anyhow!("presentation retry failed")
+                        })?;
+                }
+                let presented = renderer
+                    .present_ready(texture, 0, source, color, shared, window, ready)
+                    .map_err(|e| {
+                        presentation_error = Some(e);
+                        anyhow::anyhow!("presentation failed")
+                    })?;
+                update(shared, |s| {
+                    s.local_timing
+                        .decoder_residence
+                        .record(ready.duration_since(start));
+                    s.frames_decoded += 1;
+                    s.gpu_surface_output = true;
+                    s.d3d11_decoder_surface =
+                        Some(desc.BindFlags & D3D11_BIND_DECODER.0 as u32 != 0);
+                    s.width = Some(width);
+                    s.height = Some(height);
+                    s.nominal_range = Some(2);
+                    s.decoded_bit_depth = Some(if self.ten_bit { 10 } else { 8 });
+                    s.decoded_chroma = Some(if matches!(desc.Format, DXGI_FORMAT_AYUV) {
+                        "4:4:4"
+                    } else {
+                        "4:2:0"
+                    });
+                    match presented {
+                        Presentation::Presented => s.frames_presented += 1,
+                        Presentation::Busy => s.presentations_busy += 1,
+                        Presentation::NotVisible => s.presentations_not_visible += 1,
+                    }
+                });
+                if presented == Presentation::Presented {
+                    window.set_video_ready_for(generation, true);
+                }
+                Ok(())
+            };
             match vendor {
                 Hardware::Evo(..) => unreachable!("compute presents directly"),
                 Hardware::Amd(d) => d.decode(&frame.bytes, consume),
@@ -3285,7 +3362,13 @@ impl Session {
                 );
                 let result = space.and_then(|space| {
                     presenter
-                        .submit(sample, &texture, source, size, space)
+                        .submit(
+                            crate::direct_output::Lease::Media { _sample: sample },
+                            &texture,
+                            source,
+                            size,
+                            space,
+                        )
                         .map_err(|error| {
                             log::warn!("direct presentation failed: {error}");
                             error

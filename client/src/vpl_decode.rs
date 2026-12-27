@@ -81,7 +81,7 @@ impl Drop for Decoder {
         }
     }
 }
-struct Lease(
+pub(crate) struct Lease(
     *mut mfxFrameSurface1,
     unsafe extern "C" fn(*mut mfxFrameSurface1) -> mfxStatus,
 );
@@ -168,7 +168,7 @@ impl Decoder {
     pub(super) unsafe fn decode(
         &mut self,
         bytes: &[u8],
-        consume: impl FnOnce(&ID3D11Texture2D, u32, u32) -> Result<()>,
+        consume: impl FnOnce(&ID3D11Texture2D, u32, u32, crate::direct_output::Lease) -> Result<()>,
     ) -> Result<()> {
         ensure!(!bytes.is_empty(), "empty sample");
         let capacity = bytes
@@ -251,7 +251,7 @@ impl Decoder {
             .FrameInterface
             .as_ref()
             .context("missing VPL interface")?;
-        let _lease = Lease(frame, interface.Release.context("missing release")?);
+        let lease = Lease(frame, interface.Release.context("missing release")?);
         check(code, "decode")?;
         let sync_start = submit.map(|_| std::time::Instant::now());
         check(
@@ -275,7 +275,12 @@ impl Decoder {
             crop.CropX == 0 && crop.CropY == 0,
             "unsupported crop origin"
         );
-        consume(texture, crop.CropW.into(), crop.CropH.into())
+        consume(
+            texture,
+            crop.CropW.into(),
+            crop.CropH.into(),
+            crate::direct_output::Lease::Intel { _frame: lease },
+        )
     }
 }
 #[derive(Debug)]
@@ -415,13 +420,15 @@ mod tests {
                 damaged: 0,
             };
             unsafe {
-                assert!(d.decode(&[], |_, _, _| Ok(())).is_err());
+                assert!(d.decode(&[], |_, _, _, _| Ok(())).is_err());
                 for n in [65, 4, 256] {
-                    d.decode(&vec![1; n], |_, _, _| panic!("no output expected"))
+                    d.decode(&vec![1; n], |_, _, _, _| panic!("no output expected"))
                         .unwrap();
                 }
                 assert_eq!(COUNTS.with(Cell::get), (id as usize, 3, 256));
-                assert!(d.decode(&[1; 64], |_, _, _| panic!("no picture")).is_err());
+                assert!(d
+                    .decode(&[1; 64], |_, _, _, _| panic!("no picture"))
+                    .is_err());
                 assert!(check(MFX_WRN_PARTIAL_ACCELERATION, "test").is_err());
             }
         }
