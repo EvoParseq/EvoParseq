@@ -120,20 +120,7 @@ impl Pool {
         ten: bool,
     ) -> Result<Self> {
         let connection = c.direct.as_ref().context("missing display")?;
-        let (globals, mut queue) = registry_queue_init::<State>(connection)?;
-        let manager: dma::ZwpLinuxDmabufV1 = globals.bind(&queue.handle(), 3..=3, ())?;
-        let mut state = State::default();
-        queue.roundtrip(&mut state)?;
-        let format = fourcc(ten);
-        let mut result = Self {
-            queue,
-            state,
-            manager,
-            format,
-            modifier: 0,
-            slot: 0,
-            initialized: vec![],
-        };
+        let mut result = Self::connect(connection, ten)?;
         // Only explicit modifiers with the exact codec profile and external handle support.
         let usage = vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR;
         let mut mods = vk::DrmFormatModifierPropertiesListEXT::default();
@@ -148,13 +135,7 @@ impl Pool {
         let mut values = vec![Default::default(); mods.drm_format_modifier_count as usize];
         mods = mods.drm_format_modifier_properties(&mut values);
         query(&mut mods);
-        for m in values {
-            let modifier = m.drm_format_modifier;
-            if m.drm_format_modifier_plane_count != 2
-                || !result.state.modifiers.contains(&(format, modifier))
-            {
-                continue;
-            }
+        result.choose(&values, |modifier| {
             let profiles = [profile];
             let mut list = vk::VideoProfileListInfoKHR::default().profiles(&profiles);
             let mut modifier_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
@@ -177,14 +158,43 @@ impl Pool {
                     &mut vk::ImageFormatProperties2::default().push_next(&mut props),
                 )
             };
-            if ok.is_ok()
+            ok.is_ok()
                 && props
                     .external_memory_properties
                     .external_memory_features
                     .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+        })?;
+        Ok(result)
+    }
+    fn connect(connection: &Connection, ten: bool) -> Result<Self> {
+        let (globals, mut queue) = registry_queue_init::<State>(connection)?;
+        let manager: dma::ZwpLinuxDmabufV1 = globals.bind(&queue.handle(), 3..=3, ())?;
+        let mut state = State::default();
+        queue.roundtrip(&mut state)?;
+        let format = fourcc(ten);
+        Ok(Self {
+            queue,
+            state,
+            manager,
+            format,
+            modifier: 0,
+            slot: 0,
+            initialized: vec![],
+        })
+    }
+    fn choose(
+        &mut self,
+        values: &[vk::DrmFormatModifierPropertiesEXT],
+        mut exportable: impl FnMut(u64) -> bool,
+    ) -> Result<()> {
+        for m in values {
+            let modifier = m.drm_format_modifier;
+            if m.drm_format_modifier_plane_count == 2
+                && self.state.modifiers.contains(&(self.format, modifier))
+                && exportable(modifier)
             {
-                result.modifier = modifier;
-                return Ok(result);
+                self.modifier = modifier;
+                return Ok(());
             }
         }
         anyhow::bail!("no common display modifier")
@@ -207,27 +217,42 @@ impl Pool {
                 )?,
             )
         };
-        let p = self
-            .manager
-            .create_params(&self.queue.handle(), self.state.buffers.len());
-        for (i, aspect) in [
+        let layouts = [
             vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
             vk::ImageAspectFlags::MEMORY_PLANE_1_EXT,
         ]
-        .into_iter()
-        .enumerate()
-        {
-            let layout = unsafe {
-                c.raw.get_image_subresource_layout(
-                    image,
-                    vk::ImageSubresource::default().aspect_mask(aspect),
-                )
-            };
+        .map(|aspect| unsafe {
+            c.raw.get_image_subresource_layout(
+                image,
+                vk::ImageSubresource::default().aspect_mask(aspect),
+            )
+        });
+        self.import(&fd, layouts, size)
+    }
+    fn import(
+        &mut self,
+        fd: &OwnedFd,
+        layouts: [vk::SubresourceLayout; 2],
+        size: (u32, u32),
+    ) -> Result<()> {
+        // Validate before allocating a transient params object. No partially
+        // described buffer may survive an overflow or an invalid extent.
+        let (width, height) = (i32::try_from(size.0)?, i32::try_from(size.1)?);
+        ensure!(width > 0 && height > 0, "empty decoder surface");
+        let mut planes = [(0u32, 0u32); 2];
+        for (i, layout) in layouts.iter().enumerate() {
+            planes[i] = (layout.offset.try_into()?, layout.row_pitch.try_into()?);
+            ensure!(planes[i].1 > 0, "empty plane stride");
+        }
+        let p = self
+            .manager
+            .create_params(&self.queue.handle(), self.state.buffers.len());
+        for (i, (offset, stride)) in planes.into_iter().enumerate() {
             p.add(
                 fd.as_fd(),
                 i as u32,
-                layout.offset.try_into()?,
-                layout.row_pitch.try_into()?,
+                offset,
+                stride,
                 (self.modifier >> 32) as u32,
                 self.modifier as u32,
             );
@@ -235,12 +260,7 @@ impl Pool {
         self.state.buffers.push(None);
         self.state.busy.push(false);
         self.initialized.push(false);
-        p.create(
-            size.0.try_into()?,
-            size.1.try_into()?,
-            self.format,
-            params::Flags::empty(),
-        );
+        p.create(width, height, self.format, params::Flags::empty());
         Ok(())
     }
     pub fn ready(&mut self) -> Result<()> {
@@ -251,13 +271,11 @@ impl Pool {
         );
         Ok(())
     }
-    pub fn select(&mut self, context: &Context) -> Result<()> {
+    pub fn select(&mut self, blocked: &std::sync::atomic::AtomicBool) -> Result<()> {
         self.queue.dispatch_pending(&mut self.state)?;
         let Some(slot) = next_slot(&self.state.busy, self.slot + 1) else {
             // Bounded recovery via the existing keyframe path. Never wait for wl_buffer.release.
-            context
-                .blocked
-                .store(true, std::sync::atomic::Ordering::Relaxed);
+            blocked.store(true, std::sync::atomic::Ordering::Relaxed);
             crate::event_log::record(
                 "INFO",
                 "zero_copy_fallback",
@@ -284,3 +302,6 @@ fn leased_surfaces_are_not_overwritten() {
     assert_eq!(fourcc(false), 0x3231564e);
     assert_eq!(fourcc(true), 0x30313050);
 }
+
+#[cfg(test)]
+mod tests;
