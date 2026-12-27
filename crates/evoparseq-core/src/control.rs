@@ -601,6 +601,9 @@ pub struct Panel {
     pub cursor_ack: std::sync::atomic::AtomicU32,
     pub route: Mutex<String>,
     pub ice: Mutex<Option<IcePath>>,
+    /// Local address of the authenticated media path, never serialized or logged.
+    #[cfg(all(target_os = "linux", feature = "linux-client"))]
+    pub media_ip: std::sync::OnceLock<std::net::IpAddr>,
     pub recovered: std::sync::atomic::AtomicU64,
     #[cfg(all(target_os = "linux", feature = "linux-client"))]
     pub audio_sink: std::sync::OnceLock<Box<dyn Fn(crate::audio::Packet) + Send + Sync>>,

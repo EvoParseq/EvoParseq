@@ -57,6 +57,25 @@ fn interface(ip: IpAddr) -> Option<(u32, PathBuf)> {
     }
 }
 
+fn wireless(dir: &std::path::Path) -> bool {
+    dir.join("phy80211").exists() || dir.join("wireless").exists()
+}
+
+/// Resolve only a unique local Wi-Fi address. Never guess from the default route.
+pub fn wifi_interface(ip: IpAddr) -> Option<String> {
+    let (index, dir) = interface(ip)?;
+    let actual = fs::read_to_string(dir.join("ifindex")).ok()?;
+    if index == 0 || actual.trim().parse::<u32>().ok()? != index || !wireless(&dir) {
+        return None;
+    }
+    Some(dir.file_name()?.to_str()?.to_owned())
+}
+
+#[test]
+fn loopback_is_not_a_wireless_stream() {
+    assert_eq!(wifi_interface(std::net::Ipv4Addr::LOCALHOST.into()), None);
+}
+
 // A scan can span multiple one-second adapter samples. Refresh the hint
 // on existing ACKs only, with a bound if the end event is lost.
 // The fast feedback path consumes just the edge, with no clock query.
@@ -312,7 +331,7 @@ impl Adapter {
                 .parse::<u64>()
                 .ok()
         };
-        let medium = if dir.join("phy80211").exists() || dir.join("wireless").exists() {
+        let medium = if wireless(&dir) {
             Medium::Wifi
         } else if value("type") == Some(1) && dir.join("device").exists() {
             Medium::Wired

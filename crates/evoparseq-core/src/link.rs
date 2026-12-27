@@ -2,6 +2,8 @@
 //! adapter type, a scan notification or an interface-wide counter alone.
 #[cfg(all(target_os = "linux", feature = "linux-client"))]
 mod linux;
+#[cfg(all(target_os = "linux", feature = "linux-client"))]
+pub use linux::wifi_interface;
 #[cfg(any(windows, all(target_os = "linux", feature = "linux-client")))]
 pub(crate) mod monitor;
 #[cfg(any(test, all(target_os = "linux", feature = "linux-client")))]

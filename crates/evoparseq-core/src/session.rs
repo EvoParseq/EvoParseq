@@ -274,7 +274,10 @@ async fn receive_attempts(
             let path=endpoint.report_selection(attempt);
             if let Some(p)=sink.panel(){*p.ice.lock().unwrap()=path;*p.route.lock().unwrap()=format!("{} ({attempt:?})",endpoint.selected_route().unwrap_or("Unknown"));}
 
-            let link=crate::link::monitor::Monitor::new(endpoint.media_ip(),&agreed.features);
+            let media_ip=endpoint.media_ip();
+            #[cfg(all(target_os="linux",feature="linux-client"))]
+            if let (Some(panel),Some(ip))=(sink.panel(),media_ip){let _=panel.media_ip.set(ip);}
+            let link=crate::link::monitor::Monitor::new(media_ip,&agreed.features);
             tokio::select! { biased; result=step("video_receive",receive_monitored(active.as_ref().unwrap(),sink,datagram,settings.video.codec,link))=>result,_=&mut control=>bail!("candidate driver stopped") }
         }=>result};
         if let Some(connection) = active {

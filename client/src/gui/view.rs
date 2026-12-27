@@ -995,6 +995,42 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
         .spacing(18),
     ]
     .spacing(18);
+    #[cfg(target_os = "linux")]
+    let network = network
+        .push(
+            toggler(
+                app.scan_support.available()
+                    && draft.pause_bgscan
+                    && draft.location_consent
+                    && (!app.scan_support.reconnect() || draft.wifi_reconnect),
+            )
+            .label(crate::network::BGSCAN_LABEL)
+            .on_toggle_maybe(
+                (enabled && app.scan_support.available()).then_some(Message::PauseBgscan),
+            ),
+        )
+        .push(
+            column![
+                subtitle(crate::network::BGSCAN_HELP, p),
+                subtitle(app.scan_support.label(), p),
+                subtitle(app.scan_support.location_label(), p)
+            ]
+            .spacing(4),
+        );
+    #[cfg(target_os = "linux")]
+    let network = if draft.pause_bgscan
+        && (!app.scan_support.available()
+            || (app.scan_support.reconnect() && !draft.wifi_reconnect))
+    {
+        network.push(action(
+            crate::network::CLEAR_WIFI_GUARD,
+            enabled.then_some(Message::PauseBgscan(false)),
+            p,
+            false,
+        ))
+    } else {
+        network
+    };
     column![
         title("Settings", desktop::HEADING),
         subtitle(
