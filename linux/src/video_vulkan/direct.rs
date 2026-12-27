@@ -329,8 +329,10 @@ impl Pool {
             anyhow::bail!("missing imported buffer")
         };
         let start = std::time::Instant::now();
-        attach(buffer)?;
+        // Once the callback starts, a failed commit may already have handed
+        // ownership to the compositor. Only wl_buffer.release permits reuse.
         self.state.busy[self.slot] = true;
+        attach(buffer)?;
         self.presented = true;
         timing.record(start.elapsed());
         Ok(true)

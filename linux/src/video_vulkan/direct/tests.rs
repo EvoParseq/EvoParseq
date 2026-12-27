@@ -171,12 +171,6 @@ fn import_release_and_rejection() {
         if accept {
             let blocked = AtomicBool::new(false);
             pool.select(&blocked).unwrap();
-            assert!(
-                pool.present(&mut timing, |_| anyhow::bail!("bad geometry"))
-                    .is_err()
-            );
-            assert!(!pool.presented);
-            assert!(!pool.state.busy[0]);
             assert!(pool.present(&mut timing, |_| Ok(())).unwrap());
             assert!(pool.presented);
             assert!(!pool.present(&mut timing, |_| panic!()).unwrap());
@@ -184,8 +178,13 @@ fn import_release_and_rejection() {
             assert!(blocked.load(Ordering::Relaxed));
             pool.queue.roundtrip(&mut pool.state).unwrap();
             assert!(!pool.state.busy[0]);
-            assert!(pool.present(&mut timing, |_| Ok(())).unwrap());
-            assert_eq!(timing.count, 2);
+            assert!(
+                pool.present(&mut timing, |_| anyhow::bail!("commit failed"))
+                    .is_err()
+            );
+            assert!(pool.state.busy[0]);
+            assert!(!pool.present(&mut timing, |_| panic!()).unwrap());
+            assert_eq!(timing.count, 1);
         } else {
             assert!(pool.present(&mut timing, |_| panic!()).is_err());
             assert_eq!(timing.count, 0);
