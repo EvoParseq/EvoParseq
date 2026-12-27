@@ -90,6 +90,7 @@ impl Parent {
     }
 }
 pub struct Native {
+    original: bool,
     pub connection: Connection,
     pub handles: Arc<Handles>,
     pub source: (u32, u32),
@@ -354,6 +355,7 @@ impl Native {
             crate::wayland_keys::Shortcuts::new(connection.clone(), state.target.clone()).ok();
         crate::clipboard::attach(&state.window, &connection);
         Ok(Self {
+            original: false,
             presentation,
             idle,
             inhibitor: None,
@@ -401,6 +403,52 @@ impl Native {
             // input region and can be recreated independently of focus.
             self.inhibitor =
                 Some(manager.create_inhibitor(&self.state.target, &self.queue.handle(), ()));
+        }
+    }
+    pub(super) fn can_attach(&self) -> bool {
+        self.child.is_some() && self.viewport.is_some()
+    }
+    pub(super) fn attach_original(&mut self, buffer: &wl_buffer::WlBuffer) -> Result<()> {
+        let layout = self
+            .state
+            .layout
+            .ok_or_else(|| anyhow::anyhow!("missing video layout"))?;
+        let [l, t, r, b] = (crate::viewport::Viewport {
+            source: self.source,
+            client: layout.video_size(),
+        })
+        .rect()
+        .ok_or_else(|| anyhow::anyhow!("empty display"))?;
+        let viewport = self.viewport.as_ref().unwrap();
+        viewport.set_source(0., 0., self.source.0 as f64, self.source.1 as f64);
+        viewport.set_destination(r - l, b - t);
+        self.child
+            .as_ref()
+            .unwrap()
+            .set_position(l, t + layout.caption() as i32);
+        self.state.target.commit();
+        self.before_present(crate::event_log::enabled());
+        let surface = &self.handles.surface;
+        surface.attach(Some(buffer), 0, 0);
+        surface.damage(0, 0, i32::MAX, i32::MAX);
+        surface.commit();
+        self.original = true;
+        Ok(())
+    }
+    pub(super) fn restore_rendering(&mut self) {
+        if self.original
+            && let Some(layout) = self.state.layout
+        {
+            let vp = self.viewport.as_ref().unwrap();
+            vp.set_source(-1., -1., -1., -1.);
+            let (w, h) = layout.video_size();
+            vp.set_destination(w as i32, h as i32);
+            self.child
+                .as_ref()
+                .unwrap()
+                .set_position(0, layout.caption() as i32);
+            self.state.target.commit();
+            self.original = false;
         }
     }
     pub fn buffer_size(&self) -> (u32, u32) {

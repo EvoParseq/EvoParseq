@@ -255,6 +255,7 @@ impl Session {
         network: network::Settings,
         turn: network::Service,
         decoder: Option<GpuPreference>,
+        zero_copy: bool,
     ) -> Result<Self> {
         ensure!(!settings.video.evohevc, "EvoHEVC is unavailable on Linux.");
         let panel = Arc::new(Panel::default());
@@ -269,7 +270,7 @@ impl Session {
             .name("evoparseq-wayland".into())
             .spawn({
                 let window = window.clone();
-                move || crate::stream::run(window, settings, network, turn, decoder)
+                move || crate::stream::run(window, settings, network, turn, decoder, zero_copy)
             })?;
         Ok(Self {
             scan_guard,

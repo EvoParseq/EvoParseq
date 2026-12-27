@@ -526,7 +526,6 @@ impl App {
         }
         self.throughput = None;
         self.edit.error = None;
-        #[cfg(windows)]
         let zero_copy = self.book.zero_copy
             && desktop::VideoDraft::from_video(settings.video).direct_surface_candidate();
         let decoder = self.book.decoder.clone();
@@ -535,14 +534,7 @@ impl App {
         Ok(Task::perform(
             async move {
                 let result = tokio::task::spawn_blocking(move || {
-                    platform::Session::start(
-                        settings,
-                        network,
-                        turn,
-                        decoder,
-                        #[cfg(windows)]
-                        zero_copy,
-                    )
+                    platform::Session::start(settings, network, turn, decoder, zero_copy)
                 })
                 .await
                 .map_err(|e| e.to_string())

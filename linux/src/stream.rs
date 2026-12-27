@@ -715,6 +715,7 @@ pub fn run(
     network: network::Settings,
     turn: network::Service,
     gpu: Option<GpuPreference>,
+    zero_copy: bool,
 ) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -723,11 +724,12 @@ pub fn run(
     let instance = platform::instance();
     let video = settings.video;
     let requested = (video.width, video.height);
-    let context = video_vulkan::create_for(
+    let mut context = video_vulkan::create_for_output(
         &instance,
         gpu.as_ref(),
         video.codec == evoparseq_core::config::VideoCodec::Av1,
         video.is_10bit(),
+        zero_copy && !video.hdr && !video.full_chroma,
     )?;
     let parent = match window.take_parent() {
         Ok(p) => p,
@@ -735,6 +737,12 @@ pub fn run(
         Err(e) => return Err(e),
     };
     let mut native = wayland::Native::new(window.clone(), requested, Some(parent))?;
+    if let Some(ctx) = Arc::get_mut(&mut context)
+        && ctx.export_enabled
+        && native.can_attach()
+    {
+        ctx.direct = Some(native.connection.clone());
+    }
     let mut surface = video_surface(&instance, &native, video.hdr)?;
     let mut config = configure_surface(
         &surface,
@@ -826,6 +834,10 @@ pub fn run(
                         surface,
                         &mut native,
                         |surface, native| {
+                            if let Some(shown) = decoder.present_direct(native)? {
+                                return Ok(shown);
+                            }
+                            native.restore_rendering();
                             decoder.present_with(surface, extent, || {
                                 native.before_present(crate::event_log::enabled())
                             })
@@ -967,8 +979,14 @@ fn incompatible_video_settings_are_refused_before_starting_a_worker() {
         settings.video.hdr = hdr;
         settings.video.evohevc = evohevc;
         assert!(
-            platform::Session::start(settings, Default::default(), Default::default(), None)
-                .is_err()
+            platform::Session::start(
+                settings,
+                Default::default(),
+                Default::default(),
+                None,
+                false
+            )
+            .is_err()
         );
     }
     assert!(platform::open_release_url("https://example.invalid/fixture").is_err());
@@ -992,6 +1010,7 @@ fn isolated_linux_missing_adapter_fails_before_network() {
         Default::default(),
         Default::default(),
         Some(missing),
+        false,
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);

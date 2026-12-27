@@ -59,6 +59,7 @@ const MAX_INPUT: u64 = crate::video_output::MAX_BYTES as u64;
 
 pub struct Session {
     resources: Option<Box<Resources>>,
+    pub(super) direct: Option<super::direct::Pool>,
     pub textures: Vec<wgpu::Texture>,
     pub planes: Vec<[wgpu::Texture; 3]>,
     pub sync: Option<Arc<super::sync::Sync>>,
@@ -90,6 +91,7 @@ struct Resources {
     images: Vec<Arc<Image>>,
     outputs: Vec<Arc<Image>>,
     surfaces: crate::video_profile::Surfaces,
+    direct_slot: Option<usize>,
     reference_initialized: [bool; MAX_FRAMES],
     jobs: Vec<Submission>,
     active: usize,
@@ -145,6 +147,7 @@ impl Resources {
                 layered: false,
                 distinct: false,
             },
+            direct_slot: None,
             reference_initialized: [false; MAX_FRAMES],
             jobs: Vec::new(),
             active: 0,
@@ -373,8 +376,37 @@ impl Session {
         ten_bit: bool,
         full_chroma: bool,
     ) -> Result<Self> {
+        if context.direct.is_some()
+            && !context.blocked.load(std::sync::atomic::Ordering::Relaxed)
+            && !full_chroma
+        {
+            match Self::allocate(context.clone(), sequence, size, ten_bit, full_chroma, true) {
+                Ok(s) => return Ok(s),
+                Err(_) => {
+                    context
+                        .blocked
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    crate::event_log::record(
+                        "INFO",
+                        "zero_copy_fallback",
+                        serde_json::json!({"stage":"dma_buf_negotiation"}),
+                    )
+                }
+            }
+        }
+        Self::allocate(context, sequence, size, ten_bit, full_chroma, false)
+    }
+    fn allocate(
+        context: Arc<Context>,
+        sequence: Sequence<'_>,
+        size: (u32, u32),
+        ten_bit: bool,
+        full_chroma: bool,
+        direct: bool,
+    ) -> Result<Self> {
         let resources = Box::new(Resources::new(context)?);
         let mut result = Self {
+            direct: None,
             sync: resources.sync.clone(),
             resources: Some(resources),
             textures: Vec::new(),
@@ -392,10 +424,10 @@ impl Session {
             decode_wait: Default::default(),
         };
 
-        unsafe { result.initialize(sequence)? };
+        unsafe { result.initialize(sequence, direct)? };
         Ok(result)
     }
-    unsafe fn initialize(&mut self, sequence: Sequence<'_>) -> Result<()> {
+    unsafe fn initialize(&mut self, sequence: Sequence<'_>, direct: bool) -> Result<()> {
         let format = crate::video_format::Format {
             full_chroma: self.full_chroma,
             ten_bit: self.ten_bit,
@@ -587,6 +619,37 @@ impl Session {
                 .video
                 .bind_video_session_memory(resources.session, &bindings)?
         };
+        if direct {
+            ensure!(
+                decode_caps
+                    .flags
+                    .contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT),
+                "no independent decode output"
+            );
+            resources.surfaces.distinct = true;
+            let formats = unsafe {
+                crate::video_profile::formats(
+                    &video,
+                    context.physical,
+                    &profile,
+                    vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
+                )?
+            };
+            ensure!(
+                formats.iter().any(|f| f.format == pixel
+                    && f.image_type == vk::ImageType::TYPE_2D
+                    && f.image_tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT),
+                "no video DMA-BUF layout"
+            );
+            self.direct = Some(super::direct::Pool::new(
+                context,
+                profile,
+                pixel,
+                self.ten_bit,
+            )?);
+            // Fence completion in the existing single-job path precedes external ownership.
+            self.sync = None;
+        }
         let profiles = [profile];
         unsafe {
             crate::video_profile::validate_formats(
@@ -639,7 +702,20 @@ impl Session {
                     .samples(vk::SampleCountFlags::TYPE_1)
                     .tiling(vk::ImageTiling::OPTIMAL)
                     .usage(usage);
-                if graphics_family != context.decode_family {
+                let export = output && direct;
+                let modifiers = [self.direct.as_ref().map_or(0, |p| p.modifier)];
+                let mut tiling = vk::ImageDrmFormatModifierListCreateInfoEXT::default()
+                    .drm_format_modifiers(&modifiers);
+                let mut external = vk::ExternalMemoryImageCreateInfo::default()
+                    .handle_types(super::direct::HANDLE);
+                if export {
+                    info = info
+                        .usage(vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR)
+                        .flags(vk::ImageCreateFlags::empty())
+                        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+                        .push_next(&mut tiling)
+                        .push_next(&mut external);
+                } else if graphics_family != context.decode_family {
                     info = info
                         .sharing_mode(vk::SharingMode::CONCURRENT)
                         .queue_family_indices(&families);
@@ -652,17 +728,19 @@ impl Session {
                     view: vk::ImageView::null(),
                 };
                 let requirement = unsafe { raw.get_image_memory_requirements(image) };
-                let memory = unsafe {
-                    raw.allocate_memory(
-                        &vk::MemoryAllocateInfo::default()
-                            .allocation_size(requirement.size)
-                            .memory_type_index(context.memory_type(
-                                requirement.memory_type_bits,
-                                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-                            )?),
-                        None,
-                    )?
-                };
+                let mut alloc = vk::MemoryAllocateInfo::default()
+                    .allocation_size(requirement.size)
+                    .memory_type_index(context.memory_type(
+                        requirement.memory_type_bits,
+                        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                    )?);
+                let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+                let mut handle =
+                    vk::ExportMemoryAllocateInfo::default().handle_types(super::direct::HANDLE);
+                if export {
+                    alloc = alloc.push_next(&mut dedicated).push_next(&mut handle);
+                }
+                let memory = unsafe { raw.allocate_memory(&alloc, None)? };
                 allocation.memory = memory;
                 unsafe { raw.bind_image_memory(image, memory, 0)? };
                 let mut view_usage = vk::ImageViewUsageCreateInfo::default()
@@ -695,6 +773,13 @@ impl Session {
                     &mut resources.images
                 };
                 images.extend((0..layers).map(|_| allocation.clone()));
+                if export {
+                    self.direct
+                        .as_mut()
+                        .unwrap()
+                        .register(context, image, memory, self.size)?;
+                    continue;
+                }
                 if !sampled {
                     continue;
                 }
@@ -729,28 +814,32 @@ impl Session {
                 }
             }
         }
-        // Establish wgpu's RESOURCE state before the first native decode.
-        // Subsequent native operations restore SHADER_READ_ONLY_OPTIMAL.
-        let mut encoder = context.device.create_command_encoder(&Default::default());
-        encoder.transition_resources(
-            std::iter::empty(),
-            self.textures
-                .iter()
-                .take(
-                    if resources.surfaces.layered && !resources.surfaces.distinct {
-                        1
-                    } else {
-                        MAX_FRAMES
-                    },
-                )
-                .map(|texture| wgpu::TextureTransition {
-                    texture,
-                    selector: None,
-                    state: wgpu::TextureUses::RESOURCE,
-                }),
-        );
-        context.queue.submit([encoder.finish()]);
-        context.wait_graphics()?;
+        if let Some(pool) = &mut self.direct {
+            pool.ready()?;
+        } else {
+            // Establish wgpu's RESOURCE state before the first native decode.
+            // Subsequent native operations restore SHADER_READ_ONLY_OPTIMAL.
+            let mut encoder = context.device.create_command_encoder(&Default::default());
+            encoder.transition_resources(
+                std::iter::empty(),
+                self.textures
+                    .iter()
+                    .take(
+                        if resources.surfaces.layered && !resources.surfaces.distinct {
+                            1
+                        } else {
+                            MAX_FRAMES
+                        },
+                    )
+                    .map(|texture| wgpu::TextureTransition {
+                        texture,
+                        selector: None,
+                        state: wgpu::TextureUses::RESOURCE,
+                    }),
+            );
+            context.queue.submit([encoder.finish()]);
+            context.wait_graphics()?;
+        }
         resources.pool = unsafe {
             raw.create_command_pool(
                 &vk::CommandPoolCreateInfo::default()
@@ -900,7 +989,10 @@ impl Session {
             .context("No free Vulkan DPB slot")?;
         self.slot_ids[job.current.slot] = Some(free);
         let resources = self.resources.as_mut().context("Video session closed")?;
-        if self.sync.is_none() {
+        if let Some(pool) = &mut self.direct {
+            pool.select()?;
+            resources.direct_slot = Some(pool.slot);
+        } else if self.sync.is_none() {
             resources.wait()?;
             let started = std::time::Instant::now();
             let result = resources.context.wait_graphics();
@@ -1032,7 +1124,9 @@ impl Session {
             .slice_offsets(&offsets);
         let output = if resources.surfaces.distinct {
             vk::VideoPictureResourceInfoKHR::default()
-                .image_view_binding(resources.outputs[job.current.slot].view)
+                .image_view_binding(
+                    resources.outputs[resources.direct_slot.unwrap_or(job.current.slot)].view,
+                )
                 .coded_extent(target.coded_extent)
         } else {
             target
@@ -1127,7 +1221,10 @@ impl Session {
     }
     fn prepare_unit(&mut self, len: usize) -> Result<(&Resources, u64)> {
         let resources = self.resources.as_mut().context("Video session closed")?;
-        if self.sync.is_none() {
+        if let Some(pool) = &mut self.direct {
+            pool.select()?;
+            resources.direct_slot = Some(pool.slot);
+        } else if self.sync.is_none() {
             resources.wait()?;
             let started = std::time::Instant::now();
             let result = resources.context.wait_graphics();
@@ -1149,7 +1246,9 @@ impl Session {
         let bindings = p.bindings(
             r.surfaces.layered,
             |slot| r.images[slot].view,
-            r.surfaces.distinct.then(|| r.outputs[p.target.slot].view),
+            r.surfaces
+                .distinct
+                .then(|| r.outputs[r.direct_slot.unwrap_or(p.target.slot)].view),
             r.jobs[r.active].buffer,
             size,
         );
@@ -1261,7 +1360,9 @@ impl Session {
             .slice_segment_offsets(&offsets);
         let output = if resources.surfaces.distinct {
             vk::VideoPictureResourceInfoKHR::default()
-                .image_view_binding(resources.outputs[job.current.slot].view)
+                .image_view_binding(
+                    resources.outputs[resources.direct_slot.unwrap_or(job.current.slot)].view,
+                )
                 .coded_extent(target.coded_extent)
         } else {
             target
@@ -1365,15 +1466,30 @@ impl Session {
                 })
                 .collect();
             if resources.surfaces.distinct {
-                let slot = *used.last().context("Missing output slot")?;
+                let direct_slot = resources.direct_slot;
+                let slot = direct_slot.unwrap_or(*used.last().context("Missing output slot")?);
                 barriers.push(
                     vk::ImageMemoryBarrier::default()
                         .image(resources.outputs[slot].image)
                         .subresource_range(range)
-                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .src_queue_family_index(
+                            if self.direct.as_ref().is_some_and(|p| p.initialized[slot]) {
+                                vk::QUEUE_FAMILY_FOREIGN_EXT
+                            } else {
+                                vk::QUEUE_FAMILY_IGNORED
+                            },
+                        )
+                        .dst_queue_family_index(
+                            if self.direct.as_ref().is_some_and(|p| p.initialized[slot]) {
+                                context.decode_family
+                            } else {
+                                vk::QUEUE_FAMILY_IGNORED
+                            },
+                        )
                         .old_layout(
-                            if self.full_chroma && !resources.reference_initialized[slot] {
+                            if direct_slot.is_some()
+                                || self.full_chroma && !resources.reference_initialized[slot]
+                            {
                                 vk::ImageLayout::UNDEFINED
                             } else {
                                 vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
@@ -1437,6 +1553,7 @@ impl Session {
                 resources.jobs[resources.active].command,
                 &Default::default(),
             );
+            let direct = self.direct.is_some();
             let barriers: Vec<_> = barriers
                 .iter()
                 // Distinct DPB layers stay in decode layout; only the output
@@ -1447,7 +1564,21 @@ impl Session {
                 })
                 .map(|barrier| vk::ImageMemoryBarrier {
                     old_layout: barrier.new_layout,
-                    new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    new_layout: if self.direct.is_some() {
+                        vk::ImageLayout::GENERAL
+                    } else {
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                    },
+                    src_queue_family_index: if direct {
+                        context.decode_family
+                    } else {
+                        barrier.src_queue_family_index
+                    },
+                    dst_queue_family_index: if direct {
+                        vk::QUEUE_FAMILY_FOREIGN_EXT
+                    } else {
+                        barrier.dst_queue_family_index
+                    },
                     src_access_mask: vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
                     dst_access_mask: vk::AccessFlags::MEMORY_READ,
                     ..*barrier
@@ -1512,11 +1643,15 @@ impl Session {
             self.decode_wait.record(started.elapsed());
             result.context("Vulkan decode completion timeout")?;
         }
+        if let Some(pool) = &mut self.direct {
+            pool.initialized[pool.slot] = true;
+        }
         self.initialized = true;
         Ok(())
     }
 }
 
+#[derive(Clone, Copy)]
 enum Sequence<'a> {
     Av1(&'a super::av1::Picture),
     H264(&'a Sps),

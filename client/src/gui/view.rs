@@ -1083,10 +1083,10 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                     enabled,
                     p
                 ),
-                toggler(app.edit.zero_copy && cfg!(windows) && app.edit.video.direct_surface_candidate())
-                    .label("Zero copy · original 4:2:0 surfaces on supported Windows GPUs")
+                toggler(app.edit.zero_copy && app.edit.video.direct_surface_candidate())
+                    .label("Zero copy · original 4:2:0 surfaces on supported GPUs")
                     .on_toggle_maybe(
-                        (enabled && cfg!(windows) && app.edit.video.direct_surface_candidate())
+                        (enabled && app.edit.video.direct_surface_candidate())
                             .then_some(Message::ZeroCopy)
                     ),
                 toggler(app.edit.video.full_chroma)

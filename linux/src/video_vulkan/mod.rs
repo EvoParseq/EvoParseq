@@ -1,6 +1,7 @@
 mod av1;
 mod commands;
 mod device;
+mod direct;
 mod hevc_parameters;
 mod output;
 mod parameters;
@@ -9,7 +10,7 @@ mod surface_usage;
 mod sync;
 
 use anyhow::{Context as _, Result, ensure};
-pub use device::{Context, adapters, create, create_for};
+pub use device::{Context, adapters, create, create_for, create_for_output};
 use lowlat_decode::h264::{Read, Stream};
 use std::sync::Arc;
 
@@ -221,7 +222,10 @@ impl Decoder {
     }
 
     pub fn frame_size(&self) -> Option<(u32, u32)> {
-        self.frame.as_ref().map(|frame| frame.size)
+        self.frame
+            .as_ref()
+            .map(|frame| frame.size)
+            .or_else(|| self.presentation.map(|key| key.0))
     }
     pub fn wait_for_slot(&mut self) -> Result<()> {
         if let Some(session) = &mut self.session {
@@ -405,6 +409,16 @@ impl Decoder {
         };
         let session = self.session.as_ref().unwrap();
         let key = (visible, crop, full_range, rotation);
+        if session.direct.is_some() {
+            if rotation != 0 || full_range || crop[0] != 0 || crop[2] != 0 {
+                self.context
+                    .blocked
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                return Err(RejectedPicture(-1).into());
+            }
+            self.presentation = Some(key);
+            return Ok(output.is_some());
+        }
         if self.presentation != Some(key) {
             self.frames.clear();
             let count = if session.full_chroma {
@@ -501,6 +515,24 @@ impl Decoder {
         } else {
             "Vulkan / FIFO requested, maximum frame latency 1 requested"
         });
+        if self.session.as_ref().is_some_and(|s| s.direct.is_some())
+            && let Some(size) = self.frame_size()
+        {
+            report.width = Some(size.0);
+            report.height = Some(size.1);
+            report.renderer = Some("Vulkan Video / Wayland DMA-BUF");
+            report.presentation_mode = Some("Original decoder surface");
+            report.zero_copy_status = Some(
+                if self.presented > 0 {
+                    "Active"
+                } else {
+                    "Starting"
+                }
+                .into(),
+            );
+        } else if self.context.direct.is_some() {
+            report.zero_copy_status = Some("GPU rendering".into());
+        }
         if let Some(frame) = &self.frame {
             report.width = Some(frame.size.0);
             report.height = Some(frame.size.1);
@@ -518,6 +550,22 @@ impl Decoder {
     /// original planes directly into the swapchain, including color conversion.
     pub fn present(&mut self, surface: &wgpu::Surface<'_>, size: (u32, u32)) -> Result<bool> {
         self.present_with(surface, size, || {})
+    }
+    pub(crate) fn present_direct(
+        &mut self,
+        native: &mut crate::wayland::Native,
+    ) -> Result<Option<bool>> {
+        let Some(pool) = self.session.as_mut().and_then(|s| s.direct.as_mut()) else {
+            return Ok(None);
+        };
+        let Some(buffer) = pool.take() else {
+            return Ok(Some(false));
+        };
+        let start = std::time::Instant::now();
+        native.attach_original(buffer)?;
+        self.present_call.record(start.elapsed());
+        self.presented += 1;
+        Ok(Some(true))
     }
     pub(crate) fn present_with(
         &mut self,

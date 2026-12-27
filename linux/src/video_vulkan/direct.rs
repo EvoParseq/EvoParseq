@@ -1,0 +1,275 @@
+//! Import only decoder-owned, two-plane DMA-BUFs. No staging, pixel access or shader.
+use super::device::Context;
+use anyhow::{Context as _, Result, ensure};
+use ash::vk;
+use std::os::fd::{AsFd, FromRawFd, OwnedFd};
+use wayland_client::{
+    Connection, Dispatch, EventQueue, QueueHandle,
+    globals::{GlobalListContents, registry_queue_init},
+    protocol::{wl_buffer, wl_registry},
+};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_buffer_params_v1 as params, zwp_linux_dmabuf_v1 as dma,
+};
+
+#[derive(Default)]
+struct State {
+    modifiers: Vec<(u32, u64)>,
+    buffers: Vec<Option<wl_buffer::WlBuffer>>,
+    busy: Vec<bool>,
+}
+impl Drop for State {
+    fn drop(&mut self) {
+        for b in self.buffers.iter().flatten() {
+            b.destroy();
+        }
+    }
+}
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+impl Dispatch<dma::ZwpLinuxDmabufV1, ()> for State {
+    fn event(
+        s: &mut Self,
+        _: &dma::ZwpLinuxDmabufV1,
+        e: dma::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let dma::Event::Modifier {
+            format,
+            modifier_hi,
+            modifier_lo,
+        } = e
+        {
+            s.modifiers
+                .push((format, ((modifier_hi as u64) << 32) | modifier_lo as u64));
+        }
+    }
+}
+impl Dispatch<params::ZwpLinuxBufferParamsV1, usize> for State {
+    fn event(
+        s: &mut Self,
+        p: &params::ZwpLinuxBufferParamsV1,
+        e: params::Event,
+        i: &usize,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let params::Event::Created { buffer } = e {
+            s.buffers[*i] = Some(buffer);
+        }
+        p.destroy();
+    }
+    wayland_client::event_created_child!(State,params::ZwpLinuxBufferParamsV1,[params::EVT_CREATED_OPCODE=>(wl_buffer::WlBuffer,())]);
+}
+impl Dispatch<wl_buffer::WlBuffer, ()> for State {
+    fn event(
+        s: &mut Self,
+        b: &wl_buffer::WlBuffer,
+        e: wl_buffer::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = e
+            && let Some(i) = s.buffers.iter().position(|v| v.as_ref() == Some(b))
+        {
+            s.busy[i] = false;
+        }
+    }
+}
+pub(super) struct Pool {
+    queue: EventQueue<State>,
+    state: State,
+    manager: dma::ZwpLinuxDmabufV1,
+    format: u32,
+    pub modifier: u64,
+    pub slot: usize,
+    pub initialized: Vec<bool>,
+}
+impl Drop for Pool {
+    fn drop(&mut self) {
+        self.manager.destroy();
+    }
+}
+fn next_slot(busy: &[bool], start: usize) -> Option<usize> {
+    (0..busy.len())
+        .map(|i| (start + i) % busy.len())
+        .find(|&i| !busy[i])
+}
+fn fourcc(ten: bool) -> u32 {
+    u32::from_le_bytes(if ten { *b"P010" } else { *b"NV12" })
+}
+pub const HANDLE: vk::ExternalMemoryHandleTypeFlags =
+    vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
+impl Pool {
+    pub fn new(
+        c: &Context,
+        profile: vk::VideoProfileInfoKHR<'_>,
+        pixel: vk::Format,
+        ten: bool,
+    ) -> Result<Self> {
+        let connection = c.direct.as_ref().context("missing display")?;
+        let (globals, mut queue) = registry_queue_init::<State>(connection)?;
+        let manager: dma::ZwpLinuxDmabufV1 = globals.bind(&queue.handle(), 3..=3, ())?;
+        let mut state = State::default();
+        queue.roundtrip(&mut state)?;
+        let format = fourcc(ten);
+        let mut result = Self {
+            queue,
+            state,
+            manager,
+            format,
+            modifier: 0,
+            slot: 0,
+            initialized: vec![],
+        };
+        // Only explicit modifiers with the exact codec profile and external handle support.
+        let usage = vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR;
+        let mut mods = vk::DrmFormatModifierPropertiesListEXT::default();
+        let query = |mods: &mut vk::DrmFormatModifierPropertiesListEXT<'_>| unsafe {
+            c.instance.get_physical_device_format_properties2(
+                c.physical,
+                pixel,
+                &mut vk::FormatProperties2::default().push_next(mods),
+            )
+        };
+        query(&mut mods);
+        let mut values = vec![Default::default(); mods.drm_format_modifier_count as usize];
+        mods = mods.drm_format_modifier_properties(&mut values);
+        query(&mut mods);
+        for m in values {
+            let modifier = m.drm_format_modifier;
+            if m.drm_format_modifier_plane_count != 2
+                || !result.state.modifiers.contains(&(format, modifier))
+            {
+                continue;
+            }
+            let profiles = [profile];
+            let mut list = vk::VideoProfileListInfoKHR::default().profiles(&profiles);
+            let mut modifier_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
+                .drm_format_modifier(modifier);
+            let mut external =
+                vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(HANDLE);
+            let info = vk::PhysicalDeviceImageFormatInfo2::default()
+                .format(pixel)
+                .ty(vk::ImageType::TYPE_2D)
+                .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+                .usage(usage)
+                .push_next(&mut modifier_info)
+                .push_next(&mut external)
+                .push_next(&mut list);
+            let mut props = vk::ExternalImageFormatProperties::default();
+            let ok = unsafe {
+                c.instance.get_physical_device_image_format_properties2(
+                    c.physical,
+                    &info,
+                    &mut vk::ImageFormatProperties2::default().push_next(&mut props),
+                )
+            };
+            if ok.is_ok()
+                && props
+                    .external_memory_properties
+                    .external_memory_features
+                    .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+            {
+                result.modifier = modifier;
+                return Ok(result);
+            }
+        }
+        anyhow::bail!("no common display modifier")
+    }
+    pub fn register(
+        &mut self,
+        c: &Context,
+        image: vk::Image,
+        memory: vk::DeviceMemory,
+        size: (u32, u32),
+    ) -> Result<()> {
+        let api = ash::khr::external_memory_fd::Device::new(&c.instance, &c.raw);
+        // SAFETY: Vulkan transfers a fresh descriptor to the caller on success.
+        let fd = unsafe {
+            OwnedFd::from_raw_fd(
+                api.get_memory_fd(
+                    &vk::MemoryGetFdInfoKHR::default()
+                        .memory(memory)
+                        .handle_type(HANDLE),
+                )?,
+            )
+        };
+        let p = self
+            .manager
+            .create_params(&self.queue.handle(), self.state.buffers.len());
+        for (i, aspect) in [
+            vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
+            vk::ImageAspectFlags::MEMORY_PLANE_1_EXT,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let layout = unsafe {
+                c.raw.get_image_subresource_layout(
+                    image,
+                    vk::ImageSubresource::default().aspect_mask(aspect),
+                )
+            };
+            p.add(
+                fd.as_fd(),
+                i as u32,
+                layout.offset.try_into()?,
+                layout.row_pitch.try_into()?,
+                (self.modifier >> 32) as u32,
+                self.modifier as u32,
+            );
+        }
+        self.state.buffers.push(None);
+        self.state.busy.push(false);
+        self.initialized.push(false);
+        p.create(
+            size.0.try_into()?,
+            size.1.try_into()?,
+            self.format,
+            params::Flags::empty(),
+        );
+        Ok(())
+    }
+    pub fn ready(&mut self) -> Result<()> {
+        self.queue.roundtrip(&mut self.state)?;
+        ensure!(
+            !self.state.buffers.is_empty() && self.state.buffers.iter().all(Option::is_some),
+            "compositor declined decoder surfaces"
+        );
+        Ok(())
+    }
+    pub fn select(&mut self) -> Result<()> {
+        self.queue.dispatch_pending(&mut self.state)?;
+        self.slot = next_slot(&self.state.busy, self.slot + 1)
+            .context("decoder surfaces held by compositor")?;
+        Ok(())
+    }
+    pub fn take(&mut self) -> Option<&wl_buffer::WlBuffer> {
+        if std::mem::replace(&mut self.state.busy[self.slot], true) {
+            return None;
+        }
+        self.state.buffers[self.slot].as_ref()
+    }
+}
+#[test]
+fn leased_surfaces_are_not_overwritten() {
+    assert_eq!(next_slot(&[], 0), None);
+    assert_eq!(next_slot(&[true, true], 1), None);
+    assert_eq!(next_slot(&[false, true, true], 1), Some(0));
+    assert_eq!(next_slot(&[true, false, false], 2), Some(2));
+    assert_eq!(fourcc(false), 0x3231564e);
+    assert_eq!(fourcc(true), 0x30313050);
+}
