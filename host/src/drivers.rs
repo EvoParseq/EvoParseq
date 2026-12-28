@@ -660,9 +660,10 @@ mod tests {
             };
             let list = isolated_set(fixture);
             for quiet in [true, false] {
-                assert!(fixture
-                    .install_in(&list, Path::new("missing-fixture"), quiet)
-                    .is_err());
+                let error = fixture
+                    .install_in(&list, Path::new(env!("CARGO_MANIFEST_DIR")), quiet)
+                    .unwrap_err();
+                assert!(error.to_string().contains("unrecognized package"));
                 assert!(matches!(
                     fixture.existing(&list, None).unwrap(),
                     Existing::Missing
@@ -679,16 +680,34 @@ mod tests {
 
     #[test]
     fn corrupt_bundled_inf_cannot_create_a_new_device_or_rebind_an_old_one() {
-        let folder =
-            std::env::temp_dir().join(format!("evoparseq-driver-check-{}", std::process::id()));
-        std::fs::create_dir(&folder).unwrap();
+        struct Fixture(std::path::PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                for package in PACKAGES {
+                    let _ = std::fs::remove_file(self.0.join(package.inf));
+                }
+                let _ = std::fs::remove_dir(&self.0);
+            }
+        }
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "evoparseq-driver-check-{}-{nonce}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&path).unwrap();
+        let fixture = Fixture(path);
+        let folder = fixture.0.as_path();
         for package in PACKAGES {
             let path = folder.join(package.inf);
             std::fs::write(&path, b"invalid INF fixture").unwrap();
             let list = isolated_set(package);
-            assert!(package.install_in(&list, &folder, true).is_err());
+            let error = package.install_in(&list, folder, true).unwrap_err();
+            assert!(error.to_string().contains("driver integrity check failed"));
             assert_eq!(package.status_in(&list).unwrap(), "missing");
-            let stage = || verify(&folder, package.inf);
+            let stage = || verify(folder, package.inf);
             assert!(refresh(
                 package.hardware == DISPLAY.hardware,
                 Some("7.9.6.8416"),
@@ -697,9 +716,7 @@ mod tests {
                 || panic!("must not bind unverified payloads")
             )
             .is_err());
-            std::fs::remove_file(path).unwrap();
         }
-        std::fs::remove_dir(folder).unwrap();
     }
     #[test]
     fn reboot_checks_are_read_only_and_never_report_unavailable_versions_as_current() {
