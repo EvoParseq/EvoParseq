@@ -501,6 +501,11 @@ impl App {
             slice_rows: self.book.slice_rows,
         };
         settings.validate()?;
+        anyhow::ensure!(
+            !self.book.zero_copy
+                || desktop::VideoDraft::from_video(settings.video).direct_surface_candidate(),
+            crate::presentation::ZERO_COPY_UNAVAILABLE
+        );
         if settings.video.evohevc {
             anyhow::ensure!(
                 settings
@@ -526,8 +531,7 @@ impl App {
         }
         self.throughput = None;
         self.edit.error = None;
-        let zero_copy = self.book.zero_copy
-            && desktop::VideoDraft::from_video(settings.video).direct_surface_candidate();
+        let zero_copy = self.book.zero_copy;
         let decoder = self.book.decoder.clone();
         let network = self.book.network.clone();
         let turn = self.turn.clone();

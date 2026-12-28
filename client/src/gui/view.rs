@@ -1084,7 +1084,7 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                     p
                 ),
                 toggler(app.edit.zero_copy && app.edit.video.direct_surface_candidate())
-                    .label("Zero copy · original 4:2:0 surfaces on supported GPUs")
+                    .label("Require Zero copy · original 4:2:0 surfaces")
                     .on_toggle_maybe(
                         (enabled && app.edit.video.direct_surface_candidate())
                             .then_some(Message::ZeroCopy)

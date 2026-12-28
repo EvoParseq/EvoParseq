@@ -753,9 +753,10 @@ pub fn run(
         if let Some(stage) = stages.first() {
             crate::event_log::record(
                 "INFO",
-                "zero_copy_fallback",
+                "zero_copy_unavailable",
                 serde_json::json!({"stage":stage,"blockers":stages}),
             );
+            anyhow::bail!(crate::presentation::ZERO_COPY_UNAVAILABLE);
         } else if let Some(ctx) = unique {
             ctx.direct = Some(native.connection.clone());
         }
@@ -808,14 +809,7 @@ pub fn run(
                 decoder.snapshot(&mut snapshot);
                 let catch_ups = snapshot.adaptive_display_catch_up_activations;
                 if zero_copy && snapshot.zero_copy_status.is_none() {
-                    snapshot.zero_copy_status = Some(
-                        if snapshot.decoder_initialized {
-                            "GPU rendering"
-                        } else {
-                            "Starting"
-                        }
-                        .into(),
-                    );
+                    snapshot.zero_copy_status = Some("Starting".into());
                 }
                 let presentation = crate::event_log::enabled()
                     .then(|| snapshot.zero_copy_label().unwrap_or("Off"));
@@ -869,6 +863,7 @@ pub fn run(
                             {
                                 return Ok(shown);
                             }
+                            ensure!(!zero_copy, crate::presentation::ZERO_COPY_UNAVAILABLE);
                             native.restore_rendering();
                             decoder.present_with(surface, extent, || {
                                 native.before_present(crate::event_log::enabled())

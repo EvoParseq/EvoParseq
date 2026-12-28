@@ -671,7 +671,7 @@ fn describe_output(
         report.presentation_mode = Some("Original decoder surface");
         report.zero_copy_status = Some(if presented { "Active" } else { "Starting" }.into());
     } else if requested {
-        report.zero_copy_status = Some("GPU rendering".into());
+        report.zero_copy_status = Some("Starting".into());
     }
 }
 #[test]
@@ -680,7 +680,7 @@ fn direct_diagnostics_follow_the_selected_output() {
     describe_output(&mut report, false, None, false);
     assert!(report.zero_copy_status.is_none());
     describe_output(&mut report, true, None, true);
-    assert_eq!(report.zero_copy_status.as_deref(), Some("GPU rendering"));
+    assert_eq!(report.zero_copy_status.as_deref(), Some("Starting"));
     for (presented, label) in [(false, "Starting"), (true, "Active")] {
         describe_output(&mut report, true, Some((1920, 1080)), presented);
         assert_eq!(report.zero_copy_status.as_deref(), Some(label));
@@ -697,7 +697,7 @@ fn check_direct_layout(
 ) -> Result<()> {
     if rotation != 0 || full_range || crop[0] != 0 || crop[2] != 0 {
         blocked.store(true, std::sync::atomic::Ordering::Relaxed);
-        return Err(RejectedPicture(-1).into());
+        anyhow::bail!(crate::presentation::ZERO_COPY_UNAVAILABLE);
     }
     Ok(())
 }
@@ -718,7 +718,10 @@ fn direct_layout_accepts_trailing_padding_but_requires_conversion_for_offsets() 
         assert_eq!(result.is_ok(), ok);
         assert_eq!(blocked.load(Ordering::Relaxed), !ok);
         if !ok {
-            assert!(result.unwrap_err().is::<RejectedPicture>());
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                crate::presentation::ZERO_COPY_UNAVAILABLE
+            );
         }
     }
 }

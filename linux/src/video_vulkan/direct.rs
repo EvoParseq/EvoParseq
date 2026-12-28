@@ -401,14 +401,14 @@ impl Pool {
     pub fn select(&mut self, blocked: &std::sync::atomic::AtomicBool) -> Result<()> {
         self.queue.dispatch_pending(&mut self.state)?;
         let Some(slot) = next_slot(&self.state.busy, self.slot + 1) else {
-            // Bounded recovery via the existing keyframe path. Never wait for wl_buffer.release.
+            // Never wait for wl_buffer.release or switch silently to conversion.
             blocked.store(true, std::sync::atomic::Ordering::Relaxed);
             crate::event_log::record(
                 "INFO",
-                "zero_copy_fallback",
+                "zero_copy_unavailable",
                 serde_json::json!({"stage":"display_busy"}),
             );
-            return Err(super::RejectedPicture(-1).into());
+            anyhow::bail!(crate::presentation::ZERO_COPY_UNAVAILABLE);
         };
         self.slot = slot;
         Ok(())

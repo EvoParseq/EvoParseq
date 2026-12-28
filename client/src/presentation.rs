@@ -1,8 +1,26 @@
 //! Canonical product copy/layout. Adapters never invent capability or metrics.
 pub const SESSION_METRICS: &str = "Decode N/A | Encode N/A | RTT N/A";
 pub const STATS: &str = "Network N/A\nVideo N/A\nAudio N/A";
+pub const ZERO_COPY_UNAVAILABLE:&str="Zero copy is unavailable for this decoder, video format or display. Turn off Zero copy in Settings and reconnect.";
+#[test]
+fn direct_failures_explain_how_to_reconnect() {
+    for stage in [
+        "video-zero-copy-unavailable",
+        "video-direct-manager",
+        "video-direct-attributes",
+        "video-direct-allocate",
+        "video-zero-copy-process",
+    ] {
+        assert_eq!(video_error(stage), ZERO_COPY_UNAVAILABLE);
+    }
+}
 pub fn video_error(stage: &str) -> String {
     match stage {
+        "video-zero-copy-unavailable"
+        | "video-direct-manager"
+        | "video-direct-attributes"
+        | "video-direct-allocate"
+        | "video-zero-copy-process" => ZERO_COPY_UNAVAILABLE.into(),
         "video-selected-gpu-unavailable-select-automatic-in-settings" => {
             "Selected decoder GPU is unavailable. Choose Automatic or another GPU in Settings."
                 .into()

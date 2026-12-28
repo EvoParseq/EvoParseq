@@ -1679,62 +1679,55 @@ fn open_session<T>(
     requested: bool,
     blocked: &std::sync::atomic::AtomicBool,
     full_chroma: bool,
-    mut allocate: impl FnMut(bool) -> Result<T>,
+    allocate: impl FnOnce(bool) -> Result<T>,
 ) -> Result<T> {
     use std::sync::atomic::Ordering;
-    if requested && !full_chroma && !blocked.load(Ordering::Relaxed) {
-        let error = match allocate(true) {
-            Ok(session) => return Ok(session),
-            Err(error) => error,
-        };
+    if !requested {
+        return allocate(false);
+    }
+    ensure!(
+        !full_chroma && !blocked.load(Ordering::Relaxed),
+        crate::presentation::ZERO_COPY_UNAVAILABLE
+    );
+    allocate(true).map_err(|error| {
         if matches!(error.downcast_ref::<Stage>(), Some(Stage::Unsupported(_))) {
             blocked.store(true, Ordering::Relaxed);
         }
-        crate::event_log::record("INFO", "zero_copy_fallback", super::direct::failure(&error));
-    }
-    allocate(false)
+        crate::event_log::record(
+            "INFO",
+            "zero_copy_unavailable",
+            super::direct::failure(&error),
+        );
+        anyhow::anyhow!(crate::presentation::ZERO_COPY_UNAVAILABLE)
+    })
 }
 #[test]
-fn direct_failure_does_not_repeat_or_override_normal_rendering() {
+fn required_direct_never_opens_the_conversion_path() {
     let blocked = std::sync::atomic::AtomicBool::new(false);
-    for (request, chroma, expected) in [
-        (false, false, false),
-        (true, true, false),
-        (true, false, true),
+    assert!(!open_session(false, &blocked, false, Ok).unwrap());
+    assert!(open_session(true, &blocked, false, Ok).unwrap());
+    assert!(open_session::<()>(true, &blocked, true, |_| panic!()).is_err());
+    for stage in [
+        Stage::Transient("wayland_registry"),
+        Stage::Unsupported("no_common_modifier"),
     ] {
+        let mut calls = Vec::new();
+        let result = open_session::<()>(true, &blocked, false, |d| {
+            calls.push(d);
+            anyhow::bail!(stage)
+        });
+        assert_eq!(calls, [true]);
         assert_eq!(
-            open_session(request, &blocked, chroma, Ok).unwrap(),
-            expected
+            result.unwrap_err().to_string(),
+            crate::presentation::ZERO_COPY_UNAVAILABLE
         );
     }
+    assert!(open_session::<()>(true, &blocked, false, |_| panic!()).is_err());
+    assert!(!open_session(false, &blocked, true, Ok).unwrap());
     assert!(
-        !open_session(true, &blocked, false, |d| {
-            anyhow::ensure!(!d, Stage::Transient("wayland_registry"));
-            Ok(false)
-        })
-        .unwrap()
-    );
-    let mut calls = Vec::new();
-    for _ in 0..2 {
-        assert_eq!(
-            open_session(true, &blocked, false, |d| {
-                calls.push(d);
-                anyhow::ensure!(!d, Stage::Unsupported("no_common_modifier"));
-                Ok(7)
-            })
-            .unwrap(),
-            7
-        );
-    }
-    assert_eq!(calls, [true, false, false]);
-    assert!(
-        open_session::<()>(true, &blocked, false, |_| anyhow::bail!(
-            "default unavailable"
-        ))
-        .is_err()
+        open_session::<()>(false, &blocked, false, |_| anyhow::bail!("renderer error")).is_err()
     );
 }
-
 fn validate_export(
     flags: vk::VideoDecodeCapabilityFlagsKHR,
     pixel: vk::Format,

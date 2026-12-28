@@ -52,30 +52,42 @@ pub struct Presenter {
     _handle: OwnedHandle,
     buffers: Vec<Slot<ID3D11Texture2D, IPresentationBuffer, Lease>>,
 }
-fn decline_initial_surface(flags: u32, empty: bool) -> bool {
-    empty && flags & D3D11_RESOURCE_MISC_SHARED_DISPLAYABLE.0 as u32 == 0
-}
-#[test]
-fn keep_registered_buffers_and_only_decline_incompatible_first_output() {
-    for flags in [0, 0x900] {
-        assert!(decline_initial_surface(flags, true));
-        assert!(!decline_initial_surface(flags, false));
+// Query once per presenter. A successful format query is not proof that the
+// decoder allocator supplied a displayable texture.
+fn displayable_format(device: &ID3D11Device, format: DXGI_FORMAT) -> Option<bool> {
+    let mut support = D3D11_FEATURE_DATA_FORMAT_SUPPORT2 {
+        InFormat: format,
+        ..Default::default()
+    };
+    // SAFETY: the feature, structure and length match and the call is synchronous.
+    unsafe {
+        device
+            .CheckFeatureSupport(
+                D3D11_FEATURE_FORMAT_SUPPORT2,
+                std::ptr::from_mut(&mut support).cast(),
+                std::mem::size_of_val(&support) as u32,
+            )
+            .ok()?;
     }
-    assert!(!decline_initial_surface(
-        D3D11_RESOURCE_MISC_SHARED_DISPLAYABLE.0 as u32,
-        true
-    ));
+    Some(support.OutFormatSupport2 & D3D11_FORMAT_SUPPORT2_DISPLAYABLE.0 as u32 != 0)
 }
 impl Presenter {
-    pub(crate) fn decline_initial(&self, desc: &D3D11_TEXTURE2D_DESC) -> bool {
-        decline_initial_surface(desc.MiscFlags, self.buffers.is_empty())
-    }
     pub fn new(device: &ID3D11Device, hwnd: HWND) -> Result<Self> {
         // SAFETY: live device, texture and HWND on the owning video thread.
         unsafe {
             // Resolve only the Windows 11 entry point dynamically. Older systems
             // must still start and use the unchanged DXGI renderer.
             // Calling the linked composition API loads dcomp before symbol lookup.
+            if crate::event_log::enabled() {
+                crate::event_log::record(
+                    "INFO",
+                    "zero_copy_capabilities",
+                    serde_json::json!({
+                        "nv12_displayable":displayable_format(device,DXGI_FORMAT_NV12),
+                        "p010_displayable":displayable_format(device,DXGI_FORMAT_P010)
+                    }),
+                );
+            }
             let dxgi: IDXGIDevice = device.cast()?;
             let composition: IDCompositionDesktopDevice = DCompositionCreateDevice2(&dxgi)?;
             let module = GetModuleHandleW(w!("dcomp.dll"))?;
@@ -346,7 +358,9 @@ pub(crate) fn submit_surface(
             "INFO",
             "native_direct_rejected",
             serde_json::json!({
-                "flags":desc.MiscFlags,"bind":desc.BindFlags,"displayable":space.is_some()
+                "flags":desc.MiscFlags,"bind":desc.BindFlags,"displayable":space.is_some(),
+                "format":desc.Format.0,"array_size":desc.ArraySize,"subresource":index,
+                "shared_displayable":desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_DISPLAYABLE.0 as u32 != 0
             }),
         );
     })

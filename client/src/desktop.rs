@@ -403,7 +403,7 @@ impl Editor {
         protect: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
     ) -> Result<Book> {
         let mut next = book.clone();
-        next.zero_copy = self.zero_copy;
+        next.zero_copy = self.zero_copy && self.video.direct_surface_candidate();
         next.decoder = self.decoder.clone();
         next.video = self.video.video()?;
         next.slice_rows = self.slice_rows;

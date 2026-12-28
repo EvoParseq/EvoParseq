@@ -784,19 +784,16 @@ impl Drop for Pipeline {
     }
 }
 
-// Only a requested direct session can retry startup. A second attempt
-// always restores the original vendor policy and never reuses a prepared decoder.
+// A second backend may supply a compatible original surface. Never relax the direct requirement.
 fn open_output<T, E>(
     direct: bool,
     vendor: bool,
     mf_surface: bool,
     mut create: impl FnMut(bool, bool) -> std::result::Result<T, E>,
-    fallback: impl FnOnce(),
 ) -> std::result::Result<T, E> {
     let first = create(vendor && !mf_surface, direct);
-    if cfg!(evoparseq_product) && direct && first.is_err() {
-        fallback();
-        create(vendor, false)
+    if cfg!(evoparseq_product) && direct && vendor && !mf_surface && first.is_err() {
+        create(false, true)
     } else {
         first
     }
@@ -809,37 +806,30 @@ fn direct_open_retries_only_the_failed_request() {
             for requested in [true, false] {
                 for fail in [true, false] {
                     let mut attempts = Vec::new();
-                    let mut fallback = false;
-                    let result = open_output(
-                        requested,
-                        vendor,
-                        mf,
-                        |v, d| {
-                            attempts.push((v, d));
-                            if fail && attempts.len() == 1 {
-                                Err(1)
-                            } else {
-                                Ok(())
-                            }
-                        },
-                        || fallback = true,
-                    );
+                    let retry = requested && vendor && !mf && fail;
+                    let result = open_output(requested, vendor, mf, |v, d| {
+                        attempts.push((v, d));
+                        if fail && attempts.len() == 1 {
+                            Err(1)
+                        } else {
+                            Ok(())
+                        }
+                    });
                     assert_eq!(attempts[0], (vendor && !mf, requested));
-                    assert_eq!(fallback, requested && fail);
-                    if fallback {
-                        assert_eq!(attempts[1], (vendor, false));
+                    if retry {
+                        assert_eq!(attempts[1], (false, true));
                         assert_eq!(attempts.len(), 2);
                     } else {
                         assert_eq!(attempts.len(), 1);
                     }
-                    assert_eq!(result.is_err(), fail && !requested);
+                    assert_eq!(result.is_err(), fail && !retry);
                 }
             }
         }
     }
     let failure: std::result::Result<(), _> =
-        open_output(true, true, false, |_, direct| Err(direct), || {});
-    assert_eq!(failure, Err(false));
+        open_output(true, true, false, |_, direct| Err(direct));
+    assert_eq!(failure, Err(true));
 }
 fn update(shared: &Shared, f: impl FnOnce(&mut Snapshot)) {
     f(&mut shared.0.lock().unwrap_or_else(|e| e.into_inner()).report);
@@ -1359,6 +1349,10 @@ fn run(
                 q.recycle(frame.bytes);
                 continue;
             }
+            #[cfg(evoparseq_product)]
+            if zero_requested && frame.rotation != 0 {
+                return Err(unavailable("video-zero-copy-unavailable"));
+            }
             let setup_started = Instant::now();
             let created = open_output(
                 zero_requested && !zero_failed && frame.rotation == 0,
@@ -1374,10 +1368,6 @@ fn run(
                         surface_generation,
                         (vendor, direct, presentation_mode),
                     )
-                },
-                || {
-                    zero_failed = true;
-                    zero_fallback = Some("Unavailable on this decoder".into());
                 },
             );
             let mut native = match created {
@@ -1400,6 +1390,10 @@ fn run(
                 }
                 Err(error) => return Err(error),
             };
+            #[cfg(evoparseq_product)]
+            if zero_requested && native.direct.is_none() {
+                return Err(unavailable("video-zero-copy-unavailable"));
+            }
             if !vendor_failed && native.decoder.is_some() && native.fallback.is_some() {
                 vendor_failed = true;
                 vendor_fallback = native.fallback.clone();
@@ -1623,9 +1617,7 @@ fn run(
             {
                 try_mf_surface = true;
             } else if error.stage == "video-zero-copy-process" {
-                try_mf_surface = false;
-                zero_failed = true;
-                zero_fallback = Some("Unavailable · normal GPU rendering".into());
+                return Err(unavailable("video-zero-copy-unavailable"));
             }
             if !cfg!(evoparseq_product) && error.stage == "video-zero-copy-process" {
                 zero_failed = true;
@@ -1893,7 +1885,7 @@ fn direct_output<T>(
 #[cfg(evoparseq_product)]
 fn request_displayable(output: windows::core::Result<IMFAttributes>) -> Result<()> {
     let attributes = api("video-direct-attributes", output)?;
-    // SAFETY: the live output attributes belong to this decoder thread.
+    // SAFETY: the live transform attributes belong to this decoder thread.
     api("video-direct-allocate", unsafe {
         attributes.SetUINT32(&MF_SA_D3D11_ALLOCATE_DISPLAYABLE_RESOURCES, 1)
     })
@@ -2675,16 +2667,11 @@ impl Session {
             request.full_chroma,
             verify_synthetic_pixels,
             || crate::direct_output::Presenter::new(&renderer.device, hwnd),
-            || request_displayable(decoder.GetOutputStreamAttributes(0)),
+            // The decoder reads this from its transform attributes before BEGIN_STREAMING.
+            || request_displayable(Ok(attrs.clone())),
         )?;
         #[cfg(evoparseq_product)]
-        let zero_copy_status = _zero_copy.then(|| {
-            String::from(if direct.is_some() {
-                "Starting"
-            } else {
-                "GPU rendering"
-            })
-        });
+        let zero_copy_status = direct.as_ref().map(|_| String::from("Starting"));
         let input = api("video-input-type-create", MFCreateMediaType())?;
         api(
             "video-input-major",
@@ -3405,25 +3392,6 @@ impl Session {
                 s.color_matrix = matrix;
                 s.nominal_range = nominal;
             });
-            #[cfg(evoparseq_product)]
-            if self
-                .direct
-                .as_ref()
-                .is_some_and(|p| p.decline_initial(&texture_desc))
-            {
-                // MF ignored the displayable allocation hint. No surface is leased yet.
-                // Present this same sample through the existing renderer without losing the IDR.
-                self.direct = None;
-                self.zero_copy_status = Some("GPU rendering".into());
-                update(shared, |s| {
-                    s.zero_copy_status = Some("GPU rendering".into())
-                });
-                crate::event_log::record(
-                    "INFO",
-                    "zero_copy_fallback",
-                    serde_json::json!({"stage":"missing_displayable","flags":texture_desc.MiscFlags,"bind":texture_desc.BindFlags}),
-                );
-            }
             #[cfg(evoparseq_product)]
             if let Some(presenter) = self.direct.as_mut() {
                 let renderer = self.renderer.as_ref().unwrap();
