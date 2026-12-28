@@ -389,13 +389,14 @@ impl Window {
             SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
             return;
         }
+        let state = self.panel.state();
         if self
             .panel
             .stats
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|s| s.cursor_embedded == Some(true))
+            .is_some_and(|s| crate::session_controls::suppress_local_cursor(&state, s))
         {
             SetCursor(null_mut());
             return;
@@ -408,7 +409,7 @@ impl Window {
             .as_ref()
             .map(|s| (s.cursor, s.cursor_shape))
             .unwrap_or_default();
-        let id = evoparseq_core::cursor::for_input(self.panel.state().input, cursor.0, cursor.1);
+        let id = evoparseq_core::cursor::for_input(state.input, cursor.0, cursor.1);
         let mut custom = self.custom_cursor.lock().unwrap();
         let image = self.panel.cursor_image.lock().unwrap();
         let expected = self

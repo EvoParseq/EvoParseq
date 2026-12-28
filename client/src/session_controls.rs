@@ -475,6 +475,68 @@ impl CursorAnchor {
     }
 }
 
+/// A single VDD can withdraw its cursor plane while Windows draws a window
+/// drag in the desktop. Respect that hide request only for the live gesture.
+/// This is local display policy, not proof of how a video frame was composed.
+pub fn suppress_local_cursor(
+    state: &evoparseq_core::control::State,
+    stats: &evoparseq_core::control::Stats,
+) -> bool {
+    use evoparseq_core::control::{display_count, ABSOLUTE};
+    stats.cursor_embedded == Some(true)
+        || (state.input == ABSOLUTE
+            && state.buttons & 1 != 0
+            && stats.hidden_during_drag
+            && stats.cursor == Some(0)
+            && stats.display == 2
+            && display_count(state.display) == 1)
+}
+
+#[test]
+fn single_vdd_hide_request_ends_with_the_drag_even_before_new_feedback() {
+    use evoparseq_core::control::{Panel, Stats, ABSOLUTE, RELATIVE};
+    let mut state = Panel::default().state();
+    state.input = ABSOLUTE;
+    state.display = 2;
+    state.buttons = 1;
+    let mut stats = Stats {
+        display: 2,
+        cursor: Some(0),
+        cursor_embedded: Some(false),
+        hidden_during_drag: true,
+        ..Default::default()
+    };
+    assert!(suppress_local_cursor(&state, &stats));
+    for buttons in [0, 2, 4] {
+        state.buttons = buttons;
+        assert!(!suppress_local_cursor(&state, &stats));
+    }
+    state.buttons = 1;
+    for input in [0, RELATIVE] {
+        state.input = input;
+        assert!(!suppress_local_cursor(&state, &stats));
+    }
+    state.input = ABSOLUTE;
+    for display in [4, 5] {
+        state.display = display;
+        assert!(!suppress_local_cursor(&state, &stats));
+    }
+    state.display = 2;
+    stats.display = 0;
+    assert!(!suppress_local_cursor(&state, &stats));
+    stats.display = 2;
+    stats.hidden_during_drag = false;
+    assert!(!suppress_local_cursor(&state, &stats));
+    stats.hidden_during_drag = true;
+    for cursor in [None, Some(1), Some(15)] {
+        stats.cursor = cursor;
+        assert!(!suppress_local_cursor(&state, &stats));
+    }
+    stats.cursor_embedded = Some(true);
+    state.buttons = 0;
+    assert!(suppress_local_cursor(&state, &stats));
+}
+
 pub type CursorSignature = (
     Option<u8>,
     Option<u8>,
