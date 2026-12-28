@@ -316,6 +316,7 @@ pub struct Host {
     motor_seen: bool,
     last_pad: Option<u32>,
     input_enabled: bool,
+    absolute_drag: bool,
     pub(crate) load: crate::load::Latest,
     last: Option<u32>,
     cursor_feedback: crate::cursor::Feedback,
@@ -375,6 +376,11 @@ impl Host {
             return Ok(());
         }
         if bytes.len() == 24 {
+            for other in &worker.extra {
+                other
+                    .configuration
+                    .request(crate::control::LiveVideo::decode(bytes)?)?;
+            }
             worker
                 .configuration
                 .request(crate::control::LiveVideo::decode(bytes)?)?;
@@ -382,6 +388,7 @@ impl Host {
             return Ok(());
         }
         let s = State::decode(bytes)?.allowed(worker.permissions);
+        self.absolute_drag = s.input == crate::control::ABSOLUTE && s.buttons & 1 != 0;
         if self.input_enabled != (s.input != 0) {
             self.input_enabled = s.input != 0;
             self.last_pad = Some(seq);
@@ -398,7 +405,16 @@ impl Host {
                 .get_or_insert_with(|| crate::devices::InputWorker::spawn(worker.meters.clone()))
                 .send(s);
         }
-        worker.meters.desired.store(s.display, Ordering::Relaxed);
+        let primary = if crate::control::display_count(s.display) > 1 {
+            2
+        } else {
+            s.display
+        };
+        worker.meters.desired.store(primary, Ordering::Relaxed);
+        worker
+            .meters
+            .requested_group
+            .store(s.display, Ordering::Release);
         if self.audio_codec != s.codec {
             self.audio = None;
             self.audio_codec = s.codec;
@@ -452,12 +468,11 @@ impl Host {
         r: &Repair,
     ) -> Option<(u32, Stats)> {
         self.last?;
-        #[cfg(all(feature = "devices", windows))]
-        let bounds = *worker.meters.output.lock().unwrap();
+        let (source, multiple) = pointer_source(&worker.meters);
+        let bounds = *source.output.lock().unwrap();
         #[cfg(all(feature = "devices", windows))]
         let native = bounds.and_then(|bounds| {
-            worker
-                .meters
+            source
                 .driver_pointer
                 .lock()
                 .unwrap()
@@ -467,8 +482,12 @@ impl Host {
         #[cfg(not(all(feature = "devices", windows)))]
         let native: Option<(
             crate::cursor::Sample,
-            Option<std::sync::Arc<crate::cursor_image::Image>>,
+            Option<Arc<crate::cursor_image::Image>>,
         )> = None;
+        let driver_hidden = native.as_ref().is_some_and(|(s, _)| s.code == Some(0));
+        let native = visible_pointer(native, multiple, || {
+            self.cursor.read(now, crate::cursor::sample)
+        });
         let cursor = native
             .as_ref()
             .map(|(s, _)| *s)
@@ -476,7 +495,12 @@ impl Host {
         let composition = if native.is_some() {
             2
         } else {
-            worker.meters.cursor_composition.load(Ordering::Acquire)
+            drag_composition(
+                self.absolute_drag && multiple && driver_hidden,
+                cursor,
+                bounds,
+                source.cursor_composition.load(Ordering::Acquire),
+            )
         };
         #[cfg(windows)]
         let standard = native
@@ -584,10 +608,7 @@ impl Host {
                     2 => Some(false),
                     _ => None,
                 },
-                cursor_position: crate::cursor::normalized(
-                    cursor.position,
-                    *worker.meters.output.lock().unwrap(),
-                ),
+                cursor_position: crate::cursor::normalized(cursor.position, bounds),
                 cursor: cursor.code,
                 cursor_shape: cursor.shape,
                 cursor_revision: self.custom.as_ref().map(|(revision, _, _)| *revision),
@@ -707,6 +728,9 @@ impl Receiver {
                             .is_some_and(|p| p.task.live.load(Ordering::Relaxed)),
                         Ordering::Relaxed,
                     );
+                    if !report.permissions[2] && panel.multiple_displays.load(Ordering::Acquire) {
+                        panel.negotiate_displays(false);
+                    }
                     *panel.stats.lock().unwrap() = Some(report);
                 }
             }
@@ -978,7 +1002,11 @@ mod tests {
         };
         let payload = crate::control::status_bytes(&report).unwrap();
         assert!(payload.len() <= 544);
+        panel.negotiate_displays(true);
+        panel.change(|s| s.display = 5);
         receiver.receive(h, &payload).unwrap();
+        assert_eq!(panel.state().display, 2);
+        assert!(!panel.multiple_displays.load(Ordering::Acquire));
         assert_eq!(
             panel.host_load.get(std::time::Instant::now()).unwrap().load,
             load
@@ -1002,4 +1030,136 @@ mod tests {
             )
             .is_err());
     }
+}
+
+// Snapshot the owner before locking its pointer channel. A removed output
+// must not keep supplying hidden/embedded status to a surviving window.
+#[cfg(any(feature = "host-capture", test))]
+fn pointer_source(root: &Arc<crate::media::Meters>) -> (Arc<crate::media::Meters>, bool) {
+    let peers = root.companions.lock().unwrap();
+    let index = usize::from(root.pointer_output.load(Ordering::Acquire));
+    let source = index
+        .checked_sub(1)
+        .and_then(|i| peers.get(i))
+        .unwrap_or(root);
+    (source.clone(), !peers.is_empty())
+}
+#[cfg(any(feature = "host-capture", test))]
+fn visible_pointer<T>(
+    native: Option<(crate::cursor::Sample, T)>,
+    multiple: bool,
+    system: impl FnOnce() -> crate::cursor::Sample,
+) -> Option<(crate::cursor::Sample, T)> {
+    // A monitor can report hidden during handoff while the global cursor is visible.
+    if multiple
+        && native.as_ref().is_some_and(|(s, _)| s.code == Some(0))
+        && system().code.is_some_and(|code| code != 0)
+    {
+        return None;
+    }
+    native
+}
+#[test]
+fn pointer_follows_the_selected_display_and_its_composition() {
+    use crate::{cursor::Sample, media::Meters};
+    let root = Arc::new(Meters::default());
+    let second = Arc::new(Meters::default());
+    let third = Arc::new(Meters::default());
+    second.set_cursor_composition(1);
+    third.set_cursor_composition(2);
+    root.companions
+        .lock()
+        .unwrap()
+        .extend([second.clone(), third.clone()]);
+    assert!(Arc::ptr_eq(&pointer_source(&root).0, &root));
+    for (index, expected) in [(1, &second), (2, &third)] {
+        root.pointer_output.store(index, Ordering::Release);
+        let (source, multi) = pointer_source(&root);
+        assert!(multi && Arc::ptr_eq(&source, expected));
+        assert_eq!(source.cursor_composition.load(Ordering::Acquire), index);
+    }
+    root.companions.lock().unwrap().clear();
+    let (source, multi) = pointer_source(&root);
+    assert!(!multi && Arc::ptr_eq(&source, &root));
+    let hidden = Some((Sample::new(false, None), 0));
+    let visible = Sample::new(true, Some(1));
+    assert_eq!(visible_pointer(hidden, true, || visible), None);
+    assert_eq!(visible_pointer(hidden, false, || panic!()), hidden);
+    assert_eq!(
+        visible_pointer(hidden, true, || Sample::new(false, None)),
+        hidden
+    );
+    assert_eq!(visible_pointer(hidden, true, Sample::default), hidden);
+    assert_eq!(
+        visible_pointer(Some((visible, 42)), true, || panic!()),
+        Some((visible, 42))
+    );
+}
+
+// A VDD can withdraw its cursor plane while Windows still shows the
+// pointer over that output during a window move. Prefer the host cursor
+// only for that drag, never on a handoff to an adjacent output.
+#[cfg(any(feature = "host-capture", test))]
+fn drag_composition(
+    drag_without_plane: bool,
+    cursor: crate::cursor::Sample,
+    bounds: Option<[i32; 4]>,
+    fallback: u8,
+) -> u8 {
+    if drag_without_plane
+        && cursor.code.is_some_and(|n| n != 0)
+        && crate::cursor::normalized(cursor.position, bounds).is_some()
+    {
+        1
+    } else {
+        fallback
+    }
+}
+#[test]
+fn dragged_window_only_suppresses_duplicate_on_owning_output() {
+    use crate::cursor::Sample;
+    let bounds = Some([-1920, 0, 0, 1080]);
+    let cursor = Sample {
+        position: Some((-1, 100)),
+        ..Sample::new(true, Some(1))
+    };
+    assert_eq!(drag_composition(true, cursor, bounds, 2), 1);
+    assert_eq!(drag_composition(false, cursor, bounds, 2), 2);
+    assert_eq!(drag_composition(true, cursor, None, 0), 0);
+    assert_eq!(
+        drag_composition(
+            true,
+            Sample {
+                position: Some((0, 100)),
+                ..cursor
+            },
+            bounds,
+            2
+        ),
+        2
+    );
+    assert_eq!(
+        drag_composition(
+            true,
+            Sample {
+                code: Some(0),
+                ..cursor
+            },
+            bounds,
+            2
+        ),
+        2
+    );
+    assert_eq!(
+        drag_composition(
+            true,
+            Sample {
+                position: None,
+                ..cursor
+            },
+            bounds,
+            2
+        ),
+        2
+    );
 }

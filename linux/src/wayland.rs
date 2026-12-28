@@ -352,7 +352,9 @@ impl Native {
         });
         let shortcuts =
             crate::wayland_keys::Shortcuts::new(connection.clone(), state.target.clone()).ok();
-        crate::clipboard::attach(&state.window, &connection);
+        if state.window.index == 0 {
+            crate::clipboard::attach(&state.window, &connection);
+        }
         Ok(Self {
             presentation,
             idle,
@@ -462,6 +464,7 @@ impl Native {
         }
         let want = self.state.focused && window.panel.state().input == RELATIVE;
         let confine = self.state.focused
+            && window.count() == 1
             && window.controls().capture.mouse()
             && window.panel.state().input == ABSOLUTE;
         if !confine && let Some(bound) = self.state.confinement.take() {
@@ -812,12 +815,80 @@ fn absolute(
         drag,
     )
 }
+// During an implicit Wayland grab, motion remains relative to the original
+// surface. Continue in virtual desktop coordinates past the viewport edges.
+fn desktop_point(
+    view: crate::viewport::Viewport,
+    x: f64,
+    y: f64,
+    index: usize,
+    count: usize,
+    drag: bool,
+) -> Option<(u16, u16)> {
+    if index >= count {
+        return None;
+    }
+    let (index, x) = if drag && count > 1 {
+        let [l, _, r, _] = view.rect()?;
+        let width = f64::from((r - l).max(1));
+        let offset = ((x - f64::from(l)) / width)
+            .floor()
+            .clamp(-(index as f64), (count - index - 1) as f64);
+        (
+            (index as isize + offset as isize) as usize,
+            x - offset * width,
+        )
+    } else {
+        (index, x)
+    };
+    let (x, y) = absolute(view.source, view.client, x, y, drag)?;
+    Some((evoparseq_core::control::desktop_x(x, index, count), y))
+}
+#[test]
+fn desktop_grab_continues_across_adjacent_outputs() {
+    let point = |i, x, d| {
+        desktop_point(
+            crate::viewport::Viewport {
+                source: (100, 100),
+                client: (100, 100),
+            },
+            x,
+            50.,
+            i,
+            3,
+            d,
+        )
+    };
+    assert_eq!(point(0, 100., true), point(1, 0., false));
+    assert_eq!(point(2, -1., true), point(1, 99., false));
+    assert_eq!(point(2, 500., true).unwrap().0, u16::MAX);
+    assert_eq!(point(0, -100., true).unwrap().0, 1);
+    assert_eq!(point(1, 100., false), None);
+    assert_eq!(point(3, 10., false), None);
+}
 // Re-evaluate the last surface position for clicks after a focus or mode reset.
 // A drag may finish at the boundary, but a new press in a bar stays local.
 fn pointer_target(s: &State, input: u8, buttons: u8) -> (bool, Option<(u16, u16)>) {
     let Some((x, y)) = s.position else {
         return (true, None);
     };
+    let count = s.window.count();
+    if input == ABSOLUTE && count > 1 && buttons != 0 {
+        return (
+            false,
+            desktop_point(
+                crate::viewport::Viewport {
+                    source: s.source,
+                    client: s.size,
+                },
+                x,
+                y - s.layout.map_or(0., |l| l.caption() as f64),
+                s.window.index,
+                count,
+                true,
+            ),
+        );
+    }
     if s.layout
         .is_some_and(|l| l.local(iced::Point::new(x as f32, y as f32)))
     {
@@ -827,7 +898,17 @@ fn pointer_target(s: &State, input: u8, buttons: u8) -> (bool, Option<(u16, u16)
         return (false, None);
     }
     let y = y - s.layout.map_or(0., |l| l.caption() as f64);
-    match absolute(s.source, s.size, x, y, false) {
+    match desktop_point(
+        crate::viewport::Viewport {
+            source: s.source,
+            client: s.size,
+        },
+        x,
+        y,
+        s.window.index,
+        count,
+        false,
+    ) {
         Some(point) => (false, Some(point)),
         None if buttons != 0 => (true, absolute(s.source, s.size, x, y, true)),
         None => (true, None),
@@ -870,7 +951,19 @@ events!(wl_pointer, WlPointer, |s, pointer, event, _q| {
         s.position = Some((*surface_x, *surface_y));
     }
     let current = panel.state();
-    let (local, point) = pointer_target(s, current.input, current.buttons);
+    // A second button pressed on local chrome is not part of a remote drag.
+    let new_press = matches!(
+        &event,
+        wl_pointer::Event::Button {
+            state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+            ..
+        }
+    );
+    let (local, point) = pointer_target(
+        s,
+        current.input,
+        if new_press { 0 } else { current.buttons },
+    );
     s.local = local;
     let release = matches!(
         &event,
@@ -916,6 +1009,13 @@ events!(wl_pointer, WlPointer, |s, pointer, event, _q| {
                     }
                     v.buttons |= bit;
                 } else {
+                    if let Some((x, y)) = point
+                        && v.input == ABSOLUTE
+                        && v.buttons & bit != 0
+                    {
+                        v.x = x;
+                        v.y = y;
+                    }
                     v.buttons &= !bit
                 }
             });

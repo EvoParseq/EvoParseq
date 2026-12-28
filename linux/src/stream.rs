@@ -17,20 +17,63 @@ use std::{
 #[path = "wayland.rs"]
 pub(crate) mod wayland;
 
-fn sink(
+fn target<'a>(
+    primary: &'a Window,
+    index: usize,
+    child: &'a Option<Arc<Window>>,
+) -> Option<&'a Window> {
+    if index == 0 {
+        Some(primary)
+    } else {
+        child
+            .as_deref()
+            .filter(|w| !w.closing.load(Ordering::Acquire))
+    }
+}
+pub(crate) fn sink(
     window: &Window,
+    codec: evoparseq_core::config::VideoCodec,
+) -> impl session::VideoSink + '_ {
+    crate::encoded::Displays {
+        outputs: std::array::from_fn(|i| output_sink(window, i, codec)),
+        index: 0,
+    }
+}
+fn initial_request(window: &Window, now: Instant) -> bool {
+    if !window.initial_key.load(Ordering::Acquire) {
+        return false;
+    }
+    let mut next = window.next_key.lock().unwrap();
+    if next.is_some_and(|at| now < at) {
+        return false;
+    }
+    *next = Some(now + Duration::from_secs(1));
+    true
+}
+fn output_sink(
+    window: &Window,
+    index: usize,
     codec: evoparseq_core::config::VideoCodec,
 ) -> impl session::VideoSink + '_ {
     Video::new(
         codec,
         window.panel.clone(),
         move |bytes: &[u8], info: PacketInfo, at| {
+            let child = window.child(index);
+            let Some(window) = target(window, index, &child) else {
+                // Retired or not attached. Returning false would force recovery
+                // of every live output. The new surface requests its own IDR.
+                return true;
+            };
             let mut queue = window.frames.lock().unwrap();
             let mut buffer = queue.take_buffer();
             buffer.extend_from_slice(bytes);
             let accepted =
                 queue.submit_native_codec(buffer, info.idr, info.parameters, 0, info.codec);
             if accepted {
+                if index != 0 && info.idr {
+                    window.initial_key.store(false, Ordering::Release);
+                }
                 queue.set_last_packet(0, info.picture);
                 queue.schedule_last(at);
             }
@@ -39,6 +82,13 @@ fn sink(
             accepted
         },
         move || {
+            let child = window.child(index);
+            let Some(window) = target(window, index, &child) else {
+                return false;
+            };
+            if index != 0 && initial_request(window, Instant::now()) {
+                return true;
+            }
             window
                 .frames
                 .lock()
@@ -47,6 +97,10 @@ fn sink(
                 .is_some()
         },
         move || {
+            let child = window.child(index);
+            let Some(window) = target(window, index, &child) else {
+                return;
+            };
             window
                 .frames
                 .lock()
@@ -716,12 +770,54 @@ pub fn run(
     turn: network::Service,
     gpu: Option<GpuPreference>,
 ) -> Result<()> {
+    crate::decoder_diagnostics::request(&settings, &network);
+    let mut receiver = None;
+    let result = render(window.clone(), settings.video, gpu, || {
+        let audio = crate::sound::start(&window.panel)?;
+        let controllers = crate::controller::start(window.clone());
+        receiver = Some(
+            std::thread::Builder::new()
+                .name("evoparseq-session".into())
+                .spawn({
+                    let window = window.clone();
+                    move || {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            receive(&window, settings, network, turn)
+                        }));
+                        window.request_stop();
+                        result.map_err(|_| anyhow::anyhow!("Session worker failed"))?
+                    }
+                })?,
+        );
+        Ok((audio, controllers))
+    });
+    window.request_stop();
+    if let Some(worker) = receiver {
+        let outcome = worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("Session worker failed"))?;
+        outcome.and(result)
+    } else {
+        result
+    }
+}
+
+pub(crate) fn render<T>(
+    window: Arc<Window>,
+    video: evoparseq_core::config::Video,
+    gpu: Option<GpuPreference>,
+    start: impl FnOnce() -> Result<T>,
+) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    crate::decoder_diagnostics::request(&settings, &network);
+    // The primary must reject a missing adapter before waiting on UI attachment.
+    // Secondary windows may be cancelled before opening, without starting Vulkan.
+    let attached = (window.index != 0).then(|| window.take_parent());
+    if window.closing.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let instance = platform::instance();
-    let video = settings.video;
     let requested = (video.width, video.height);
     let context = video_vulkan::create_for(
         &instance,
@@ -729,10 +825,10 @@ pub fn run(
         video.codec == evoparseq_core::config::VideoCodec::Av1,
         video.is_10bit(),
     )?;
-    let parent = match window.take_parent() {
-        Ok(p) => p,
+    let parent = match attached.unwrap_or_else(|| window.take_parent()) {
+        Ok(parent) => parent,
         Err(_) if window.closing.load(Ordering::Acquire) => return Ok(()),
-        Err(e) => return Err(e),
+        Err(error) => return Err(error),
     };
     let mut native = wayland::Native::new(window.clone(), requested, Some(parent))?;
     let mut surface = video_surface(&instance, &native, video.hdr)?;
@@ -744,20 +840,10 @@ pub fn run(
         video.hdr,
     )?;
     let mut decoder = Decoder::for_stream(context.clone(), config.format, video.hdr, requested);
-    let _audio = crate::sound::start(&window.panel)?;
-    let _controllers = crate::controller::start(window.clone());
-    let receiver = std::thread::Builder::new()
-        .name("evoparseq-session".into())
-        .spawn({
-            let window = window.clone();
-            move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    receive(&window, settings, network, turn)
-                }));
-                window.request_stop();
-                result.map_err(|_| anyhow::anyhow!("Session worker failed"))?
-            }
-        })?;
+    if window.index != 0 {
+        window.initial_key.store(true, Ordering::Release);
+    }
+    let _services = start()?;
     let pump = async {
         let socket = register_display(&native)?;
         let mut generation = 0;
@@ -785,6 +871,7 @@ pub fn run(
                 stats.publish(&window, now, snapshot);
                 if crate::event_log::enabled() {
                     let mut data = session_sample(&window, extent, native.size, native.source);
+                    data["display_index"] = serde_json::json!(window.index);
                     data["wayland"] = native.sample();
                     data["vulkan"] = stats.vulkan_sample(
                         catch_ups,
@@ -854,12 +941,7 @@ pub fn run(
         }
         Ok(())
     };
-    let result: Result<()> = runtime.block_on(pump);
-    window.request_stop();
-    let outcome = receiver
-        .join()
-        .map_err(|_| anyhow::anyhow!("Session worker failed"))?;
-    result.and(outcome)
+    runtime.block_on(pump)
 }
 
 #[test]

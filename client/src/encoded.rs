@@ -6,6 +6,38 @@ use std::{
     sync::{atomic::Ordering, Arc},
     time::Instant,
 };
+pub(crate) struct Displays<T> {
+    pub(crate) outputs: [T; 3],
+    pub(crate) index: usize,
+}
+impl<T: VideoSink> VideoSink for Displays<T> {
+    fn panel(&self) -> Option<Arc<evoparseq_core::control::Panel>> {
+        self.outputs[0].panel()
+    }
+    fn select_display(&mut self, index: usize) -> Result<()> {
+        anyhow::ensure!(index < self.outputs.len(), "unexpected video output");
+        self.index = index;
+        Ok(())
+    }
+    fn configuration_changed(&mut self) {
+        for s in &mut self.outputs {
+            s.configuration_changed();
+        }
+    }
+    async fn frame(&mut self, b: &[u8]) -> Result<bool> {
+        self.frame_timed(b, 0).await
+    }
+    async fn frame_timed(&mut self, b: &[u8], at: u64) -> Result<bool> {
+        self.outputs[self.index].frame_timed(b, at).await
+    }
+    fn request_idr(&mut self) -> bool {
+        let mut requested = false;
+        for s in &mut self.outputs {
+            requested |= s.request_idr();
+        }
+        requested
+    }
+}
 pub struct Video<S, R, B> {
     submit: S,
     request: R,

@@ -781,6 +781,7 @@ impl Session {
                             video: settings.video,
                             slice_rows: settings.slice_rows,
                         })?;
+                        let mut count = 1;
                         if ready.send(window.clone()).is_err() {
                             window.close();
                             return Ok(());
@@ -823,6 +824,17 @@ impl Session {
                                 }
                                 TranslateMessage(&message);
                                 DispatchMessageW(&message);
+                                if message.message == WM_NULL
+                                    && !window.closing.load(std::sync::atomic::Ordering::Acquire)
+                                {
+                                    let next = window.group_size();
+                                    if count != next {
+                                        if window.show_group(next).is_err() {
+                                            window.request_stop();
+                                        }
+                                        count = next;
+                                    }
+                                }
                             }
                         }
                         let outcome = worker

@@ -83,12 +83,18 @@ pub enum Page {
 }
 pub const NAVIGATION: [(Page, &str); 2] = [(Page::Hosts, "Hosts"), (Page::Settings, "Settings")];
 pub const INPUTS: [&str; 3] = ["Off", "HID absolute", "HID relative"];
-pub const DISPLAYS: [&str; 3] = ["Automatic", "Virtual stream size", "Physical"];
+pub const DISPLAYS: [&str; 5] = [
+    "Automatic",
+    "Virtual stream size",
+    "Physical",
+    "Two virtual displays",
+    "Three virtual displays",
+];
 pub fn display_mode(index: usize) -> Option<u8> {
-    [0, 2, 3].get(index).copied()
+    [0, 2, 3, 4, 5].get(index).copied()
 }
 pub fn display_label(mode: u8) -> &'static str {
-    [0, 2, 3]
+    [0, 2, 3, 4, 5]
         .iter()
         .position(|v| *v == mode)
         .map_or("Automatic", |i| DISPLAYS[i])
@@ -519,12 +525,21 @@ mod tests {
     use super::*;
     #[test]
     fn display_choices_keep_stable_ids_without_a_fixed_720p_mode() {
-        assert_eq!(DISPLAYS, ["Automatic", "Virtual stream size", "Physical"]);
-        for (index, mode) in [0, 2, 3].into_iter().enumerate() {
+        assert_eq!(
+            DISPLAYS,
+            [
+                "Automatic",
+                "Virtual stream size",
+                "Physical",
+                "Two virtual displays",
+                "Three virtual displays"
+            ]
+        );
+        for (index, mode) in [0, 2, 3, 4, 5].into_iter().enumerate() {
             assert_eq!(display_mode(index), Some(mode));
             assert_eq!(display_label(mode), DISPLAYS[index]);
         }
-        assert_eq!(display_mode(3), None);
+        assert_eq!(display_mode(5), None);
         assert_eq!(display_label(255), "Automatic");
         assert_eq!(INPUTS, ["Off", "HID absolute", "HID relative"]);
     }
