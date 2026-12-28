@@ -149,12 +149,18 @@ fn sdr_depth_roundtrips_independently_of_hdr() {
             ..Default::default()
         };
         assert!(video.is_10bit());
-        assert!(Video {
+        let full = Video {
             full_chroma: true,
             ..video
+        };
+        assert_eq!(full.validate().is_ok(), codec == VideoCodec::Hevc);
+        if codec == VideoCodec::Hevc {
+            let live = LiveVideo {
+                video: full,
+                slice_rows: 0,
+            };
+            assert_eq!(LiveVideo::decode(&live.encode().unwrap()).unwrap(), live);
         }
-        .validate()
-        .is_err());
         assert!(Video {
             hdr: true,
             ten_bit: false,

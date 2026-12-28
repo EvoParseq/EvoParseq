@@ -2453,6 +2453,10 @@ impl Session {
             .map(|live| live.video)
             .ok_or_else(|| unavailable("video-request-missing"))?;
         #[cfg(evoparseq_product)]
+        if hevc.is_some_and(|h| !request.matches_samples(h.bit_depth, h.chroma)) {
+            return Err(unavailable("video-hevc-request-mismatch"));
+        }
+        #[cfg(evoparseq_product)]
         let compute = request.evohevc;
         #[cfg(not(evoparseq_product))]
         let compute = false;

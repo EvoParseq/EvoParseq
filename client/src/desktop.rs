@@ -574,6 +574,12 @@ mod tests {
                     let restored = Editor::new(&saved);
                     assert_eq!(restored.video.codec_label(), codec);
                     assert_eq!(saved.video.is_10bit(), flags & 3 != 0);
+                    let video = restored.video.video().unwrap();
+                    let depth = if flags & 3 != 0 { 10 } else { 8 };
+                    let chroma = if flags & 4 != 0 { 3 } else { 1 };
+                    assert!(video.matches_samples(depth, chroma));
+                    assert!(!video.matches_samples(18 - depth, chroma));
+                    assert!(!video.matches_samples(depth, 4 - chroma));
                     assert_eq!(restored.video.hdr, flags & 2 != 0);
                     assert_eq!(restored.video.ten_bit, flags & 1 != 0);
                     assert_eq!(restored.video.full_chroma, flags & 4 != 0);

@@ -781,7 +781,7 @@ fn p010_tries_supported_usages_in_speed_order() {
 enum InputPool {
     Managed(IMFVideoSampleAllocatorEx),
     // Synchronous NVENC unlocks and unmaps before the next capture.
-    PackedRgb(IMFSample),
+    PackedRgb(Option<IMFSample>),
 }
 
 enum Conversion {
@@ -1565,7 +1565,7 @@ impl Capture {
                     0,
                     false,
                 )?)?;
-                InputPool::PackedRgb(sample)
+                InputPool::PackedRgb(Some(sample))
             } else {
                 let allocator: IMFVideoSampleAllocatorEx = {
                     let mut raw = std::ptr::null_mut();
@@ -1971,10 +1971,22 @@ impl Capture {
                             preparing.duration_since(captured).as_micros().max(1) as u32,
                             std::sync::atomic::Ordering::Relaxed,
                         );
-                        self.retained = None;
-                        let sample = match &self.allocator {
-                            InputPool::PackedRgb(s) => s.clone(),
-                            InputPool::Managed(pool) => pool.AllocateSample()?,
+                        let sample = match &mut self.allocator {
+                            InputPool::PackedRgb(initial) => {
+                                // Move the previous lease only after blocking NVENC completion.
+                                ensure!(
+                                    self.submitted.is_empty(),
+                                    "RGB10 encoder input still pending"
+                                );
+                                initial
+                                    .take()
+                                    .or_else(|| self.retained.take().map(|(sample, _)| sample))
+                                    .context("missing RGB10 input lease")?
+                            }
+                            InputPool::Managed(pool) => {
+                                self.retained = None;
+                                pool.AllocateSample()?
+                            }
                         };
                         let buffer: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
                         let mut raw = std::ptr::null_mut();

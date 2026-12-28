@@ -890,7 +890,7 @@ pub(crate) fn render<T>(
         video.hdr,
         zero_copy,
     )?;
-    let mut decoder = Decoder::for_stream(context.clone(), config.format, video.hdr, requested);
+    let mut decoder = Decoder::for_stream(context.clone(), config.format, video, requested);
     if window.index != 0 {
         window.initial_key.store(true, Ordering::Release);
     }

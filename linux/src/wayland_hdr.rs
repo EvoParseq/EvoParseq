@@ -22,8 +22,16 @@ struct Caps {
     bt2020: bool,
     limited: bool,
     ready: bool,
+    failure: Option<u32>,
 }
 impl Caps {
+    fn description(&mut self, event: desc::Event) {
+        match event {
+            desc::Event::Ready { .. } => self.ready = true,
+            desc::Event::Failed { cause, .. } => self.failure = Some(cause.into()),
+            _ => {}
+        }
+    }
     fn supported(&self) -> bool {
         self.parametric && self.perceptual && self.pq && self.bt2020 && self.limited
     }
@@ -100,7 +108,7 @@ impl Dispatch<desc::WpImageDescriptionV1, ()> for Caps {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        state.ready = matches!(event, desc::Event::Ready { .. });
+        state.description(event);
     }
 }
 delegate_noop!(Caps:ignore params::WpImageDescriptionCreatorParamsV1);
@@ -133,7 +141,7 @@ pub(crate) fn configure(native: &Native) -> Result<Description> {
             creator.set_primaries_named(cm::Primaries::Bt2020);
             let image = creator.create(&q, ());
             let sync = queue.roundtrip(&mut caps);
-            let description = if caps.ready {
+            let description = if caps.ready && caps.failure.is_none() {
                 let target = &native.handles.surface;
                 let color = manager.get_surface(target, &q, ());
                 let yuv = representation.get_surface(target, &q, ());
@@ -145,7 +153,12 @@ pub(crate) fn configure(native: &Native) -> Result<Description> {
             };
             image.destroy();
             sync?;
-            description.ok_or_else(|| anyhow::anyhow!("Wayland PQ description unavailable"))
+            description.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "Wayland PQ description unavailable, cause {:?}",
+                    caps.failure
+                )
+            })
         })();
         representation.destroy();
         result
@@ -188,4 +201,11 @@ fn direct_hdr_requires_both_color_protocols() {
         range: Value(rs::Range::Limited),
     });
     assert!(caps.supported());
+    caps.description(desc::Event::Ready { identity: 42 });
+    assert!(caps.ready);
+    caps.description(desc::Event::Failed {
+        cause: WEnum::Unknown(123),
+        msg: String::new(),
+    });
+    assert_eq!(caps.failure, Some(123));
 }

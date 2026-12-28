@@ -348,6 +348,11 @@ pub struct Video {
     pub bitrate: u32,
 }
 impl Video {
+    /// Compare the coded samples with the requested format before presentation.
+    pub fn matches_samples(self, depth: u32, chroma: u32) -> bool {
+        depth == if self.is_10bit() { 10 } else { 8 }
+            && chroma == if self.full_chroma { 3 } else { 1 }
+    }
     pub fn is_10bit(self) -> bool {
         self.hdr || self.ten_bit
     }
