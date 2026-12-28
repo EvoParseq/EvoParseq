@@ -1,7 +1,7 @@
 //! oneVPL external decode targets. The session owns one immutable allocation;
 //! the presenter holds a separate lease until Windows releases each buffer.
 use super::*;
-use std::rc::Rc;
+use std::{cell::UnsafeCell, rc::Rc};
 use windows::Win32::Graphics::Dxgi::Common::*;
 
 type Query =
@@ -75,10 +75,10 @@ unsafe extern "C" fn alloc(
     req: *mut mfxFrameAllocRequest,
     out: *mut mfxFrameAllocResponse,
 ) -> mfxStatus {
-    let (Some(pool), Some(req), Some(out)) = (
+    let (Some(pool), Some(req), false) = (
         this.cast::<Allocation>().as_ref(),
         req.as_ref(),
-        out.as_mut(),
+        out.is_null(),
     ) else {
         return MFX_ERR_NULL_PTR;
     };
@@ -91,9 +91,12 @@ unsafe extern "C" fn alloc(
     {
         return MFX_ERR_UNSUPPORTED;
     }
-    out.AllocId = req.__bindgen_anon_1.AllocId;
-    out.mids = pool.ids.as_ptr().cast_mut();
-    out.NumFrameActual = pool.ids.len() as u16;
+    out.write(mfxFrameAllocResponse {
+        AllocId: req.__bindgen_anon_1.AllocId,
+        mids: pool.ids.as_ptr().cast_mut(),
+        NumFrameActual: pool.ids.len() as u16,
+        ..Default::default()
+    });
     MFX_ERR_NONE
 }
 unsafe extern "C" fn free(this: mfxHDL, out: *mut mfxFrameAllocResponse) -> mfxStatus {
@@ -141,7 +144,7 @@ impl Allocation {
     }
 }
 struct Work {
-    frames: Box<[mfxFrameSurface1]>,
+    frames: Box<[UnsafeCell<mfxFrameSurface1>]>,
     leases: Vec<Rc<()>>,
 }
 impl Work {
@@ -154,7 +157,7 @@ impl Work {
                     ..Default::default()
                 };
                 f.Data.MemId = id;
-                f
+                UnsafeCell::new(f)
             })
             .collect();
         Self {
@@ -162,19 +165,20 @@ impl Work {
             leases: ids.iter().map(|_| Rc::new(())).collect(),
         }
     }
-    fn available(&mut self) -> Result<*mut mfxFrameSurface1> {
+    fn available(&self) -> Result<*mut mfxFrameSurface1> {
         let index = self
             .frames
             .iter()
             .zip(&self.leases)
-            .position(|(f, l)| f.Data.Locked == 0 && Rc::strong_count(l) == 1)
+            // The serial decode worker checks Locked between synchronized calls.
+            .position(|(f, l)| unsafe { (*f.get()).Data.Locked } == 0 && Rc::strong_count(l) == 1)
             .context("no available direct target")?;
-        Ok(std::ptr::addr_of_mut!(self.frames[index]))
+        Ok(self.frames[index].get())
     }
     fn index(&self, frame: *mut mfxFrameSurface1) -> Result<usize> {
         self.frames
             .iter()
-            .position(|f| std::ptr::eq(f, frame))
+            .position(|f| std::ptr::eq(f.get(), frame))
             .context("unknown decoder output")
     }
 }
@@ -206,6 +210,20 @@ impl Pool {
             crate::direct_output::displayable_format(device, desc.Format) != Some(false),
             "unsupported display format"
         );
+        let pool = decoder
+            .external
+            .insert(Self::create(device, desc, &req, sync)?);
+        check(
+            register(decoder.session, &mut *pool.callbacks),
+            "register direct surfaces",
+        )
+    }
+    unsafe fn create(
+        device: &ID3D11Device,
+        desc: D3D11_TEXTURE2D_DESC,
+        req: &mfxFrameAllocRequest,
+        sync: Sync,
+    ) -> Result<Self> {
         let mut textures = Vec::new();
         // One displayed and one retiring target can remain owned by the compositor.
         // This is surface lifetime headroom, not a decoded-picture queue.
@@ -222,19 +240,15 @@ impl Pool {
         });
         let work = Work::new(req.Info, &allocation.ids);
         let callbacks = Box::new(allocation.callbacks());
-        let pool = decoder.external.insert(Self {
+        Ok(Self {
             allocation,
             callbacks,
             work,
             textures,
             sync,
-        });
-        check(
-            register(decoder.session, &mut *pool.callbacks),
-            "register direct surfaces",
-        )
+        })
     }
-    pub(super) fn work(&mut self) -> Result<*mut mfxFrameSurface1> {
+    pub(super) fn work(&self) -> Result<*mut mfxFrameSurface1> {
         self.work.available()
     }
     pub(super) unsafe fn finish(
@@ -358,6 +372,50 @@ mod tests {
         }
     }
     #[test]
+    fn submitted_texture_is_leased_until_presenter_release() -> Result<()> {
+        use windows::Win32::{Foundation::HMODULE, Graphics::Direct3D::D3D_DRIVER_TYPE_WARP};
+        unsafe extern "C" fn done(_: mfxSession, _: mfxSyncPoint, _: u32) -> mfxStatus {
+            MFX_ERR_NONE
+        }
+        // WARP supplies actual COM lifetimes, without pretending to support hardware decode.
+        let mut device = None;
+        unsafe {
+            D3D11CreateDevice(
+                None::<&IDXGIAdapter>,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_FLAG(0),
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )?;
+            let device = device.context("WARP device")?;
+            let req = request();
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: 16,
+                Height: 16,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                MiscFlags: 0,
+                ..descriptor(&req)?
+            };
+            let pool = Pool::create(&device, desc, &req, done)?;
+            let first = pool.work()?;
+            assert!(pool.finish(null_mut(), first, null_mut()).is_err());
+            let sync = std::ptr::dangling_mut();
+            let (texture, lease) = pool.finish(null_mut(), first, sync)?;
+            assert_eq!(texture.as_raw(), pool.allocation.ids[0]);
+            assert_ne!(pool.work()?, first);
+            drop(lease);
+            assert_eq!(pool.work()?, first);
+            (*first).Data.MemId = null_mut();
+            assert!(pool.finish(null_mut(), first, sync).is_err());
+        }
+        Ok(())
+    }
+    #[test]
     fn decoder_locks_and_compositor_leases_are_independent() {
         let mut markers = [0u32; 2];
         let ids: Vec<mfxMemId> = markers
@@ -371,7 +429,7 @@ mod tests {
         let second = work.available().unwrap();
         assert_eq!(work.index(second).unwrap(), 1);
         assert!(work.index(null_mut()).is_err());
-        work.frames[1].Data.Locked = 1;
+        work.frames[1].get_mut().Data.Locked = 1;
         assert!(work.available().is_err());
         drop(displayed);
         assert_eq!(work.available().unwrap(), first);

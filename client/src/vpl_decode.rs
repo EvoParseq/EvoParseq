@@ -181,7 +181,7 @@ impl Decoder {
         }
         let ptr = self.buffer.as_mut_ptr().cast::<u8>();
         // Each aligned block contains 32 initialized bytes. No resize until VPL returns.
-        let aligned = std::slice::from_raw_parts_mut(ptr, capacity);
+        let aligned = unsafe { std::slice::from_raw_parts_mut(ptr, capacity) };
         let grouped = if matches!(self.codec, Codec::Av1) {
             self.tiles.write_group(bytes, aligned)
         } else {
