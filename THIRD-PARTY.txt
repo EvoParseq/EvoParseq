@@ -54,7 +54,7 @@ client/THIRD_PARTY_NOTICES.md | fd4b9c4d9bd5d39e
 crates/native-encode-sys/vendor/amf/LICENSE.txt | 6e882ee48fb70343
 crates/native-encode-sys/vendor/vpl/LICENSE | 6a623ccce1d315e8
 crates/video/LICENSE-lowlat | c2131f78819d2681
-host/THIRD_PARTY_NOTICES.md | 908d8809124ac214
+host/THIRD_PARTY_NOTICES.md | a37095f9f36740c7
 linux/flatpak/CROS-CODECS-LICENSE | 019e19831893d655
 linux/flatpak/SYMPHONIA-MPL-2.0.txt | 4b89d4518bd135ab
 linux/vendor/smithay-clipboard/LICENSE | d501c719f88113ab
@@ -20547,7 +20547,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== 908d8809124ac214 ====
+==== a37095f9f36740c7 ====
 # Experimental host/client Nostr dependency notices
 
 The manually paired Nostr signaling implementation uses `nostr 0.45.10`
