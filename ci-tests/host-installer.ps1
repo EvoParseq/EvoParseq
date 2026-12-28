@@ -27,7 +27,7 @@ function Install-Msi([string]$Path, [string]$Mode, [int]$Expected = 0) {
     throw "MSI $Mode returned $($process.ExitCode), expected $Expected"
   }
 }
-function Assert-Installed {
+function Assert-Installed([switch]$LegacyFeatures) {
   foreach ($line in Get-Content (Join-Path $root 'host/drivers.sha256')) {
     $name,$hash=$line.Split(' ')
     if ((Get-FileHash (Join-Path $program $name)).Hash -ne $hash) { throw "Driver payload mismatch: $name" }
@@ -38,6 +38,22 @@ function Assert-Installed {
   }
   $registration = @(Get-ChildItem 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall' | Get-ItemProperty | Where-Object DisplayName -eq 'EvoParseq Host')
   if ($registration.Count -ne 1) { throw 'Expected one Windows Installed apps entry' }
+  $msi = New-Object -ComObject WindowsInstaller.Installer
+  try {
+    $product = $registration[0].PSChildName
+    $features = $msi.Features($product)
+    try {
+      $expectedCount = if ($LegacyFeatures) { 3 } else { 1 }
+      if ($features.Count -ne $expectedCount -or $msi.FeatureState($product,'HostFeature') -ne 3) { throw 'Unexpected host feature registration' }
+      foreach ($component in @(
+        @('VDisplay','{F4C4D423-7B7B-4A99-9421-61F9B47F0182}','rubylight_vdisplay.inf'),
+        @('VInput','{2491F6EC-CCF0-4D05-BDAA-D6365C9129A2}','rubylight_vgamepad.inf')
+      )) {
+        if ($LegacyFeatures -and $msi.FeatureState($product,$component[0]) -ne 3) { throw 'Legacy driver feature not installed' }
+        if ($msi.ComponentPath($product,$component[1]) -ine (Join-Path $program $component[2])) { throw 'Wrong registered driver key path' }
+      }
+    } finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($features) }
+  } finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($msi) }
   if ((Get-Service EvoParseqHost).Status -ne 'Running') { throw 'Service not running' }
   if ((Get-CimInstance Win32_Service -Filter "Name='EvoParseqHost'").StartMode -ne 'Manual') { throw 'Update changed the existing startup policy' }
   $rule = @(Get-NetFirewallRule -DisplayName 'EvoParseq Host - installed UDP' -ErrorAction Stop)
@@ -112,7 +128,7 @@ $script:snapshot=@(Get-ChildItem $hostProfilePath -File | ForEach-Object {
   @{Path=$_.FullName;Hash=(Get-FileHash -LiteralPath $_.FullName).Hash;Bytes=[IO.File]::ReadAllBytes($_.FullName);Log=$_.Extension -eq '.jsonl'}
 })
 Install-Msi $legacy 'i'
-Assert-Installed
+Assert-Installed -LegacyFeatures
 Assert-Preserved
 Install-Msi $first 'i'
 Assert-Installed
