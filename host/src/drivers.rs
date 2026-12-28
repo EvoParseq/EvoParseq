@@ -73,7 +73,7 @@ pub(super) fn prompt() -> Result<()> {
     unsafe {
         if ShellExecuteExW(&mut info) == 0 {
             message("Host installed. Driver setup requires administrator approval. Run Repair to retry.");
-            return Ok(());
+            anyhow::bail!("driver elevation denied");
         }
         let process = platform::Handle::new(info.hProcess)?;
         let mut exit = 0;
@@ -82,6 +82,7 @@ pub(super) fn prompt() -> Result<()> {
             || exit != 0
         {
             message("Driver setup could not finish. Run Repair to retry.");
+            anyhow::bail!("driver setup process failed");
         }
     }
     Ok(())
@@ -222,14 +223,22 @@ fn installed_version(list: &Devices, data: &SP_DEVINFO_DATA) -> Option<String> {
     }
 }
 
+fn missing_driver(status: u32, flags: u32, problem: u32) -> bool {
+    status == CR_SUCCESS
+        && flags & DN_STARTED == 0
+        && flags & DN_HAS_PROBLEM != 0
+        && matches!(problem, CM_PROB_FAILED_INSTALL | CM_PROB_NOT_CONFIGURED)
+}
+
 fn refresh(
     display: bool,
     version: Option<&str>,
+    missing: bool,
     stage: impl FnOnce() -> Result<()>,
     bind: impl FnOnce() -> Result<bool>,
 ) -> Result<bool> {
     ensure!(
-        version.and_then(parse_version).is_some(),
+        version.and_then(parse_version).is_some() || (version.is_none() && missing),
         "Cannot compare installed driver version. Check Device Manager before retrying."
     );
     if current(display, version) {
@@ -411,9 +420,19 @@ impl Package {
     ) -> Result<Install> {
         let display = self.hardware == DISPLAY.hardware;
         let version = installed_version(list, data);
+        // A registered node with a failed first install has no driver to compare.
+        // Never infer that state from an inaccessible version alone.
+        let missing = version.is_none() && {
+            let (mut flags, mut problem) = (0, 0);
+            // SAFETY: the live device list owns this devnode. Both outputs are writable.
+            let status =
+                unsafe { CM_Get_DevNode_Status(&mut flags, &mut problem, data.DevInst, 0) };
+            missing_driver(status, flags, problem)
+        };
         refresh(
             display,
             version.as_deref(),
+            missing,
             || {
                 verify(path.parent().context("missing driver directory")?, self.inf)?;
                 // SAFETY: verified, pinned package. Leave signature and publisher policy to Windows.
@@ -496,7 +515,10 @@ impl Package {
                 return Err(error.into());
             }
         }
-        self.confirm_update(reboot != 0, || installed_version(&list, &data))
+        if reboot != 0 {
+            return Ok(Install::Local(true));
+        }
+        self.confirm_update(false, || installed_version(&list, &data))
     }
 }
 // A reboot may have been required after SetupAPI returned. Recheck at every
@@ -709,7 +731,7 @@ mod tests {
             "9.0.0.0",
             "10.0.28000.2527",
         ] {
-            assert!(!refresh(true, Some(version), || panic!(), || panic!()).unwrap());
+            assert!(!refresh(true, Some(version), false, || panic!(), || panic!()).unwrap());
         }
         assert!(current(false, Some("10.0.28000.2526")));
         for v in [
@@ -721,6 +743,7 @@ mod tests {
             assert!(refresh(
                 true,
                 v,
+                false,
                 || {
                     staged.set(true);
                     Ok(())
@@ -728,9 +751,9 @@ mod tests {
                 || Ok(staged.get())
             )
             .unwrap());
-            assert!(!refresh(true, v, || Ok(()), || Ok(false)).unwrap());
-            assert!(refresh(true, v, || bail!("approval denied"), || panic!()).is_err());
-            assert!(refresh(true, v, || Ok(()), || bail!("device removed")).is_err());
+            assert!(!refresh(true, v, false, || Ok(()), || Ok(false)).unwrap());
+            assert!(refresh(true, v, false, || bail!("approval denied"), || panic!()).is_err());
+            assert!(refresh(true, v, false, || Ok(()), || bail!("device removed")).is_err());
         }
     }
     #[test]
@@ -776,13 +799,34 @@ mod tests {
         }
     }
     #[test]
+    fn repair_requires_positive_evidence_of_a_missing_driver() {
+        for problem in [CM_PROB_FAILED_INSTALL, CM_PROB_NOT_CONFIGURED] {
+            assert!(missing_driver(CR_SUCCESS, DN_HAS_PROBLEM, problem));
+            assert!(!missing_driver(CR_NO_SUCH_DEVNODE, DN_HAS_PROBLEM, problem));
+            assert!(!missing_driver(
+                CR_SUCCESS,
+                DN_STARTED | DN_HAS_PROBLEM,
+                problem
+            ));
+            assert!(!missing_driver(CR_SUCCESS, 0, problem));
+        }
+        assert!(!missing_driver(
+            CR_SUCCESS,
+            DN_HAS_PROBLEM,
+            CM_PROB_REINSTALL
+        ));
+        assert!(refresh(true, None, true, || Ok(()), || Ok(true)).unwrap());
+        assert!(refresh(false, Some("bad"), true, || panic!(), || panic!()).is_err());
+        assert!(!refresh(false, Some("9.0.0.0"), true, || panic!(), || panic!()).unwrap());
+    }
+    #[test]
     fn automatic_setup_never_downgrades_or_guesses_unknown_versions() {
         for display in [false, true] {
             for invalid in [None, Some("8.1.6"), Some("8.1.6.9000.0"), Some("8.1.6.bad")] {
-                assert!(refresh(display, invalid, || panic!(), || panic!()).is_err());
+                assert!(refresh(display, invalid, false, || panic!(), || panic!()).is_err());
             }
             for version in ["8.1.6.8658", "8.1.7.0", "9.0.0.0"] {
-                assert!(!refresh(display, Some(version), || panic!(), || panic!()).unwrap());
+                assert!(!refresh(display, Some(version), false, || panic!(), || panic!()).unwrap());
             }
         }
         assert!(!needs_setup(|p| Ok(p.health(Some("8.1.6.8658"), true))));
@@ -844,6 +888,7 @@ mod tests {
             let failure = refresh(
                 package.hardware == DISPLAY.hardware,
                 Some("7.9.6.8416"),
+                false,
                 || verify(folder, package.inf),
                 || {
                     attempted = true;
@@ -855,6 +900,7 @@ mod tests {
             let unchanged = refresh(
                 package.hardware == DISPLAY.hardware,
                 Some("8.1.6.8658"),
+                false,
                 || verify(folder, package.inf),
                 || panic!("must not rebind"),
             );

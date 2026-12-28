@@ -149,8 +149,8 @@ Add-Row Media @(1,$sequence,$null,'#payload.cab',$null,$null)
 Add-Stream Binary InstallerActions (Join-Path $bin 'evoparseq-host.exe')
 # _Streams is a built-in MSI table, not a separately created SQL table.
 Add-Stream _Streams payload.cab (Join-Path $work 'payload.cab')
-# VersionMaxInclusive + MigrateFeatures. Higher versions are detect-only.
-Add-Row Upgrade @($upgrade,$null,$Version,$null,513,'ALL','OLDPRODUCTS')
+# VersionMaxInclusive. Never migrate previously unselected driver features.
+Add-Row Upgrade @($upgrade,$null,$Version,$null,512,'ALL','OLDPRODUCTS')
 Add-Row Upgrade @($upgrade,$Version,$null,$null,2,$null,'NEWERPRODUCTS')
 Add-Row LaunchCondition @('Installed OR VersionNT64','64-bit Windows is required.')
 Add-Row LaunchCondition @('NOT NEWERPRODUCTS','A newer EvoParseq Host is already installed.')
@@ -169,7 +169,7 @@ foreach($action in @(@('RollbackProfile',$rollback,'installer rollback'),@('Prep
 # Upgrade removal follows InstallExecute, inside the rollback transaction.
 # Keep component GUIDs/key paths stable for unchanged installed resources.
 $execute=@(
-  @('FindRelatedProducts',$null,25),@('LaunchConditions',$null,100),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('MigrateFeatureStates',$null,1200),
+  @('FindRelatedProducts',$null,25),@('LaunchConditions',$null,100),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),
   @('InstallValidate',$null,1400),@('InstallInitialize',$null,1500),@('RollbackProfile','NOT UPGRADINGPRODUCTCODE',1501),@('PrepareProfile','NOT UPGRADINGPRODUCTCODE',1502),
   @('ProcessComponents',$null,1600),@('UnpublishFeatures',$null,1800),@('StopServices',$null,1900),
   @('RemoveHostRule','REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE',1910),@('DeleteServices',$null,2000),@('RemoveShortcuts',$null,3200),@('RemoveFiles',$null,3500),
@@ -185,7 +185,7 @@ Add-Row CustomAction @('CheckDrivers',66,'InstallerActions','installer driver-pr
 Add-Row InstallUISequence @('CheckDrivers','UILevel = 5 AND NOT REMOVE',1310)
 Add-Row CustomAction @('CheckDriversQuiet',($commit+64),'InstallerActions','installer drivers-quiet',$null)
 Add-Row InstallExecuteSequence @('CheckDriversQuiet','UILevel < 5 AND NOT REMOVE AND NOT UPGRADINGPRODUCTCODE',6520)
-foreach($action in @(@('FindRelatedProducts',$null,25),@('LaunchConditions',$null,100),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('MigrateFeatureStates',$null,1200),@('MaintenanceDialog','Installed',1250),@('SetupDialog','NOT Installed',1260),@('ExecuteAction',$null,1300),@('CompleteDialog',$null,-1))) { Add-Row InstallUISequence $action }
+foreach($action in @(@('FindRelatedProducts',$null,25),@('LaunchConditions',$null,100),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('MaintenanceDialog','Installed',1250),@('SetupDialog','NOT Installed',1260),@('ExecuteAction',$null,1300),@('CompleteDialog',$null,-1))) { Add-Row InstallUISequence $action }
 Add-Row TextStyle @('DefaultFont','Segoe UI',9,$null,$null)
 function Add-Text([string]$Dialog,[string]$Id,[int]$Y,[int]$Height,[string]$Text) { Add-Row Control @($Dialog,$Id,'Text',20,$Y,330,$Height,3,$null,$Text,$null,$null) }
 function Add-Button([string]$Dialog,[string]$Id,[int]$X,[int]$Y,[string]$Text,[string]$Next) { Add-Row Control @($Dialog,$Id,'PushButton',$X,$Y,70,20,3,$null,$Text,$Next,$null) }

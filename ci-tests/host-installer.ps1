@@ -54,6 +54,8 @@ function Assert-Preserved {
     } elseif ((Get-FileHash -LiteralPath $item.Path).Hash -ne $item.Hash) { throw "Persistent data changed: $([IO.Path]::GetFileName($item.Path))" }
   }
 }
+$legacy = Join-Path $env:RUNNER_TEMP 'EvoParseq-host-old-features.msi'
+& (Join-Path $root 'scripts/package-host.ps1') -Version '0.1.0' -Output $legacy
 $first = Join-Path $env:RUNNER_TEMP 'EvoParseq-host-old.msi'
 $output = Join-Path $root 'host/EvoParseqHost-win64.msi'
 $bad = Join-Path $env:RUNNER_TEMP 'EvoParseq-host-rollback.msi'
@@ -62,6 +64,22 @@ $bad = Join-Path $env:RUNNER_TEMP 'EvoParseq-host-rollback.msi'
 & (Join-Path $root 'scripts/package-host.ps1') -Version "1.0.$($BuildNumber*3+2)" -Output $bad
 # Inject a controlled failure only into a disposable test MSI, never the artifact.
 $installer = New-Object -ComObject WindowsInstaller.Installer
+# Model the previous MSI with both driver features installed, using the
+# original component GUIDs. Only change the disposable predecessor database.
+$db = $installer.OpenDatabase($legacy, 1)
+foreach ($id in 'VDisplay','VInput') {
+  foreach ($sql in @(
+    "INSERT INTO Feature (Feature, Title, Display, Level, Attributes) VALUES ('$id', '$id', 2, 1, 0)",
+    "DELETE FROM FeatureComponents WHERE Component_ = '$id'",
+    "INSERT INTO FeatureComponents (Feature_, Component_) VALUES ('$id', '$id')"
+  )) {
+    $view=$db.OpenView($sql)
+    try { $view.Execute(); $view.Close() }
+    finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($view) }
+  }
+}
+$db.Commit()
+[Runtime.InteropServices.Marshal]::FinalReleaseComObject($db) | Out-Null
 $db = $installer.OpenDatabase($bad, 1)
 foreach ($sql in @(
   "INSERT INTO CustomAction (Action, Type, Source, Target) VALUES ('TestFailure', 3074, 'InstallerActions', 'installer invalid-ci-fixture')",
@@ -93,8 +111,10 @@ $policy | ConvertTo-Json | Set-Content $policyPath
 $script:snapshot=@(Get-ChildItem $hostProfilePath -File | ForEach-Object {
   @{Path=$_.FullName;Hash=(Get-FileHash -LiteralPath $_.FullName).Hash;Bytes=[IO.File]::ReadAllBytes($_.FullName);Log=$_.Extension -eq '.jsonl'}
 })
+Install-Msi $legacy 'i'
+Assert-Installed
+Assert-Preserved
 Install-Msi $first 'i'
-
 Assert-Installed
 Assert-Preserved
 # Repair must restore a missing driver package on the disposable runner.
