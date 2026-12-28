@@ -84,8 +84,9 @@ pub(super) fn install(choice: &str) -> Result<()> {
     let _pin = platform::protected_directory(folder, super::installer::PROGRAM_ACL)?;
     for package in selected(choice)? {
         match package.install(folder) {
-            Ok(true) => message("Windows requires a restart to finish driver installation."),
-            Ok(false) => {}
+            Ok(Install::Local(true)) => message("Windows requires a restart to finish driver installation."),
+            Ok(Install::Local(false)) => {}
+            Ok(Install::Shared) => message(&format!("{} is already provided by another installer. EvoParseq will use that device and leave it installed on removal.",package.name)),
             Err(error) => {
                 let name = package.name;
                 message(&format!(
@@ -115,6 +116,16 @@ fn matches_id(ids: &[u16], wanted: &str) -> bool {
         .take_while(|id| !id.is_empty())
         .any(|id| String::from_utf16_lossy(id).eq_ignore_ascii_case(wanted))
 }
+#[derive(Debug, PartialEq, Eq)]
+enum Install {
+    Local(bool),
+    Shared,
+}
+fn shared_device(display: bool, version: Option<&str>, started: bool) -> Result<Install> {
+    ensure!(started && current(display,version),"Shared Rubylight device unavailable or outdated. Enable or update it with its original installer first.");
+    Ok(Install::Shared)
+}
+
 const BUNDLED: [u16; 4] = [8, 1, 6, 8658];
 fn parse_version(text: &str) -> Option<[u16; 4]> {
     let mut fields = text.split('.');
@@ -246,7 +257,7 @@ impl Package {
             }
         }
     }
-    fn update(self, list: &Devices, data: &SP_DEVINFO_DATA, path: &Path) -> Result<bool> {
+    fn update(self, list: &Devices, data: &SP_DEVINFO_DATA, path: &Path) -> Result<Install> {
         let mut id = [0u16; 256];
         // SAFETY: the device list owns data, id is sized in UTF-16 units.
         unsafe {
@@ -262,11 +273,14 @@ impl Package {
         let version = installed_version(list, data);
         if !matches_id(&id, self.instance) {
             // A second device makes the single control interface ambiguous. Only its owner may update it.
-            ensure!(
-                current(display, version.as_deref()),
-                "Shared Rubylight device. Update it with its original installer first."
+            let (mut status, mut problem) = (0, 0);
+            // SAFETY: status and problem are writable and the node belongs to this list.
+            let cr = unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, data.DevInst, 0) };
+            return shared_device(
+                display,
+                version.as_deref(),
+                cr == CR_SUCCESS && status & DN_STARTED != 0,
             );
-            return Ok(false);
         }
         refresh(
             display,
@@ -303,8 +317,9 @@ impl Package {
                 Ok(reboot != 0)
             },
         )
+        .map(Install::Local)
     }
-    fn install(self, folder: &Path) -> Result<bool> {
+    fn install(self, folder: &Path) -> Result<Install> {
         let list = self.devices()?;
         let existing = self.existing(&list, None)?;
         let path = folder.join(self.inf);
@@ -350,7 +365,7 @@ impl Package {
                 return Err(error.into());
             }
         }
-        Ok(reboot != 0)
+        Ok(Install::Local(reboot != 0))
     }
 }
 pub(super) fn uninstall() -> Result<()> {
@@ -403,6 +418,19 @@ fn verify(folder: &Path, inf: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shared_install_is_explicit_and_needs_a_started_compatible_device() {
+        for display in [false, true] {
+            assert_eq!(
+                shared_device(display, Some("8.1.6.8658"), true).unwrap(),
+                Install::Shared
+            );
+            assert!(shared_device(display, Some("8.1.6.8658"), false).is_err());
+            assert!(shared_device(display, None, true).is_err());
+            assert!(shared_device(display, Some("7.9.6.8416"), true).is_err());
+        }
+        assert!(shared_device(true, Some("10.0.28000.2526"), true).is_err());
+    }
     #[test]
     fn inspect_unregistered_fixture_without_changing_installed_devices() {
         // A private in-memory SetupAPI set. Never register or install the fixture.
