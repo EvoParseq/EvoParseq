@@ -104,7 +104,6 @@ pub enum Message {
     Display(String),
     Route(String),
     Tailcat(bool),
-    TailcatOnly(bool),
     PortMapping(bool),
     #[cfg(target_os = "linux")]
     ScanSupport(network::ScanSupport),
@@ -670,7 +669,6 @@ impl App {
             &message,
             Message::Route(_)
                 | Message::Tailcat(_)
-                | Message::TailcatOnly(_)
                 | Message::PortMapping(_)
                 | Message::Turn(_)
                 | Message::KeyId(_)
@@ -1324,11 +1322,6 @@ impl App {
             Message::Tailcat(on) => {
                 if !self.busy() {
                     self.edit.network.use_tailcat(on);
-                }
-            }
-            Message::TailcatOnly(on) => {
-                if !self.busy() {
-                    self.edit.network.force_tailcat(on);
                 }
             }
             Message::Route(label) => {

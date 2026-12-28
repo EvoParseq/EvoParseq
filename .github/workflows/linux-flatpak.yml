@@ -56,9 +56,6 @@ jobs:
           cd "$stage"
           rustfmt --edition 2024 --config skip_children=true --check linux/src/*.rs linux/src/video_vulkan/*.rs linux/tests/*.rs
           cargo vendor --manifest-path linux/Cargo.toml --locked --versioned-dirs .cargo-vendor > .cargo/config.toml
-          if [[ "$GITHUB_REF" == refs/pull/114/merge ]]; then
-            printf '\n[env]\nEVOPARSEQ_TAILCAT_TEST = "1"\n' >> .cargo/config.toml
-          fi
       - name: Build pinned Tailcat C ABI
         shell: bash
         run: |

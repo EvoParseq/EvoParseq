@@ -578,6 +578,14 @@ impl IcePath {
         )
     }
 }
+/// Local discovery evidence only. Never used to select a transport or bitrate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TailcatStatus {
+    pub method: &'static str,
+    pub detail_label: &'static str,
+    pub detail: String,
+    pub updated: std::time::Instant,
+}
 #[derive(Default)]
 pub struct Panel {
     pub pads: Mutex<crate::gamepad::Pads>,
@@ -607,6 +615,7 @@ pub struct Panel {
     pub cursor_image: Mutex<Option<(u32, crate::cursor_image::Image)>>,
     pub cursor_ack: std::sync::atomic::AtomicU32,
     pub route: Mutex<String>,
+    pub tailcat: Mutex<Option<TailcatStatus>>,
     pub ice: Mutex<Option<IcePath>>,
     /// Local address of the authenticated media path, never serialized or logged.
     #[cfg(all(target_os = "linux", feature = "linux-client"))]

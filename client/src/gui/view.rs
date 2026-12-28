@@ -953,12 +953,6 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
         toggler(draft.route.tailcat())
             .label("Use Tailcat")
             .on_toggle_maybe(enabled.then_some(Message::Tailcat)),
-        column![].extend(evoparseq_core::route::TAILCAT_TEST.then(|| {
-            toggler(draft.route == crate::network::Route::TailcatOnly)
-                .label("Tailcat only")
-                .on_toggle_maybe((enabled && draft.route.tailcat()).then_some(Message::TailcatOnly))
-                .into()
-        })),
         subtitle(draft.route.explanation(), p),
         row![
             text("Connection route").size(14),

@@ -287,7 +287,33 @@ fn stats_groups_at(
             .map(|v| format!("{:.2}", v.latest_ms))
     };
     let route = panel.route.lock().unwrap().clone();
-    let ice = *panel.ice.lock().unwrap();
+    let (method, detail) = if route == "Tailcat" {
+        let status = panel.tailcat.lock().unwrap();
+        match status.as_ref() {
+            Some(s)
+                if now.saturating_duration_since(s.updated) < std::time::Duration::from_secs(3) =>
+            {
+                (
+                    Some(s.method.to_owned()),
+                    metric(s.detail_label, Some(s.detail.clone()), ""),
+                )
+            }
+            Some(_) => (
+                Some("Unknown".into()),
+                metric("Probe", Some("Stale".into()), ""),
+            ),
+            None => (
+                Some("Unknown".into()),
+                metric("Probe", Some("No result".into()), ""),
+            ),
+        }
+    } else {
+        let ice = *panel.ice.lock().unwrap();
+        (
+            ice.map(|p| p.method(host.and_then(|s| s.host_probe)).into()),
+            metric("ICE pair", ice.map(|p| p.pair()), ""),
+        )
+    };
     let gpu = host.and_then(|h| h.encoder).and_then(|luid| {
         panel
             .gpus
@@ -310,12 +336,8 @@ fn stats_groups_at(
             process: None,
             values: vec![
                 metric("Route", (!route.is_empty()).then_some(route), ""),
-                metric(
-                    "Method",
-                    ice.map(|p| p.method(host.and_then(|s| s.host_probe)).into()),
-                    "",
-                ),
-                metric("ICE pair", ice.map(|p| p.pair()), ""),
+                metric("Method", method, ""),
+                detail,
                 metric(
                     if applied.is_some_and(|v| v.video.evohevc) {
                         "Pacing target"
@@ -707,6 +729,34 @@ mod tests {
         assert_eq!(value("A/V alignment (queue)"), "N/A");
         panel.change(|s| s.audio = false);
         assert_eq!(value("Received bitrate"), "N/A");
+    }
+    #[test]
+    fn route_card_uses_only_the_active_carrier_and_expires_old_evidence() {
+        let panel = evoparseq_core::control::Panel::default();
+        let now = std::time::Instant::now();
+        *panel.route.lock().unwrap() = "Tailcat".into();
+        let rows = |at| stats_groups_at(&panel, None, None, at).remove(0).values;
+        assert_eq!(rows(now)[1].value, "Unknown");
+        *panel.tailcat.lock().unwrap() = Some(evoparseq_core::control::TailcatStatus {
+            method: "DERP",
+            detail_label: "DERP region",
+            detail: "FRA".into(),
+            updated: now,
+        });
+        let v = rows(now);
+        assert_eq!(v[0].value, "Tailcat");
+        assert_eq!(v[1].value, "DERP");
+        assert_eq!(v[2].label, "DERP region");
+        assert_eq!(v[2].value, "FRA");
+        assert_eq!(
+            rows(now + std::time::Duration::from_secs(3))[1].value,
+            "Unknown"
+        );
+        *panel.route.lock().unwrap() = "Direct".into();
+        let v = rows(now);
+        assert_eq!(v[0].value, "Direct");
+        assert_eq!(v[1].value, "N/A");
+        assert_eq!(v[2].label, "ICE pair");
     }
     #[test]
     fn card_metrics_keep_unknowns_units_and_requested_vs_effective_status() {

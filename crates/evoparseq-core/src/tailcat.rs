@@ -187,16 +187,28 @@ impl Api {
     }
 }
 impl Handle {
+    #[cfg(any(feature = "host-capture", test))]
     fn json(&self, call: Info, deadline: &Handle) -> Result<Value> {
+        self.query_json(call, deadline).map_err(anyhow::Error::msg)
+    }
+    fn query_json(&self, call: Info, deadline: &Handle) -> Result<Value, &'static str> {
         let mut out = null_mut();
         // SAFETY: caller owns returned string and releases it in the same runtime.
         unsafe {
             let status = call(self.1, deadline.1, &mut out, null_mut());
-            ensure!(!out.is_null(), "Tailcat query failed ({status})");
-            let value = serde_json::from_slice(CStr::from_ptr(out).to_bytes());
-            (self.0.free)(out.cast());
-            ensure!(status == 0, "Tailcat query failed ({status})");
-            value.context("invalid Tailcat response")
+            let value = if out.is_null() {
+                Err("empty_response")
+            } else {
+                let value = serde_json::from_slice(CStr::from_ptr(out).to_bytes());
+                (self.0.free)(out.cast());
+                value.map_err(|_| "invalid_json")
+            };
+            match status {
+                0 => value,
+                TIMEOUT => Err("timeout"),
+                4 => Err("cancelled"),
+                _ => Err("query_failed"),
+            }
         }
     }
     fn open(&self, call: Open) -> Result<Handle> {
@@ -627,6 +639,10 @@ pub(crate) mod tests {
         let text = match id {
             1 => c"{\"address\":\"fixture\"}",
             2 => c"{\"endpoint\":\"\"}",
+            8 => return TIMEOUT,
+            9 => return 4,
+            10 => c"bad json",
+            11 => return 0,
             _ => return 1,
         };
         unsafe { *out = text.to_owned().into_raw() };
@@ -743,6 +759,14 @@ pub(crate) mod tests {
         assert!(connect(&MOCK, "wrong").is_err());
         let token = MOCK.deadline(10).unwrap();
         assert!(token.json(info, &token).is_err());
+        for (id, reason) in [
+            (8, "timeout"),
+            (9, "cancelled"),
+            (10, "invalid_json"),
+            (11, "empty_response"),
+        ] {
+            assert_eq!(Handle(&MOCK, id).query_json(info, &token), Err(reason));
+        }
         assert!(token.open(open).is_err());
     }
     #[tokio::test]

@@ -265,7 +265,9 @@ async fn receive_attempts(
                 signaling.local().send(&Signal::new(id,Body::Answer{description:local})?).await?;
                 active=Some(endpoint.authenticate(raw.clone(),&description,true,Instant::now()).await?);
                 plan.selected(attempt)?;
-                if let Some(p)=sink.panel(){
+                let panel=sink.panel();
+                if let Some(p)=&panel{
+                    *p.tailcat.lock().unwrap()=None;
                     p.negotiate_displays(agreed.features.contains(&crate::negotiation::FEATURE_DISPLAYS));
                     p.absolute.store(agreed.features.contains(&crate::negotiation::FEATURE_ABSOLUTE),Ordering::Relaxed);
                     *p.ice.lock().unwrap()=None;
@@ -273,7 +275,7 @@ async fn receive_attempts(
                 }
                 let link=crate::link::monitor::Monitor::new(None,&agreed.features);
                 let conn=active.as_ref().unwrap();
-                tokio::select!{result=crate::tailcat::path::observe(&raw,conn,agreed.features.contains(&crate::tailcat::path::FEATURE))=>result,result=receive_monitored(conn,sink,agreed.max_datagram,settings.video.codec,link)=>result,_=maintain_tailcat(&mut signaling)=>bail!("signaling stopped")}
+                tokio::select!{result=crate::tailcat::path::observe(&raw,conn,panel.as_deref(),agreed.features.contains(&crate::tailcat::path::FEATURE))=>result,result=receive_monitored(conn,sink,agreed.max_datagram,settings.video.codec,link)=>result,_=maintain_tailcat(&mut signaling)=>bail!("signaling stopped")}
             }=>result};
             if let Some(connection) = active {
                 let _ = connection.close().await;
@@ -335,7 +337,7 @@ async fn receive_attempts(
             }
             println!("Authenticated EvoParseq {}; route={}",settings.video.codec.label(),endpoint.selected_route().unwrap_or("Unknown"));
             let path=endpoint.report_selection(attempt);
-            if let Some(p)=sink.panel(){*p.ice.lock().unwrap()=path;*p.route.lock().unwrap()=format!("{} ({attempt:?})",endpoint.selected_route().unwrap_or("Unknown"));}
+            if let Some(p)=sink.panel(){*p.tailcat.lock().unwrap()=None;*p.ice.lock().unwrap()=path;*p.route.lock().unwrap()=format!("{} ({attempt:?})",endpoint.selected_route().unwrap_or("Unknown"));}
 
             let media_ip=endpoint.media_ip();
             #[cfg(all(target_os="linux",feature="linux-client"))]

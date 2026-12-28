@@ -36,18 +36,126 @@ impl Lease {
         self.now() < self.until.load(Ordering::Acquire)
     }
 }
-fn query(flow: Arc<Flow>) -> &'static str {
+use crate::control::{Panel, TailcatStatus};
+const BUDGET_MS: u64 = 300;
+const INTERVAL: Duration = Duration::from_millis(750);
+struct Probe {
+    path: &'static str,
+    region: Option<String>,
+    reason: &'static str,
+}
+impl Probe {
+    fn parse(value: &serde_json::Value) -> Self {
+        let path = probe_route(value);
+        let region = if path == "derp" {
+            value["derp_region_code"]
+                .as_str()
+                .filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+                .map(str::to_ascii_uppercase)
+                .or_else(|| value["derp_region_id"].as_u64().map(|n| format!("#{n}")))
+        } else {
+            None
+        };
+        Self {
+            path,
+            region,
+            reason: if path == "unknown" {
+                "no_evidence"
+            } else {
+                "ok"
+            },
+        }
+    }
+    fn failed(reason: &'static str) -> Self {
+        Self {
+            path: "unknown",
+            region: None,
+            reason,
+        }
+    }
+}
+fn query(flow: Arc<Flow>, limit: u64) -> Probe {
     let owner = &flow._owner;
     let api = owner.0;
-    let probe = api
-        .deadline(300)
-        .and_then(|token| owner.json(api.probe, &token));
-    probe.as_ref().map_or("unknown", probe_route)
+    match api
+        .deadline(limit as i64)
+        .map_err(|_| "token_failed")
+        .and_then(|token| owner.query_json(api.probe, &token))
+    {
+        Ok(v) => Probe::parse(&v),
+        Err(reason) => Probe::failed(reason),
+    }
 }
-// Piggyback on authenticated session lifetime, never block the media reader.
+#[derive(Default)]
+struct History {
+    last: Option<(&'static str, Instant)>,
+    previous_direct: bool,
+    failures: u32,
+    deadline_ms: u64,
+}
+impl History {
+    fn deadline(&self) -> u64 {
+        self.deadline_ms.clamp(BUDGET_MS, 1000)
+    }
+    fn record(&mut self, probe: &Probe, elapsed: u64, now: Instant) -> TailcatStatus {
+        let known = probe.path != "unknown";
+        if known {
+            self.failures = 0;
+            // Keep headroom on slow links, decay gradually after transient delays.
+            self.deadline_ms = (self.deadline() * 3 / 4)
+                .max(elapsed.saturating_mul(2))
+                .clamp(BUDGET_MS, 1000);
+        } else {
+            self.failures = self.failures.saturating_add(1);
+            if probe.reason == "timeout" {
+                self.deadline_ms = (self.deadline() * 2).min(1000);
+            }
+        }
+        let direct = probe.path == "direct";
+        let confirmed = match probe.path {
+            "direct" if self.previous_direct => Some("Direct"),
+            "derp" => Some("DERP"),
+            _ => None,
+        };
+        self.previous_direct = direct;
+        if let Some(method) = confirmed {
+            self.last = Some((method, now));
+        }
+        let recent = self
+            .last
+            .filter(|(_, t)| now.saturating_duration_since(*t) < Duration::from_secs(3));
+        let (method, detail_label, detail) = match (confirmed, recent) {
+            (Some(method), _) => match &probe.region {
+                Some(region) => (method, "DERP region", region.clone()),
+                None => (method, "Probe time", format!("{elapsed} ms")),
+            },
+            (None, _) if direct => ("Checking…", "Candidate", "Direct".into()),
+            (None, Some((last, _))) if self.failures < 3 => {
+                ("Checking…", "Last confirmed", last.into())
+            }
+            _ => ("Unknown", "Missed probes", self.failures.to_string()),
+        };
+        TailcatStatus {
+            method,
+            detail_label,
+            detail,
+            updated: now,
+        }
+    }
+}
+fn budget_path(probe: &Probe, elapsed: Duration) -> &'static str {
+    if elapsed <= Duration::from_millis(BUDGET_MS) {
+        probe.path
+    } else {
+        "unknown"
+    }
+}
+// A slow discovery result may inform the overlay, never renew the rate lease.
+// Use the existing sleep interval for late replies, without issuing a second ping.
 pub(crate) async fn observe(
     socket: &Socket,
     conn: &dtls::conn::DTLSConn,
+    panel: Option<&Panel>,
     enabled: bool,
 ) -> Result<()> {
     if !enabled {
@@ -55,28 +163,60 @@ pub(crate) async fn observe(
     }
     let mut sequence = 0u32;
     let mut previous = "";
+    let mut history = History::default();
+    let mut last_log = None;
     loop {
         let flow = socket
             .probe
             .clone()
             .ok_or_else(|| anyhow::anyhow!("missing Tailcat peer"))?;
-        let path = tokio::task::spawn_blocking(move || query(flow))
+        let limit = history.deadline();
+        let start = Instant::now();
+        let mut job = tokio::task::spawn_blocking(move || {
+            let probe = query(flow, limit);
+            (probe, start.elapsed())
+        });
+        let early = tokio::time::timeout(Duration::from_millis(BUDGET_MS), &mut job)
             .await
-            .unwrap_or("unknown");
+            .ok();
+        let path = early
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .map_or("unknown", |(p, ms)| budget_path(p, *ms));
         let direct = path == "direct" && previous == "direct";
         socket.lease.update(direct);
-        if path != previous || sequence.is_multiple_of(10) {
-            log::info!(target:crate::diagnostics::TARGET,"tailcat_probe_route={path} direct_budget={direct}");
-        }
         let state = match path {
             "direct" if direct => 2,
             "derp" => 1,
             _ => 0,
         };
         crate::services::send(conn, Channel::Feedback, sequence, &[b'T', b'C', 1, state]).await?;
+        let next = tokio::time::Instant::now() + INTERVAL;
+        let result = match early {
+            Some(result) => result,
+            None => job.await,
+        };
+        let (probe, elapsed) =
+            result.unwrap_or_else(|_| (Probe::failed("worker_failed"), start.elapsed()));
+        let ms = elapsed.as_millis() as u64;
+        let status = history.record(&probe, ms, start + elapsed);
+        let key = (
+            probe.path,
+            probe.region.clone(),
+            probe.reason,
+            status.method,
+            direct,
+        );
+        if last_log.as_ref() != Some(&key) || sequence.is_multiple_of(10) {
+            log::info!(target:crate::diagnostics::TARGET,"tailcat_probe_route={} direct_budget={direct} method={} region={} probe_ms={ms} timeout_ms={limit} reason={} misses={} last_confirmed={}",probe.path,status.method,probe.region.as_deref().unwrap_or("-"),probe.reason,history.failures,history.last.map_or("none",|v|v.0));
+            last_log = Some(key);
+        }
+        if let Some(p) = panel {
+            *p.tailcat.lock().unwrap() = Some(status);
+        }
         previous = path;
         sequence = sequence.wrapping_add(1);
-        tokio::time::sleep(Duration::from_millis(750)).await;
+        tokio::time::sleep_until(next).await;
     }
 }
 
@@ -124,6 +264,47 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn evidence_is_bounded_and_late_diagnostics_cannot_unlock_direct() {
+        use serde_json::json;
+        let mut h = History::default();
+        let now = Instant::now();
+        let derp = Probe::parse(&json!({"derp_region_id":5,"derp_region_code":"fra"}));
+        let direct = Probe::parse(&json!({"endpoint":"private","derp_region_id":5}));
+        let error = Probe::failed("timeout");
+        assert_eq!(h.deadline(), 300);
+        assert_eq!(h.record(&direct, 10, now).method, "Checking…");
+        assert_eq!(h.record(&direct, 10, now).method, "Direct");
+        let s = h.record(&derp, 100, now);
+        assert_eq!((s.method, s.detail.as_str()), ("DERP", "FRA"));
+        let s = h.record(&error, 300, now);
+        assert_eq!((s.method, s.detail.as_str()), ("Checking…", "DERP"));
+        assert_eq!(h.deadline(), 600);
+        assert_eq!(h.record(&error, 600, now).method, "Checking…");
+        assert_eq!(h.deadline(), 1000);
+        assert_eq!(h.record(&error, 1000, now).method, "Unknown");
+        assert_eq!(h.record(&direct, 400, now).method, "Checking…");
+        assert_eq!(h.record(&direct, 420, now).method, "Direct");
+        assert_eq!(h.deadline(), 840);
+        assert_eq!(budget_path(&direct, Duration::from_millis(300)), "direct");
+        assert_eq!(budget_path(&direct, Duration::from_millis(301)), "unknown");
+        assert_eq!(
+            h.record(&error, 300, now + Duration::from_secs(3)).method,
+            "Unknown"
+        );
+        assert_eq!(
+            h.record(&direct, 1, now + Duration::from_secs(4)).method,
+            "Checking…"
+        );
+        assert_eq!(
+            Probe::parse(&json!({"derp_region_id":5,"derp_region_code":"bad\nvalue"}))
+                .region
+                .as_deref(),
+            Some("#5")
+        );
+        assert_eq!(Probe::parse(&json!({})).reason, "no_evidence");
+        assert!(direct.region.is_none());
+    }
     #[test]
     fn only_fresh_negotiated_reports_can_raise_the_ceiling() {
         let mut p = Policy {

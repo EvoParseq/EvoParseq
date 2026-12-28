@@ -21,36 +21,23 @@ pub enum Route {
     TurnTls,
     #[serde(alias = "automatic-tailcat")]
     DirectThenTailcat,
-    #[serde(skip)]
-    TailcatOnly,
 }
 impl Route {
-    const ALL_LABELS: [&'static str; 6] = [
+    pub const LABELS: &'static [&'static str] = &[
         "Automatic (direct preferred)",
         "TURN: UDP",
         "TURN: TCP",
         "TURN: TLS",
         "Direct + Tailcat",
-        "Tailcat only",
     ];
-    pub const LABELS: &'static [&'static str] = if evoparseq_core::route::TAILCAT_TEST {
-        &Self::ALL_LABELS
-    } else {
-        Self::ALL_LABELS.split_at(5).0
-    };
     pub fn tailcat(self) -> bool {
-        matches!(self, Self::DirectThenTailcat | Self::TailcatOnly)
-    }
-    fn test_only(&self) -> bool {
-        *self == Self::TailcatOnly
+        self == Self::DirectThenTailcat
     }
     pub fn automatic(self) -> bool {
         matches!(self, Self::Automatic | Self::DirectThenTailcat)
     }
     pub fn explanation(self) -> &'static str {
-        if self.test_only() {
-            "Test only until restart. ICE and Cloudflare TURN are skipped. DERP and unknown paths are limited to 5 Mbps."
-        } else if self == Self::DirectThenTailcat {
+        if self.tailcat() {
             "Direct first, then Tailcat. Cloudflare TURN is skipped. DERP and unknown paths are limited to 5 Mbps."
         } else if self == Self::Automatic {
             "Direct preferred on LAN, VPN and Internet; optional Cloudflare TURN fallback."
@@ -65,7 +52,6 @@ impl Route {
             2 => Ok(Self::TurnTcp),
             3 => Ok(Self::TurnTls),
             4 => Ok(Self::DirectThenTailcat),
-            5 if evoparseq_core::route::TAILCAT_TEST => Ok(Self::TailcatOnly),
             _ => bail!("Select a valid connection route"),
         }
     }
@@ -76,7 +62,6 @@ impl Route {
             Self::TurnTcp => 2,
             Self::TurnTls => 3,
             Self::DirectThenTailcat => 4,
-            Self::TailcatOnly => 5,
         }
     }
     pub fn mode(self) -> &'static str {
@@ -86,15 +71,14 @@ impl Route {
             Self::TurnTcp => "turn-tcp",
             Self::TurnTls => "turn-tls",
             Self::DirectThenTailcat => "direct-then-tailcat",
-            Self::TailcatOnly => "tailcat-only",
         }
     }
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
-    // Keep saved profiles compatible with release builds.
-    #[serde(skip_serializing_if = "Route::test_only")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_route: Option<Route>,
     pub route: Route,
     pub enabled: bool,
     pub port_mapping: bool,
@@ -113,6 +97,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            previous_route: None,
             route: Route::Automatic,
             enabled: false,
             port_mapping: false,
@@ -145,7 +130,7 @@ impl Settings {
             "Cloudflare settings exceed limits"
         );
         ensure!(
-            self.route.automatic() || self.route.test_only() || self.enabled,
+            self.route.automatic() || self.enabled,
             "TURN-only mode requires Cloudflare TURN to be enabled"
         );
         if self.turn_active() {
@@ -174,6 +159,7 @@ impl Settings {
         protect: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
     ) -> Result<Self> {
         let mut next = Self {
+            previous_route: draft.route.tailcat().then_some(draft.normal),
             route: draft.route,
             enabled: draft.enabled,
             port_mapping: draft.port_mapping,
@@ -235,19 +221,13 @@ impl Draft {
             self.route = self.normal;
         }
     }
-    pub fn force_tailcat(&mut self, active: bool) {
-        if self.route.tailcat() && evoparseq_core::route::TAILCAT_TEST {
-            self.route = if active {
-                Route::TailcatOnly
-            } else {
-                Route::DirectThenTailcat
-            };
-        }
-    }
     pub fn new(settings: &Settings) -> Self {
         Self {
             normal: if settings.route.tailcat() {
-                Route::Automatic
+                settings
+                    .previous_route
+                    .filter(|r| !r.tailcat())
+                    .unwrap_or_default()
             } else {
                 settings.route
             },
@@ -658,8 +638,11 @@ mod tests {
         d.enabled = true;
         d.use_tailcat(true);
         assert!(d.route == Route::DirectThenTailcat);
-        d.force_tailcat(true);
-        assert_eq!(d.route.test_only(), evoparseq_core::route::TAILCAT_TEST);
+        let saved = Settings::default().updated(d, |_| unreachable!()).unwrap();
+        let data = serde_json::to_string(&saved).unwrap();
+        let saved: Settings = serde_json::from_str(&data).unwrap();
+        let mut d = Draft::new(&saved);
+        assert!(d.route.tailcat() && !saved.turn_active());
         d.use_tailcat(false);
         assert!(d.route == Route::TurnTcp && d.enabled);
         let s = Settings {
@@ -684,23 +667,12 @@ mod tests {
             assert!(!route.mode().is_empty());
         }
         assert!(Route::from_index(Route::LABELS.len()).is_err());
-        assert_eq!(
-            Route::from_index(5).is_ok(),
-            evoparseq_core::route::TAILCAT_TEST
-        );
-        let forced = Settings {
-            route: Route::TailcatOnly,
-            ..Settings::default()
-        };
-        forced.validate().unwrap();
-        let data = serde_json::to_string(&forced).unwrap();
-        assert!(!data.contains("tailcat-only"));
-        assert!(serde_json::from_str::<Settings>(&data).unwrap().route == Route::Automatic);
+        assert!(Route::from_index(5).is_err());
         let cfg: evoparseq_core::config::Settings = serde_json::from_value(
-            serde_json::json!({"identity":"unused","peer":"unused","route":forced.route.mode()}),
+            serde_json::json!({"identity":"unused","peer":"unused","route":"tailcat-only"}),
         )
         .unwrap();
-        assert_eq!(cfg.mode().is_ok(), evoparseq_core::route::TAILCAT_TEST);
+        assert!(cfg.mode().is_err());
         for route in [Route::TurnUdp, Route::TurnTcp, Route::TurnTls] {
             let mut next = empty.clone();
             next.route = route;
