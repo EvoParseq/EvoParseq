@@ -586,7 +586,7 @@ pub type RelayNodes = std::collections::HashMap<u64, Vec<String>>;
 #[derive(Default)]
 pub struct RelayDirectory {
     pub nodes: std::sync::OnceLock<RelayNodes>,
-    pub started: std::sync::OnceLock<()>,
+    pub retry_after: Mutex<Option<std::time::Instant>>,
     pub names: std::sync::OnceLock<std::collections::HashMap<u64, String>>,
 }
 /// Local discovery evidence only. Never used to select a transport or bitrate.

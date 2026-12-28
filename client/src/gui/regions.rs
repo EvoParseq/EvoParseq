@@ -81,46 +81,56 @@ async fn fetch() -> Option<Directory> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn pending(panel: &Panel) -> Option<Arc<RelayDirectory>> {
-    panel.tailcat.lock().unwrap().as_ref()?.region_id?;
+fn pending(panel: &Panel, now: std::time::Instant) -> Option<Arc<RelayDirectory>> {
     let directory = panel.tailcat_directory.lock().unwrap().clone()?;
+    if directory.names.get().is_some() {
+        return None;
+    }
     directory.nodes.get()?;
-    directory.started.set(()).ok()?;
+    let updated = {
+        let status = panel.tailcat.lock().unwrap();
+        let sample = status.as_ref()?;
+        sample.region_id?;
+        sample.updated
+    };
+    if now.saturating_duration_since(updated) >= Duration::from_secs(3) {
+        return None;
+    }
+    {
+        let mut next = directory.retry_after.lock().unwrap();
+        if next.is_some_and(|t| now < t) {
+            return None;
+        }
+        // Both intervals exceed the five-second HTTP timeout. Reuse the UI tick,
+        // so no timer or background retry runs when Stats is closed.
+        let delay = if next.is_none() { 10 } else { 300 };
+        *next = Some(now + Duration::from_secs(delay));
+    }
     Some(directory)
 }
 
-// Only the desktop executor waits for metadata. One delayed retry on a transient
-// failure, cancelled automatically if this session's directory is gone.
+// Only the desktop executor waits for metadata.
 pub(super) fn refresh(panel: &Panel) -> iced::Task<super::app::Message> {
-    let Some(directory) = pending(panel) else {
+    let Some(directory) = pending(panel, std::time::Instant::now()) else {
         return iced::Task::none();
     };
     let weak = Arc::downgrade(&directory);
     iced::Task::perform(
         async move {
-            for attempt in 0..2 {
-                if attempt != 0 {
-                    tokio::time::sleep(Duration::from_secs(10)).await;
-                }
-                if weak.strong_count() == 0 {
-                    return;
-                }
-                let Some(map) = fetch().await else {
-                    continue;
-                };
-                let Some(directory) = weak.upgrade() else {
-                    return;
-                };
-                let Some(nodes) = directory.nodes.get() else {
-                    return;
-                };
-                let names = nodes
-                    .iter()
-                    .filter_map(|(&id, hosts)| Some((id, map.lookup(hosts)?)))
-                    .collect();
-                let _ = directory.names.set(names);
+            let Some(map) = fetch().await else {
                 return;
-            }
+            };
+            let Some(directory) = weak.upgrade() else {
+                return;
+            };
+            let Some(nodes) = directory.nodes.get() else {
+                return;
+            };
+            let names = nodes
+                .iter()
+                .filter_map(|(&id, hosts)| Some((id, map.lookup(hosts)?)))
+                .collect();
+            let _ = directory.names.set(names);
         },
         |()| super::app::Message::Tick,
     )
@@ -152,7 +162,8 @@ mod tests {
         assert!(map.lookup(&hosts).is_none());
     }
     #[test]
-    fn lookup_only_starts_once_for_an_observed_relay() {
+    fn lookup_backs_off_until_fresh_evidence_and_resets_per_session() {
+        let now = std::time::Instant::now();
         let panel = Panel::default();
         let directory = Arc::new(RelayDirectory::default());
         directory
@@ -160,23 +171,31 @@ mod tests {
             .set([(1, vec!["example".into()])].into())
             .unwrap();
         *panel.tailcat_directory.lock().unwrap() = Some(directory.clone());
-        assert!(pending(&panel).is_none());
+        assert!(pending(&panel, now).is_none());
         *panel.tailcat.lock().unwrap() = Some(evoparseq_core::control::TailcatStatus {
             method: "DERP",
             region_id: Some(1),
             detail_label: "DERP region",
             detail: "#1".into(),
-            updated: std::time::Instant::now(),
+            updated: now,
         });
-        let old = pending(&panel).unwrap();
-        assert!(pending(&panel).is_none());
+        let old = pending(&panel, now).unwrap();
+        assert!(pending(&panel, now).is_none());
+        let after = |s| now + Duration::from_secs(s);
+        assert!(pending(&panel, after(10)).is_none());
+        panel.tailcat.lock().unwrap().as_mut().unwrap().updated = after(10);
+        assert!(pending(&panel, after(10)).is_some());
+        panel.tailcat.lock().unwrap().as_mut().unwrap().updated = after(309);
+        assert!(pending(&panel, after(309)).is_none());
+        assert!(pending(&panel, after(310)).is_some());
+        panel.tailcat.lock().unwrap().as_mut().unwrap().updated = now;
         let next = Arc::new(RelayDirectory::default());
         *panel.tailcat_directory.lock().unwrap() = Some(next.clone());
         old.names.set([(1, "Old".into())].into()).unwrap();
-        assert!(pending(&panel).is_none());
+        assert!(pending(&panel, now).is_none());
         next.nodes
             .set([(1, vec!["different".into()])].into())
             .unwrap();
-        assert!(pending(&panel).unwrap().names.get().is_none());
+        assert!(pending(&panel, now).unwrap().names.get().is_none());
     }
 }
