@@ -133,7 +133,10 @@ fn serve(mut peer: UnixStream, accept: bool) {
                     return;
                 }
             }
-            (c, 0) if c == color => return,
+            (c, 0) if c == color => {
+                assert_eq!(assigned, [true; 2]);
+                return;
+            }
             (i, 0) if i == image || i == representation || i == yuv => {}
             other => panic!("unexpected request {other:?}"),
         }
@@ -145,15 +148,19 @@ fn pq_description_is_assigned_only_after_ready() {
     for accept in [true, false] {
         let (client, server) = UnixStream::pair().unwrap();
         let worker = std::thread::spawn(move || serve(server, accept));
-        let connection = Connection::from_socket(client).unwrap();
-        let (globals, queue) = registry_queue_init::<Caps>(&connection).unwrap();
-        let compositor: wl_compositor::WlCompositor =
-            globals.bind(&queue.handle(), 1..=1, ()).unwrap();
-        let surface = compositor.create_surface(&queue.handle(), ());
-        let result = configure_surface(&connection, &surface);
-        assert_eq!(result.is_ok(), accept);
-        drop(result);
-        connection.flush().unwrap();
+        let (configured, flushed) = {
+            let connection = Connection::from_socket(client).unwrap();
+            let (globals, queue) = registry_queue_init::<Caps>(&connection).unwrap();
+            let compositor: wl_compositor::WlCompositor =
+                globals.bind(&queue.handle(), 1..=1, ()).unwrap();
+            let surface = compositor.create_surface(&queue.handle(), ());
+            let result = configure_surface(&connection, &surface);
+            let configured = result.is_ok();
+            drop(result);
+            (configured, connection.flush())
+        };
         worker.join().unwrap();
+        flushed.unwrap();
+        assert_eq!(configured, accept);
     }
 }
