@@ -70,7 +70,7 @@ fn route_id(attempt: Attempt) -> u8 {
         Attempt::TurnUdp => 1,
         Attempt::TurnTcp => 2,
         Attempt::TurnTls => 3,
-        Attempt::Tailcat => 4,
+        Attempt::Tailcat => crate::route::TAILCAT_ID,
     }
 }
 #[cfg(any(feature = "host-capture", test))]
@@ -80,7 +80,7 @@ fn route(value: u8) -> Result<Attempt> {
         1 => Ok(Attempt::TurnUdp),
         2 => Ok(Attempt::TurnTcp),
         3 => Ok(Attempt::TurnTls),
-        4 => Ok(Attempt::Tailcat),
+        crate::route::TAILCAT_ID => Ok(Attempt::Tailcat),
         _ => bail!("unknown route"),
     }
 }
@@ -292,7 +292,14 @@ async fn receive_attempts(
         let mut signaling = SessionInbox::new(mailbox);
         let result = tokio::select! {result=&mut stop=>result,result=async {
             let mut gathering=match started {Some(g)=>g,None=>endpoint.start_gathering()?};
-            let mut local=step("ice_initial_candidates",gathering.initial(&endpoint)).await?;
+            let mut local=match step("ice_initial_candidates",gathering.initial(&endpoint)).await{
+                Err(error) if plan.allows(Attempt::Tailcat) && (error.is::<crate::transport::NoCandidates>()||error.is::<Unreachable>())=>{
+                    // Release the host's outstanding answer wait before the next request.
+                    signaling.local().send(&Signal::new(id.clone(),Body::Unavailable)?).await?;
+                    return Err(Unreachable.into());
+                }
+                other=>other?,
+            };
             gathering.ready(&endpoint,&mut local,Some((&description.candidates,received)));
             let local_candidates=local.candidates.clone();
             step("nostr_answer_publish",signaling.local().send(&Signal::new(id.clone(),Body::Answer {description:local})?)).await?;

@@ -168,7 +168,7 @@ impl Signal {
                 stream,
             } => {
                 validate_instance(host_instance)?;
-                ensure!(*route <= 4, "unknown route");
+                ensure!(*route <= crate::route::TAILCAT_ID, "unknown route");
                 stream.validate()?;
             }
             Body::Offer { description } => {

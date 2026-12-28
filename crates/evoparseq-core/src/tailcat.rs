@@ -148,7 +148,7 @@ impl Listener {
     }
     pub async fn accept(self) -> Result<Arc<Socket>> {
         let flow = tokio::task::spawn_blocking(move || self.accept_one()).await??;
-        Socket::start(flow)
+        Socket::start(flow, true)
     }
     fn accept_one(self) -> Result<Flow> {
         let api = self.server.0;
@@ -184,7 +184,10 @@ fn connect(api: &'static Api, address: &str) -> Result<Flow> {
     })
 }
 pub(super) async fn dial(address: String) -> Result<Arc<Socket>> {
-    Socket::start(tokio::task::spawn_blocking(move || connect(load()?, &address)).await??)
+    Socket::start(
+        tokio::task::spawn_blocking(move || connect(load()?, &address)).await??,
+        false,
+    )
 }
 
 // Count encrypted DTLS bytes, including repairs, audio and controls. Retain
@@ -194,10 +197,12 @@ struct Budget {
     tick: u64,
     buckets: [usize; 101],
     total: usize,
+    limit: usize,
 }
 impl Budget {
-    fn new() -> Self {
+    fn new(limit: usize) -> Self {
         Self {
+            limit,
             epoch: Instant::now(),
             tick: 0,
             buckets: [0; 101],
@@ -212,7 +217,7 @@ impl Budget {
             self.tick = self.tick.max(tick.saturating_sub(101)) + 1;
             self.total -= std::mem::take(&mut self.buckets[(self.tick % 101) as usize]);
         }
-        if bytes > 625_000 - self.total {
+        if bytes > self.limit - self.total {
             return false;
         }
         self.buckets[(tick % 101) as usize] += bytes;
@@ -279,17 +284,29 @@ impl Flow {
         Ok(())
     }
 }
+struct Write {
+    packet: Datagram,
+    done: tokio::sync::oneshot::Sender<Io<usize>>,
+}
+fn allowance(host: bool) -> usize {
+    // Reserve 500 kbps for input, feedback and client control traffic.
+    if host {
+        562_500
+    } else {
+        62_500
+    }
+}
 pub(super) struct Socket {
-    flow: Arc<Flow>,
+    writer: mpsc::Sender<Write>,
     rx: Mutex<mpsc::Receiver<Datagram>>,
-    budget: Mutex<Budget>,
+
     closed: tokio::sync::watch::Sender<bool>,
 }
 fn closed() -> Error {
     Error::Other("Tailcat UDP flow closed".into())
 }
 impl Socket {
-    fn start(flow: Flow) -> Result<Arc<Self>> {
+    fn start(flow: Flow, host: bool) -> Result<Arc<Self>> {
         let flow = Arc::new(flow);
         let reader = flow.clone();
         let (tx, rx) = mpsc::channel(1);
@@ -300,11 +317,31 @@ impl Socket {
             .spawn(move || {
                 let _ = reader.read_loop(tx);
             })?;
+        // One synchronous writer owns the rolling meter. Await each completion
+        // before DTLS submits the next datagram. No per-packet task spawning.
+        let (writer, mut jobs) = mpsc::channel::<Write>(1);
+        let (closed_tx, closed_rx) = tokio::sync::watch::channel(false);
+        std::thread::Builder::new().name("tailcat-tx".into()).spawn(move||{
+            let mut budget=Budget::new(allowance(host));
+            let mut dropped=0u64;
+            while let Some(Write{packet,done})=jobs.blocking_recv(){
+                if *closed_rx.borrow(){break;}
+                if done.is_closed(){continue;}
+                let result=if budget.charge(packet.size){
+                    flow.send(&packet.bytes[..packet.size]).map(|()|packet.size).map_err(|_|closed())
+                }else{
+                    // Model an outbound UDP drop instead of delaying live video.
+                    dropped=dropped.saturating_add(1);
+                    if dropped.is_power_of_two(){log::warn!(target:crate::diagnostics::TARGET,"tailcat_rate_drops={dropped}");}
+                    Ok(packet.size)
+                };
+                let _=done.send(result);
+            }
+        })?;
         Ok(Arc::new(Self {
-            flow,
+            writer,
             rx: Mutex::new(rx),
-            budget: Mutex::new(Budget::new()),
-            closed: tokio::sync::watch::channel(false).0,
+            closed: closed_tx,
         }))
     }
 }
@@ -334,11 +371,15 @@ impl webrtc_util::Conn for Socket {
         if buf.len() > MTU {
             return Err(Error::Other("oversized Tailcat UDP datagram".into()));
         }
-        let mut budget = self.budget.lock().await;
-        if budget.charge(buf.len()) {
-            self.flow.send(buf).map_err(|_| closed())?;
-        }
-        Ok(buf.len())
+        let slot = self.writer.reserve().await.map_err(|_| closed())?;
+        let (done, result) = tokio::sync::oneshot::channel();
+        let mut packet = Datagram {
+            bytes: [0; MTU],
+            size: buf.len(),
+        };
+        packet.bytes[..buf.len()].copy_from_slice(buf);
+        slot.send(Write { packet, done });
+        result.await.map_err(|_| closed())?
     }
     async fn send_to(&self, _: &[u8], _: SocketAddr) -> Io<usize> {
         Err(closed())
@@ -372,7 +413,8 @@ mod tests {
     use webrtc_util::Conn;
     #[test]
     fn encrypted_bytes_stay_below_cap_across_second_boundaries() {
-        let mut budget = Budget::new();
+        assert_eq!(allowance(true) + allowance(false), 625_000);
+        let mut budget = Budget::new(625_000);
         assert!(budget.admit(99, 625_000));
         assert!(!budget.admit(100, 1));
         assert!(!budget.admit(199, 1));
@@ -533,7 +575,7 @@ mod tests {
         let ap = Peer::parse(&a.public.to_string())?;
         client.secure(Some(&Arc::new(Protection {
             identity: a.into(),
-            peer: b.public,
+            peer: b.public.clone(),
         })))?;
         server.secure(Some(&Arc::new(Protection {
             identity: b.into(),
@@ -563,7 +605,7 @@ mod tests {
         let mut mixed = offer.clone();
         mixed.candidates.push("unexpected".into());
         assert!(mixed.validate().is_err());
-        let tx = Socket::start(connect(&MOCK, &address)?)?;
+        let tx = Socket::start(connect(&MOCK, &address)?, false)?;
         let rx = listener.accept().await?;
         let addr = "127.0.0.1:1234".parse()?;
         assert!(tx.connect(addr).await.is_err());

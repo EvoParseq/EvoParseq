@@ -88,5 +88,5 @@ signaling. Both peers contact Tailcat's default DERP infrastructure, which
 can observe network addresses, timing and traffic volume. The session still
 requires EvoParseq peer authentication and DTLS. No Tailcat keys are saved.
 A probe cannot guarantee the route of subsequent packets. Both direct and
-relayed Tailcat sessions limit outgoing DTLS datagrams to 5 Mbps per sender.
+relayed Tailcat sessions limit outgoing DTLS datagrams to 5 Mbps combined (4.5 Mbps host, 0.5 Mbps client).
 Lower-layer encapsulation and Tailcat's own control traffic are outside this meter.

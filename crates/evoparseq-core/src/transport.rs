@@ -221,10 +221,9 @@ impl Gathering {
                 if !snapshot.candidates.is_empty() {
                     return endpoint.describe(snapshot.candidates).await;
                 }
-                ensure!(
-                    !snapshot.complete,
-                    "ICE gathering completed without local candidates"
-                );
+                if snapshot.complete {
+                    return Err(anyhow::Error::new(NoCandidates));
+                }
                 self.changed().await?;
             }
         })
@@ -232,6 +231,14 @@ impl Gathering {
         .map_err(|_| Unreachable)?
     }
 }
+#[derive(Debug)]
+pub(crate) struct NoCandidates;
+impl std::fmt::Display for NoCandidates {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ICE gathering completed without local candidates")
+    }
+}
+impl std::error::Error for NoCandidates {}
 #[derive(Debug)]
 pub struct Unreachable;
 impl std::fmt::Display for Unreachable {

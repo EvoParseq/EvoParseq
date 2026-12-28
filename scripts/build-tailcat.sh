@@ -17,4 +17,21 @@ esac
 export CGO_ENABLED=1 CC=gcc GOTOOLCHAIN=go1.27.4
 go build -mod=readonly -trimpath -tags "$(tr -d '\r\n' <build-tags.txt)" -buildmode=c-shared -o "$name" ./cmd/libtailcat
 test -s "$name"
+python - "$name" <<'PY'
+import ctypes as c
+from pathlib import Path
+import sys
+lib = c.CDLL(str(Path(sys.argv[1]).resolve()))
+if lib.tc_abi_version() != 1:
+    raise RuntimeError("Unsupported Tailcat ABI")
+for fn in ("token_new", "close", "free", "client_new", "server_new",
+           "server_listen", "listener_accept", "client_dial", "info",
+           "client_disco_ping", "conn_read", "conn_write"):
+    getattr(lib, "tc_" + fn)
+handle = c.c_uint64()
+if lib.tc_server_new(b"{}", c.byref(handle), None) or not handle.value:
+    raise RuntimeError("Tailcat server creation failed")
+if lib.tc_close(handle, None):
+    raise RuntimeError("Tailcat server cleanup failed")
+PY
 cp "$name" "$GITHUB_WORKSPACE/$name"

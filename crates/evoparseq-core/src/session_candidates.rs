@@ -70,6 +70,7 @@ pub(crate) async fn answer(
         loop {
             match mailbox.receive(Some(id)).await?.body {
                 Body::Answer { description } => return Ok((description, pending)),
+                Body::Unavailable => return Err(crate::transport::Unreachable.into()),
                 Body::Candidates { snapshot } => {
                     if pending.as_ref().is_none_or(|old| {
                         snapshot.candidates.len() > old.candidates.len()

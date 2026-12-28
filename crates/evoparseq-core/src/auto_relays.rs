@@ -305,8 +305,14 @@ impl Inbox {
             )
             .await?;
         }
+        // The optional Tailcat listener has an eight-second startup deadline.
+        let wait = if route == crate::route::TAILCAT_ID {
+            10
+        } else {
+            4
+        };
         let result = self
-            .retry_offer(id, route, stream, Duration::from_secs(4))
+            .retry_offer(id, route, stream, Duration::from_secs(wait))
             .await;
         if let Self::Automatic(m) = self {
             m.startup_probes = JoinSet::new();

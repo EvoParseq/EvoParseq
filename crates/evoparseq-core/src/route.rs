@@ -1,5 +1,6 @@
 //! Initial-route policy for the new host only. Does not touch client transports.
 use anyhow::{ensure, Result};
+pub(crate) const TAILCAT_ID: u8 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
