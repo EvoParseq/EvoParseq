@@ -20,6 +20,7 @@ impl MouseButton {
     pub(super) const ALL: [Self; 3] = [Self::Left, Self::Right, Self::Middle];
 }
 pub(super) trait Mouse {
+    fn move_physical(&mut self, x: i32, y: i32) -> Result<()>;
     fn move_abs(&mut self, x: u16, y: u16) -> Result<()>;
     fn move_rel(&mut self, x: i32, y: i32) -> Result<()>;
     fn button(&mut self, b: MouseButton, down: bool) -> Result<()>;
@@ -170,6 +171,15 @@ impl Endpoint {
     }
 }
 impl Mouse for Endpoint {
+    fn move_physical(&mut self, x: i32, y: i32) -> Result<()> {
+        // The HID absolute report has no virtual-desktop selector.
+        super::in_physical_coordinates(|| {
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::SetPhysicalCursorPos(x, y)?;
+            }
+            Ok(())
+        })
+    }
     fn move_abs(&mut self, x: u16, y: u16) -> Result<()> {
         self.submit(absolute(x, y))
     }

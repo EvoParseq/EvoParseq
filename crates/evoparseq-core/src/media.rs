@@ -39,6 +39,7 @@ pub trait Source {
 }
 #[derive(Debug)]
 pub struct Frame {
+    pub output_index: usize,
     pub ready_at: Option<std::time::Instant>,
     pub timestamp_us: Option<u64>,
     pub bytes: Vec<u8>,
@@ -108,6 +109,9 @@ pub struct Meters {
     pub slice_rows: AtomicU32,
     pub encoder: Option<crate::connection_settings::GpuPreference>,
     pub active_gpu: std::sync::Mutex<Option<u64>>,
+    pub companions: std::sync::Mutex<Vec<Arc<Meters>>>,
+    pub pointer_output: std::sync::atomic::AtomicU8,
+    pub requested_group: std::sync::atomic::AtomicU8,
     pub output: std::sync::Mutex<Option<[i32; 4]>>,
     pub desired: std::sync::atomic::AtomicU8,
     pub active: std::sync::atomic::AtomicU8,
@@ -186,6 +190,16 @@ impl CaptureProgress {
     }
 }
 pub struct Worker {
+    #[cfg(any(feature = "host-capture", test))]
+    pub(crate) extra: Vec<Worker>,
+    #[cfg(any(feature = "host-capture", test))]
+    pub(crate) continuation: Option<usize>,
+    #[cfg(any(feature = "host-capture", test))]
+    generations: [u32; 3],
+    #[cfg(any(feature = "host-capture", test))]
+    combined: u32,
+    #[cfg(any(test, all(feature = "host-capture", feature = "devices")))]
+    group_mode: Option<u8>,
     pub host_probe: Option<bool>,
     pub permissions: crate::control::Permissions,
     pub meters: Arc<Meters>,
@@ -223,6 +237,100 @@ fn full_slot_wakes_on_consume_or_close() {
         if !close {
             assert_eq!(rx.blocking_recv(), Some(2));
         }
+    }
+}
+#[cfg(any(feature = "host-capture", test))]
+impl Worker {
+    #[cfg(any(test, all(feature = "host-capture", feature = "devices")))]
+    pub(crate) fn resize_group(
+        &mut self,
+        mode: u8,
+        video: crate::config::Video,
+        rate: u32,
+        mut open: impl FnMut(crate::config::Stream) -> Self,
+    ) {
+        let count = crate::control::display_count(mode) - 1;
+        // Called on every idle turn. Preserve an unchanged group, but reset the
+        // reference epoch even for a same-size explicit display mode change.
+        let previous = self.group_mode.replace(mode);
+        if self.extra.len() == count && previous.is_none_or(|old| old == mode) {
+            return;
+        }
+        self.extra.truncate(count);
+        while self.extra.len() < count {
+            self.extra.push(open(crate::config::Stream {
+                display: 2,
+                video,
+                slice_rows: self.meters.slice_rows.load(Ordering::Relaxed),
+                encoder: self.meters.encoder.clone(),
+                port_mapping: false,
+            }));
+        }
+        if usize::from(self.meters.pointer_output.load(Ordering::Acquire)) > count {
+            self.meters.pointer_output.store(0, Ordering::Release);
+        }
+        self.generations.fill(0);
+        self.combined = self.combined.wrapping_add(1);
+        self.continuation = None;
+        *self.meters.companions.lock().unwrap() =
+            self.extra.iter().map(|w| w.meters.clone()).collect();
+        self.set_rate(rate);
+        self.refresh_all();
+    }
+    pub(crate) fn set_rate(&self, rate: u32) {
+        let each = (rate / (1 + self.extra.len() as u32)).max(1);
+        for w in std::iter::once(self).chain(&self.extra) {
+            w.bitrate.store(each, Ordering::Relaxed);
+        }
+    }
+    pub(crate) fn refresh_all(&self) {
+        self.force.store(true, Ordering::Release);
+        for w in &self.extra {
+            if self.meters.av1_full.load(Ordering::Acquire) {
+                w.meters.av1_full.store(true, Ordering::Release);
+            }
+            w.force.store(true, Ordering::Release);
+        }
+    }
+    pub(crate) async fn receive(&mut self) -> Option<Result<Frame>> {
+        let (index, next) = if let Some(i) = self.continuation {
+            let stream = if i == 0 {
+                &mut self.frames
+            } else {
+                &mut self.extra[i - 1].frames
+            };
+            (i, stream.recv().await)
+        } else {
+            match self.extra.as_mut_slice() {
+                [] => (0, self.frames.recv().await),
+                [b] => tokio::select! {a=self.frames.recv()=>(0,a),b=b.frames.recv()=>(1,b)},
+                [b, c] => {
+                    tokio::select! {a=self.frames.recv()=>(0,a),b=b.frames.recv()=>(1,b),c=c.frames.recv()=>(2,c)}
+                }
+                _ => unreachable!("three display limit"),
+            }
+        };
+        let mut frame = match next? {
+            Ok(f) => f,
+            Err(e) => return Some(Err(e)),
+        };
+
+        self.continuation = matches!(
+            crate::subframe::flags(&frame.bytes),
+            Ok(Some((_, false, _)))
+        )
+        .then_some(index);
+        if self.extra.is_empty() && self.combined == self.generations[0] {
+            self.combined = frame.generation;
+            self.generations[0] = frame.generation;
+        } else if self.generations[index] != frame.generation {
+            self.generations[index] = frame.generation;
+            self.combined = self.combined.wrapping_add(1);
+            self.refresh_all();
+        }
+        frame.output_index = index;
+        frame.generation = self.combined;
+        Some(Ok(frame))
     }
 }
 impl Worker {
@@ -341,6 +449,7 @@ impl Worker {
                         if tx
                             .blocking_send(Ok(Frame {
                                 ready_at: (runtime.is_some() && log::log_enabled!(target:crate::diagnostics::TARGET,log::Level::Info)).then(std::time::Instant::now),
+                                output_index: 0,
                                 timestamp_us: source.timestamp_us(),
                                 bytes,
                                 configuration: current,
@@ -362,6 +471,16 @@ impl Worker {
             }
         });
         Self {
+            #[cfg(any(feature = "host-capture", test))]
+            extra: Vec::new(),
+            #[cfg(any(feature = "host-capture", test))]
+            continuation: None,
+            #[cfg(any(feature = "host-capture", test))]
+            generations: [0; 3],
+            #[cfg(any(feature = "host-capture", test))]
+            combined: 0,
+            #[cfg(any(test, all(feature = "host-capture", feature = "devices")))]
+            group_mode: None,
             host_probe: None,
             permissions: Default::default(),
             meters: Default::default(),
@@ -668,6 +787,61 @@ mod tests {
     impl Drop for Saturating {
         fn drop(&mut self) {
             self.dropped.store(true, Ordering::Relaxed);
+        }
+    }
+    #[tokio::test]
+    async fn resizing_resets_each_reference_and_preserves_budget() {
+        let create = || {
+            let mut worker = Worker::spawn(|| {
+                Ok(Saturating {
+                    produced: Default::default(),
+                    dropped: Default::default(),
+                })
+            });
+            // Isolate rate commands from the background consumer.
+            worker.bitrate = Default::default();
+            worker
+        };
+        let mut group = create();
+        assert_eq!(group.receive().await.unwrap().unwrap().output_index, 0);
+        group.resize_group(0, Default::default(), 60_000_000, |_| panic!());
+        group.generations[0] = 42;
+        group.continuation = Some(0);
+        let epoch = group.combined;
+        group.resize_group(2, Default::default(), 60_000_000, |_| {
+            panic!("single screen")
+        });
+        assert_eq!(group.combined, epoch.wrapping_add(1));
+        assert_eq!(group.generations, [0; 3]);
+        assert!(group.continuation.is_none());
+        group.resize_group(2, Default::default(), 60_000_000, |_| panic!());
+        assert_eq!(group.combined, epoch.wrapping_add(1));
+        for (mode, n) in [(4, 2), (5, 3), (4, 2), (2, 1), (5, 3)] {
+            let before = group.combined;
+            group.generations.fill(7);
+            group.meters.av1_full.store(true, Ordering::Relaxed);
+            group.resize_group(mode, Default::default(), 60_000_000, |request| {
+                assert_eq!(request.display, 2);
+                assert!(!request.port_mapping);
+                create()
+            });
+            group.resize_group(mode, Default::default(), 60_000_000, |_| {
+                panic!("reopened unchanged display")
+            });
+            assert_eq!(group.generations, [0; 3]);
+            assert_eq!(group.combined, before + 1);
+            assert_eq!(group.meters.companions.lock().unwrap().len(), n - 1);
+            for w in std::iter::once(&group).chain(&group.extra) {
+                assert_eq!(w.bitrate.load(Ordering::Relaxed), 60_000_000 / n as u32);
+                assert!(w.meters.av1_full.load(Ordering::Relaxed));
+            }
+            for index in 0..n {
+                group.continuation = Some(index);
+                let frame = group.receive().await.unwrap().unwrap();
+                assert_eq!(frame.output_index, index);
+                assert_eq!(frame.generation, before + 1);
+            }
+            assert!(group.receive().await.unwrap().unwrap().output_index < n);
         }
     }
     #[test]

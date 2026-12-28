@@ -410,6 +410,37 @@ mod tests {
         assert!(book.validate().is_err());
     }
     #[test]
+    fn host_book_preserves_the_direct_surface_preference_between_desktop_builds() {
+        let dir = Directory::new();
+        let path = dir.0.join("hosts.json");
+        let mut book = Book::default();
+        book.add(Host::new("PC", &Keys::generate().public_key().to_hex()).unwrap())
+            .unwrap();
+        let mut saved = serde_json::to_value(&book).unwrap();
+        saved.as_object_mut().unwrap().remove("zero_copy");
+        let load = |value: &serde_json::Value| {
+            std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
+            Book::load(&path)
+        };
+        assert!(!load(&saved).unwrap().zero_copy);
+        for enabled in [true, false] {
+            saved["zero_copy"] = serde_json::json!(enabled);
+            let mut loaded = load(&saved).unwrap();
+            assert_eq!(loaded.hosts, book.hosts);
+            loaded.defaults.display = 5;
+            loaded.save(&path).unwrap();
+            let reopened = Book::load(&path).unwrap();
+            assert_eq!(reopened.zero_copy, enabled);
+            assert_eq!(reopened.hosts, book.hosts);
+            assert_eq!(reopened.defaults.display, 5);
+        }
+        saved["zero_copy"] = serde_json::json!("yes");
+        assert!(load(&saved).is_err());
+        saved["zero_copy"] = serde_json::json!(true);
+        saved["unknown_setting"] = serde_json::json!(false);
+        assert!(load(&saved).is_err());
+    }
+    #[test]
     fn public_book_roundtrip_is_bounded_and_keeps_identity_out_of_storage() {
         let dir = Directory::new();
         let path = dir.0.join("hosts.json");

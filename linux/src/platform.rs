@@ -101,6 +101,11 @@ pub fn open_release_url(url: &str) -> Result<()> {
     Ok(())
 }
 pub struct Window {
+    pub index: usize,
+    pub zero_copy: bool,
+    children: [Mutex<Option<Arc<Window>>>; 2],
+    pub initial_key: AtomicBool,
+    pub next_key: Mutex<Option<std::time::Instant>>,
     pub loading: crate::stream_loading::Loading,
     pub layout: Mutex<crate::stream_layout::Layout>,
     parent: Mutex<Option<Result<crate::stream::wayland::Parent>>>,
@@ -123,6 +128,11 @@ pub struct Window {
 impl Window {
     pub(crate) fn new(panel: Arc<Panel>) -> Self {
         Window {
+            index: 0,
+            zero_copy: false,
+            children: Default::default(),
+            initial_key: Default::default(),
+            next_key: Default::default(),
             loading: crate::stream_loading::Loading::new(std::time::Instant::now()),
             panel,
             layout: Default::default(),
@@ -143,6 +153,20 @@ impl Window {
             automatic_input: AtomicBool::new(true),
             controls: Default::default(),
             released_input: Default::default(),
+        }
+    }
+    pub fn child(&self, index: usize) -> Option<Arc<Self>> {
+        let slot = self.children.get(index.checked_sub(1)?)?;
+        if !self.panel.multiple_displays.load(Ordering::Acquire) {
+            return None;
+        }
+        slot.lock().unwrap().clone()
+    }
+    pub fn count(&self) -> usize {
+        if self.panel.multiple_displays.load(Ordering::Acquire) {
+            evoparseq_core::control::display_count(self.panel.state().display)
+        } else {
+            1
         }
     }
     pub fn toggle_input(&self) {
@@ -175,7 +199,11 @@ impl Window {
         self.wake.notify_one();
     }
     pub fn controller_active(&self) -> bool {
-        self.focused.load(Ordering::Acquire)
+        (self.focused.load(Ordering::Acquire)
+            || (1..self.count()).any(|i| {
+                self.child(i)
+                    .is_some_and(|w| w.focused.load(Ordering::Acquire))
+            }))
             && !self.closing.load(Ordering::Acquire)
             && self.released_input.lock().unwrap().is_none()
             && self.panel.state().input != 0
@@ -234,7 +262,14 @@ impl Window {
         self.stop.notify_one();
     }
 }
+struct Extra {
+    id: iced::window::Id,
+    window: Arc<Window>,
+    worker: std::thread::JoinHandle<Result<()>>,
+}
 pub struct Session {
+    extra: [Option<Extra>; 2],
+    gpu: Option<GpuPreference>,
     scan_guard: crate::bgscan::Guard,
     pub load: crate::process_load::Sampler,
     pub window: Arc<Window>,
@@ -244,6 +279,8 @@ impl Session {
     #[cfg(test)]
     pub fn fixture() -> Self {
         Self {
+            extra: Default::default(),
+            gpu: None,
             scan_guard: crate::bgscan::Guard::new(false),
             window: Arc::new(Window::new(Default::default())),
             load: Default::default(),
@@ -264,20 +301,119 @@ impl Session {
             video: settings.video,
             slice_rows: settings.slice_rows,
         })?;
-        let window = Arc::new(Window::new(panel));
+        let mut primary = Window::new(panel);
+        primary.zero_copy = zero_copy;
+        let window = Arc::new(primary);
         let scan_guard = crate::bgscan::Guard::new(network.wifi_guard_enabled());
+        let gpu = decoder.clone();
         let owner = std::thread::Builder::new()
             .name("evoparseq-wayland".into())
             .spawn({
                 let window = window.clone();
-                move || crate::stream::run(window, settings, network, turn, decoder, zero_copy)
+                move || crate::stream::run(window, settings, network, turn, decoder)
             })?;
         Ok(Self {
+            extra: Default::default(),
+            gpu,
             scan_guard,
             window,
             load: Default::default(),
             owner: Some(owner),
         })
+    }
+    pub fn secondary(&self, id: iced::window::Id) -> Option<&Arc<Window>> {
+        self.extra
+            .iter()
+            .flatten()
+            .find(|e| e.id == id)
+            .map(|e| &e.window)
+    }
+    pub fn ids(&self) -> impl Iterator<Item = iced::window::Id> + '_ {
+        self.extra.iter().flatten().map(|e| e.id)
+    }
+    pub fn reduce(&self, index: usize) {
+        // The wire layout always retains a contiguous prefix. Removing display
+        // two therefore also retires display three, never the primary.
+        self.window.panel.change(|s| {
+            if evoparseq_core::control::display_count(s.display) > index {
+                s.display = if index == 2 { 4 } else { 2 };
+            }
+        });
+    }
+    pub fn reconcile(
+        &mut self,
+        mut open: impl FnMut() -> iced::window::Id,
+        mut close: impl FnMut(iced::window::Id),
+    ) -> Result<()> {
+        for index in 1..=2 {
+            let count = self.window.count();
+            let slot = &mut self.extra[index - 1];
+            if let Some(extra) = slot {
+                if index >= count || self.window.closing.load(Ordering::Acquire) {
+                    if !extra.window.closing.load(Ordering::Acquire) {
+                        extra.window.request_stop();
+                    }
+                }
+                if extra.worker.is_finished() {
+                    let old = slot.take().unwrap();
+                    self.window.children[index - 1].lock().unwrap().take();
+                    close(old.id);
+                    let result = old
+                        .worker
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("Display worker stopped unexpectedly"))
+                        .and_then(|r| r);
+                    if let Err(error) = result {
+                        self.reduce(index);
+                        crate::event_log::record(
+                            "WARN",
+                            "secondary_display_failed",
+                            serde_json::json!({"display_index":index}),
+                        );
+                        if self.window.zero_copy && index < count {
+                            self.window.request_stop();
+                            return Err(error);
+                        }
+                    }
+                } else if extra.window.controls() != self.window.controls() {
+                    *extra.window.controls.lock().unwrap() = self.window.controls();
+                    extra.window.refresh_capture();
+                }
+            } else if index < count && !self.window.closing.load(Ordering::Acquire) {
+                let video = self
+                    .window
+                    .panel
+                    .video
+                    .lock()
+                    .unwrap()
+                    .context("missing display format")?
+                    .video;
+                let gpu = self.gpu.clone();
+                let mut child = Window::new(self.window.panel.clone());
+                child.index = index;
+                child.zero_copy = self.window.zero_copy;
+                *child.controls.get_mut().unwrap() = self.window.controls();
+                let window = Arc::new(child);
+                let primary = self.window.clone();
+                let output = window.clone();
+                let worker = std::thread::Builder::new()
+                    .name(format!("evoparseq-display-{index}"))
+                    .spawn(move || {
+                        crate::stream::render(output.clone(), video, gpu, || {
+                            if !output.closing.load(Ordering::Acquire) {
+                                *primary.children[index - 1].lock().unwrap() = Some(output);
+                            }
+                            Ok(())
+                        })
+                    })?;
+                *slot = Some(Extra {
+                    id: open(),
+                    window,
+                    worker,
+                });
+            }
+        }
+        Ok(())
     }
     pub fn finished(&mut self) -> Option<Result<(), String>> {
         if !self.owner.as_ref()?.is_finished() {
@@ -302,8 +438,66 @@ impl Drop for Session {
     fn drop(&mut self) {
         self.scan_guard = crate::bgscan::Guard::new(false);
         self.window.request_stop();
+        for extra in self.extra.iter_mut().filter_map(Option::take) {
+            extra.window.request_stop();
+            let _ = extra.worker.join();
+        }
         if let Some(worker) = self.owner.take() {
             let _ = worker.join();
         }
     }
+}
+
+#[test]
+fn display_lifecycle_is_negotiated_and_separate() {
+    let session = Session::fixture();
+    let w = &session.window;
+    w.panel.change(|s| s.display = 5);
+    assert_eq!(w.count(), 1);
+    w.panel.multiple_displays.store(true, Ordering::Release);
+    assert_eq!(w.count(), 3);
+    assert!(w.child(0).is_none());
+    assert!(w.child(3).is_none());
+    assert!(session.ids().next().is_none());
+    session.reduce(2);
+    assert_eq!(w.count(), 2);
+    session.reduce(1);
+    assert_eq!(w.count(), 1);
+}
+
+#[test]
+fn secondary_decoder_requests_a_key_until_its_own_first_idr() {
+    use evoparseq_core::session::VideoSink;
+    let primary = Window::new(Default::default());
+    primary
+        .panel
+        .multiple_displays
+        .store(true, Ordering::Release);
+    primary.panel.change(|s| s.display = 4);
+    let mut child = Window::new(primary.panel.clone());
+    child.index = 1;
+    let child = Arc::new(child);
+    let data = include_bytes!("../tests/data/h264-40-frames.bin");
+    let len = u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
+    let frame = &data[4..4 + len];
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let mut sink = crate::stream::sink(&primary, evoparseq_core::config::VideoCodec::H264);
+    assert!(sink.select_display(3).is_err());
+    sink.select_display(1).unwrap();
+    assert!(runtime.block_on(sink.frame(frame)).unwrap());
+    assert!(!sink.request_idr());
+    child.initial_key.store(true, Ordering::Release);
+    *primary.children[0].lock().unwrap() = Some(child.clone());
+    assert!(sink.request_idr());
+    assert!(!sink.request_idr());
+    *child.next_key.lock().unwrap() = Some(std::time::Instant::now());
+    assert!(sink.request_idr());
+    assert!(runtime.block_on(sink.frame(frame)).unwrap());
+    assert!(!child.initial_key.load(Ordering::Acquire));
+    assert_eq!(child.frames.lock().unwrap().report.queue_depth, 1);
+    assert_eq!(primary.frames.lock().unwrap().report.queue_depth, 0);
+    child.request_stop();
+    assert!(!sink.request_idr());
 }

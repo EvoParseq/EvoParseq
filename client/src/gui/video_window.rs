@@ -30,6 +30,8 @@ const OVERLAY_CHANGED: u32 = WM_APP + 14;
 const CAPTURE_CHANGED: u32 = WM_APP + 16;
 const DESTROY: u32 = WM_APP + 11;
 pub struct Window {
+    pub(crate) companions: [std::sync::OnceLock<Arc<Window>>; 2],
+    primary: std::sync::Weak<Window>,
     decoder: Option<GpuPreference>,
     zero_copy: bool,
     pub panel: Arc<evoparseq_core::control::Panel>,
@@ -67,13 +69,68 @@ impl Window {
         decoder: Option<GpuPreference>,
         zero_copy: bool,
     ) -> Result<Arc<Self>> {
+        Self::create_output(decoder, None, 0, zero_copy)
+    }
+    // Created on the existing UI thread only. Hidden shells have no active decoder.
+    pub fn show_group(self: &Arc<Self>, count: usize) -> Result<()> {
+        for (i, slot) in self.companions.iter().enumerate() {
+            if i + 1 < count && slot.get().is_none() {
+                let other =
+                    Self::create_output(self.decoder.clone(), Some(self), i + 1, self.zero_copy)?;
+                *other.controls.lock().unwrap() = self.controls();
+                slot.set(other)
+                    .map_err(|_| anyhow::anyhow!("duplicate display"))?;
+            }
+            if let Some(other) = slot.get() {
+                unsafe {
+                    ShowWindow(
+                        other.handle(),
+                        if i + 1 < count {
+                            SW_SHOWNOACTIVATE
+                        } else {
+                            SW_HIDE
+                        },
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn group_size(&self) -> usize {
+        if self.panel.multiple_displays.load(Ordering::Acquire) {
+            evoparseq_core::control::display_count(self.panel.state().display)
+        } else {
+            1
+        }
+    }
+    pub(crate) fn paired(&self) -> bool {
+        self.group_size() > 1
+    }
+    pub(crate) fn update_group(&self) {
+        unsafe {
+            PostMessageW(self.handle(), WM_NULL, 0, 0);
+        }
+    }
+    fn create_output(
+        decoder: Option<GpuPreference>,
+        owner: Option<&Arc<Self>>,
+        index: usize,
+        zero_copy: bool,
+    ) -> Result<Arc<Self>> {
         // State::default remains the fail-safe released/off state. Only a new
         // product session requests input; host authorization still gates use.
-        let panel = Arc::new(evoparseq_core::control::Panel::default());
-        panel.change(|s| s.input = evoparseq_core::control::ABSOLUTE);
+        let panel = if let Some(primary) = owner {
+            primary.panel.clone()
+        } else {
+            let panel = Arc::new(evoparseq_core::control::Panel::default());
+            panel.change(|s| s.input = evoparseq_core::control::ABSOLUTE);
+            panel
+        };
         let window = Arc::new(Self {
             decoder,
             zero_copy,
+            companions: Default::default(),
+            primary: owner.map(Arc::downgrade).unwrap_or_default(),
             panel,
             local: Default::default(),
             overlay_collapsed: AtomicBool::new(false),
@@ -89,7 +146,7 @@ impl Window {
             handle: AtomicUsize::new(0),
             surface: AtomicUsize::new(0),
             closing: AtomicBool::new(false),
-            display_stream: AtomicUsize::new(0),
+            display_stream: AtomicUsize::new(index),
             video_report: Mutex::new(None),
             generation: Mutex::new(0),
             ready: AtomicBool::new(false),
@@ -123,7 +180,9 @@ impl Window {
             );
             ensure!(!hwnd.is_null(), "Cannot create video window");
             window.handle.store(hwnd as usize, Ordering::Release);
-            window.panel.clipboard_window(hwnd as usize);
+            if owner.is_none() {
+                window.panel.clipboard_window(hwnd as usize);
+            }
             super::platform::suppress_border(hwnd);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Arc::into_raw(window.clone()) as isize);
             let surface_class = wide("EvoParseq.VideoSurface");
@@ -171,7 +230,7 @@ impl Window {
         !self.closing.load(Ordering::Acquire) && self.panel.state().input!=0 &&
         self.released_input.lock().unwrap().is_none() &&
         // SAFETY: only compare the active top-level HWND, without dereferencing it.
-        unsafe{GetForegroundWindow()==self.handle() && !self.handle().is_null()}
+        unsafe{!self.handle().is_null() && (GetForegroundWindow()==self.handle()||self.companions.iter().filter_map(|s|s.get()).any(|w|w.handle()==GetForegroundWindow()))}
     }
     pub fn is_fullscreen(&self) -> bool {
         self.fullscreen.load(Ordering::Acquire)
@@ -324,7 +383,9 @@ impl Window {
         self.panel.change(|s| s.desktop_pointer = target);
     }
     unsafe fn select_cursor(&self) {
-        if self.released_input.lock().unwrap().is_some() {
+        if self.released_input.lock().unwrap().is_some()
+            && !(self.paired() && self.panel.state().buttons & 1 != 0)
+        {
             SetCursor(LoadCursorW(null_mut(), IDC_ARROW));
             return;
         }
@@ -436,6 +497,9 @@ impl Window {
     }
     /// Only call after the decoder has released its resources (or without one).
     pub fn close(&self) {
+        for other in self.companions.iter().filter_map(|s| s.get()) {
+            other.close();
+        }
         self.panel.release();
         self.closing.store(true, Ordering::Release);
         unsafe {
@@ -461,6 +525,9 @@ impl Window {
         }
     }
     pub fn request_stop(&self) {
+        if let Some(primary) = self.primary.upgrade() {
+            primary.request_stop();
+        }
         self.closing.store(true, Ordering::Release);
     }
     unsafe fn toggle_fullscreen(&self) {
@@ -570,6 +637,27 @@ unsafe fn map_pointer(
     if msg == WM_MOUSEWHEEL && ScreenToClient(hwnd, &mut p) == 0 {
         return None;
     }
+    // Win32 keeps delivering a captured drag to its starting HWND, even
+    // over the companion. Map that screen point without transferring capture.
+    if drag && window.paired() {
+        let mut screen = p;
+        if ClientToScreen(hwnd, &mut screen) != 0 {
+            let owner = window.primary.upgrade();
+            let root = owner.as_deref().unwrap_or(window);
+            let hit = GetAncestor(WindowFromPoint(screen), GA_ROOT);
+            for peer in std::iter::once(root).chain(
+                root.companions
+                    .iter()
+                    .filter_map(|s| s.get().map(Arc::as_ref)),
+            ) {
+                if peer.handle() != hwnd && peer.handle() == hit {
+                    if let Some(point) = map_pointer_screen(peer, peer.handle(), screen) {
+                        return Some(point);
+                    }
+                }
+            }
+        }
+    }
     let mut rect = RECT::default();
     if GetClientRect(hwnd, &mut rect) == 0 {
         return None;
@@ -584,6 +672,20 @@ unsafe fn map_pointer(
         (p.x.try_into().ok()?, p.y.try_into().ok()?),
         drag,
     )
+    .map(|(x, y)| {
+        if window.paired() {
+            (
+                evoparseq_core::control::desktop_x(
+                    x,
+                    window.display_stream.load(Ordering::Acquire),
+                    evoparseq_core::control::display_count(window.panel.state().display),
+                ),
+                y,
+            )
+        } else {
+            (x, y)
+        }
+    })
 }
 
 unsafe extern "system" fn surface_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -715,6 +817,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 window.capture.lock().unwrap().cursor_changed(window);
                 window.synchronize_relative_cursor();
                 window.update_desktop_pointer();
+                // Captured drags keep their original HWND even over another output.
+                if window.paired()
+                    && GetForegroundWindow() == hwnd
+                    && window.panel.state().buttons != 0
+                    && windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture() == hwnd
+                {
+                    window.select_cursor();
+                    return 0;
+                }
                 let mut p = POINT::default();
                 if GetForegroundWindow() == hwnd
                     && GetCursorPos(&mut p) != 0
@@ -947,7 +1058,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             READY => {
                 if wp != 0 {
                     crate::loading_windows::finish(hwnd);
-                    SetWindowTextW(hwnd, wide("EvoParseq").as_ptr());
+                    SetWindowTextW(
+                        hwnd,
+                        wide(match window.display_stream.load(Ordering::Acquire) {
+                            1 => "EvoParseq · 2",
+                            2 => "EvoParseq · 3",
+                            _ if window.paired() => "EvoParseq · 1",
+                            _ => "EvoParseq",
+                        })
+                        .as_ptr(),
+                    );
                     window.refresh_capture();
                     window.refresh_cursor();
                 }
@@ -976,6 +1096,47 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn overlay_resizes_the_group_on_its_ui_thread() {
+        let window = Window::create_with_output(None, true).unwrap();
+        window.panel.change(|s| s.display = 5);
+        assert_eq!(window.group_size(), 1);
+        window
+            .panel
+            .multiple_displays
+            .store(true, Ordering::Release);
+        for (mode, n) in [(2, 1), (4, 2), (5, 3), (4, 2), (2, 1), (5, 3)] {
+            window.panel.change(|s| s.display = mode);
+            window.show_group(n).unwrap();
+            assert_eq!(window.paired(), n > 1);
+            for (i, slot) in window.companions.iter().enumerate() {
+                if let Some(other) = slot.get() {
+                    assert!(other.zero_copy());
+                    assert_eq!(other.display_stream.load(Ordering::Acquire), i + 1);
+                    assert!(Arc::ptr_eq(&window.panel, &other.panel));
+                    if i + 1 < n {
+                        *other.video_report.lock().unwrap() = Some(Snapshot {
+                            width: Some(1920),
+                            height: Some(1080),
+                            ..Default::default()
+                        });
+                        let (x, y) =
+                            unsafe { map_pointer(other, other.handle(), WM_MOUSEMOVE, 0, true) }
+                                .unwrap();
+                        assert_eq!(evoparseq_core::control::split_x(x, n), (1, i + 1));
+                        assert_eq!(y, 1);
+                    }
+                    assert_eq!(unsafe { IsWindowVisible(other.handle()) } != 0, i + 1 < n);
+                } else {
+                    assert!(i + 1 >= n);
+                }
+            }
+        }
+        window.close();
+        for other in window.companions.iter().filter_map(|s| s.get()) {
+            assert!(other.handle().is_null());
+        }
+    }
     #[test]
     fn native_video_surface_generation_fullscreen_and_close_keep_ui_ownership() {
         unsafe {

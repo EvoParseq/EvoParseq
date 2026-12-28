@@ -1,5 +1,6 @@
 //! Encoded access units go directly into the shared GPU decoder pipeline.
 use crate::decoder_diagnostics::record as decoder_diagnostics;
+use crate::encoded::Displays;
 use crate::{encoded::Video, video_windows::Pipeline, window::Window};
 use anyhow::Result;
 use evoparseq_core::{config::Settings, session};
@@ -7,6 +8,82 @@ use std::{
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
+#[derive(Default)]
+struct Output {
+    current: std::cell::RefCell<Option<Pipeline>>,
+    retiring: std::cell::RefCell<Option<Pipeline>>,
+    key: std::cell::Cell<bool>,
+}
+impl Output {
+    fn sync(&self, window: Option<&Arc<Window>>) -> Result<()> {
+        if self
+            .retiring
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| p.snapshot().resources_released)
+        {
+            self.retiring.take();
+        }
+        let mut current = self.current.borrow_mut();
+        if let Some(window) = window {
+            if current.is_none() && self.retiring.borrow().is_none() {
+                *current = Some(Pipeline::start(
+                    window.clone(),
+                    crate::video_output::DisplayCatchUpPolicy::Fixed,
+                ));
+                self.key.set(true);
+            }
+            if let Some(stage) = current.as_ref().and_then(Pipeline::failure) {
+                anyhow::bail!("{}", crate::presentation::video_error(stage));
+            }
+        } else if let Some(old) = current.take() {
+            old.stop();
+            self.retiring.replace(Some(old));
+        }
+        Ok(())
+    }
+}
+fn sink<'a>(
+    pipeline: Option<&'a Pipeline>,
+    extra: Option<&'a Output>,
+    codec: evoparseq_core::config::VideoCodec,
+    panel: Arc<evoparseq_core::control::Panel>,
+) -> impl session::VideoSink + 'a {
+    Video::new(
+        codec,
+        panel,
+        move |bytes: &[u8], info, at| {
+            if let Some(p) = pipeline {
+                return p.submit_at(bytes, info, at);
+            }
+            extra
+                .unwrap()
+                .current
+                .borrow()
+                .as_ref()
+                .is_none_or(|p| p.submit_at(bytes, info, at))
+        },
+        move || {
+            if let Some(p) = pipeline {
+                return p.take_keyframe_request().is_some();
+            }
+            let slot = extra.unwrap();
+            slot.key.replace(false)
+                || slot
+                    .current
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| p.take_keyframe_request().is_some())
+        },
+        move || {
+            if let Some(p) = pipeline {
+                p.encoder_rebuilt()
+            } else if let Some(p) = extra.unwrap().current.borrow().as_ref() {
+                p.encoder_rebuilt()
+            }
+        },
+    )
+}
 pub fn run(
     settings: Settings,
     network: crate::network::Settings,
@@ -26,16 +103,21 @@ pub fn run(
         window.clone(),
         crate::video_output::DisplayCatchUpPolicy::Fixed,
     );
+    let others: [Output; 2] = Default::default();
     let start = Instant::now();
-    let result=runtime.block_on(async {
-        let mut video=Video::new(settings.video.codec,window.panel.clone(),|bytes:&[u8],info,at|pipeline.submit_at(bytes,info,at),||pipeline.take_keyframe_request().is_some(),||pipeline.encoder_rebuilt());
+    let result=runtime.block_on(async{
+ let mut count=0;
+ let mut video=Displays{outputs:std::array::from_fn(|i|sink((i==0).then_some(&pipeline),i.checked_sub(1).map(|j|&others[j]),settings.video.codec,window.panel.clone())),index:0};
         let stop=async {
             if window.closing.load(Ordering::Acquire){return Ok(())}
             let mut tick=tokio::time::interval(Duration::from_millis(50));let mut reported=false;let mut uncovered=false;let mut last=Instant::now();let mut cursor=None;let mut dimensions=None;
             loop{tick.tick().await;
                 if window.closing.load(Ordering::Acquire){return Ok(())}
                 let shape=window.panel.stats.lock().unwrap().as_ref().map(|s|crate::session_controls::cursor_signature(s,window.panel.cursor_ack.load(Ordering::Acquire)));
-                if shape!=cursor {cursor=shape;window.refresh_cursor();}
+let next=window.group_size();
+ if next!=count{window.update_group();count=next;}
+ for (i,p) in others.iter().enumerate(){p.sync(if i+1<count{window.companions[i].get()}else{None})?;}
+ if shape!=cursor {cursor=shape;window.refresh_cursor();for w in window.companions.iter().filter_map(|s|s.get()){w.refresh_cursor();}}
                 if let Some(stage)=pipeline.failure(){decoder_diagnostics(&pipeline.snapshot(),&window.panel.client_load);anyhow::bail!("{}",crate::presentation::video_error(stage));}
                 if last.elapsed()>=Duration::from_secs(1){
                     let snapshot=pipeline.snapshot();
@@ -59,10 +141,20 @@ pub fn run(
         session::receive_into_with_turn(&settings,&mut video,stop,&mut provider).await
     });
     pipeline.stop();
+    for p in &others {
+        p.sync(None)?;
+    }
     // Keep the HWND alive until the existing graphics worker has dropped its
     // decoder/renderer. This uses the same lifecycle cadence, never the hot path.
     runtime.block_on(async {
-        while !pipeline.snapshot().resources_released {
+        while !pipeline.snapshot().resources_released
+            || others.iter().any(|o| {
+                o.retiring
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|p| !p.snapshot().resources_released)
+            })
+        {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     });
@@ -73,6 +165,65 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn readding_an_output_requires_a_fresh_decoder_and_keyframe() {
+        use session::VideoSink;
+        let window = Window::create_native().unwrap();
+        let other = Output::default();
+        let mut video = sink(None, Some(&other), Default::default(), window.panel.clone());
+        assert!(!video.request_idr());
+        for _ in 0..2 {
+            other.sync(Some(&window)).unwrap();
+            assert!(video.request_idr());
+            other.sync(Some(&window)).unwrap();
+            assert!(!other.key.get());
+            video.configuration_changed();
+            other.sync(None).unwrap();
+            assert!(other.current.borrow().is_none());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while other.retiring.borrow().is_some() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+                other.sync(None).unwrap();
+            }
+        }
+        window.close();
+    }
+    #[test]
+    fn streams_are_isolated() {
+        use session::VideoSink;
+        struct Count(u8);
+        impl VideoSink for Count {
+            async fn frame(&mut self, b: &[u8]) -> Result<bool> {
+                self.0 += b[0];
+                Ok(true)
+            }
+            fn configuration_changed(&mut self) {
+                self.0 = 0;
+            }
+            fn request_idr(&mut self) -> bool {
+                self.0 == 2
+            }
+        }
+        let mut d = Displays {
+            outputs: [Count(0), Count(0), Count(0)],
+            index: 0,
+        };
+        assert!(d.select_display(3).is_err());
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                d.frame(&[1]).await.unwrap();
+                d.select_display(2).unwrap();
+                d.frame_timed(&[2], 1).await.unwrap();
+            });
+        assert_eq!(d.outputs[0].0, 1);
+        assert!(d.request_idr());
+        d.configuration_changed();
+        assert!(!d.request_idr());
+        assert!(d.panel().is_none());
+    }
     #[test]
     fn cancellation_before_connect_avoids_network_and_releases_the_video_window() {
         let window = Window::create_native().unwrap();
