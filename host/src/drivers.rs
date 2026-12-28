@@ -207,44 +207,47 @@ fn refresh(
     bind()
 }
 
+// Restrict startup errors to known operations and numeric Windows codes.
+type StartupCheck = std::result::Result<(&'static str, Option<[u16; 4]>), (&'static str, u32)>;
+
 impl Package {
     // Read the two private nodes by instance ID. Do not enumerate unrelated devices,
     // rebind anything or open a publisher dialog during service startup.
-    fn private_state(self) -> Result<(&'static str, Option<[u16; 4]>)> {
+    fn private_state(self) -> StartupCheck {
         // SAFETY: the empty info set is owned here and data has the required cbSize.
-        let list = Devices(unsafe { SetupDiCreateDeviceInfoList(&self.class, null_mut()) });
-        ensure!(list.0 != -1, "cannot allocate device list");
+        let handle = unsafe { SetupDiCreateDeviceInfoList(&self.class, null_mut()) };
+        if handle == -1 {
+            return Err(("create_list", unsafe { GetLastError() }));
+        }
+        let list = Devices(handle);
         let mut data = blank();
         let mut flags = 0;
         let mut problem = 0;
+        let instance = wide(self.instance);
+        // SAFETY: the instance string and output structures live through both calls.
         unsafe {
-            check(SetupDiOpenDeviceInfoW(
-                list.0,
-                wide(self.instance).as_ptr(),
-                null_mut(),
-                0,
-                &mut data,
-            ))?;
-            ensure!(
-                CM_Get_DevNode_Status(&mut flags, &mut problem, data.DevInst, 0) == CR_SUCCESS,
-                "device status unknown"
-            );
+            if SetupDiOpenDeviceInfoW(list.0, instance.as_ptr(), null_mut(), 0, &mut data) == 0 {
+                return Err(("open_device", GetLastError()));
+            }
+            let status = CM_Get_DevNode_Status(&mut flags, &mut problem, data.DevInst, 0);
+            if status != CR_SUCCESS {
+                return Err(("devnode_status", status));
+            }
         }
         Ok(self.health(
             installed_version(&list, &data).as_deref(),
             flags & DN_STARTED != 0,
         ))
     }
-    fn startup_event(
-        self,
-        result: Result<(&'static str, Option<[u16; 4]>)>,
-    ) -> (&'static str, serde_json::Value) {
-        let query_failed = result.is_err();
+    fn startup_event(self, result: StartupCheck) -> (&'static str, serde_json::Value) {
+        let error = result
+            .err()
+            .map(|(operation, code)| serde_json::json!({"operation":operation,"code":code}));
         let (state, version) = result.unwrap_or(("unknown", None));
         let level = if state != "current" { "WARN" } else { "INFO" };
         (
             level,
-            serde_json::json!({"component":self.name,"private_instance":state,"query_failed":query_failed,"version":version,"bundled":BUNDLED}),
+            serde_json::json!({"component":self.name,"private_instance":state,"query_failed":error.is_some(),"error":error,"version":version,"bundled":BUNDLED}),
         )
     }
 
@@ -534,6 +537,18 @@ mod tests {
             let (level, missing) = absent.startup_event(absent.private_state());
             assert_eq!(level, "WARN");
             assert_eq!(missing["query_failed"], true);
+            assert_eq!(missing["error"]["operation"], "open_device");
+            assert!(missing["error"]["code"].is_u64());
+            for (operation, code) in [
+                ("create_list", ERROR_ACCESS_DENIED),
+                ("devnode_status", CR_NO_SUCH_DEVNODE),
+            ] {
+                let (level, failure) = package.startup_event(Err((operation, code)));
+                assert_eq!(level, "WARN");
+                assert_eq!(failure["error"]["operation"], operation);
+                assert_eq!(failure["error"]["code"], code);
+                assert!(failure["version"].is_null());
+            }
             assert_eq!(missing["private_instance"], "unknown");
             assert!(missing["version"].is_null());
             assert!(!missing.to_string().contains("MISSINGFIXTURE"));
@@ -548,6 +563,7 @@ mod tests {
                 assert_eq!(level, severity);
                 assert_eq!(details["component"], package.name);
                 assert_eq!(details["query_failed"], false);
+                assert!(details["error"].is_null());
                 assert_eq!(details["private_instance"], expected);
                 assert_eq!(details["bundled"], serde_json::json!(BUNDLED));
                 assert_eq!(
