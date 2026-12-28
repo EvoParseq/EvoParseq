@@ -83,16 +83,8 @@ pub(super) fn install(choice: &str) -> Result<()> {
     let folder = exe.parent().context("missing program directory")?;
     let _pin = platform::protected_directory(folder, super::installer::PROGRAM_ACL)?;
     for package in selected(choice)? {
-        match package.install(folder) {
-            Ok(Install::Local(true)) => message("Windows requires a restart to finish driver installation."),
-            Ok(Install::Local(false)) => {}
-            Ok(Install::Shared) => message(&format!("{} is already provided by another installer. EvoParseq will use that device and leave it installed on removal.",package.name)),
-            Err(error) => {
-                let name = package.name;
-                message(&format!(
-                    "{name} was not installed. Windows must approve the signed driver. Check the publisher and device policy, then retry from setup. The host remains installed.\n\n{error:#}"
-                ));
-            }
+        if let Some(text) = package.notice(package.install(folder)) {
+            message(&text);
         }
     }
     Ok(())
@@ -198,6 +190,40 @@ fn refresh(
 }
 
 impl Package {
+    fn notice(self, outcome: Result<Install>) -> Option<String> {
+        match outcome {
+            Ok(Install::Local(false)) => None,
+            Ok(Install::Local(true)) => {
+                Some("Windows requires a restart to finish driver installation.".into())
+            }
+            Ok(Install::Shared) => Some(format!(
+                "{} is already provided by another installer. EvoParseq will use that device \
+                 and leave it installed on removal.",
+                self.name
+            )),
+            Err(error) => Some(format!(
+                "{} installation could not be confirmed. Check the publisher and device policy, \
+                 then retry from setup. The host remains installed.\n\n{error:#}",
+                self.name
+            )),
+        }
+    }
+
+    fn confirm_update(
+        self,
+        reboot: bool,
+        read: impl FnOnce() -> Option<String>,
+    ) -> Result<Install> {
+        if !reboot {
+            let active = read().context("Windows did not report the active driver version")?;
+            ensure!(
+                current(self.hardware == DISPLAY.hardware, Some(&active)),
+                "Windows retained an older driver. Check the device in Device Manager."
+            );
+        }
+        Ok(Install::Local(reboot))
+    }
+
     fn devices(self) -> Result<Devices> {
         let list = unsafe { SetupDiGetClassDevsW(&self.class, null(), null_mut(), 0) };
         ensure!(list != -1, "Cannot enumerate display/input devices");
@@ -317,7 +343,7 @@ impl Package {
                 Ok(reboot != 0)
             },
         )
-        .map(Install::Local)
+        .and_then(|reboot| self.confirm_update(reboot, || installed_version(list, data)))
     }
     fn install(self, folder: &Path) -> Result<Install> {
         let list = self.devices()?;
@@ -418,6 +444,40 @@ fn verify(folder: &Path, inf: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn report_selected_package_and_verify_what_windows_actually_bound() {
+        for package in [DISPLAY, INPUT] {
+            let restart = package
+                .confirm_update(true, || panic!("version is not final until reboot"))
+                .unwrap();
+            assert!(package.notice(Ok(restart)).unwrap().contains("restart"));
+            let shared = package.notice(Ok(Install::Shared)).unwrap();
+            assert!(shared.contains(package.name));
+            assert!(shared.contains("leave it installed"));
+            for version in ["8.1.6.8658", "8.1.7.1"] {
+                let result = package
+                    .confirm_update(false, || Some(version.into()))
+                    .unwrap();
+                assert_eq!(result, Install::Local(false));
+                assert_eq!(package.notice(Ok(result)), None);
+            }
+            for version in [None, Some("7.9.6.8416"), Some("8.1.6.8657"), Some("bad")] {
+                let result = package.confirm_update(false, || version.map(str::to_owned));
+                assert!(result.is_err());
+                let message = package.notice(result).unwrap();
+                assert!(message.contains(package.name));
+                assert!(message.contains("host remains installed"));
+                assert!(message.contains(if version.is_some() {
+                    "older driver"
+                } else {
+                    "active driver version"
+                }));
+            }
+        }
+        assert!(DISPLAY
+            .confirm_update(false, || Some("10.0.28000.2526".into()))
+            .is_err());
+    }
     #[test]
     fn shared_install_is_explicit_and_needs_a_started_compatible_device() {
         for display in [false, true] {
@@ -522,6 +582,27 @@ mod tests {
         for package in [DISPLAY, INPUT] {
             let ids = wide(format!("test\0{}\0", package.hardware.to_uppercase()));
             assert!(matches_id(&ids, package.hardware));
+            let folder = Path::new("missing-fixture");
+            // A missing component must abort before either privileged Windows operation.
+            let mut attempted = false;
+            let failure = refresh(
+                package.hardware == DISPLAY.hardware,
+                Some("7.9.6.8416"),
+                || verify(folder, package.inf),
+                || {
+                    attempted = true;
+                    Ok(true)
+                },
+            );
+            assert!(failure.is_err());
+            assert!(!attempted);
+            let unchanged = refresh(
+                package.hardware == DISPLAY.hardware,
+                Some("8.1.6.8658"),
+                || verify(folder, package.inf),
+                || panic!("must not rebind"),
+            );
+            assert!(!unchanged.unwrap());
             assert!(!matches_id(&ids, package.instance));
             assert!(!matches_id(&ids, "Root\\Rubylight"));
             assert!(!matches_id(
