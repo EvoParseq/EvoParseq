@@ -119,7 +119,9 @@ fn surface(
     NV_ENC_BUFFER_FORMAT,
 ) {
     use windows::Win32::Graphics::Dxgi::Common::*;
-    if video.is_10bit() {
+    if video.is_10bit() && video.full_chroma {
+        (DXGI_FORMAT_R10G10B10A2_UNORM, NV_ENC_BUFFER_FORMAT::ABGR10)
+    } else if video.is_10bit() {
         (DXGI_FORMAT_P010, NV_ENC_BUFFER_FORMAT::YUV420_10BIT)
     } else if video.full_chroma {
         (DXGI_FORMAT_AYUV, NV_ENC_BUFFER_FORMAT::AYUV)
@@ -157,8 +159,8 @@ fn configuration(mut config: NV_ENC_CONFIG, video: Video, rows: u32) -> NV_ENC_C
     config.version = VERSION.config_ver();
     config.profileGUID = match video.codec {
         VideoCodec::H264 => NV_ENC_H264_PROFILE_HIGH_GUID,
-        VideoCodec::Hevc if video.is_10bit() => NV_ENC_HEVC_PROFILE_MAIN10_GUID,
         VideoCodec::Hevc if video.full_chroma => NV_ENC_HEVC_PROFILE_FREXT_GUID,
+        VideoCodec::Hevc if video.is_10bit() => NV_ENC_HEVC_PROFILE_MAIN10_GUID,
         VideoCodec::Hevc => NV_ENC_HEVC_PROFILE_MAIN_GUID,
         VideoCodec::Av1 => NV_ENC_AV1_PROFILE_MAIN_GUID,
     };
@@ -915,6 +917,19 @@ mod tests {
                     ..video
                 };
                 assert_eq!(surface(full).0, DXGI_FORMAT_AYUV);
+                for hdr in [false, true] {
+                    let deep = Video {
+                        hdr,
+                        ten_bit: !hdr,
+                        ..full
+                    };
+                    deep.validate().unwrap();
+                    assert_eq!(surface(deep).0, DXGI_FORMAT_R10G10B10A2_UNORM);
+                    assert_eq!(
+                        configuration(pod(), deep, 0).profileGUID,
+                        NV_ENC_HEVC_PROFILE_FREXT_GUID
+                    );
+                }
                 assert_eq!(
                     configuration(pod(), full, 0).profileGUID,
                     NV_ENC_HEVC_PROFILE_FREXT_GUID

@@ -1,5 +1,13 @@
 //! One decode usage policy for capability queries and all session resources.
 use ash::vk;
+#[derive(Debug)]
+pub struct SurfaceFormat;
+impl std::fmt::Display for SurfaceFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The decoder output or reference surface layout is unavailable")
+    }
+}
+impl std::error::Error for SurfaceFormat {}
 
 pub fn usage() -> vk::VideoDecodeUsageInfoKHR<'static> {
     // A use-case hint, not a latency guarantee or an extra decode buffer.
@@ -297,7 +305,8 @@ pub fn available(
         "AV1 requires eight retained pictures and a decode target"
     );
     let surfaces = crate::video_profile::original_surfaces(flags, dpb, references, decode.flags)?;
-    unsafe { crate::video_profile::validate_formats(video, physical, &profile, surfaces)? };
+    unsafe { crate::video_profile::validate_formats(video, physical, &profile, surfaces) }
+        .map_err(|error| error.context(SurfaceFormat))?;
     Ok(())
 }
 

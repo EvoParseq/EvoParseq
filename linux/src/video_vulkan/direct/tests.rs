@@ -77,7 +77,7 @@ fn serve(mut socket: UnixStream, format: u32, accept: bool) {
                 planes += 1;
             }
             (p, 2) if p == params => {
-                assert_eq!(planes, 2);
+                assert_eq!(planes, plane_count(format));
                 assert_eq!(args, [1920, 1080, format, 0]);
                 if accept {
                     send(&mut socket, params, 0, &[0xff000000]);
@@ -94,35 +94,40 @@ fn serve(mut socket: UnixStream, format: u32, accept: bool) {
 
 #[test]
 fn import_release_and_rejection() {
-    for (ten, accept) in [(true, true), (false, true), (false, false)] {
+    for (pixel, accept) in [
+        (vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16, true),
+        (vk::Format::G8_B8R8_2PLANE_420_UNORM, true),
+        (vk::Format::G8_B8R8_2PLANE_420_UNORM, false),
+        (vk::Format::G8_B8_R8_3PLANE_444_UNORM, true),
+    ] {
+        let format = fourcc(pixel).unwrap();
         let (client, server) = UnixStream::pair().unwrap();
-        let peer = std::thread::spawn(move || serve(server, fourcc(ten), accept));
+        let peer = std::thread::spawn(move || serve(server, format, accept));
         let display = Connection::from_socket(client).unwrap();
         let (instance, device) = fixture();
-        let pixel = if ten {
-            vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16
-        } else {
-            vk::Format::G8_B8R8_2PLANE_420_UNORM
-        };
+
         let mut pool = Pool::new(
             &display,
             &instance,
             vk::PhysicalDevice::null(),
             Default::default(),
             pixel,
-            ten,
             vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
         )
         .unwrap();
         assert_eq!(pool.modifier, MOD);
-        assert_eq!(pool.state.modifiers, [(fourcc(ten), MOD)]);
+        assert_eq!(pool.state.modifiers, [(format, MOD)]);
         assert!(pool.ready().is_err());
         let candidate = |m, n| {
             vk::DrmFormatModifierPropertiesEXT::default()
                 .drm_format_modifier(m)
                 .drm_format_modifier_plane_count(n)
         };
-        let options = [candidate(0, 2), candidate(MOD, 1), candidate(MOD, 2)];
+        let options = [
+            candidate(0, 2),
+            candidate(MOD, 1),
+            candidate(MOD, plane_count(format)),
+        ];
         assert!(pool.choose(&options, |_| false).is_err());
         pool.choose(&options, |m| m == MOD).unwrap();
         let info = pool.modifiers(
@@ -221,7 +226,7 @@ fn fixture() -> (ash::Instance, ash::Device) {
     use std::os::fd::IntoRawFd;
     unsafe extern "system" fn formats(
         _: vk::PhysicalDevice,
-        _: vk::Format,
+        format: vk::Format,
         out: *mut vk::FormatProperties2<'_>,
     ) {
         // SAFETY: Pool supplies the writable Vulkan output chain, with array
@@ -243,7 +248,13 @@ fn fixture() -> (ash::Instance, ash::Device) {
                 list.p_drm_format_modifier_properties.write(
                     vk::DrmFormatModifierPropertiesEXT::default()
                         .drm_format_modifier(MOD)
-                        .drm_format_modifier_plane_count(2),
+                        .drm_format_modifier_plane_count(
+                            if format == vk::Format::G8_B8_R8_3PLANE_444_UNORM {
+                                3
+                            } else {
+                                2
+                            },
+                        ),
                 );
             }
             list.drm_format_modifier_count = 1;
@@ -305,6 +316,8 @@ fn fixture() -> (ash::Instance, ash::Device) {
                 0
             } else if aspect == vk::ImageAspectFlags::MEMORY_PLANE_1_EXT {
                 2048 * 1088
+            } else if aspect == vk::ImageAspectFlags::MEMORY_PLANE_2_EXT {
+                2 * 2048 * 1088
             } else {
                 u64::MAX
             };

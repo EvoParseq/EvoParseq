@@ -225,7 +225,8 @@ fn compute_adapter_labels_match_the_device() {
 }
 impl VideoDraft {
     pub fn direct_surface_candidate(&self) -> bool {
-        !self.evohevc && !self.full_chroma
+        !self.evohevc
+            && (!self.full_chroma || (cfg!(target_os = "linux") && !self.hdr && !self.ten_bit))
     }
 
     pub fn bitrate_label(&self) -> &'static str {
@@ -506,6 +507,8 @@ fn direct_surfaces_exclude_conversion_and_unsupported_profiles() {
     }
     // Both eligible bit depths are checked on actual surfaces in direct_output.
     draft.full_chroma = true;
+    assert_eq!(draft.direct_surface_candidate(), cfg!(target_os = "linux"));
+    draft.ten_bit = true;
     assert!(!draft.direct_surface_candidate());
 }
 #[test]
@@ -541,6 +544,60 @@ fn compute_is_an_explicit_profile_and_never_changes_regular_hevc() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Each bit represents a stored request, before the GUI normalizes conflicts.
+    // 1 = explicit 10-bit, 2 = HDR, 4 = full chroma, 8 = direct presentation.
+    // These are policy tests. Actual surface support is checked at stream start.
+    #[test]
+    fn desktop_video_switch_matrix() {
+        let book = Book::default();
+        for (codec, accepted, direct) in [
+            ("H.264", &[0u8][..], &[0u8][..]),
+            ("HEVC", &[0, 1, 2, 3, 4, 5, 6, 7][..], &[0, 1, 2, 3][..]),
+            ("AV1", &[0, 1, 2, 3][..], &[0, 1, 2, 3][..]),
+            (EVOHEVC, &[0][..], &[][..]),
+        ] {
+            for mask in 0u8..16 {
+                let mut edit = Editor::new(&book);
+                edit.video.select_codec(codec);
+                assert_eq!(edit.video.codec_label(), codec);
+                edit.video.width = "1920".into();
+                edit.video.height = "1080".into();
+                edit.video.ten_bit = mask & 1 != 0;
+                edit.video.hdr = mask & 2 != 0;
+                edit.video.full_chroma = mask & 4 != 0;
+                edit.zero_copy = mask & 8 != 0;
+                let saved = edit.settings(&book, |_| panic!("no credentials in fixture"));
+                let flags = mask & 7;
+                assert_eq!(
+                    saved.is_ok(),
+                    accepted.contains(&flags),
+                    "{codec} {mask:04b}"
+                );
+                if let Ok(saved) = saved {
+                    let restored = Editor::new(&saved);
+                    assert_eq!(restored.video.codec_label(), codec);
+                    assert_eq!(saved.video.is_10bit(), flags & 3 != 0);
+                    let video = restored.video.video().unwrap();
+                    let depth = if flags & 3 != 0 { 10 } else { 8 };
+                    let chroma = if flags & 4 != 0 { 3 } else { 1 };
+                    assert!(video.matches_samples(depth, chroma));
+                    assert!(!video.matches_samples(18 - depth, chroma));
+                    assert!(!video.matches_samples(depth, 4 - chroma));
+                    assert_eq!(restored.video.hdr, flags & 2 != 0);
+                    assert_eq!(restored.video.ten_bit, flags & 1 != 0);
+                    assert_eq!(restored.video.full_chroma, flags & 4 != 0);
+                    assert_eq!(
+                        restored.zero_copy,
+                        mask & 8 != 0
+                            && (direct.contains(&flags)
+                                || (cfg!(target_os = "linux") && codec == "HEVC" && flags == 4)),
+                        "{codec} {mask:04b}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn display_choices_keep_stable_ids_without_a_fixed_720p_mode() {
         assert_eq!(

@@ -19,6 +19,7 @@ pub struct Decoder {
     stream: Option<Stream>,
     av1: Option<Box<av1::Stream>>,
     hdr: bool,
+    expected: Option<evoparseq_core::config::Video>,
     requested: (u32, u32),
     hevc: Option<Box<(lowlat_decode::hevc::Stream, hevc_parameters::Headers)>>,
     codec: crate::video_stream::Codec,
@@ -165,6 +166,7 @@ impl Decoder {
             stream: None,
             av1: None,
             hdr: false,
+            expected: None,
             requested: (0, 0),
             hevc: None,
             codec: crate::video_stream::Codec::H264,
@@ -198,11 +200,12 @@ impl Decoder {
     pub fn for_stream(
         context: Arc<Context>,
         format: wgpu::TextureFormat,
-        hdr: bool,
+        video: evoparseq_core::config::Video,
         requested: (u32, u32),
     ) -> Self {
         let mut decoder = Self::new(context, format);
-        decoder.hdr = hdr;
+        decoder.hdr = video.hdr;
+        decoder.expected = Some(video);
         decoder.requested = requested;
         decoder
     }
@@ -312,7 +315,11 @@ impl Decoder {
                 let Some(p) = stream.read(bytes)? else {
                     return Ok(false);
                 };
-                ensure!(!self.hdr || p.ten_bit(), "HDR requires 10-bit AV1");
+                ensure!(
+                    self.expected
+                        .is_none_or(|v| v.matches_samples(if p.ten_bit() { 10 } else { 8 }, 1)),
+                    "AV1 stream format differs from request"
+                );
                 if p.changed
                     && let Some(old) = &mut self.session
                 {
@@ -380,8 +387,11 @@ impl Decoder {
                 let job = stream.job().context("HEVC picture unavailable")?;
                 hevc_parameters::validate(&job.sps)?;
                 ensure!(
-                    !self.hdr || job.sps.bit_depth_luma_minus8 == 2,
-                    "HDR requires 10-bit HEVC"
+                    self.expected.is_none_or(|v| v.matches_samples(
+                        8 + u32::from(job.sps.bit_depth_luma_minus8),
+                        u32::from(job.sps.chroma_format_idc)
+                    )),
+                    "HEVC stream format differs from request"
                 );
                 if self.session.is_none() {
                     let (_, header) = headers.active(&job.sps)?;
@@ -505,7 +515,13 @@ impl Decoder {
         );
         report.display_rgb_bit_depth = self.output_depth;
         report.adapter = Some(self.context.adapter_name.clone());
-        report.presentation_mode = Some(if self.hdr {
+        report.presentation_mode = Some(if self.context.direct.is_some() {
+            if self.hdr {
+                "Wayland DMA-BUF / BT.2020 PQ"
+            } else {
+                "Wayland DMA-BUF"
+            }
+        } else if self.hdr {
             "Vulkan HDR10 / BT.2020 PQ / FIFO requested, maximum frame latency 1 requested"
         } else {
             "Vulkan / FIFO requested, maximum frame latency 1 requested"

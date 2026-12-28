@@ -379,7 +379,7 @@ impl Session {
         open_session(
             context.direct.is_some(),
             &context.blocked,
-            full_chroma,
+            full_chroma && ten_bit,
             |direct| {
                 Self::allocate(
                     context.clone(),
@@ -642,7 +642,6 @@ impl Session {
                 context.physical,
                 profile,
                 pixel,
-                self.ten_bit,
                 vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
             )?;
             resources.surfaces.distinct = true;
@@ -1678,7 +1677,7 @@ fn exported_outputs_return_from_the_compositor_in_the_released_layout() {
 fn open_session<T>(
     requested: bool,
     blocked: &std::sync::atomic::AtomicBool,
-    full_chroma: bool,
+    unsupported: bool,
     allocate: impl FnOnce(bool) -> Result<T>,
 ) -> Result<T> {
     use std::sync::atomic::Ordering;
@@ -1686,7 +1685,7 @@ fn open_session<T>(
         return allocate(false);
     }
     ensure!(
-        !full_chroma && !blocked.load(Ordering::Relaxed),
+        !unsupported && !blocked.load(Ordering::Relaxed),
         crate::presentation::ZERO_COPY_UNAVAILABLE
     );
     allocate(true).map_err(|error| {

@@ -1,4 +1,6 @@
 //! Native Wayland video window. Iced owns the desktop and all controls.
+#[path = "wayland_hdr.rs"]
+pub(crate) mod hdr;
 use crate::gui::platform::Window;
 use anyhow::{Result, ensure};
 use evoparseq_core::control::{ABSOLUTE, RELATIVE};
@@ -1339,7 +1341,8 @@ fn isolated_linux_wayland_session() {
     let (device, queue) = runtime
         .block_on(adapter.request_device(&Default::default()))
         .unwrap();
-    let config = super::configure_surface(&surface, &adapter, &device, (640, 360), false).unwrap();
+    let config =
+        super::configure_surface(&surface, &adapter, &device, (640, 360), false, false).unwrap();
     assert_eq!(config.present_mode, wgpu::PresentMode::Fifo);
     assert_eq!(config.desired_maximum_frame_latency, 1);
     // Inject presentation errors, then acquire and present on the real recovered surface.

@@ -69,7 +69,9 @@ unsafe fn create_decoder(
     };
     let output = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
-        guidSubtype: if full_chroma {
+        guidSubtype: if full_chroma && ten_bit {
+            MFVideoFormat_Y410
+        } else if full_chroma {
             MFVideoFormat_AYUV
         } else if ten_bit {
             MFVideoFormat_P010
@@ -2451,6 +2453,10 @@ impl Session {
             .map(|live| live.video)
             .ok_or_else(|| unavailable("video-request-missing"))?;
         #[cfg(evoparseq_product)]
+        if hevc.is_some_and(|h| !request.matches_samples(h.bit_depth, h.chroma)) {
+            return Err(unavailable("video-hevc-request-mismatch"));
+        }
+        #[cfg(evoparseq_product)]
         let compute = request.evohevc;
         #[cfg(not(evoparseq_product))]
         let compute = false;
@@ -2824,7 +2830,9 @@ impl Session {
                 other => api("video-output-enumerate", other)?,
             };
             if api("video-output-subtype", media.GetGUID(&MF_MT_SUBTYPE))?
-                == if full {
+                == if full && self.ten_bit {
+                    MFVideoFormat_Y410
+                } else if full {
                     MFVideoFormat_AYUV
                 } else if self.ten_bit {
                     MFVideoFormat_P010
@@ -3408,16 +3416,20 @@ impl Session {
                 s.frames_decoded = s.frames_decoded.saturating_add(1);
                 s.gpu_surface_output = true;
                 s.d3d11_decoder_surface = Some(decoder_surface);
-                s.decoded_chroma = Some(if texture_desc.Format == DXGI_FORMAT_AYUV {
-                    "4:4:4"
-                } else {
-                    "4:2:0"
-                });
-                s.decoded_bit_depth = Some(if texture_desc.Format == DXGI_FORMAT_P010 {
-                    10
-                } else {
-                    8
-                });
+                s.decoded_chroma = Some(
+                    if matches!(texture_desc.Format, DXGI_FORMAT_AYUV | DXGI_FORMAT_Y410) {
+                        "4:4:4"
+                    } else {
+                        "4:2:0"
+                    },
+                );
+                s.decoded_bit_depth = Some(
+                    if matches!(texture_desc.Format, DXGI_FORMAT_P010 | DXGI_FORMAT_Y410) {
+                        10
+                    } else {
+                        8
+                    },
+                );
                 let (w, h) = display_extents(
                     (source.right - source.left) as u32,
                     (source.bottom - source.top) as u32,
@@ -3581,7 +3593,9 @@ fn vendor_rect(
             && desc.CPUAccessFlags == 0
             && desc.ArraySize == 1
             && desc.Format
-                == if full {
+                == if full && ten {
+                    DXGI_FORMAT_Y410
+                } else if full {
                     DXGI_FORMAT_AYUV
                 } else if ten {
                     DXGI_FORMAT_P010
@@ -3621,11 +3635,13 @@ fn record_vendor(
     s.height = Some(height);
     s.nominal_range = Some(2);
     s.decoded_bit_depth = Some(if ten { 10 } else { 8 });
-    s.decoded_chroma = Some(if matches!(desc.Format, DXGI_FORMAT_AYUV) {
-        "4:4:4"
-    } else {
-        "4:2:0"
-    });
+    s.decoded_chroma = Some(
+        if matches!(desc.Format, DXGI_FORMAT_AYUV | DXGI_FORMAT_Y410) {
+            "4:4:4"
+        } else {
+            "4:2:0"
+        },
+    );
     match presented {
         Presentation::Presented => s.frames_presented += 1,
         Presentation::Busy => s.presentations_busy += 1,
@@ -3646,6 +3662,7 @@ fn native_surfaces_keep_cropping_format_and_presentation_outcomes() {
         (DXGI_FORMAT_NV12, false, false, 8, "4:2:0"),
         (DXGI_FORMAT_P010, false, true, 10, "4:2:0"),
         (DXGI_FORMAT_AYUV, true, false, 8, "4:4:4"),
+        (DXGI_FORMAT_Y410, true, true, 10, "4:4:4"),
     ] {
         desc.Format = format;
         let size = (1920, 1082);
@@ -4779,7 +4796,7 @@ impl Renderer {
             )?;
             let mut output_format = DXGI_FORMAT_B8G8R8A8_UNORM;
             if self.hdr {
-                if td.Format != DXGI_FORMAT_P010
+                if !matches!(td.Format, DXGI_FORMAT_P010 | DXGI_FORMAT_Y410)
                     || !api(
                         "video-hdr-conversion",
                         api(

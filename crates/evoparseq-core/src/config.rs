@@ -348,6 +348,11 @@ pub struct Video {
     pub bitrate: u32,
 }
 impl Video {
+    /// Compare the coded samples with the requested format before presentation.
+    pub fn matches_samples(self, depth: u32, chroma: u32) -> bool {
+        depth == if self.is_10bit() { 10 } else { 8 }
+            && chroma == if self.full_chroma { 3 } else { 1 }
+    }
     pub fn is_10bit(self) -> bool {
         self.hdr || self.ten_bit
     }
@@ -378,10 +383,6 @@ impl Video {
         ensure!(
             !self.full_chroma || self.codec == VideoCodec::Hevc,
             "AV1 Main does not support 4:4:4"
-        );
-        ensure!(
-            !(self.full_chroma && self.is_10bit()),
-            "10-bit and 4:4:4 require different surface formats"
         );
         if self.width < 64
             || self.height < 64

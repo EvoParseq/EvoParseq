@@ -778,6 +778,72 @@ fn p010_tries_supported_usages_in_speed_order() {
     assert!(select_p010::<()>(|_| Ok(None)).unwrap().is_none());
     assert!(select_p010::<()>(|_| Err(anyhow::anyhow!("device lost"))).is_err());
 }
+enum InputPool {
+    Managed(IMFVideoSampleAllocatorEx),
+    // Synchronous NVENC unlocks and unmaps before the next capture.
+    PackedRgb(IMFSample),
+}
+
+impl InputPool {
+    fn rgb10(device: &ID3D11Device, video: Video) -> Result<Self> {
+        // SAFETY: MF is initialized by the caller. The surface buffer retains the
+        // texture on the encoder's D3D device for the lifetime of the sample.
+        unsafe {
+            let mut texture = None;
+            device.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: video.width,
+                    Height: video.height,
+                    Format: DXGI_FORMAT_R10G10B10A2_UNORM,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut texture),
+            )?;
+            let texture = texture.context("missing NVENC RGB10 target")?;
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&MFCreateDXGISurfaceBuffer(
+                &ID3D11Texture2D::IID,
+                &texture,
+                0,
+                false,
+            )?)?;
+            Ok(Self::PackedRgb(sample))
+        }
+    }
+
+    fn acquire(
+        &mut self,
+        retained: &mut Option<(IMFSample, ID3D11Texture2D)>,
+        idle: bool,
+    ) -> Result<IMFSample> {
+        let sample = match self {
+            InputPool::PackedRgb(sample) => {
+                // A submission remains pending until blocking NVENC completion
+                // and unmap. Never overwrite the texture while it is in flight.
+                ensure!(idle, "RGB10 encoder input still pending");
+                *retained = None;
+                // Keep the owning COM reference across capture/conversion errors.
+                // Clone only the interface handle, never the texture contents.
+                sample.clone()
+            }
+            InputPool::Managed(pool) => {
+                *retained = None;
+                unsafe { pool.AllocateSample()? }
+            }
+        };
+
+        Ok(sample)
+    }
+}
+
 enum Conversion {
     Processor {
         video_device: ID3D11VideoDevice,
@@ -941,7 +1007,7 @@ pub struct Capture {
     output: IDXGIOutput1,
     capture_bounds: [i32; 4],
     conversion: Conversion,
-    allocator: IMFVideoSampleAllocatorEx,
+    allocator: InputPool,
     video: Video,
     frames: u64,
     refresh: std::cell::Cell<bool>,
@@ -1358,7 +1424,8 @@ impl Capture {
             );
             ensure!(
                 !video.full_chroma
-                    || (matches!(identity.vendor_id, 0x10de | 0x8086)
+                    || (((cfg!(feature = "nvenc") && identity.vendor_id == 0x10de)
+                        || (cfg!(feature = "native-encoders") && identity.vendor_id == 0x8086))
                         && video.codec == crate::config::VideoCodec::Hevc),
                 crate::config::EncoderIssue::Chroma
             );
@@ -1399,7 +1466,10 @@ impl Capture {
                 Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
             };
             let nvidia = cfg!(feature = "nvenc") && identity.vendor_id == 0x10de;
-            let enumerator = if video.is_10bit() {
+            let deep444 = video.full_chroma && video.is_10bit();
+            let enumerator = if deep444 {
+                None
+            } else if video.is_10bit() {
                 let (input, source, destination, issue) = if video.hdr {
                     (
                         DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -1510,7 +1580,12 @@ impl Capture {
                     processor,
                 }
             } else {
-                let path = if video.hdr {
+                let path = if deep444 {
+                    p010::Path::Deep444 {
+                        hdr: video.hdr,
+                        rgb: nvidia,
+                    }
+                } else if video.hdr {
                     p010::Path::Hdr
                 } else if video.full_chroma {
                     p010::Path::Ayuv
@@ -1523,46 +1598,53 @@ impl Capture {
                 log::info!(target:crate::diagnostics::TARGET,"capture_shader path={path:?} destination=encoder_planes");
                 Conversion::Shader(shader)
             };
-            let allocator: IMFVideoSampleAllocatorEx = {
-                let mut raw = std::ptr::null_mut();
-                MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut raw)?;
-                IMFVideoSampleAllocatorEx::from_raw(raw)
-            };
-            allocator.SetDirectXManager(&manager)?;
-            // A fixed two-sample pool is recycled only when the encoder releases
-            // its references. No overwrite of in-flight encoder textures.
-            let mut attributes = None;
-            MFCreateAttributes(&mut attributes, 1)?;
-            let attributes = attributes.context("allocator attributes missing")?;
-            attributes.SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET.0 as u32)?;
-            // oneVPL requires progressive NV12 allocation dimensions aligned to
-            // 16; the VP still writes the visible destination rectangle. Crop
-            // dimensions remain the requested stream size; no extra GPU copy.
-            let allocation_video =
-                if cfg!(feature = "native-encoders") && identity.vendor_id == 0x8086 {
-                    Video {
-                        width: video.width.div_ceil(16) * 16,
-                        height: video.height.div_ceil(16) * 16,
-                        ..video
-                    }
-                } else {
-                    video
+            let allocator = if deep444 && nvidia {
+                InputPool::rgb10(&device, video)?
+            } else {
+                let allocator: IMFVideoSampleAllocatorEx = {
+                    let mut raw = std::ptr::null_mut();
+                    MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut raw)?;
+                    IMFVideoSampleAllocatorEx::from_raw(raw)
                 };
-            allocator.InitializeSampleAllocatorEx(
-                2,
-                2,
-                &attributes,
-                &media_type(
-                    allocation_video,
-                    if video.is_10bit() {
-                        &MFVideoFormat_P010
-                    } else if video.full_chroma {
-                        &MFVideoFormat_AYUV
+                allocator.SetDirectXManager(&manager)?;
+                // A fixed two-sample pool is recycled only when the encoder releases
+                // its references. No overwrite of in-flight encoder textures.
+                let mut attributes = None;
+                MFCreateAttributes(&mut attributes, 1)?;
+                let attributes = attributes.context("allocator attributes missing")?;
+                attributes.SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET.0 as u32)?;
+                // oneVPL requires progressive NV12 allocation dimensions aligned to
+                // 16; the VP still writes the visible destination rectangle. Crop
+                // dimensions remain the requested stream size; no extra GPU copy.
+                let allocation_video =
+                    if cfg!(feature = "native-encoders") && identity.vendor_id == 0x8086 {
+                        Video {
+                            width: video.width.div_ceil(16) * 16,
+                            height: video.height.div_ceil(16) * 16,
+                            ..video
+                        }
                     } else {
-                        &MFVideoFormat_NV12
-                    },
-                )?,
-            )?;
+                        video
+                    };
+                allocator.InitializeSampleAllocatorEx(
+                    2,
+                    2,
+                    &attributes,
+                    &media_type(
+                        allocation_video,
+                        if deep444 {
+                            &MFVideoFormat_Y410
+                        } else if video.is_10bit() {
+                            &MFVideoFormat_P010
+                        } else if video.full_chroma {
+                            &MFVideoFormat_AYUV
+                        } else {
+                            &MFVideoFormat_NV12
+                        },
+                    )?,
+                )?;
+                InputPool::Managed(allocator)
+            };
             let rows = if video.codec == crate::config::VideoCodec::H264 {
                 meters.slice_rows.load(std::sync::atomic::Ordering::Relaxed)
             } else {
@@ -1923,8 +2005,9 @@ impl Capture {
                             preparing.duration_since(captured).as_micros().max(1) as u32,
                             std::sync::atomic::Ordering::Relaxed,
                         );
-                        self.retained = None;
-                        let sample = self.allocator.AllocateSample()?;
+                        let sample = self
+                            .allocator
+                            .acquire(&mut self.retained, self.submitted.is_empty())?;
                         let buffer: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
                         let mut raw = std::ptr::null_mut();
                         buffer.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
