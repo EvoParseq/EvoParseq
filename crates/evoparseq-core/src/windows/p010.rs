@@ -374,8 +374,12 @@ mod tests {
             },
         )?;
         let mut retained = None;
+        let aborted = pool.acquire(&mut retained, true)?;
+        let original = aborted.as_raw();
+        drop(aborted);
         let sample = pool.acquire(&mut retained, true)?;
-        assert!(pool.acquire(&mut retained, true).is_err());
+        assert_eq!(sample.as_raw(), original);
+        assert!(pool.acquire(&mut retained, false).is_err());
         let texture = unsafe {
             let buffer: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
             assert_eq!(buffer.GetSubresourceIndex()?, 0);

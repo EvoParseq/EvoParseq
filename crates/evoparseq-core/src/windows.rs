@@ -781,7 +781,7 @@ fn p010_tries_supported_usages_in_speed_order() {
 enum InputPool {
     Managed(IMFVideoSampleAllocatorEx),
     // Synchronous NVENC unlocks and unmaps before the next capture.
-    PackedRgb(Option<IMFSample>),
+    PackedRgb(IMFSample),
 }
 
 impl InputPool {
@@ -815,7 +815,7 @@ impl InputPool {
                 0,
                 false,
             )?)?;
-            Ok(Self::PackedRgb(Some(sample)))
+            Ok(Self::PackedRgb(sample))
         }
     }
 
@@ -825,13 +825,14 @@ impl InputPool {
         idle: bool,
     ) -> Result<IMFSample> {
         let sample = match self {
-            InputPool::PackedRgb(initial) => {
-                // Move the previous lease only after blocking NVENC completion.
+            InputPool::PackedRgb(sample) => {
+                // A submission remains pending until blocking NVENC completion
+                // and unmap. Never overwrite the texture while it is in flight.
                 ensure!(idle, "RGB10 encoder input still pending");
-                initial
-                    .take()
-                    .or_else(|| retained.take().map(|(sample, _)| sample))
-                    .context("missing RGB10 input lease")?
+                *retained = None;
+                // Keep the owning COM reference across capture/conversion errors.
+                // Clone only the interface handle, never the texture contents.
+                sample.clone()
             }
             InputPool::Managed(pool) => {
                 *retained = None;
