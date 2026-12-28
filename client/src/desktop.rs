@@ -541,6 +541,52 @@ fn compute_is_an_explicit_profile_and_never_changes_regular_hevc() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Each bit represents a stored request, before the GUI normalizes conflicts.
+    // 1 = explicit 10-bit, 2 = HDR, 4 = full chroma, 8 = direct presentation.
+    // These are policy tests. Actual surface support is checked at stream start.
+    #[test]
+    fn desktop_video_switch_matrix() {
+        let book = Book::default();
+        for (codec, accepted, direct) in [
+            ("H.264", &[0u8][..], &[0u8][..]),
+            ("HEVC", &[0, 1, 2, 3, 4][..], &[0, 1, 2, 3][..]),
+            ("AV1", &[0, 1, 2, 3][..], &[0, 1, 2, 3][..]),
+            (EVOHEVC, &[0][..], &[][..]),
+        ] {
+            for mask in 0u8..16 {
+                let mut edit = Editor::new(&book);
+                edit.video.select_codec(codec);
+                assert_eq!(edit.video.codec_label(), codec);
+                edit.video.width = "1920".into();
+                edit.video.height = "1080".into();
+                edit.video.ten_bit = mask & 1 != 0;
+                edit.video.hdr = mask & 2 != 0;
+                edit.video.full_chroma = mask & 4 != 0;
+                edit.zero_copy = mask & 8 != 0;
+                let saved = edit.settings(&book, |_| panic!("no credentials in fixture"));
+                let flags = mask & 7;
+                assert_eq!(
+                    saved.is_ok(),
+                    accepted.contains(&flags),
+                    "{codec} {mask:04b}"
+                );
+                if let Ok(saved) = saved {
+                    let restored = Editor::new(&saved);
+                    assert_eq!(restored.video.codec_label(), codec);
+                    assert_eq!(saved.video.is_10bit(), flags & 3 != 0);
+                    assert_eq!(restored.video.hdr, flags & 2 != 0);
+                    assert_eq!(restored.video.ten_bit, flags & 1 != 0);
+                    assert_eq!(restored.video.full_chroma, flags & 4 != 0);
+                    assert_eq!(
+                        restored.zero_copy,
+                        mask & 8 != 0 && direct.contains(&flags),
+                        "{codec} {mask:04b}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn display_choices_keep_stable_ids_without_a_fixed_720p_mode() {
         assert_eq!(
