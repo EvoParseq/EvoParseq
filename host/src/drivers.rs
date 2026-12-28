@@ -51,6 +51,26 @@ fn message(text: &str) {
         );
     }
 }
+// A successful MSI exit only confirms the host. Silent deployment tools can
+// query driver readiness independently, including after a required restart.
+pub(super) fn status() -> Result<()> {
+    driver_readiness(|p| {
+        let list = p.devices()?;
+        let data = match p.existing(&list, None)? {
+            Existing::Private(data) | Existing::Shared(data) => data,
+            Existing::Missing => return Ok(false),
+        };
+        Ok(p.check_shared(&list, &data).is_ok())
+    })
+}
+
+fn driver_readiness(mut ready: impl FnMut(Package) -> Result<bool>) -> Result<()> {
+    let display = ready(DISPLAY).unwrap_or(false);
+    let hid = ready(INPUT).unwrap_or(false);
+    ensure!(display && hid,"Driver readiness not confirmed (display={display}, hid={hid}). Check Windows policy and run Repair or restart.");
+    Ok(())
+}
+
 pub(super) fn prompt() -> Result<()> {
     // An uncertain read only requests elevated inspection. The installer checks again.
     if !needs_setup(Package::private_state) {
@@ -798,6 +818,30 @@ mod tests {
             assert_eq!(select(Some(11)), None);
             assert_eq!(select(Some(33)), None);
         }
+    }
+    #[test]
+    fn silent_deployment_requires_both_drivers_to_be_confirmed() {
+        for display in [false, true] {
+            for hid in [false, true] {
+                let mut queried = Vec::new();
+                let result = driver_readiness(|p| {
+                    queried.push(p.instance);
+                    Ok(if p.instance == DISPLAY.instance {
+                        display
+                    } else {
+                        hid
+                    })
+                });
+                assert_eq!(queried, [DISPLAY.instance, INPUT.instance]);
+                assert_eq!(result.is_ok(), display && hid);
+                if let Err(error) = result {
+                    assert!(error
+                        .to_string()
+                        .contains(&format!("display={display}, hid={hid}")));
+                }
+            }
+        }
+        assert!(driver_readiness(|_| bail!("query failed")).is_err());
     }
     #[test]
     fn repair_requires_positive_evidence_of_a_missing_driver() {

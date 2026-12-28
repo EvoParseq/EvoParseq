@@ -40,17 +40,25 @@ function Assert-Installed([switch]$LegacyFeatures) {
   if ($registration.Count -ne 1) { throw 'Expected one Windows Installed apps entry' }
   $msi = New-Object -ComObject WindowsInstaller.Installer
   try {
-    $product = $registration[0].PSChildName
-    $features = $msi.Features($product)
+    $product = [string]$registration[0].PSChildName
+    # Use indexed COM properties explicitly. PowerShell's synthetic Count can
+    # describe the COM wrapper instead of the published feature list.
+    $get = [Reflection.BindingFlags]::GetProperty
+    $type = $msi.GetType()
+    $features = $type.InvokeMember('Features',$get,$null,$msi,@($product))
     try {
+      $count = $features.GetType().InvokeMember('Count',$get,$null,$features,$null)
       $expectedCount = if ($LegacyFeatures) { 3 } else { 1 }
-      if ($features.Count -ne $expectedCount -or $msi.FeatureState($product,'HostFeature') -ne 3) { throw 'Unexpected host feature registration' }
+      $state = $type.InvokeMember('FeatureState',$get,$null,$msi,@($product,'HostFeature'))
+      if ($count -ne $expectedCount -or $state -ne 3) { throw "Expected $expectedCount features with local HostFeature, got count=$count state=$state" }
       foreach ($component in @(
         @('VDisplay','{F4C4D423-7B7B-4A99-9421-61F9B47F0182}','rubylight_vdisplay.inf'),
         @('VInput','{2491F6EC-CCF0-4D05-BDAA-D6365C9129A2}','rubylight_vgamepad.inf')
       )) {
-        if ($LegacyFeatures -and $msi.FeatureState($product,$component[0]) -ne 3) { throw 'Legacy driver feature not installed' }
-        if ($msi.ComponentPath($product,$component[1]) -ine (Join-Path $program $component[2])) { throw 'Wrong registered driver key path' }
+        if ($LegacyFeatures -and $type.InvokeMember('FeatureState',$get,$null,$msi,@($product,$component[0])) -ne 3) { throw 'Legacy driver feature not installed' }
+        # The MSI declares the INF file as the key path of each driver component.
+        $path = $type.InvokeMember('ComponentPath',$get,$null,$msi,@($product,$component[1]))
+        if ($path -ine (Join-Path $program $component[2])) { throw "Wrong registered driver key path: $path" }
       }
     } finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($features) }
   } finally { [void][Runtime.InteropServices.Marshal]::FinalReleaseComObject($msi) }
