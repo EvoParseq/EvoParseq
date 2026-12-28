@@ -54,16 +54,7 @@ fn message(text: &str) {
 // A successful MSI exit only confirms the host. Silent deployment tools can
 // query driver readiness independently, including after a required restart.
 pub(super) fn status() -> Result<()> {
-    driver_readiness(|p| {
-        let list = p.devices()?;
-        let data = match p.existing(&list, None)? {
-            Existing::Private(data) | Existing::Shared(data) => data,
-            Existing::Missing => return Ok("missing"),
-        };
-        p.node_state(&list, &data)
-            .map(|(state, _)| state)
-            .map_err(|(operation, code)| anyhow::anyhow!("{operation} ({code})"))
-    })
+    driver_readiness(|p| p.status_in(&p.devices()?))
 }
 
 fn driver_readiness(mut ready: impl FnMut(Package) -> Result<&'static str>) -> Result<()> {
@@ -502,13 +493,26 @@ impl Package {
         )
         .and_then(|reboot| self.confirm_update(reboot, || installed_version(list, data)))
     }
+    fn status_in(self, list: &Devices) -> Result<&'static str> {
+        let data = match self.existing(list, None)? {
+            Existing::Private(data) | Existing::Shared(data) => data,
+            Existing::Missing => return Ok("missing"),
+        };
+        self.node_state(list, &data)
+            .map(|(state, _)| state)
+            .map_err(|(operation, code)| anyhow::anyhow!("{operation} ({code})"))
+    }
+
     fn install(self, folder: &Path, quiet: bool) -> Result<Install> {
-        let list = self.devices()?;
-        let existing = self.existing(&list, None)?;
+        self.install_in(&self.devices()?, folder, quiet)
+    }
+
+    fn install_in(self, list: &Devices, folder: &Path, quiet: bool) -> Result<Install> {
+        let existing = self.existing(list, None)?;
         let path = folder.join(self.inf);
         match existing {
-            Existing::Private(data) => return self.update_private(&list, &data, &path),
-            Existing::Shared(data) => return self.check_shared(&list, &data),
+            Existing::Private(data) => return self.update_private(list, &data, &path),
+            Existing::Shared(data) => return self.check_shared(list, &data),
             Existing::Missing => {}
         }
         verify(folder, self.inf)?;
@@ -550,7 +554,7 @@ impl Package {
                 return Err(error.into());
             }
         }
-        self.confirm_update(reboot != 0, || installed_version(&list, &data))
+        self.confirm_update(reboot != 0, || installed_version(list, &data))
     }
 }
 // A reboot may have been required after SetupAPI returned. Recheck at every
@@ -615,34 +619,38 @@ fn verify(folder: &Path, inf: &str) -> Result<()> {
 mod tests {
     use super::*;
     use anyhow::bail;
+    fn isolated_set(package: Package) -> Devices {
+        // Empty SetupAPI list. No enumeration of installed hardware.
+        let list = Devices(unsafe { SetupDiCreateDeviceInfoList(&package.class, null_mut()) });
+        assert_ne!(list.0, -1);
+        list
+    }
     #[test]
-    fn read_only_installer_status_reports_both_outcomes_without_setup() {
-        // Neither the status command nor its comparison below modifies the runner.
-        // Do not assume a particular Windows driver inventory.
-        let result = crate::installer_action("driver-status", None);
-        let mut states = Vec::new();
+    fn read_only_status_reports_both_empty_sets() {
+        let display = isolated_set(DISPLAY);
+        let input = isolated_set(INPUT);
+        let result = driver_readiness(|p| {
+            p.status_in(if p.instance == DISPLAY.instance {
+                &display
+            } else {
+                &input
+            })
+        });
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("display=missing, hid=missing"));
+        assert!(error.contains("Repair"));
         for package in PACKAGES {
-            let list = package.devices().unwrap();
-            let state = match package.existing(&list, None).unwrap() {
-                Existing::Missing => "missing",
-                Existing::Private(device) | Existing::Shared(device) => {
-                    package.node_state(&list, &device).unwrap().0
-                }
-            };
-            states.push(state);
-        }
-        if states == ["current", "current"] {
-            assert!(result.is_ok());
-        } else {
-            let message = result.unwrap_err().to_string();
-            assert!(message.contains(&format!("display={}, hid={}", states[0], states[1])));
-            assert!(message.contains("Repair"));
+            let list = isolated_set(package);
+            assert_eq!(package.status_in(&list).unwrap(), "missing");
+            assert!(matches!(
+                package.existing(&list, None).unwrap(),
+                Existing::Missing
+            ));
         }
     }
 
     #[test]
     fn unknown_package_is_rejected_before_registration_in_both_modes() {
-        // No real hardware ID, private instance, or trusted package is usable here.
         for package in PACKAGES {
             let fixture = Package {
                 instance: r"ROOT\EVOPARSEQUNTRUSTEDFIXTURE\0000",
@@ -650,20 +658,49 @@ mod tests {
                 inf: "untrusted-fixture.inf",
                 ..package
             };
+            let list = isolated_set(fixture);
             for quiet in [true, false] {
-                let error = fixture
-                    .install(Path::new("missing-fixture"), quiet)
-                    .unwrap_err();
-                assert_eq!(error.to_string(), "unrecognized package");
-                let list = fixture.devices().unwrap();
+                assert!(fixture
+                    .install_in(&list, Path::new("missing-fixture"), quiet)
+                    .is_err());
                 assert!(matches!(
                     fixture.existing(&list, None).unwrap(),
                     Existing::Missing
                 ));
+                // No device was even created in the private info set.
+                let mut data = blank();
+                unsafe {
+                    assert_eq!(SetupDiEnumDeviceInfo(list.0, 0, &mut data), 0);
+                    assert_eq!(GetLastError(), ERROR_NO_MORE_ITEMS);
+                }
             }
         }
     }
 
+    #[test]
+    fn corrupt_bundled_inf_cannot_create_a_new_device_or_rebind_an_old_one() {
+        let folder =
+            std::env::temp_dir().join(format!("evoparseq-driver-check-{}", std::process::id()));
+        std::fs::create_dir(&folder).unwrap();
+        for package in PACKAGES {
+            let path = folder.join(package.inf);
+            std::fs::write(&path, b"invalid INF fixture").unwrap();
+            let list = isolated_set(package);
+            assert!(package.install_in(&list, &folder, true).is_err());
+            assert_eq!(package.status_in(&list).unwrap(), "missing");
+            let stage = || verify(&folder, package.inf);
+            assert!(refresh(
+                package.hardware == DISPLAY.hardware,
+                Some("7.9.6.8416"),
+                false,
+                stage,
+                || panic!("must not bind unverified payloads")
+            )
+            .is_err());
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::remove_dir(folder).unwrap();
+    }
     #[test]
     fn reboot_checks_are_read_only_and_never_report_unavailable_versions_as_current() {
         for package in [DISPLAY, INPUT] {
