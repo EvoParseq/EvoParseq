@@ -434,6 +434,9 @@ pub struct Stats {
     /// Transport metadata carried in the host status header only.
     #[serde(skip)]
     pub host_probe: Option<bool>,
+    /// Local context only. A hidden plane during an absolute drag is not a camera request.
+    #[serde(skip)]
+    pub hidden_during_drag: bool,
     #[serde(default, rename = "ch")]
     pub capture_health: Option<CaptureHealth>,
     #[serde(default)]
@@ -984,6 +987,7 @@ mod tests {
             pad_protocol: None,
             motors: None,
             host_probe: Some(false),
+            hidden_during_drag: true,
             load: None,
             capture_health: Some(CaptureHealth {
                 stage: CaptureStage::Captured,
@@ -1019,6 +1023,11 @@ mod tests {
             permissions: [true; 3],
         };
         let bytes = serde_json::to_vec(&report).unwrap();
+        assert!(
+            !serde_json::from_slice::<Stats>(&bytes)
+                .unwrap()
+                .hidden_during_drag
+        );
         assert!(serde_json::from_slice::<Stats>(&bytes)
             .unwrap()
             .host_probe

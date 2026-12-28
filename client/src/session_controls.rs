@@ -166,6 +166,7 @@ pub fn follow_host_input(
         .lock()
         .unwrap()
         .as_ref()
+        .filter(|s| !s.hidden_during_drag)
         .map(|s| (s.cursor, s.permissions[0]));
     let Some((cursor, allowed)) = report else {
         return false;
@@ -316,7 +317,9 @@ pub fn host_input_mode(
         return None;
     }
     let mode = if cursor? == 0 { RELATIVE } else { ABSOLUTE };
-    if input == RELATIVE && mode == ABSOLUTE && buttons != 0 {
+    // Locking a Wayland pointer freezes its absolute position until unlock.
+    // Keep the initiating coordinates and release in the same coordinate system.
+    if (input == ABSOLUTE && buttons & 1 != 0) || (input == RELATIVE && buttons != 0) {
         return None;
     }
     (mode != input).then_some(mode)
@@ -373,11 +376,53 @@ mod follow_tests {
         assert!(!anchor.observe(3, Some(1), 0));
     }
     #[test]
+    #[cfg(any(windows, target_os = "linux"))]
+    fn absolute_drag_keeps_release_point_until_fresh_camera_feedback() {
+        use evoparseq_core::control::{Panel, Stats, ABSOLUTE, RELATIVE};
+        let panel = Panel::default();
+        let follow = std::sync::atomic::AtomicBool::new(true);
+        let feedback = |cursor, drag| {
+            *panel.stats.lock().unwrap() = Some(Stats {
+                cursor: Some(cursor),
+                hidden_during_drag: drag,
+                permissions: [true, false, false],
+                ..Default::default()
+            });
+        };
+        panel.change(|s| {
+            s.input = ABSOLUTE;
+            s.buttons = 1;
+            s.x = 100;
+            s.y = 200;
+        });
+        feedback(0, false);
+        assert!(!super::follow_host_input(&panel, &follow));
+        feedback(0, true);
+        panel.change(|s| {
+            s.x = 52000;
+            s.y = 60000;
+            s.buttons = 0;
+        });
+        assert!(!super::follow_host_input(&panel, &follow));
+        feedback(15, false);
+        assert!(!super::follow_host_input(&panel, &follow));
+        let end = panel.state();
+        assert_eq!(
+            (end.input, end.x, end.y, end.buttons),
+            (ABSOLUTE, 52000, 60000, 0)
+        );
+        feedback(0, false);
+        assert!(super::follow_host_input(&panel, &follow));
+        assert_eq!(panel.state().input, RELATIVE);
+    }
+    #[test]
     fn hidden_host_cursor_drives_camera_without_enabling_off_or_overriding_manual() {
         use super::host_input_mode as mode;
         assert_eq!(mode(4, Some(1), true, true, 1), None);
         assert_eq!(mode(4, Some(1), true, true, 0), Some(3));
-        assert_eq!(mode(3, Some(0), true, true, 1), Some(4));
+        assert_eq!(mode(3, Some(0), true, true, 1), None);
+        assert_eq!(mode(3, Some(0), true, true, 3), None);
+        assert_eq!(mode(3, Some(0), true, true, 2), Some(4));
         assert_eq!(mode(3, Some(0), true, true, 0), Some(4));
         assert_eq!(mode(4, Some(1), true, true, 0), Some(3));
         assert_eq!(mode(4, Some(15), true, true, 0), Some(3));
