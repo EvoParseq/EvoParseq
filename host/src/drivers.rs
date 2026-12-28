@@ -616,6 +616,55 @@ mod tests {
     use super::*;
     use anyhow::bail;
     #[test]
+    fn read_only_installer_status_reports_both_outcomes_without_setup() {
+        // Neither the status command nor its comparison below modifies the runner.
+        // Do not assume a particular Windows driver inventory.
+        let result = crate::installer_action("driver-status", None);
+        let mut states = Vec::new();
+        for package in PACKAGES {
+            let list = package.devices().unwrap();
+            let state = match package.existing(&list, None).unwrap() {
+                Existing::Missing => "missing",
+                Existing::Private(device) | Existing::Shared(device) => {
+                    package.node_state(&list, &device).unwrap().0
+                }
+            };
+            states.push(state);
+        }
+        if states == ["current", "current"] {
+            assert!(result.is_ok());
+        } else {
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains(&format!("display={}, hid={}", states[0], states[1])));
+            assert!(message.contains("Repair"));
+        }
+    }
+
+    #[test]
+    fn unknown_package_is_rejected_before_registration_in_both_modes() {
+        // No real hardware ID, private instance, or trusted package is usable here.
+        for package in PACKAGES {
+            let fixture = Package {
+                instance: r"ROOT\EVOPARSEQUNTRUSTEDFIXTURE\0000",
+                hardware: r"Root\EvoParseqUntrustedFixture",
+                inf: "untrusted-fixture.inf",
+                ..package
+            };
+            for quiet in [true, false] {
+                let error = fixture
+                    .install(Path::new("missing-fixture"), quiet)
+                    .unwrap_err();
+                assert_eq!(error.to_string(), "unrecognized package");
+                let list = fixture.devices().unwrap();
+                assert!(matches!(
+                    fixture.existing(&list, None).unwrap(),
+                    Existing::Missing
+                ));
+            }
+        }
+    }
+
+    #[test]
     fn reboot_checks_are_read_only_and_never_report_unavailable_versions_as_current() {
         for package in [DISPLAY, INPUT] {
             let absent = Package {
@@ -748,6 +797,11 @@ mod tests {
             .unwrap();
         }
         assert_eq!(installed_version(&list, &data), None);
+        let state = INPUT.node_state(&list, &data);
+        assert!(!matches!(state, Ok(("current", _))));
+        let (level, event) = INPUT.startup_event(state);
+        assert_eq!(level, "WARN");
+        assert!(event["version"].is_null());
         assert!(INPUT.check_shared(&list, &data).is_err());
         assert!(matches!(
             INPUT.existing(&list, None).unwrap(),
