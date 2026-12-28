@@ -42,11 +42,14 @@ fn preserve_policy(root: &Path, owner: &str) -> Result<bool> {
 
 /// No caller-supplied paths or executables are accepted by the elevated actions.
 pub fn run(action: &str, owner: Option<&str>) -> Result<()> {
-    if action == "driver-prompt" {
-        return super::drivers::prompt(owner.context("missing driver choice")?);
+    if action == "driver-status" {
+        return super::drivers::status();
     }
-    if action == "drivers" {
-        return super::drivers::install(owner.context("missing driver choice")?);
+    if action == "driver-prompt" {
+        return super::drivers::prompt();
+    }
+    if matches!(action, "drivers" | "drivers-quiet") {
+        return super::drivers::install(action == "drivers-quiet");
     }
     ensure!(
         matches!(

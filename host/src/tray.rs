@@ -45,7 +45,7 @@ const VDD: usize = 112;
 const PORT_MAPPING: usize = 114;
 const DIAGNOSTICS: usize = 113;
 const VDD_URL: &str =
-    "https://github.com/RamazanKara/Rubylight/tree/v7.9.6/rust/drivers/rubylight-vdisplay";
+    "https://github.com/RamazanKara/Rubylight/tree/v8.1.6/rust/drivers/rubylight-vdisplay";
 #[derive(Clone, Copy)]
 struct Adapter {
     call: fn(&Request) -> Result<Reply>,

@@ -20,6 +20,16 @@ fn path(list: &[u16]) -> Result<&[u16]> {
 }
 impl Device {
     pub fn open(id: u128) -> Result<Self> {
+        Self::open_for(id, None)
+    }
+    pub fn open_for(id: u128, instance: Option<&[u16]>) -> Result<Self> {
+        ensure!(
+            instance.is_none_or(|v| v.len() > 1
+                && v.last() == Some(&0)
+                && !v[..v.len() - 1].contains(&0)),
+            "invalid PnP instance"
+        );
+        let filter = instance.map_or(null(), |v| v.as_ptr());
         let guid = windows_sys::core::GUID::from_u128(id);
         let mut size = 0;
         // SAFETY: CM reports UTF-16 code units. A topology race fails closed.
@@ -28,7 +38,7 @@ impl Device {
                 CM_Get_Device_Interface_List_SizeW(
                     &mut size,
                     &guid,
-                    null(),
+                    filter,
                     CM_GET_DEVICE_INTERFACE_LIST_PRESENT
                 ) == CR_SUCCESS
                     && (2..=65536).contains(&size),
@@ -38,7 +48,7 @@ impl Device {
             ensure!(
                 CM_Get_Device_Interface_ListW(
                     &guid,
-                    null(),
+                    filter,
                     buf.as_mut_ptr(),
                     size,
                     CM_GET_DEVICE_INTERFACE_LIST_PRESENT
@@ -103,6 +113,9 @@ impl Device {
 }
 #[test]
 fn unique_terminated_path_only() {
+    for invalid in [&[][..], &[0], &[65], &[0, 65, 0], &[65, 0, 66, 0]] {
+        assert!(Device::open_for(0, Some(invalid)).is_err());
+    }
     assert_eq!(path(&[65, 66, 0, 0]).unwrap(), [65, 66, 0]);
     for bad in [&[][..], &[0], &[0, 0], &[65], &[65, 0], &[65, 0, 66, 0, 0]] {
         assert!(path(bad).is_err());

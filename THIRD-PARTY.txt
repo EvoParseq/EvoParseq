@@ -77,7 +77,7 @@ Git components
 --------------
 lowlat (MIT) https://github.com/nomi-san/lowlat/tree/5f8db5689e55de0d396b0520824caa9fc053dd86
 Rubylight display (MIT option) and virtual input (MIT), including protocols
-https://github.com/RamazanKara/Rubylight/tree/v7.9.6/rust/drivers
+https://github.com/RamazanKara/Rubylight/tree/v8.1.6/rust/drivers
 AndroidX, Kotlin, kotlinx and Guava components use Apache-2.0.
 Local files and upstream notices
 --------------------------------
@@ -85,7 +85,7 @@ client/THIRD_PARTY_NOTICES.md | fd4b9c4d9bd5d39e
 crates/native-encode-sys/vendor/amf/LICENSE.txt | 6e882ee48fb70343
 crates/native-encode-sys/vendor/vpl/LICENSE | 6a623ccce1d315e8
 crates/video/LICENSE-lowlat | c2131f78819d2681
-host/THIRD_PARTY_NOTICES.md | e4d2b5eace2c0d40
+host/THIRD_PARTY_NOTICES.md | a37095f9f36740c7
 linux/flatpak/CROS-CODECS-LICENSE | 019e19831893d655
 linux/flatpak/SYMPHONIA-MPL-2.0.txt | 4b89d4518bd135ab
 linux/vendor/smithay-clipboard/LICENSE | d501c719f88113ab
@@ -20578,7 +20578,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== e4d2b5eace2c0d40 ====
+==== a37095f9f36740c7 ====
 # Experimental host/client Nostr dependency notices
 
 The manually paired Nostr signaling implementation uses `nostr 0.45.10`
@@ -20665,9 +20665,9 @@ above apply with these retained copyright notices:
 - tracing 0.1.44: Copyright (c) 2019 Tokio Contributors.
 - base64 0.23.1: Copyright (c) 2025 Alice Maz, Marshall Pierce.
 
-## Rubylight 7.9.6 display and virtual HID
+## Rubylight 8.1.6 display and virtual HID
 
-The host links the two Rust driver protocol crates. The optional MSI payloads contain the unchanged signed driver packages from [Rubylight v7.9.6](https://github.com/RamazanKara/Rubylight/releases/tag/v7.9.6). The display package is used under the MIT option. The gamepad package supplies keyboard, mouse and gamepad HID endpoints. The Rubylight host is not included.
+The host links the two Rust driver protocol crates. The MSI payloads contain the unchanged signed driver packages from [Rubylight v8.1.6](https://github.com/RamazanKara/Rubylight/releases/tag/v8.1.6). The display package is used under the MIT option. The gamepad package supplies keyboard, mouse and gamepad HID endpoints. The Rubylight host is not included.
 
 MIT License
 
