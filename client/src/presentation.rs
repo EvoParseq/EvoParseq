@@ -299,9 +299,18 @@ fn stats_groups_at(
                         s.detail_label,
                         Some(
                             s.region_id
-                                .and_then(|id| panel.tailcat_names.get()?.get(&id))
-                                .unwrap_or(&s.detail)
-                                .clone(),
+                                .and_then(|id| {
+                                    panel
+                                        .tailcat_directory
+                                        .lock()
+                                        .unwrap()
+                                        .as_ref()?
+                                        .names
+                                        .get()?
+                                        .get(&id)
+                                        .cloned()
+                                })
+                                .unwrap_or_else(|| s.detail.clone()),
                         ),
                         "",
                     ),
@@ -758,8 +767,10 @@ mod tests {
         assert_eq!(v[1].value, "DERP");
         assert_eq!(v[2].label, "DERP region");
         assert_eq!(v[2].value, "FRA");
-        panel
-            .tailcat_names
+        let directory = std::sync::Arc::new(evoparseq_core::control::RelayDirectory::default());
+        *panel.tailcat_directory.lock().unwrap() = Some(directory.clone());
+        directory
+            .names
             .set([(1, "Frankfurt (FRA)".to_string())].into())
             .unwrap();
         assert_eq!(rows(now)[2].value, "Frankfurt (FRA)");

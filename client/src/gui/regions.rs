@@ -1,5 +1,5 @@
 // The only request is a fixed public URL. No peer data leaves this process.
-use evoparseq_core::control::{Panel, RelayNodes};
+use evoparseq_core::control::{Panel, RelayDirectory};
 use serde::Deserialize;
 use std::{collections::HashMap, sync::Arc, time::Duration};
 
@@ -81,34 +81,46 @@ async fn fetch() -> Option<Directory> {
     serde_json::from_slice(&bytes).ok()
 }
 
-fn pending(panel: &Panel) -> Option<RelayNodes> {
-    if panel.tailcat_names.get().is_some()
-        || panel.tailcat.lock().unwrap().as_ref()?.region_id.is_none()
-    {
-        return None;
-    }
-    panel.tailcat_nodes.lock().unwrap().take()
+fn pending(panel: &Panel) -> Option<Arc<RelayDirectory>> {
+    panel.tailcat.lock().unwrap().as_ref()?.region_id?;
+    let directory = panel.tailcat_directory.lock().unwrap().clone()?;
+    directory.nodes.get()?;
+    directory.started.set(()).ok()?;
+    Some(directory)
 }
 
-// Runs on the desktop executor, never on a media or route-probing task.
-pub(super) fn refresh(panel: &Arc<Panel>) -> iced::Task<super::app::Message> {
-    let Some(nodes) = pending(panel) else {
+// Only the desktop executor waits for metadata. One delayed retry on a transient
+// failure, cancelled automatically if this session's directory is gone.
+pub(super) fn refresh(panel: &Panel) -> iced::Task<super::app::Message> {
+    let Some(directory) = pending(panel) else {
         return iced::Task::none();
     };
-    let weak = Arc::downgrade(panel);
+    let weak = Arc::downgrade(&directory);
     iced::Task::perform(
         async move {
-            let Some(map) = fetch().await else {
+            for attempt in 0..2 {
+                if attempt != 0 {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+                if weak.strong_count() == 0 {
+                    return;
+                }
+                let Some(map) = fetch().await else {
+                    continue;
+                };
+                let Some(directory) = weak.upgrade() else {
+                    return;
+                };
+                let Some(nodes) = directory.nodes.get() else {
+                    return;
+                };
+                let names = nodes
+                    .iter()
+                    .filter_map(|(&id, hosts)| Some((id, map.lookup(hosts)?)))
+                    .collect();
+                let _ = directory.names.set(names);
                 return;
-            };
-            let Some(panel) = weak.upgrade() else {
-                return;
-            };
-            let names = nodes
-                .into_iter()
-                .filter_map(|(id, hosts)| Some((id, map.lookup(&hosts)?)))
-                .collect();
-            let _ = panel.tailcat_names.set(names);
+            }
         },
         |()| super::app::Message::Tick,
     )
@@ -142,7 +154,12 @@ mod tests {
     #[test]
     fn lookup_only_starts_once_for_an_observed_relay() {
         let panel = Panel::default();
-        *panel.tailcat_nodes.lock().unwrap() = Some([(1, vec!["example".to_string()])].into());
+        let directory = Arc::new(RelayDirectory::default());
+        directory
+            .nodes
+            .set([(1, vec!["example".into()])].into())
+            .unwrap();
+        *panel.tailcat_directory.lock().unwrap() = Some(directory.clone());
         assert!(pending(&panel).is_none());
         *panel.tailcat.lock().unwrap() = Some(evoparseq_core::control::TailcatStatus {
             method: "DERP",
@@ -151,7 +168,15 @@ mod tests {
             detail: "#1".into(),
             updated: std::time::Instant::now(),
         });
-        assert!(pending(&panel).is_some());
+        let old = pending(&panel).unwrap();
         assert!(pending(&panel).is_none());
+        let next = Arc::new(RelayDirectory::default());
+        *panel.tailcat_directory.lock().unwrap() = Some(next.clone());
+        old.names.set([(1, "Old".into())].into()).unwrap();
+        assert!(pending(&panel).is_none());
+        next.nodes
+            .set([(1, vec!["different".into()])].into())
+            .unwrap();
+        assert!(pending(&panel).unwrap().names.get().is_none());
     }
 }

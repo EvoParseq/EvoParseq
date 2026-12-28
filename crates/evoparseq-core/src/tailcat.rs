@@ -312,14 +312,14 @@ fn relay_nodes(api: &Api, address: &str) -> Option<crate::control::RelayNodes> {
     }
     (!nodes.is_empty()).then_some(nodes)
 }
-pub(super) fn discover_nodes(panel: &Arc<crate::control::Panel>, address: String) {
-    let weak = Arc::downgrade(panel);
+pub(super) fn discover_nodes(directory: &Arc<crate::control::RelayDirectory>, address: String) {
+    let weak = Arc::downgrade(directory);
     tokio::task::spawn_blocking(move || {
         let Some(nodes) = load().ok().and_then(|api| relay_nodes(api, &address)) else {
             return;
         };
-        if let Some(panel) = weak.upgrade() {
-            *panel.tailcat_nodes.lock().unwrap() = Some(nodes);
+        if let Some(directory) = weak.upgrade() {
+            let _ = directory.nodes.set(nodes);
         }
     });
 }

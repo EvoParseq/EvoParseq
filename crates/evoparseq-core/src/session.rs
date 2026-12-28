@@ -268,7 +268,9 @@ async fn receive_attempts(
                 let panel=sink.panel();
                 if let Some(p)=&panel{
                     *p.tailcat.lock().unwrap()=None;
-                    if let Some(address)=description.tailcat.clone(){crate::tailcat::discover_nodes(p,address);}
+                    let directory=std::sync::Arc::new(crate::control::RelayDirectory::default());
+                    *p.tailcat_directory.lock().unwrap()=Some(directory.clone());
+                    if let Some(address)=description.tailcat.clone(){crate::tailcat::discover_nodes(&directory,address);}
                     p.negotiate_displays(agreed.features.contains(&crate::negotiation::FEATURE_DISPLAYS));
                     p.absolute.store(agreed.features.contains(&crate::negotiation::FEATURE_ABSOLUTE),Ordering::Relaxed);
                     *p.ice.lock().unwrap()=None;
@@ -338,7 +340,7 @@ async fn receive_attempts(
             }
             println!("Authenticated EvoParseq {}; route={}",settings.video.codec.label(),endpoint.selected_route().unwrap_or("Unknown"));
             let path=endpoint.report_selection(attempt);
-            if let Some(p)=sink.panel(){*p.tailcat.lock().unwrap()=None;*p.ice.lock().unwrap()=path;*p.route.lock().unwrap()=format!("{} ({attempt:?})",endpoint.selected_route().unwrap_or("Unknown"));}
+            if let Some(p)=sink.panel(){*p.tailcat.lock().unwrap()=None;*p.tailcat_directory.lock().unwrap()=None;*p.ice.lock().unwrap()=path;*p.route.lock().unwrap()=format!("{} ({attempt:?})",endpoint.selected_route().unwrap_or("Unknown"));}
 
             let media_ip=endpoint.media_ip();
             #[cfg(all(target_os="linux",feature="linux-client"))]

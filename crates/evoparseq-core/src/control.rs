@@ -582,6 +582,13 @@ impl IcePath {
     }
 }
 pub type RelayNodes = std::collections::HashMap<u64, Vec<String>>;
+/// A fresh allocation per authenticated connection isolates delayed UI lookups.
+#[derive(Default)]
+pub struct RelayDirectory {
+    pub nodes: std::sync::OnceLock<RelayNodes>,
+    pub started: std::sync::OnceLock<()>,
+    pub names: std::sync::OnceLock<std::collections::HashMap<u64, String>>,
+}
 /// Local discovery evidence only. Never used to select a transport or bitrate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TailcatStatus {
@@ -621,8 +628,7 @@ pub struct Panel {
     pub cursor_ack: std::sync::atomic::AtomicU32,
     pub route: Mutex<String>,
     pub tailcat: Mutex<Option<TailcatStatus>>,
-    pub tailcat_nodes: Mutex<Option<RelayNodes>>,
-    pub tailcat_names: std::sync::OnceLock<std::collections::HashMap<u64, String>>,
+    pub tailcat_directory: Mutex<Option<std::sync::Arc<RelayDirectory>>>,
     pub ice: Mutex<Option<IcePath>>,
     /// Local address of the authenticated media path, never serialized or logged.
     #[cfg(all(target_os = "linux", feature = "linux-client"))]
