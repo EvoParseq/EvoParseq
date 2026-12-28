@@ -126,6 +126,13 @@ impl Drop for Description {
     }
 }
 
+fn missing_global(reason: &'static str) {
+    crate::event_log::record(
+        "WARN",
+        "wayland_hdr_unavailable",
+        serde_json::json!({"reason":reason}),
+    );
+}
 fn log_hdr(reason: &'static str, caps: &Caps) {
     crate::event_log::record(
         "WARN",
@@ -146,12 +153,12 @@ fn configure_surface(
     let mut caps = Caps::default();
     let manager: cm::WpColorManagerV1 = globals
         .bind(&q, 1..=1, ())
-        .inspect_err(|_| log_hdr("color_management_missing", &caps))
+        .inspect_err(|_| missing_global("color_management_missing"))
         .context("Wayland color management is unavailable")?;
     let result = (|| {
         let representation: rep::WpColorRepresentationManagerV1 = globals
             .bind(&q, 1..=1, ())
-            .inspect_err(|_| log_hdr("color_representation_missing", &caps))
+            .inspect_err(|_| missing_global("color_representation_missing"))
             .context("Wayland YUV color representation is unavailable")?;
         let result = (|| {
             queue.roundtrip(&mut caps)?;

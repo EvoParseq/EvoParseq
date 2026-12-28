@@ -244,7 +244,15 @@ pub fn create_for_output(
                     }),
                 );
                 if let Err(reason) = check {
-                    reasons.push(reason.to_string());
+                    crate::event_log::record(
+                        "WARN",
+                        "vulkan_adapter_rejected",
+                        serde_json::json!({
+                            "vendor_id":info.vendor,"device_id":info.device,"codec":video.codec.label(),
+                            "ten_bit":ten_bit,"full_chroma":video.full_chroma,"reason":"hevc_preflight"
+                        }),
+                    );
+                    reasons.push(format!("{}: {reason}", info.name));
                     continue;
                 }
 
@@ -274,10 +282,7 @@ pub fn create_for_output(
     if reasons.is_empty() && preference.is_some() {
         bail!("The selected Vulkan adapter is unavailable");
     }
-    bail!(
-        "Requested Vulkan Video profile unavailable. {}",
-        reasons.join("; ")
-    )
+    bail!("Could not start Vulkan Video. {}", reasons.join("; "))
 }
 
 #[cfg(test)]
@@ -551,7 +556,6 @@ unsafe fn create_on(
                 full_chroma: false,
             },
         )
-        .context(Profile)
         .context("AV1 Main original-surface path unavailable")?;
     } else {
         codec_available(
@@ -704,10 +708,19 @@ fn probe_stage(error: &anyhow::Error) -> &'static str {
         "surface_format"
     } else if error.is::<Sampling>() {
         "sampling_format"
-    } else if error.is::<Profile>() {
-        "decode_profile"
     } else {
-        "adapter_setup"
+        match error.downcast_ref::<vk::Result>().copied() {
+            Some(
+                vk::Result::ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR
+                | vk::Result::ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR,
+            ) => "decode_profile",
+            Some(
+                vk::Result::ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR
+                | vk::Result::ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR,
+            ) => "surface_format",
+            Some(_) => "vulkan_api",
+            None => "adapter_setup",
+        }
     }
 }
 #[derive(Debug)]
@@ -719,32 +732,43 @@ impl std::fmt::Display for Sampling {
         )
     }
 }
-#[derive(Debug)]
-struct Profile;
-impl std::fmt::Display for Profile {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Vulkan decode profile unavailable")
-    }
-}
 #[test]
 fn stages_use_structured_causes() {
     let err = anyhow::anyhow!("sensitive");
     assert_eq!(probe_stage(&err), "adapter_setup");
-    assert_eq!(probe_stage(&err.context(Profile)), "decode_profile");
+    for (code, stage) in [
+        (
+            vk::Result::ERROR_VIDEO_PROFILE_CODEC_NOT_SUPPORTED_KHR,
+            "decode_profile",
+        ),
+        (
+            vk::Result::ERROR_VIDEO_PROFILE_OPERATION_NOT_SUPPORTED_KHR,
+            "decode_profile",
+        ),
+        (
+            vk::Result::ERROR_VIDEO_PROFILE_FORMAT_NOT_SUPPORTED_KHR,
+            "surface_format",
+        ),
+        (
+            vk::Result::ERROR_VIDEO_PICTURE_LAYOUT_NOT_SUPPORTED_KHR,
+            "surface_format",
+        ),
+        (vk::Result::ERROR_DEVICE_LOST, "vulkan_api"),
+    ] {
+        assert_eq!(
+            probe_stage(&anyhow::Error::new(code).context("driver")),
+            stage
+        );
+    }
     assert_eq!(
         probe_stage(&anyhow::anyhow!("private").context(Sampling)),
         "sampling_format"
     );
     assert_eq!(
-        probe_stage(
-            &anyhow::anyhow!("private")
-                .context(crate::video_profile::SurfaceFormat)
-                .context(Profile)
-        ),
+        probe_stage(&anyhow::anyhow!("private").context(crate::video_profile::SurfaceFormat)),
         "surface_format"
     );
     assert!(Sampling.to_string().contains("8-bit"));
-    assert!(Profile.to_string().contains("profile"));
 }
 fn codec_available(
     instance: &ash::Instance,
@@ -764,7 +788,6 @@ fn codec_available(
         },
         format,
     )
-    .context(Profile)
     .inspect_err(|error| {
         if hevc {
             crate::event_log::record("INFO", "linux_hevc_probe_failed", serde_json::json!({
