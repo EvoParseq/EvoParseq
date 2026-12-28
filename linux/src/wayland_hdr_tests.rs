@@ -148,8 +148,9 @@ fn pq_description_is_assigned_only_after_ready() {
     for accept in [true, false] {
         let (client, server) = UnixStream::pair().unwrap();
         let worker = std::thread::spawn(move || serve(server, accept));
+        // Keep the socket open for the peer's trailing wl_display.delete_id.
+        let connection = Connection::from_socket(client).unwrap();
         let (configured, flushed) = {
-            let connection = Connection::from_socket(client).unwrap();
             let (globals, queue) = registry_queue_init::<Caps>(&connection).unwrap();
             let compositor: wl_compositor::WlCompositor =
                 globals.bind(&queue.handle(), 1..=1, ()).unwrap();
