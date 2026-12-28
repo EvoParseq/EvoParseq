@@ -933,12 +933,15 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
         p,
     );
     let route = desktop::ROUTES[draft.route.index()];
-    let route_control: Element<'_, Message> = if enabled {
-        pick_list(desktop::ROUTES, Some(route), |s| Message::Route(s.into()))
-            .padding(10)
-            .style(|theme, status| Palette::for_theme(theme).pick(status))
-            .menu_style(|theme| Palette::for_theme(theme).menu())
-            .into()
+    let turn_editable = enabled && !draft.route.tailcat();
+    let route_control: Element<'_, Message> = if turn_editable {
+        pick_list(&desktop::ROUTES[..4], Some(route), |s| {
+            Message::Route(s.into())
+        })
+        .padding(10)
+        .style(|theme, status| Palette::for_theme(theme).pick(status))
+        .menu_style(|theme| Palette::for_theme(theme).menu())
+        .into()
     } else {
         container(text(route).size(15).color(p.muted))
             .padding(10)
@@ -947,6 +950,15 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
     };
     let network = column![
         title("Network", 21),
+        toggler(draft.route.tailcat())
+            .label("Use Tailcat")
+            .on_toggle_maybe(enabled.then_some(Message::Tailcat)),
+        column![].extend(evoparseq_core::route::TAILCAT_TEST.then(|| {
+            toggler(draft.route == crate::network::Route::TailcatOnly)
+                .label("Tailcat only")
+                .on_toggle_maybe((enabled && draft.route.tailcat()).then_some(Message::TailcatOnly))
+                .into()
+        })),
         subtitle(draft.route.explanation(), p),
         row![
             text("Connection route").size(14),
@@ -958,15 +970,15 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
             .label(crate::network::MAP_LABEL)
             .on_toggle_maybe((enabled && draft.route.automatic()).then_some(Message::PortMapping)),
         subtitle(crate::network::MAP_HELP, p),
-        toggler(draft.enabled)
+        toggler(draft.enabled && !draft.route.tailcat())
             .label(crate::network::ENABLE_LABEL)
-            .on_toggle_maybe(enabled.then_some(Message::Turn)),
+            .on_toggle_maybe(turn_editable.then_some(Message::Turn)),
         field(
             crate::network::KEY_LABEL,
             &draft.key_id,
             "TURN Key ID",
             Message::KeyId,
-            enabled
+            turn_editable
         ),
         column![
             text(crate::network::TOKEN_LABEL).size(13),
@@ -974,7 +986,9 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                 .secure(true)
                 .style(|theme, status| Palette::for_theme(theme).input(status))
                 .padding(12)
-                .on_input_maybe(enabled.then_some(|s| Message::Token(zeroize::Zeroizing::new(s))))
+                .on_input_maybe(
+                    turn_editable.then_some(|s| Message::Token(zeroize::Zeroizing::new(s)))
+                )
         ]
         .spacing(8),
         row![
@@ -983,15 +997,15 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                 &draft.ttl,
                 "3600",
                 Message::Ttl,
-                enabled
+                turn_editable
             ),
             column![
                 toggler(draft.cache)
                     .label(crate::network::CACHE_LABEL)
-                    .on_toggle_maybe(enabled.then_some(Message::Cache)),
+                    .on_toggle_maybe(turn_editable.then_some(Message::Cache)),
                 toggler(draft.forget)
                     .label(crate::network::FORGET_LABEL)
-                    .on_toggle_maybe(enabled.then_some(Message::Forget))
+                    .on_toggle_maybe(turn_editable.then_some(Message::Forget))
             ]
             .spacing(15)
         ]

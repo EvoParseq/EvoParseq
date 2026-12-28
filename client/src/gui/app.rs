@@ -103,6 +103,8 @@ pub enum Message {
     Audio(bool),
     Display(String),
     Route(String),
+    Tailcat(bool),
+    TailcatOnly(bool),
     PortMapping(bool),
     #[cfg(target_os = "linux")]
     ScanSupport(network::ScanSupport),
@@ -667,6 +669,8 @@ impl App {
         if matches!(
             &message,
             Message::Route(_)
+                | Message::Tailcat(_)
+                | Message::TailcatOnly(_)
                 | Message::PortMapping(_)
                 | Message::Turn(_)
                 | Message::KeyId(_)
@@ -1317,9 +1321,19 @@ impl App {
                     }
                 }
             }
-            Message::Route(label) => {
+            Message::Tailcat(on) => {
                 if !self.busy() {
-                    if let Some(i) = desktop::ROUTES.iter().position(|s| *s == label) {
+                    self.edit.network.use_tailcat(on);
+                }
+            }
+            Message::TailcatOnly(on) => {
+                if !self.busy() {
+                    self.edit.network.force_tailcat(on);
+                }
+            }
+            Message::Route(label) => {
+                if !self.busy() && !self.edit.network.route.tailcat() {
+                    if let Some(i) = desktop::ROUTES[..4].iter().position(|s| *s == label) {
                         self.edit.network.route = network::Route::from_index(i).unwrap()
                     }
                 }

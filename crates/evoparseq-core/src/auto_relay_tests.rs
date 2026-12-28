@@ -1875,7 +1875,7 @@ async fn unavailable_direct_reaches_pinned_tailcat_media() -> Result<()> {
             async { Ok(client) },
         )
         .await?;
-        assert_eq!(*sink.1.route.lock().unwrap(), "Tailcat (5 Mbps)");
+        assert_eq!(*sink.1.route.lock().unwrap(), "Tailcat");
         let _ = stop.send(());
         Ok::<_, anyhow::Error>(())
     };

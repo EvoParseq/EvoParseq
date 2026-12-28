@@ -65,7 +65,7 @@ impl Plan {
         if matches!(mode, Mode::Automatic | Mode::WithTailcat | Mode::DirectOnly) {
             attempts.push(Attempt::Direct);
         }
-        if mode != Mode::DirectOnly && turn_available {
+        if !matches!(mode, Mode::DirectOnly | Mode::WithTailcat) && turn_available {
             match mode {
                 Mode::TurnUdpOnly => attempts.push(Attempt::TurnUdp),
                 Mode::TurnTcpOnly => attempts.push(Attempt::TurnTcp),
@@ -121,13 +121,11 @@ mod tests {
     #[test]
     fn tailcat_is_opt_in_last_and_only_for_unreachable_routes() {
         for turn in [false, true] {
-            let mut plain = Plan::new(Mode::Automatic, turn).unwrap();
+            let plain = Plan::new(Mode::Automatic, turn).unwrap();
+            assert!(!plain.allows(Attempt::Tailcat));
             let mut plan = Plan::new(Mode::WithTailcat, turn).unwrap();
-            while let Some(next) = plain.current() {
-                assert_eq!(plan.current(), Some(next));
-                plain.failed(Failure::Unreachable);
-                plan.failed(Failure::Unreachable);
-            }
+            assert_eq!(plan.attempts, [Attempt::Direct, Attempt::Tailcat]);
+            plan.failed(Failure::Unreachable);
             assert_eq!(plan.current(), Some(Attempt::Tailcat));
             assert_eq!(plan.failed(Failure::Unreachable), None);
             for why in [Failure::Authentication, Failure::Protocol, Failure::Closed] {

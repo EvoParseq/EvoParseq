@@ -260,19 +260,20 @@ async fn receive_attempts(
                 endpoint.secure(signaling.local().protection())?;
                 let local=endpoint.tailcat_description(String::new())?;
                 let address=description.tailcat.clone().ok_or_else(||anyhow::anyhow!("expected Tailcat address"))?;
-                let agreed=crate::negotiation::Hello::implemented().negotiate(&crate::negotiation::Hello::decode(&description.hello)?,settings.video.codec as u16)?;
+                let agreed=crate::tailcat::path::hello().negotiate(&crate::negotiation::Hello::decode(&description.hello)?,settings.video.codec as u16)?;
                 let raw=crate::tailcat::dial(address).await?;
                 signaling.local().send(&Signal::new(id,Body::Answer{description:local})?).await?;
-                active=Some(endpoint.authenticate(raw,&description,true,Instant::now()).await?);
+                active=Some(endpoint.authenticate(raw.clone(),&description,true,Instant::now()).await?);
                 plan.selected(attempt)?;
                 if let Some(p)=sink.panel(){
                     p.negotiate_displays(agreed.features.contains(&crate::negotiation::FEATURE_DISPLAYS));
                     p.absolute.store(agreed.features.contains(&crate::negotiation::FEATURE_ABSOLUTE),Ordering::Relaxed);
                     *p.ice.lock().unwrap()=None;
-                    *p.route.lock().unwrap()="Tailcat (5 Mbps)".into();
+                    *p.route.lock().unwrap()="Tailcat".into();
                 }
                 let link=crate::link::monitor::Monitor::new(None,&agreed.features);
-                tokio::select!{result=receive_monitored(active.as_ref().unwrap(),sink,agreed.max_datagram,settings.video.codec,link)=>result,_=maintain_tailcat(&mut signaling)=>bail!("signaling stopped")}
+                let conn=active.as_ref().unwrap();
+                tokio::select!{result=crate::tailcat::path::observe(&raw,conn,agreed.features.contains(&crate::tailcat::path::FEATURE))=>result,result=receive_monitored(conn,sink,agreed.max_datagram,settings.video.codec,link)=>result,_=maintain_tailcat(&mut signaling)=>bail!("signaling stopped")}
             }=>result};
             if let Some(connection) = active {
                 let _ = connection.close().await;
@@ -620,7 +621,7 @@ impl HostSession {
             let mut transport = Endpoint::for_route(Attempt::Direct, None, true, false).await?;
             transport.secure(mailbox.protection())?;
             let endpoint = &*self.transport.insert(transport);
-            let (listener, address) = match crate::tailcat::Listener::start().await {
+            let (listener, address) = match crate::tailcat::HostListener::start().await {
                 Ok(ready) => ready,
                 Err(error) => {
                     mailbox
@@ -650,8 +651,7 @@ impl HostSession {
                 video.codec == crate::config::VideoCodec::H264 || hello.minor >= 1,
                 "modern codecs require ordered chunk support"
             );
-            let agreed =
-                crate::negotiation::Hello::implemented().negotiate(&hello, video.codec as u16)?;
+            let agreed = crate::tailcat::path::hello().negotiate(&hello, video.codec as u16)?;
             let expected = crate::control::display_count(stream.display);
             ensure!(
                 expected == 1
@@ -661,6 +661,11 @@ impl HostSession {
                 "unsupported display group"
             );
             let raw = listener.accept().await?;
+            let policy = crate::tailcat::path::Policy::new(
+                &raw,
+                video.bitrate,
+                agreed.features.contains(&crate::tailcat::path::FEATURE),
+            );
             let connection = &*self.active.insert(
                 endpoint
                     .authenticate(raw, &remote, false, Instant::now())
@@ -677,7 +682,7 @@ impl HostSession {
             let link = crate::link::monitor::Monitor::new(None, &agreed.features);
             log::info!(target:crate::diagnostics::TARGET,"carrier=tailcat limit_bps=5000000");
             return tokio::select! {
-                result=send_monitored(connection,video,agreed.max_datagram,worker,link,Some(crate::tailcat::VIDEO_CAP))=>result,
+                result=send_monitored(connection,video,agreed.max_datagram,worker,link,Some(policy))=>result,
                 _=maintain_tailcat(signaling)=>bail!("signaling stopped"),
             };
         }
@@ -1949,7 +1954,7 @@ async fn send_monitored(
     datagram: u16,
     mut worker: Worker,
     mut link: crate::link::monitor::Monitor,
-    route_cap: Option<u32>,
+    mut route_cap: Option<crate::tailcat::path::Policy>,
 ) -> Result<()> {
     #[cfg(windows)]
     let _timer = MediaTimer::start();
@@ -2021,6 +2026,16 @@ async fn send_monitored(
             let mode = worker.meters.requested_group.load(Ordering::Acquire);
             resize_group(&mut worker, mode, video, controller.bitrate());
         }
+        if let Some(policy) = &route_cap {
+            let cap = policy.cap();
+            if cap != video.bitrate {
+                video.bitrate = cap;
+                controller.set_cap(cap)?;
+                worker.set_rate(controller.bitrate());
+                pacer.set_bitrate(controller.wire_budget())?;
+                log::info!(target:crate::diagnostics::TARGET,"tailcat_video_cap_bps={cap}");
+            }
+        }
         let old = controller.bitrate();
         controller.tick(now);
         if old != controller.bitrate() {
@@ -2052,7 +2067,7 @@ async fn send_monitored(
                     }
                 };
                 if let Some(mut configuration)=encoded.configuration {
-                    if let Some(cap)=route_cap {configuration.video.bitrate=configuration.video.bitrate.min(cap);}
+                    if let Some(policy)=&mut route_cap {if generation.is_some(){policy.requested=configuration.video.bitrate;} configuration.video.bitrate=policy.cap();}
                     if configuration.video.bitrate!=video.bitrate{controller.set_cap(configuration.video.bitrate)?;worker.set_rate(controller.bitrate());pacer.set_bitrate(controller.wire_budget())?;}
                     video=configuration.video;
                     repair.frame_period_us = 1_000_000 / u64::from(video.fps.max(1));
@@ -2283,6 +2298,7 @@ async fn send_monitored(
                 if header.channel==Channel::Clipboard{let _=clip_tx.try_send((header.sequence,payload.to_vec()));continue;}
                 if header.channel==Channel::Control{services.apply(&worker,header.sequence,payload,&audio_tx).context(MediaStage("control_apply"))?;if let Some((seq,report))=services.report(start.elapsed().as_micros() as u64,&worker,&controller,&repair){crate::services::send_status(connection,seq,&report).await.context(MediaStage("status_send"))?;}continue;}
                 ensure!(header.channel==Channel::Feedback,"unexpected session feedback channel");
+                if length==crate::protocol::HEADER+4 && route_cap.as_mut().is_some_and(|p|p.report(header.sequence,payload)){continue;}
                 if payload==[1] || (payload==[AV1_FULL_IDR] && video.codec==crate::config::VideoCodec::Av1){
                     let urgent=payload==[AV1_FULL_IDR] && !worker.meters.av1_full.swap(true,Ordering::Release);if urgent{
                         log::warn!(target:crate::diagnostics::TARGET,"av1_recovery=full_frame_requested");

@@ -82,6 +82,10 @@ pub mod sound;
 pub mod subframe;
 #[cfg(any(windows, all(target_os = "linux", feature = "linux-client")))]
 mod tailcat;
+#[cfg(all(windows, feature = "host-capture"))]
+pub use tailcat::child::run as run_tailcat_worker;
+#[cfg(windows)]
+pub use tailcat::register_tailcat_image;
 pub mod transport;
 #[cfg(all(windows, feature = "devices"))]
 mod vdd;

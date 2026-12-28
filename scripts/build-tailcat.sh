@@ -26,6 +26,10 @@ python - "$name" <<'PY'
 import ctypes as c
 from pathlib import Path
 import sys
+import os
+notices = Path(os.environ["GITHUB_WORKSPACE"],"THIRD-PARTY.txt").read_text(encoding="utf-8")
+if Path("LICENSE").read_text(encoding="utf-8").strip() not in notices:
+    raise RuntimeError("The complete upstream Tailcat license is required")
 lib = c.CDLL(str(Path(sys.argv[1]).resolve()))
 if lib.tc_abi_version() != 1:
     raise RuntimeError("Unsupported Tailcat ABI")

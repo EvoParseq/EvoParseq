@@ -29,7 +29,7 @@ impl Route {
         "TURN: UDP",
         "TURN: TCP",
         "TURN: TLS",
-        "Automatic + Tailcat",
+        "Direct + Tailcat",
         "Tailcat only",
     ];
     pub const LABELS: &'static [&'static str] = if evoparseq_core::route::TAILCAT_TEST {
@@ -37,6 +37,9 @@ impl Route {
     } else {
         Self::ALL_LABELS.split_at(5).0
     };
+    pub fn tailcat(self) -> bool {
+        matches!(self, Self::AutomaticTailcat | Self::TailcatOnly)
+    }
     fn test_only(&self) -> bool {
         *self == Self::TailcatOnly
     }
@@ -45,9 +48,9 @@ impl Route {
     }
     pub fn explanation(self) -> &'static str {
         if self.test_only() {
-            "Test only until restart. ICE and Cloudflare TURN are skipped. Tailcat prefers direct UDP and can use DERP (5 Mbps limit)."
+            "Test only until restart. ICE and Cloudflare TURN are skipped. DERP and unknown paths are limited to 5 Mbps."
         } else if self == Self::AutomaticTailcat {
-            "Direct first, then configured Cloudflare TURN, then Tailcat (direct preferred, DERP fallback, 5 Mbps limit)."
+            "Direct first, then Tailcat. Cloudflare TURN is skipped. DERP and unknown paths are limited to 5 Mbps."
         } else if self == Self::Automatic {
             "Direct preferred on LAN, VPN and Internet; optional Cloudflare TURN fallback."
         } else {
@@ -126,6 +129,9 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    pub fn turn_active(&self) -> bool {
+        self.enabled && !self.route.tailcat()
+    }
     pub fn invalidates_cache(&self, old: &Self) -> bool {
         self.turn_key_id != old.turn_key_id
             || self.protected_api_token != old.protected_api_token
@@ -141,7 +147,7 @@ impl Settings {
             self.route.automatic() || self.route.test_only() || self.enabled,
             "TURN-only mode requires Cloudflare TURN to be enabled"
         );
-        if self.enabled {
+        if self.turn_active() {
             ensure!(
                 !self.turn_key_id.is_empty()
                     && self
@@ -202,6 +208,7 @@ impl Settings {
     }
 }
 pub struct Draft {
+    normal: Route,
     pub route: Route,
     pub enabled: bool,
     pub port_mapping: bool,
@@ -218,8 +225,31 @@ pub struct Draft {
     pub forget: bool,
 }
 impl Draft {
+    pub fn use_tailcat(&mut self, active: bool) {
+        if active && !self.route.tailcat() {
+            self.normal = self.route;
+            self.route = Route::AutomaticTailcat;
+        }
+        if !active && self.route.tailcat() {
+            self.route = self.normal;
+        }
+    }
+    pub fn force_tailcat(&mut self, active: bool) {
+        if self.route.tailcat() && evoparseq_core::route::TAILCAT_TEST {
+            self.route = if active {
+                Route::TailcatOnly
+            } else {
+                Route::AutomaticTailcat
+            };
+        }
+    }
     pub fn new(settings: &Settings) -> Self {
         Self {
+            normal: if settings.route.tailcat() {
+                Route::Automatic
+            } else {
+                settings.route
+            },
             route: settings.route,
             enabled: settings.enabled,
             port_mapping: settings.port_mapping,
@@ -417,12 +447,12 @@ impl TurnProvider for Provider {
         self.settings.route.automatic() && self.settings.port_mapping
     }
     fn available(&self) -> bool {
-        self.settings.enabled
+        self.settings.turn_active()
     }
     async fn credentials(&mut self, attempt: Attempt) -> Result<Turn> {
         self.settings.validate()?;
         ensure!(
-            self.settings.enabled,
+            self.settings.turn_active(),
             "Configure Cloudflare TURN in Settings / Network"
         );
         let url = carrier_url(attempt)?;
@@ -621,12 +651,34 @@ mod tests {
         server.abort();
     }
     #[test]
+    fn tailcat_suspends_turn_without_forgetting_settings() {
+        let mut d = Draft::new(&Settings::default());
+        d.route = Route::TurnTcp;
+        d.enabled = true;
+        d.use_tailcat(true);
+        assert!(d.route == Route::AutomaticTailcat);
+        d.force_tailcat(true);
+        assert_eq!(d.route.test_only(), evoparseq_core::route::TAILCAT_TEST);
+        d.use_tailcat(false);
+        assert!(d.route == Route::TurnTcp && d.enabled);
+        let s = Settings {
+            enabled: true,
+            route: Route::AutomaticTailcat,
+            ..Settings::default()
+        };
+        assert!(!s.turn_active());
+        s.validate().unwrap();
+    }
+    #[test]
     fn modes_secrets_and_lifetime_are_validated_without_profiles() {
         let empty = Settings::default();
         empty.validate().unwrap();
         for i in 0..Route::LABELS.len() {
             let route = Route::from_index(i).unwrap();
-            assert_eq!(route.explanation().contains("skipped"), !route.automatic());
+            assert_eq!(
+                route.explanation().contains("skipped"),
+                route != Route::Automatic
+            );
             assert_eq!(route.index(), i);
             assert!(!route.mode().is_empty());
         }

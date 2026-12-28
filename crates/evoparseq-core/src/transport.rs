@@ -580,7 +580,7 @@ impl Endpoint {
             candidates: vec![],
             gpus: None,
             fingerprint: Sha256::digest(self.certificate.certificate[0].as_ref()).to_vec(),
-            hello: Hello::implemented().encode()?,
+            hello: crate::tailcat::path::hello().encode()?,
         };
         d.validate()?;
         Ok(d)

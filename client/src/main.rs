@@ -1,5 +1,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 fn main() {
+    #[cfg(all(windows, embedded_tailcat))]
+    evoparseq_core::register_tailcat_image(include_bytes!(env!("EVOPARSEQ_TAILCAT_DLL")));
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--licenses")) {
         print!(
             "{}",

@@ -81,12 +81,17 @@ an issue requesting a private response without posting personal information.
 
 ### Optional Tailcat fallback
 
-Automatic + Tailcat is off by default. After direct and configured Cloudflare
-routes fail, a paired desktop client can ask the Windows host to open a
-temporary Tailcat UDP listener. Its capability is sent inside encrypted Nostr
-signaling. Both peers contact Tailcat's default DERP infrastructure, which
-can observe network addresses, timing and traffic volume. The session still
-requires EvoParseq peer authentication and DTLS. No Tailcat keys are saved.
-A probe cannot guarantee the route of subsequent packets. Both direct and
-relayed Tailcat sessions limit outgoing DTLS datagrams to 5 Mbps combined (4.5 Mbps host, 0.5 Mbps client).
-Lower-layer encapsulation and Tailcat's own control traffic are outside this meter.
+Use Tailcat is off by default. When enabled the desktop client tries direct
+ICE first and then Tailcat, skipping Cloudflare TURN. Only a paired client
+can request a temporary UDP listener. Its capability is sent inside encrypted
+Nostr signaling. The isolated Windows host helper passes encrypted DTLS
+datagrams through anonymous pipes. The portable Windows client includes the
+official runtime and verifies its cached DLL before loading it on demand.
+Both peers contact Tailcat's default DERP infrastructure, which can observe
+network addresses, timing and traffic volume. No Tailcat keys are saved.
+Discovery samples contain no endpoint addresses in the application log.
+Two consecutive direct samples allow the configured stream ceiling.
+DERP, unknown or expired evidence limits outgoing DTLS datagrams to 5 Mbps
+combined (4.5 Mbps host, 0.5 Mbps client). A route change may temporarily
+exceed this limit between probes. Lower-layer encapsulation and Tailcat
+control traffic are outside this meter.

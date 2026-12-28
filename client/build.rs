@@ -1,6 +1,15 @@
 #[path = "../shared/build/windows_resources.rs"]
 mod resources;
 fn main() {
+    println!("cargo:rustc-check-cfg=cfg(embedded_tailcat)");
+    println!("cargo:rerun-if-env-changed=EVOPARSEQ_TAILCAT_DLL");
+    if let Some(path) = std::env::var_os("EVOPARSEQ_TAILCAT_DLL") {
+        println!(
+            "cargo:rerun-if-changed={}",
+            std::path::Path::new(&path).display()
+        );
+        println!("cargo:rustc-cfg=embedded_tailcat");
+    }
     println!("cargo:rustc-check-cfg=cfg(evoparseq_product)");
     println!("cargo:rustc-cfg=evoparseq_product");
     println!("cargo:rustc-check-cfg=cfg(feature, values(\"vendor-video\"))");

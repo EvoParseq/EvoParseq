@@ -1,6 +1,13 @@
 //! Optional connected UDP carrier. Only authenticated EvoParseq signaling may
 //! start a listener. No forwarding, persistent keys or Tailcat CLI.
+#[cfg(any(test, all(windows, feature = "host-capture")))]
+#[path = "tailcat_child.rs"]
+pub(crate) mod child;
+#[path = "tailcat_path.rs"]
+pub(crate) mod path;
 use anyhow::{ensure, Context, Result};
+#[cfg(all(windows, feature = "host-capture", not(test)))]
+pub(super) use child::Pending as HostListener;
 use serde_json::Value;
 use std::{
     ffi::{c_char, c_void, CStr, CString},
@@ -11,6 +18,8 @@ use std::{
 };
 use tokio::sync::{mpsc, Mutex};
 use webrtc_util::{Error, Result as Io};
+#[cfg(test)]
+pub(super) use Listener as HostListener;
 type ErrOut = *mut *mut c_char;
 type New = unsafe extern "C" fn(*mut c_char, *mut u64, ErrOut) -> i32;
 type Open = unsafe extern "C" fn(u64, u64, u16, i32, *mut u64, ErrOut) -> i32;
@@ -48,12 +57,75 @@ fn load() -> Result<&'static Api> {
         .as_ref()
         .context("Tailcat unavailable. Install the complete EvoParseq package.")
 }
+#[cfg(windows)]
+static IMAGE: OnceLock<&'static [u8]> = OnceLock::new();
+#[cfg(windows)]
+pub fn register_tailcat_image(image: &'static [u8]) {
+    let _ = IMAGE.set(image);
+}
+
+#[cfg(windows)]
+fn client_image(image: &[u8]) -> Result<(std::path::PathBuf, std::fs::File)> {
+    use sha2::{Digest, Sha256};
+    use std::{
+        fs::OpenOptions,
+        io::{Read, Write},
+        os::windows::fs::OpenOptionsExt,
+    };
+    let root = std::path::PathBuf::from(
+        std::env::var_os("LOCALAPPDATA").context("missing local app data")?,
+    )
+    .join("EvoParseq")
+    .join("runtime");
+    ensure!(root.is_absolute(), "invalid application location");
+    std::fs::create_dir_all(&root)?;
+    let path = root.join(format!("tailcat-{:x}.dll", Sha256::digest(image)));
+    if !path.try_exists()? {
+        let temp = root.join(format!("tailcat-{}.tmp", crate::signaling::session_id()?));
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp)?;
+        let result = file.write_all(image);
+        drop(file);
+        let installed = result.and_then(|_| std::fs::hard_link(&temp, &path));
+        let _ = std::fs::remove_file(temp);
+        if let Err(e) = installed {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(e.into());
+            }
+        }
+    }
+    // Hold a read-only sharing lock through LoadLibrary. Never load a substituted DLL.
+    let mut file = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .custom_flags(0x00200000)
+        .open(&path)?;
+    ensure!(
+        file.metadata()?.len() == image.len() as u64,
+        "unexpected Tailcat DLL size"
+    );
+    let mut buf = [0; 16384];
+    for chunk in image.chunks(buf.len()) {
+        file.read_exact(&mut buf[..chunk.len()])?;
+        ensure!(
+            chunk == &buf[..chunk.len()],
+            "Tailcat DLL integrity check failed"
+        );
+    }
+    Ok((path, file))
+}
 fn load_library() -> Result<Api> {
     let file = std::env::current_exe()?.with_file_name(if cfg!(windows) {
         "libtailcat.dll"
     } else {
         "libtailcat.so"
     });
+    #[cfg(windows)]
+    let embedded = IMAGE.get().map(|bytes| client_image(bytes)).transpose()?;
+    #[cfg(windows)]
+    let file = embedded.as_ref().map_or(file, |(path, _)| path.clone());
     // SAFETY: absolute application-local path only. The official Go runtime
     // must never be unloaded, even after an ABI mismatch. ABI v1 tailcat.h.
     unsafe {
@@ -134,6 +206,7 @@ pub(super) struct Listener {
 }
 #[cfg(any(feature = "host-capture", test))]
 impl Listener {
+    #[cfg(test)]
     pub async fn start() -> Result<(Self, String)> {
         tokio::task::spawn_blocking(|| Self::bind(load()?)).await?
     }
@@ -147,6 +220,7 @@ impl Listener {
             .to_owned();
         Ok((Self { listener, server }, address))
     }
+    #[cfg(test)]
     pub async fn accept(self) -> Result<Arc<Socket>> {
         let flow = tokio::task::spawn_blocking(move || self.accept_one()).await??;
         Socket::start(flow, true)
@@ -182,13 +256,6 @@ fn connect(api: &'static Api, address: &str) -> Result<Flow> {
         &serde_json::json!({"address":address}).to_string(),
     )?;
     let conn = client.open(api.dial)?;
-    // A discovery ping promotes a direct path when possible. It cannot
-    // establish the path of a subsequent datagram, so never lift the cap.
-    let probe = api
-        .deadline(250)
-        .and_then(|token| client.json(api.probe, &token));
-    let path = probe.as_ref().map_or("unknown", probe_route);
-    log::info!(target:crate::diagnostics::TARGET,"tailcat_probe_route={path}");
     Ok(Flow {
         conn,
         _owner: client,
@@ -242,8 +309,21 @@ struct Datagram {
 }
 impl Flow {
     fn read_loop(&self, tx: mpsc::Sender<Datagram>) -> Result<()> {
+        self.pump(
+            || !tx.is_closed(),
+            |packet| {
+                tx.blocking_send(packet)
+                    .map_err(|_| anyhow::anyhow!("Tailcat receiver closed"))
+            },
+        )
+    }
+    fn pump(
+        &self,
+        open: impl Fn() -> bool,
+        mut deliver: impl FnMut(Datagram) -> Result<()>,
+    ) -> Result<()> {
         let api = self.conn.0;
-        while !tx.is_closed() {
+        while open() {
             let token = api.deadline(250)?;
             loop {
                 let mut packet = Datagram {
@@ -262,8 +342,8 @@ impl Flow {
                     )
                 };
                 ensure!(packet.size <= MTU, "invalid UDP length");
-                if packet.size > 0 && tx.blocking_send(packet).is_err() {
-                    return Ok(());
+                if packet.size > 0 {
+                    deliver(packet)?;
                 }
                 if status == TIMEOUT {
                     break;
@@ -310,6 +390,10 @@ fn allowance(host: bool) -> usize {
 pub(super) struct Socket {
     writer: std::sync::Mutex<Option<mpsc::Sender<Write>>>,
     rx: Mutex<mpsc::Receiver<Datagram>>,
+    #[cfg(all(windows, feature = "host-capture", not(test)))]
+    child: std::sync::Mutex<Option<child::Guard>>,
+    lease: Arc<path::Lease>,
+    probe: Option<Arc<Flow>>,
 
     closed: tokio::sync::watch::Sender<bool>,
 }
@@ -320,13 +404,29 @@ impl Socket {
     fn start(flow: Flow, host: bool) -> Result<Arc<Self>> {
         let flow = Arc::new(flow);
         let reader = flow.clone();
+        let probe = (!host).then(|| flow.clone());
+        Self::workers(
+            host,
+            probe,
+            move |tx| reader.read_loop(tx),
+            move |data| flow.send(data),
+        )
+    }
+    fn workers(
+        host: bool,
+        probe: Option<Arc<Flow>>,
+        receive: impl FnOnce(mpsc::Sender<Datagram>) -> Result<()> + Send + 'static,
+        mut send: impl FnMut(&[u8]) -> Result<()> + Send + 'static,
+    ) -> Result<Arc<Self>> {
+        let lease = Arc::new(path::Lease::default());
+        let meter = lease.clone();
         let (tx, rx) = mpsc::channel(1);
         // Synchronous ABI has no pollable descriptor. One packet hands off
         // directly to the existing DTLS reader, never a frame or jitter queue.
         std::thread::Builder::new()
             .name("tailcat-rx".into())
             .spawn(move || {
-                let _ = reader.read_loop(tx);
+                let _ = receive(tx);
             })?;
         // One synchronous writer owns the rolling meter. Await each completion
         // before DTLS submits the next datagram. No per-packet task spawning.
@@ -338,8 +438,8 @@ impl Socket {
             while let Some(Write{packet,done})=jobs.blocking_recv(){
                 if *closed_rx.borrow(){break;}
                 if done.is_closed(){continue;}
-                let result=if budget.charge(packet.size){
-                    flow.send(&packet.bytes[..packet.size]).map(|()|packet.size).map_err(|_|closed())
+                let result=if meter.direct() || budget.charge(packet.size){
+                    send(&packet.bytes[..packet.size]).map(|()|packet.size).map_err(|_|closed())
                 }else{
                     // Model an outbound UDP drop instead of delaying live video.
                     dropped=dropped.saturating_add(1);
@@ -352,7 +452,11 @@ impl Socket {
         Ok(Arc::new(Self {
             writer: std::sync::Mutex::new(Some(writer)),
             rx: Mutex::new(rx),
+            #[cfg(all(windows, feature = "host-capture", not(test)))]
+            child: std::sync::Mutex::new(None),
             closed: closed_tx,
+            lease,
+            probe,
         }))
     }
 }
@@ -419,6 +523,8 @@ impl webrtc_util::Conn for Socket {
         self.closed.send_replace(true);
         drop(self.writer.lock().map_err(|_| closed())?.take());
         self.rx.lock().await.close();
+        #[cfg(all(windows, feature = "host-capture", not(test)))]
+        drop(self.child.lock().map_err(|_| closed())?.take());
         Ok(())
     }
     fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
