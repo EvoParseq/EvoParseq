@@ -784,6 +784,65 @@ enum InputPool {
     PackedRgb(Option<IMFSample>),
 }
 
+impl InputPool {
+    fn rgb10(device: &ID3D11Device, video: Video) -> Result<Self> {
+        // SAFETY: MF is initialized by the caller. The surface buffer retains the
+        // texture on the encoder's D3D device for the lifetime of the sample.
+        unsafe {
+            let mut texture = None;
+            device.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: video.width,
+                    Height: video.height,
+                    Format: DXGI_FORMAT_R10G10B10A2_UNORM,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut texture),
+            )?;
+            let texture = texture.context("missing NVENC RGB10 target")?;
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&MFCreateDXGISurfaceBuffer(
+                &ID3D11Texture2D::IID,
+                &texture,
+                0,
+                false,
+            )?)?;
+            Ok(Self::PackedRgb(Some(sample)))
+        }
+    }
+
+    fn acquire(
+        &mut self,
+        retained: &mut Option<(IMFSample, ID3D11Texture2D)>,
+        idle: bool,
+    ) -> Result<IMFSample> {
+        let sample = match self {
+            InputPool::PackedRgb(initial) => {
+                // Move the previous lease only after blocking NVENC completion.
+                ensure!(idle, "RGB10 encoder input still pending");
+                initial
+                    .take()
+                    .or_else(|| retained.take().map(|(sample, _)| sample))
+                    .context("missing RGB10 input lease")?
+            }
+            InputPool::Managed(pool) => {
+                *retained = None;
+                unsafe { pool.AllocateSample()? }
+            }
+        };
+
+        Ok(sample)
+    }
+}
+
 enum Conversion {
     Processor {
         video_device: ID3D11VideoDevice,
@@ -1539,33 +1598,7 @@ impl Capture {
                 Conversion::Shader(shader)
             };
             let allocator = if deep444 && nvidia {
-                let mut texture = None;
-                device.CreateTexture2D(
-                    &D3D11_TEXTURE2D_DESC {
-                        Width: video.width,
-                        Height: video.height,
-                        Format: DXGI_FORMAT_R10G10B10A2_UNORM,
-                        MipLevels: 1,
-                        ArraySize: 1,
-                        SampleDesc: DXGI_SAMPLE_DESC {
-                            Count: 1,
-                            Quality: 0,
-                        },
-                        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
-                        ..Default::default()
-                    },
-                    None,
-                    Some(&mut texture),
-                )?;
-                let texture = texture.context("missing NVENC RGB10 target")?;
-                let sample = MFCreateSample()?;
-                sample.AddBuffer(&MFCreateDXGISurfaceBuffer(
-                    &ID3D11Texture2D::IID,
-                    &texture,
-                    0,
-                    false,
-                )?)?;
-                InputPool::PackedRgb(Some(sample))
+                InputPool::rgb10(&device, video)?
             } else {
                 let allocator: IMFVideoSampleAllocatorEx = {
                     let mut raw = std::ptr::null_mut();
@@ -1971,23 +2004,9 @@ impl Capture {
                             preparing.duration_since(captured).as_micros().max(1) as u32,
                             std::sync::atomic::Ordering::Relaxed,
                         );
-                        let sample = match &mut self.allocator {
-                            InputPool::PackedRgb(initial) => {
-                                // Move the previous lease only after blocking NVENC completion.
-                                ensure!(
-                                    self.submitted.is_empty(),
-                                    "RGB10 encoder input still pending"
-                                );
-                                initial
-                                    .take()
-                                    .or_else(|| self.retained.take().map(|(sample, _)| sample))
-                                    .context("missing RGB10 input lease")?
-                            }
-                            InputPool::Managed(pool) => {
-                                self.retained = None;
-                                pool.AllocateSample()?
-                            }
-                        };
+                        let sample = self
+                            .allocator
+                            .acquire(&mut self.retained, self.submitted.is_empty())?;
                         let buffer: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
                         let mut raw = std::ptr::null_mut();
                         buffer.GetResource(&ID3D11Texture2D::IID, &mut raw)?;

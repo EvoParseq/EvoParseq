@@ -360,6 +360,47 @@ impl Converter {
 #[cfg(all(test, feature = "native-encoders"))]
 mod tests {
     use super::*;
+    #[test]
+    fn rgb10_surface_is_leased_until_synchronous_completion() -> Result<()> {
+        use super::super::{IMFDXGIBuffer, InputPool, Runtime, Video};
+        let _runtime = unsafe { Runtime::start()? };
+        let (device, _) = crate::encoder_test::texture();
+        let mut pool = InputPool::rgb10(
+            &device,
+            Video {
+                width: 128,
+                height: 64,
+                ..Default::default()
+            },
+        )?;
+        let mut retained = None;
+        let sample = pool.acquire(&mut retained, true)?;
+        assert!(pool.acquire(&mut retained, true).is_err());
+        let texture = unsafe {
+            let buffer: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
+            assert_eq!(buffer.GetSubresourceIndex()?, 0);
+            let mut raw = std::ptr::null_mut();
+            buffer.GetResource(&ID3D11Texture2D::IID, &mut raw)?;
+            ID3D11Texture2D::from_raw(raw)
+        };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe {
+            texture.GetDesc(&mut desc);
+        }
+        assert_eq!(
+            (desc.Width, desc.Height, desc.Format),
+            (128, 64, DXGI_FORMAT_R10G10B10A2_UNORM)
+        );
+        assert_eq!(desc.CPUAccessFlags, 0);
+        let id = sample.as_raw();
+        retained = Some((sample, texture));
+        assert!(pool.acquire(&mut retained, false).is_err());
+        let reused = pool.acquire(&mut retained, true)?;
+        assert_eq!(reused.as_raw(), id);
+        assert!(retained.is_none());
+        Ok(())
+    }
+
     // Offline WARP only. Standalone integer targets exercise the same shaders
     // even on CI runners without planar P010 render-target support.
     #[test]
