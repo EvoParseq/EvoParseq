@@ -23,6 +23,7 @@ const TIMEOUT: i32 = 3;
 #[cfg(any(feature = "host-capture", test))]
 pub(super) const VIDEO_CAP: u32 = 3_500_000;
 
+#[cfg_attr(test, derive(Clone, Copy))]
 struct Api {
     token: unsafe extern "C" fn(i64, *mut u64, ErrOut) -> i32,
     close: unsafe extern "C" fn(u64, ErrOut) -> i32,
@@ -41,8 +42,8 @@ struct Api {
     read: Transfer,
     write: Transfer,
 }
+static API: OnceLock<Option<Api>> = OnceLock::new();
 fn load() -> Result<&'static Api> {
-    static API: OnceLock<Option<Api>> = OnceLock::new();
     API.get_or_init(|| load_library().ok())
         .as_ref()
         .context("Tailcat unavailable. Install the complete EvoParseq package.")
@@ -416,7 +417,7 @@ impl webrtc_util::Conn for Socket {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         route::Attempt,
@@ -453,7 +454,7 @@ mod tests {
     }
     // Two in-process datagram endpoints behind the same ABI as the Go library.
     // Exercises actual pinned DTLS without network access or production secrets.
-    static QUEUES: [StdMutex<VecDeque<Vec<u8>>>; 2] = [const { StdMutex::new(VecDeque::new()) }; 2];
+    static QUEUES: [StdMutex<VecDeque<Vec<u8>>>; 4] = [const { StdMutex::new(VecDeque::new()) }; 4];
     unsafe extern "C" fn token(ns: i64, out: *mut u64, _: ErrOut) -> i32 {
         if ns <= 0 {
             return TIMEOUT;
@@ -514,7 +515,7 @@ mod tests {
     unsafe extern "C" fn close(_: u64, _: ErrOut) -> i32 {
         0
     }
-    unsafe extern "C" fn read(
+    unsafe extern "C" fn read<const BASE: usize>(
         id: u64,
         _: u64,
         buf: *mut c_void,
@@ -522,7 +523,7 @@ mod tests {
         count: *mut usize,
         _: ErrOut,
     ) -> i32 {
-        let Some(queue) = QUEUES.get((id % 2) as usize) else {
+        let Some(queue) = QUEUES.get(BASE + (id % 2) as usize) else {
             return 1;
         };
         let packet = queue.lock().unwrap().pop_front();
@@ -540,7 +541,7 @@ mod tests {
             TIMEOUT
         }
     }
-    unsafe extern "C" fn write(
+    unsafe extern "C" fn write<const BASE: usize>(
         id: u64,
         _: u64,
         buf: *mut c_void,
@@ -549,7 +550,7 @@ mod tests {
         _: ErrOut,
     ) -> i32 {
         let bytes = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), n) };
-        QUEUES[1 - (id % 2) as usize]
+        QUEUES[BASE + 1 - (id % 2) as usize]
             .lock()
             .unwrap()
             .push_back(bytes.to_vec());
@@ -567,9 +568,19 @@ mod tests {
         accept,
         info,
         probe: info,
-        read,
-        write,
+        read: read::<0>,
+        write: write::<0>,
     };
+    #[cfg(windows)]
+    pub(crate) fn install_session_fixture() {
+        assert!(API
+            .set(Some(Api {
+                read: read::<2>,
+                write: write::<2>,
+                ..MOCK
+            }))
+            .is_ok());
+    }
     #[test]
     fn invalid_handles_and_queries_fail_closed() {
         assert!(MOCK.create(|_| 0).is_err());

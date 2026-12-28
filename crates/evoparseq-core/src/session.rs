@@ -187,11 +187,20 @@ pub async fn receive_into_with_turn(
     stop: impl std::future::Future<Output = Result<()>>,
     provider: &mut impl TurnProvider,
 ) -> Result<()> {
-    let mut standby = None;
     #[cfg(windows)]
     let opening = mailbox(settings);
     #[cfg(target_os = "linux")]
     let opening = paired_mailbox(settings, keys);
+    receive_with_inbox(settings, sink, stop, provider, opening).await
+}
+pub(crate) async fn receive_with_inbox(
+    settings: &Settings,
+    sink: &mut impl VideoSink,
+    stop: impl std::future::Future<Output = Result<()>>,
+    provider: &mut impl TurnProvider,
+    opening: impl std::future::Future<Output = Result<Inbox>>,
+) -> Result<()> {
+    let mut standby = None;
     let result = receive_attempts(settings, sink, stop, provider, &mut standby, opening).await;
     standby::discard(&mut standby).await;
     result

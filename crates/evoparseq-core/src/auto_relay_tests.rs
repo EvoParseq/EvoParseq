@@ -1758,6 +1758,135 @@ async fn relay_credentials_precede_connect_and_direct_never_requests_them() {
     assert_eq!(provider.calls.len(), 3);
 }
 #[cfg(windows)]
+async fn protected_pair() -> (Fixture, Inbox, Mailbox) {
+    let f = Fixture::new(3).await;
+    let a = crate::secure::Identity::generate();
+    let b = crate::secure::Identity::generate();
+    let ap = crate::secure::Peer::parse(&a.public.to_string()).unwrap();
+    let bp = crate::secure::Peer::parse(&b.public.to_string()).unwrap();
+    let mut client = Mailbox::empty(a.keys.clone(), b.keys.public_key(), false);
+    let mut host = Mailbox::empty(b.keys.clone(), a.keys.public_key(), false);
+    client.protection = Some(Arc::new(super::super::Protection {
+        identity: a.into(),
+        peer: bp,
+    }));
+    host.protection = Some(Arc::new(super::super::Protection {
+        identity: b.into(),
+        peer: ap,
+    }));
+    for m in [&mut client, &mut host] {
+        m.instance = Some(session_id().unwrap());
+        assert!(m.attach(0, f.network.open(&f.urls[0]).await.unwrap()).await);
+    }
+    let client = Inbox::Manual(Box::new(client));
+
+    (f, client, host)
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn unavailable_direct_reaches_pinned_tailcat_media() -> Result<()> {
+    use crate::{
+        media::{Source, Worker},
+        route::Attempt,
+        session,
+        transport::{Turn, TurnProvider},
+    };
+    struct Offline;
+    impl TurnProvider for Offline {
+        fn available(&self) -> bool {
+            false
+        }
+        async fn credentials(&mut self, _: Attempt) -> Result<Turn> {
+            panic!("no TURN configured")
+        }
+    }
+    struct Still(bool);
+    impl Source for Still {
+        fn poll(&mut self) -> Result<Option<Vec<u8>>> {
+            if std::mem::take(&mut self.0) {
+                return Ok(Some(vec![0, 0, 1, 0x65, 7]));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            Ok(None)
+        }
+        fn request_keyframe(&self) -> Result<()> {
+            Ok(())
+        }
+        fn set_bitrate(&mut self, _: u32) -> Result<()> {
+            Ok(())
+        }
+    }
+    struct Sink(
+        Option<tokio::sync::oneshot::Sender<()>>,
+        Arc<crate::control::Panel>,
+    );
+    impl session::VideoSink for Sink {
+        fn panel(&self) -> Option<Arc<crate::control::Panel>> {
+            Some(self.1.clone())
+        }
+        async fn frame(&mut self, bytes: &[u8]) -> Result<bool> {
+            assert_eq!(bytes, [0, 0, 1, 0x65, 7]);
+            if let Some(done) = self.0.take() {
+                let _ = done.send(());
+            }
+            Ok(true)
+        }
+    }
+    let (_fixture, client, host) = protected_pair().await;
+    crate::tailcat::tests::install_session_fixture();
+    let mut host = Inbox::Manual(Box::new(host));
+    let settings: crate::config::Settings = serde_json::from_str(
+        r#"{"identity":"unused","peer":"unused","route":"automatic-tailcat"}"#,
+    )?;
+    let (done, received) = tokio::sync::oneshot::channel();
+    let (stop, wait) = tokio::sync::oneshot::channel();
+    let server = async {
+        let direct = session::await_request(&mut host).await?;
+        assert!(matches!(direct.body, Body::Connect { route: 0, .. }));
+        host.send(&Signal::new(direct.session, Body::Unavailable)?)
+            .await?;
+        session::serve_sessions(
+            settings.video,
+            host,
+            true,
+            |stream| {
+                assert_eq!(stream.video.bitrate, crate::tailcat::VIDEO_CAP);
+                Worker::spawn(|| Ok(Still(true)))
+            },
+            async {
+                wait.await?;
+                Ok(())
+            },
+            || async { panic!("unexpected reconnect") },
+        )
+        .await
+    };
+    let peer = async {
+        let mut sink = Sink(Some(done), Arc::default());
+        session::receive_with_inbox(
+            &settings,
+            &mut sink,
+            async {
+                received.await?;
+                Ok(())
+            },
+            &mut Offline,
+            async { Ok(client) },
+        )
+        .await?;
+        assert_eq!(*sink.1.route.lock().unwrap(), "Tailcat (5 Mbps)");
+        let _ = stop.send(());
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::try_join!(server, peer)
+    })
+    .await??;
+    Ok(())
+}
+
+#[cfg(windows)]
 #[tokio::test]
 async fn host_restarts_after_rejections_and_releases_each_idle_capture() {
     use crate::{
@@ -1787,26 +1916,7 @@ async fn host_restarts_after_rejections_and_releases_each_idle_capture() {
             Ok(())
         }
     }
-    let f = Fixture::new(3).await;
-    let a = crate::secure::Identity::generate();
-    let b = crate::secure::Identity::generate();
-    let ap = crate::secure::Peer::parse(&a.public.to_string()).unwrap();
-    let bp = crate::secure::Peer::parse(&b.public.to_string()).unwrap();
-    let mut client = Mailbox::empty(a.keys.clone(), b.keys.public_key(), false);
-    let mut host = Mailbox::empty(b.keys.clone(), a.keys.public_key(), false);
-    client.protection = Some(Arc::new(super::super::Protection {
-        identity: a.into(),
-        peer: bp,
-    }));
-    host.protection = Some(Arc::new(super::super::Protection {
-        identity: b.into(),
-        peer: ap,
-    }));
-    for m in [&mut client, &mut host] {
-        m.instance = Some(session_id().unwrap());
-        assert!(m.attach(0, f.network.open(&f.urls[0]).await.unwrap()).await);
-    }
-    let mut client = Inbox::Manual(Box::new(client));
+    let (_fixture, mut client, host) = protected_pair().await;
     let (release, mut released) = tokio::sync::mpsc::unbounded_channel();
     let (stop, wait) = tokio::sync::oneshot::channel();
     let video = Video {

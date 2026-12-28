@@ -16,6 +16,11 @@ case "$RUNNER_OS" in
 esac
 export CGO_ENABLED=1 CC=gcc GOTOOLCHAIN=go1.27.4
 go build -mod=readonly -trimpath -tags "$(tr -d '\r\n' <build-tags.txt)" -buildmode=c-shared -o "$name" ./cmd/libtailcat
+# Flatpak debugedit cannot parse Go's DWARF line tables. Strip only
+# the packaged shared object before verifying its exported C ABI.
+if [[ "$RUNNER_OS" == Linux ]]; then
+  strip --strip-unneeded "$name"
+fi
 test -s "$name"
 python - "$name" <<'PY'
 import ctypes as c
