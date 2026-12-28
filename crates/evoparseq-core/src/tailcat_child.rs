@@ -182,23 +182,24 @@ mod tests {
             .enable_time()
             .build()?
             .block_on(async {
+                let shell = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                    .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
                 let helper = r#"
-import sys
-r,w=sys.stdin.buffer,sys.stdout.buffer
-assert r.read(4)==b'EPT1'
-w.write(bytes([0,4])+b'test')
-w.flush()
-assert r.read(4)==b'EPT2'
-w.write(bytes([0,2])+b'OK')
-w.flush()
-n=r.read(2)
-w.write(n+r.read(int.from_bytes(n,'big')))
-w.flush()
+$ErrorActionPreference='Stop'
+$r=[IO.BinaryReader]::new([Console]::OpenStandardInput())
+$w=[Console]::OpenStandardOutput()
+if ([Text.Encoding]::ASCII.GetString($r.ReadBytes(4)) -ne 'EPT1'){exit 3}
+$w.Write([byte[]](0,4,116,101,115,116),0,6)
+$w.Flush()
+if ([Text.Encoding]::ASCII.GetString($r.ReadBytes(4)) -ne 'EPT2'){exit 4}
+$w.Write([byte[]](0,2,79,75),0,4)
+$w.Flush()
+$w.Write($r.ReadBytes(6),0,6)
+$w.Flush()
 "#;
-                let (pending, addr) = parent::Pending::launch(
-                    Command::new("python").args(["-I", "-B", "-c", helper]),
-                )
-                .await?;
+                let args = ["-NoProfile", "-NonInteractive", "-Command"];
+                let (pending, addr) =
+                    parent::Pending::launch(Command::new(&shell).args(args).arg(helper)).await?;
                 assert_eq!(addr, "test");
                 let socket = pending.accept().await?;
                 socket.send(b"dtls").await?;
@@ -214,14 +215,15 @@ w.flush()
                 .await?
                 .is_err());
                 socket.close().await?;
-                assert!(parent::Pending::launch(Command::new("python").args([
-                    "-I",
-                    "-B",
-                    "-c",
-                    "import sys; sys.exit(2)"
-                ]))
-                .await
-                .is_err());
+                let error = parent::Pending::launch(Command::new(&shell).args(args).arg("exit 2"))
+                    .await
+                    .err()
+                    .expect("expected helper EOF");
+                let kind = error.downcast_ref::<std::io::Error>().unwrap().kind();
+                assert!(matches!(
+                    kind,
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::BrokenPipe
+                ));
                 Ok(())
             })
     }

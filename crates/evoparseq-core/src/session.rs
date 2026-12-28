@@ -2067,7 +2067,7 @@ async fn send_monitored(
                     }
                 };
                 if let Some(mut configuration)=encoded.configuration {
-                    if let Some(policy)=&mut route_cap {configuration.video.bitrate=policy.configured(configuration.video.bitrate);}
+                    if let Some(policy)=&route_cap {configuration.video.bitrate=policy.cap();}
                     if configuration.video.bitrate!=video.bitrate{controller.set_cap(configuration.video.bitrate)?;worker.set_rate(controller.bitrate());pacer.set_bitrate(controller.wire_budget())?;}
                     video=configuration.video;
                     repair.frame_period_us = 1_000_000 / u64::from(video.fps.max(1));
@@ -2296,7 +2296,9 @@ async fn send_monitored(
                 let length=received.inspect_err(|e|crate::diagnostics::transport_error("host_read",e))?;let (header,payload)=Header::decode(&feedback[..length]).context(MediaStage("feedback_header"))?;
                 ensure!(length<=usize::from(datagram),"oversized feedback");
                 if header.channel==Channel::Clipboard{let _=clip_tx.try_send((header.sequence,payload.to_vec()));continue;}
-                if header.channel==Channel::Control{services.apply(&worker,header.sequence,payload,&audio_tx).context(MediaStage("control_apply"))?;if let Some((seq,report))=services.report(start.elapsed().as_micros() as u64,&worker,&controller,&repair){crate::services::send_status(connection,seq,&report).await.context(MediaStage("status_send"))?;}continue;}
+                if header.channel==Channel::Control{services.apply(&worker,header.sequence,payload,&audio_tx).context(MediaStage("control_apply"))?;
+                if let (Some(policy),Some(requested))=(&mut route_cap,services.requested_rate.take()){policy.request(requested);}
+                if let Some((seq,report))=services.report(start.elapsed().as_micros() as u64,&worker,&controller,&repair){crate::services::send_status(connection,seq,&report).await.context(MediaStage("status_send"))?;}continue;}
                 ensure!(header.channel==Channel::Feedback,"unexpected session feedback channel");
                 if length==crate::protocol::HEADER+4 && route_cap.as_mut().is_some_and(|p|p.report(header.sequence,payload)){continue;}
                 if payload==[1] || (payload==[AV1_FULL_IDR] && video.codec==crate::config::VideoCodec::Av1){
