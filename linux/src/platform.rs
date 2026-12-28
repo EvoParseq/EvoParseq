@@ -345,6 +345,7 @@ impl Session {
         mut open: impl FnMut() -> iced::window::Id,
         mut close: impl FnMut(iced::window::Id),
     ) -> Result<()> {
+        let mut outcome = Ok(());
         for index in 1..=2 {
             let count = self.window.count();
             let slot = &mut self.extra[index - 1];
@@ -371,8 +372,8 @@ impl Session {
                             serde_json::json!({"display_index":index}),
                         );
                         if self.window.zero_copy && index < count {
-                            self.window.request_stop();
-                            return Err(error);
+                            // Only retire the failed output. Never convert a surviving surface.
+                            outcome = Err(error);
                         }
                     }
                 } else if extra.window.controls() != self.window.controls() {
@@ -413,7 +414,7 @@ impl Session {
                 });
             }
         }
-        Ok(())
+        outcome
     }
     pub fn finished(&mut self) -> Option<Result<(), String>> {
         if !self.owner.as_ref()?.is_finished() {
@@ -446,6 +447,39 @@ impl Drop for Session {
             let _ = worker.join();
         }
     }
+}
+
+#[test]
+fn secondary_direct_failure_preserves_the_primary() {
+    let mut session = Session::fixture();
+    Arc::get_mut(&mut session.window).unwrap().zero_copy = true;
+    let primary = session.window.clone();
+    primary
+        .panel
+        .multiple_displays
+        .store(true, Ordering::Release);
+    primary.panel.change(|s| s.display = 4);
+    let id = iced::window::Id::unique();
+    let worker = std::thread::spawn(|| anyhow::bail!(crate::presentation::ZERO_COPY_UNAVAILABLE));
+    while !worker.is_finished() {
+        std::thread::yield_now();
+    }
+    session.extra[0] = Some(Extra {
+        id,
+        window: Arc::new(Window::new(primary.panel.clone())),
+        worker,
+    });
+    let mut closed = None;
+    let error = session
+        .reconcile(|| panic!(), |i| closed = Some(i))
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        crate::presentation::ZERO_COPY_UNAVAILABLE
+    );
+    assert_eq!(closed, Some(id));
+    assert_eq!(primary.count(), 1);
+    assert!(!primary.closing.load(Ordering::Acquire));
 }
 
 #[test]

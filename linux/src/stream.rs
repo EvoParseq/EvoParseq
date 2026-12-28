@@ -679,6 +679,22 @@ fn fatal_surface_error_and_timeout_cannot_trigger_retry() {
         |err, _, _| Err(err),
     );
     assert!(result.unwrap_err().is::<wgpu::SurfaceError>());
+    let mut attempts = 0;
+    let failure = stats.present_once(
+        &window,
+        (),
+        &mut (),
+        |_, _| {
+            attempts += 1;
+            anyhow::bail!(crate::presentation::ZERO_COPY_UNAVAILABLE)
+        },
+        |err, _, _| Err(err),
+    );
+    assert_eq!(
+        failure.unwrap_err().to_string(),
+        crate::presentation::ZERO_COPY_UNAVAILABLE
+    );
+    assert_eq!(attempts, 1);
     for shown in [false, true] {
         stats
             .present_once(
