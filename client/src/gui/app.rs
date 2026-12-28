@@ -702,26 +702,10 @@ impl App {
                     active.window.set_controls(controls);
                 }
             }
-            Message::TenBit(on) => {
-                self.edit.video.ten_bit = on;
-                if on {
-                    self.edit.video.full_chroma = false;
-                }
-            }
-            Message::Hdr(on) => {
-                self.edit.video.hdr = on;
-                if on {
-                    self.edit.video.full_chroma = false;
-                }
-            }
+            Message::TenBit(on) => self.edit.video.ten_bit = on,
+            Message::Hdr(on) => self.edit.video.hdr = on,
             Message::ZeroCopy(on) => self.edit.zero_copy = on,
-            Message::FullChroma(on) => {
-                self.edit.video.full_chroma = on;
-                if on {
-                    self.edit.video.hdr = false;
-                    self.edit.video.ten_bit = false;
-                }
-            }
+            Message::FullChroma(on) => self.edit.video.full_chroma = on,
             Message::VideoCodec(value) => self.edit.video.select_codec(&value),
             Message::DefaultCodec(value) => {
                 if let Some(i) = evoparseq_core::audio::Codec::LABELS

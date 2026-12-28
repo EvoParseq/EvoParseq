@@ -379,10 +379,6 @@ impl Video {
             !self.full_chroma || self.codec == VideoCodec::Hevc,
             "AV1 Main does not support 4:4:4"
         );
-        ensure!(
-            !(self.full_chroma && self.is_10bit()),
-            "10-bit and 4:4:4 require different surface formats"
-        );
         if self.width < 64
             || self.height < 64
             || self.width > Self::MAXIMUM.width

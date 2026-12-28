@@ -822,7 +822,7 @@ mod tests {
                 let valid = match codec {
                     crate::config::VideoCodec::H264 => false,
                     crate::config::VideoCodec::Av1 => hdr && !full_chroma,
-                    crate::config::VideoCodec::Hevc => hdr != full_chroma,
+                    crate::config::VideoCodec::Hevc => hdr || full_chroma,
                 };
                 assert_eq!(value.encode().is_ok(), valid);
                 if valid {

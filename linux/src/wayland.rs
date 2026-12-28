@@ -1,4 +1,6 @@
 //! Native Wayland video window. Iced owns the desktop and all controls.
+#[path = "wayland_hdr.rs"]
+pub(crate) mod hdr;
 use crate::gui::platform::Window;
 use anyhow::{Result, ensure};
 use evoparseq_core::control::{ABSOLUTE, RELATIVE};

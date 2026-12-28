@@ -505,7 +505,13 @@ impl Decoder {
         );
         report.display_rgb_bit_depth = self.output_depth;
         report.adapter = Some(self.context.adapter_name.clone());
-        report.presentation_mode = Some(if self.hdr {
+        report.presentation_mode = Some(if self.context.direct.is_some() {
+            if self.hdr {
+                "Wayland DMA-BUF / BT.2020 PQ"
+            } else {
+                "Wayland DMA-BUF"
+            }
+        } else if self.hdr {
             "Vulkan HDR10 / BT.2020 PQ / FIFO requested, maximum frame latency 1 requested"
         } else {
             "Vulkan / FIFO requested, maximum frame latency 1 requested"

@@ -64,6 +64,14 @@ uint4 packed444(Vertex v) : SV_Target {
     float2 crcb=(rgb.rb-y)/float2(1.5748,1.8556);
     return uint4(round(128.0+224.0*crcb),round(16.0+219.0*y),255);
 }
+uint4 y410(float3 rgb,float y,float2 denom) {
+    float2 uv=(rgb.br-y)/denom;
+    return uint4(round(512+896*uv.x),round(64+876*y),round(512+896*uv.y),3);
+}
+uint4 sdr444(Vertex v):SV_Target {float3 rgb=image.SampleLevel(linearClamp,v.uv,0).rgb;return y410(rgb,luma(rgb),float2(1.8556,1.5748));}
+uint4 pq444(Vertex v):SV_Target {float3 rgb=pq2020(v.uv);return y410(rgb,luma2020(rgb),float2(1.8814,1.4746));}
+float4 sdrRgb(Vertex v):SV_Target {return float4(image.SampleLevel(linearClamp,v.uv,0).rgb,1);}
+float4 pqRgb(Vertex v):SV_Target {return float4(pq2020(v.uv),1);}
 "#;
 
 fn compile<T>(entry: PCSTR, profile: PCSTR, create: impl FnOnce(&[u8]) -> Result<T>) -> Result<T> {
@@ -107,6 +115,7 @@ pub(super) enum Path {
     Sdr,
     Hdr,
     Ayuv,
+    Deep444 { hdr: bool, rgb: bool },
 }
 impl Path {
     pub(super) fn issue(self) -> crate::config::EncoderIssue {
@@ -114,7 +123,7 @@ impl Path {
         match self {
             Self::Sdr => TenBit,
             Self::Hdr => HdrFormat,
-            Self::Ayuv => Chroma,
+            Self::Ayuv | Self::Deep444 { .. } => Chroma,
         }
     }
 }
@@ -165,6 +174,15 @@ impl Converter {
                 Path::Sdr => (s!("yPlane"), Some(s!("uvPlane"))),
                 Path::Hdr => (s!("hdrY"), Some(s!("hdrUV"))),
                 Path::Ayuv => (s!("packed444"), None),
+                Path::Deep444 { hdr, rgb } => (
+                    match (hdr, rgb) {
+                        (false, false) => s!("sdr444"),
+                        (true, false) => s!("pq444"),
+                        (false, true) => s!("sdrRgb"),
+                        (true, true) => s!("pqRgb"),
+                    },
+                    None,
+                ),
             };
             let y = compile(first, s!("ps_5_0"), pixel)?;
             let uv = second
@@ -241,7 +259,7 @@ impl Converter {
         }
         ensure!(
             input.Format
-                == (if self.path == Path::Hdr {
+                == (if matches!(self.path, Path::Hdr | Path::Deep444 { hdr: true, .. }) {
                     DXGI_FORMAT_R16G16B16A16_FLOAT
                 } else {
                     DXGI_FORMAT_B8G8R8A8_UNORM
@@ -251,16 +269,33 @@ impl Converter {
         );
         ensure!(
             output.Format
-                == (if self.path == Path::Ayuv {
-                    DXGI_FORMAT_AYUV
-                } else {
-                    DXGI_FORMAT_P010
+                == (match self.path {
+                    Path::Ayuv => DXGI_FORMAT_AYUV,
+                    Path::Deep444 { rgb: true, .. } => DXGI_FORMAT_R10G10B10A2_UNORM,
+                    Path::Deep444 { rgb: false, .. } => DXGI_FORMAT_Y410,
+                    _ => DXGI_FORMAT_P010,
                 })
                 && output.Width >= self.width
                 && output.Height >= self.height
                 && output.ArraySize == 1,
             "unexpected encoder surface"
         );
+        if let Path::Deep444 { rgb, .. } = self.path {
+            return self.draw(
+                device,
+                source,
+                Self::target(
+                    device,
+                    dest,
+                    if rgb {
+                        DXGI_FORMAT_R10G10B10A2_UNORM
+                    } else {
+                        DXGI_FORMAT_R10G10B10A2_UINT
+                    },
+                )?,
+                None,
+            );
+        }
         if self.path == Path::Ayuv {
             return self.draw(
                 device,
@@ -460,6 +495,27 @@ mod tests {
             )?;
             // Red followed immediately by blue. Chroma is independent per pixel.
             assert_eq!(read(&output)?, [0x66f0, 0xff3f, 0xf076, 0xff20]);
+            for hdr in [false, true] {
+                for rgb in [false, true] {
+                    let path = Path::Deep444 { hdr, rgb };
+                    let shader = Converter::new(&device, 4, 2, path)?;
+                    let format = if rgb {
+                        DXGI_FORMAT_R10G10B10A2_UNORM
+                    } else {
+                        DXGI_FORMAT_R10G10B10A2_UINT
+                    };
+                    let target = make(4, 2, format, D3D11_BIND_RENDER_TARGET.0 as u32)?;
+                    shader.draw(
+                        &device,
+                        &source,
+                        Converter::target(&device, &target, format)?,
+                        None,
+                    )?;
+                    let data = read(&target)?;
+                    assert_ne!(data[0..2], data[2..4]);
+                    assert_eq!(path.issue(), crate::config::EncoderIssue::Chroma);
+                }
+            }
             assert_eq!(Path::Ayuv.issue(), crate::config::EncoderIssue::Chroma);
             assert_eq!(Path::Hdr.issue(), crate::config::EncoderIssue::HdrFormat);
             assert_eq!(Path::Sdr.issue(), crate::config::EncoderIssue::TenBit);

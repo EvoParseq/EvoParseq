@@ -534,6 +534,7 @@ fn configure_surface(
     device: &wgpu::Device,
     size: (u32, u32),
     hdr: bool,
+    direct: bool,
 ) -> Result<wgpu::SurfaceConfiguration> {
     let mut config = surface
         .get_default_config(adapter, size.0, size.1)
@@ -542,7 +543,9 @@ fn configure_surface(
     // pending present when two network arrivals straddle a refresh.
     config.present_mode = wgpu::PresentMode::Fifo;
     config.desired_maximum_frame_latency = 1;
-    surface.configure(device, &config);
+    if !direct {
+        surface.configure(device, &config);
+    }
     Ok(config)
 }
 
@@ -845,7 +848,7 @@ pub(crate) fn render<T>(
         gpu.as_ref(),
         video.codec == evoparseq_core::config::VideoCodec::Av1,
         video.is_10bit(),
-        zero_copy && !video.hdr && !video.full_chroma,
+        zero_copy && !video.full_chroma,
     )?;
     let parent = match attached.unwrap_or_else(|| window.take_parent()) {
         Ok(parent) => parent,
@@ -857,7 +860,7 @@ pub(crate) fn render<T>(
         let export = context.export_enabled;
         let unique = Arc::get_mut(&mut context);
         let stages = direct_blockers(
-            video.hdr || video.full_chroma,
+            video.full_chroma,
             export,
             native.can_attach(),
             unique.is_some(),
@@ -873,13 +876,19 @@ pub(crate) fn render<T>(
             ctx.direct = Some(native.connection.clone());
         }
     }
-    let mut surface = video_surface(&instance, &native, video.hdr)?;
+    let _direct_hdr = if zero_copy && video.hdr {
+        Some(wayland::hdr::configure(&native).context("HDR Zero copy requires Wayland PQ, BT.2020 and limited-range YUV support. Disable Zero copy or HDR in Settings.")?)
+    } else {
+        None
+    };
+    let mut surface = video_surface(&instance, &native, video.hdr && !zero_copy)?;
     let mut config = configure_surface(
         &surface,
         &context.adapter,
         &context.device,
         native.buffer_size(),
         video.hdr,
+        zero_copy,
     )?;
     let mut decoder = Decoder::for_stream(context.clone(), config.format, video.hdr, requested);
     if window.index != 0 {
@@ -898,7 +907,9 @@ pub(crate) fn render<T>(
             let extent = native.buffer_size();
             if (config.width, config.height) != extent {
                 (config.width, config.height) = extent;
-                surface.configure(&context.device, &config);
+                if !zero_copy {
+                    surface.configure(&context.device, &config);
+                }
             }
             let now = Instant::now();
             if now >= sample {
