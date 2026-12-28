@@ -121,9 +121,6 @@ impl Slots {
     fn sync(&mut self, driver: &impl Driver, next: Pads) -> Result<()> {
         let mut failed = false;
         for (i, pad) in next.into_iter().enumerate() {
-            if pad.is_none() {
-                self.retry[i] = None;
-            }
             if self.retry[i].is_some_and(|retry| Instant::now() < retry) {
                 continue;
             }
@@ -132,10 +129,8 @@ impl Slots {
                 self.motors[i] = 0;
                 failed = true;
                 // The router drops this slot's owning handle even if the IOCTL fails.
-                if (self.active[i].is_some() || self.starting[i])
-                    && driver.destroy(i as u32).is_err()
-                {
-                    log::warn!(target:crate::diagnostics::TARGET,"gamepad_slot={i} cleanup=handle_close");
+                if self.active[i].is_some() || self.starting[i] {
+                    let _ = driver.destroy(i as u32);
                 }
                 self.active[i] = None;
                 self.starting[i] = false;

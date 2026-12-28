@@ -264,6 +264,9 @@ impl<D: Driver, N: Native, F: Fn() -> Result<D>> Router<D, N, F> {
     fn fallback(&self, id: u32, reason: &str) -> Result<()> {
         self.slots.borrow_mut()[id as usize] = None;
         log::warn!(target:crate::diagnostics::TARGET,"gamepad_slot={id} backend=vhf reason={reason}");
+        if self.legacy.borrow()[id as usize].is_some() {
+            return Ok(());
+        }
         // Cleanup is per owning file object. Never share a handle between players.
         let dev = (self.open)()?;
         dev.create(id)?;
@@ -278,6 +281,10 @@ impl<D: Driver, N: Native, F: Fn() -> Result<D>> Router<D, N, F> {
 }
 impl<D: Driver, N: Native, F: Fn() -> Result<D>> Driver for Router<D, N, F> {
     fn create(&self, id: u32) -> Result<()> {
+        if self.legacy.borrow()[id as usize].is_some() || self.slots.borrow()[id as usize].is_some()
+        {
+            return Ok(());
+        }
         match N::start(id as u8) {
             Ok(device) => {
                 self.slots.borrow_mut()[id as usize] = Some(device);
@@ -303,7 +310,16 @@ impl<D: Driver, N: Native, F: Fn() -> Result<D>> Driver for Router<D, N, F> {
     fn destroy(&self, id: u32) -> Result<()> {
         self.slots.borrow_mut()[id as usize] = None;
         if let Some(dev) = self.legacy.borrow_mut()[id as usize].take() {
-            dev.destroy(id)?;
+            // 8.1.6 entry.rs calls on_file_cleanup on cleanup and close. It
+            // drains and deletes every VHF target owned by this file object.
+            // Close even on an IOCTL error, then let Slots enforce backoff.
+            if let Err(error) = dev.destroy(id) {
+                let code = error
+                    .downcast_ref::<std::io::Error>()
+                    .and_then(std::io::Error::raw_os_error);
+                log::warn!(target:crate::diagnostics::TARGET,"gamepad_slot={id} cleanup=handle_close os_error={code:?}");
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -508,6 +524,18 @@ mod tests {
         }
     }
     #[test]
+    fn repeated_fallback_reuses_the_owned_handle() {
+        let legacy = Legacy::default();
+        let router = Router::<_, TestPad, _>::new(|| Ok(legacy.clone()));
+        router.create(1).unwrap();
+        router.fallback(1, "duplicate").unwrap();
+        router.create(1).unwrap();
+        router.destroy(1).unwrap();
+        router.destroy(1).unwrap();
+        assert_eq!(*legacy.0.borrow(), [(1, 1), (1, 0)]);
+        assert!(router.vhf(1).is_err());
+    }
+    #[test]
     fn broken_fallback_releases_only_that_slot_and_does_not_skip_the_next() {
         let legacy = Legacy::default();
         let router = Router::<_, TestPad, _>::new(|| Ok(legacy.clone()));
@@ -533,7 +561,7 @@ mod tests {
         assert_eq!(*legacy.0.borrow(), [(0, 1), (0, 0), (1, 1), (1, 11)]);
         slots.sync(&router, [None; 4]).unwrap();
         assert!(router.legacy.borrow().iter().all(Option::is_none));
-        assert!(slots.retry[0].is_none());
+        assert!(slots.retry[0].is_some());
     }
     #[test]
     fn failed_feedback_stops_rumble_and_reapplies_the_current_state_once() {
