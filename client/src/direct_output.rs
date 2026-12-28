@@ -30,6 +30,9 @@ pub(crate) enum Lease {
     Media {
         _sample: IMFSample,
     },
+    IntelExternal {
+        _slot: std::rc::Rc<()>,
+    },
     Intel {
         _frame: crate::vpl_decode::Lease,
     },
@@ -54,7 +57,7 @@ pub struct Presenter {
 }
 // Query once per presenter. A successful format query is not proof that the
 // decoder allocator supplied a displayable texture.
-fn displayable_format(device: &ID3D11Device, format: DXGI_FORMAT) -> Option<bool> {
+pub(crate) fn displayable_format(device: &ID3D11Device, format: DXGI_FORMAT) -> Option<bool> {
     let mut support = D3D11_FEATURE_DATA_FORMAT_SUPPORT2 {
         InFormat: format,
         ..Default::default()
@@ -127,6 +130,18 @@ impl Presenter {
         }
     }
 
+    // Check actual DComp acceptance while the original compressed IDR is
+    // still available for the other direct backend. Reuse this registration.
+    pub(crate) fn register_target(&mut self, texture: &ID3D11Texture2D) -> Result<()> {
+        // SAFETY: this is a live texture owned by the session on the presenter device.
+        let buffer = unsafe { self.manager.AddBufferFromResource(texture)? };
+        self.buffers.push(Slot {
+            resource: texture.clone(),
+            buffer,
+            sample: None,
+        });
+        Ok(())
+    }
     pub fn submit(
         &mut self,
         sample: Lease,

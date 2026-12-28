@@ -2550,12 +2550,16 @@ impl Session {
                         .map(Hardware::Amd)
                     },
                     || {
-                        if let Some(decoder) = _intel {
-                            return Ok(Hardware::Intel(decoder));
+                        let mut decoder = match _intel {
+                            Some(warm) => warm,
+                            None => Box::new(crate::vpl_decode::Decoder::open(device, codec)?),
+                        };
+                        if _zero_copy {
+                            // Fail before consuming the startup picture. The MF transform
+                            // below can use the same device and compressed input immediately.
+                            decoder.prepare_direct(device, _startup)?;
                         }
-                        crate::vpl_decode::Decoder::open(device, codec)
-                            .map(Box::new)
-                            .map(Hardware::Intel)
+                        Ok(Hardware::Intel(decoder))
                     },
                 )
                 .unwrap_or_else(|_| {
@@ -2569,7 +2573,7 @@ impl Session {
                 })
             };
             if hardware.is_some() {
-                let direct = direct_output(
+                let mut direct = direct_output(
                     _zero_copy,
                     compute,
                     request.full_chroma,
@@ -2577,6 +2581,16 @@ impl Session {
                     || crate::direct_output::Presenter::new(&renderer.device, hwnd),
                     || Ok(()),
                 )?;
+                if let (Some(presenter), Some(Hardware::Intel(decoder))) = (&mut direct, &hardware)
+                {
+                    presenter
+                        .register_target(
+                            decoder
+                                .direct_target()
+                                .ok_or_else(|| unavailable("video-zero-copy-unavailable"))?,
+                        )
+                        .map_err(|_| unavailable("video-zero-copy-unavailable"))?;
+                }
                 let zero_copy_status = direct
                     .as_ref()
                     .map(|_| "Starting".to_string())
@@ -3342,6 +3356,27 @@ impl Session {
             let decoder_surface = texture_desc.BindFlags & D3D11_BIND_DECODER.0 as u32 != 0;
             let subresource = api("video-output-subresource", dxgi.GetSubresourceIndex())?;
             if self.output_format.is_none() {
+                #[cfg(evoparseq_product)]
+                if crate::event_log::enabled() {
+                    let vendor = texture
+                        .GetDevice()
+                        .and_then(|d| d.cast::<IDXGIDevice>())
+                        .and_then(|d| d.GetAdapter())
+                        .and_then(|a| a.GetDesc())
+                        .ok()
+                        .map(|a| a.VendorId);
+                    crate::event_log::record(
+                        "INFO",
+                        "video_mf_output",
+                        serde_json::json!({
+                            "vendor_id":vendor,"d3d11_aware":true,"dxgi_manager":true,
+                            "decoder_bind":decoder_surface,"format":texture_desc.Format.0,
+                            "shared_displayable":texture_desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_DISPLAYABLE.0 as u32 != 0,
+                            "array_size":texture_desc.ArraySize,"subresource":subresource,
+                            "direct_requested":self.direct.is_some()
+                        }),
+                    );
+                }
                 let media = api(
                     "video-output-current-type",
                     self.mf()?.GetOutputCurrentType(0),

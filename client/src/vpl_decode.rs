@@ -1,4 +1,6 @@
-//! oneVPL hardware decode with internally allocated D3D11 surfaces.
+//! oneVPL hardware decode with internal or explicitly displayable D3D11 targets.
+#[path = "vpl_pool.rs"]
+mod pool;
 use crate::video_stream::Codec;
 use anyhow::{ensure, Context, Result};
 use evoparseq_native_decode_sys::vpl::*;
@@ -64,6 +66,7 @@ pub(super) struct Decoder {
     session: mfxSession,
     codec: Codec,
     initialized: bool,
+    external: Option<pool::Pool>,
     pub(super) timings: Option<(std::time::Duration, std::time::Duration)>,
     pending_pictures: u8,
     damaged: u8,
@@ -122,6 +125,7 @@ impl Decoder {
             session: null_mut(),
             codec,
             initialized: false,
+            external: None,
             timings: None,
             pending_pictures: 0,
             damaged: 0,
@@ -165,11 +169,7 @@ impl Decoder {
         )
     }
 
-    pub(super) unsafe fn decode(
-        &mut self,
-        bytes: &[u8],
-        consume: impl FnOnce(&ID3D11Texture2D, u32, u32, crate::direct_output::Lease) -> Result<()>,
-    ) -> Result<()> {
+    fn input(&mut self, bytes: &[u8]) -> Result<mfxBitstream> {
         ensure!(!bytes.is_empty(), "empty sample");
         let capacity = bytes
             .len()
@@ -200,32 +200,74 @@ impl Decoder {
             self.group_reported = true;
         }
         let len = u32::try_from(len)?;
-        let mut bs = mfxBitstream {
+        Ok(mfxBitstream {
             Data: ptr,
             DataLength: len,
             MaxLength: len,
             DataFlag: MFX_BITSTREAM_COMPLETE_FRAME as u16,
             ..Default::default()
+        })
+    }
+    unsafe fn parameters(&self, bs: &mut mfxBitstream) -> Result<mfxVideoParam> {
+        let mut p = mfxVideoParam::default();
+        p.__bindgen_anon_1.mfx.CodecId = match self.codec {
+            Codec::Av1 => MFX_CODEC_AV1 as u32,
+            Codec::Hevc => MFX_CODEC_HEVC as u32,
+            Codec::H264 => MFX_CODEC_AVC as u32,
         };
+        check((self.api.header)(self.session, bs, &mut p), "decode header")?;
+        p.IOPattern = MFX_IOPATTERN_OUT_VIDEO_MEMORY as u16;
+        p.AsyncDepth = 1;
+        let mut supported = mfxVideoParam::default();
+        supported.__bindgen_anon_1.mfx.CodecId = p.__bindgen_anon_1.mfx.CodecId;
+        check(
+            (self.api.query)(self.session, &mut p, &mut supported),
+            "query",
+        )?;
+
+        Ok(p)
+    }
+    pub(super) fn direct_target(&self) -> Option<&ID3D11Texture2D> {
+        self.external.as_ref()?.textures.first()
+    }
+    pub(super) unsafe fn prepare_direct(
+        &mut self,
+        device: &ID3D11Device,
+        startup: &[u8],
+    ) -> Result<()> {
+        ensure!(
+            !self.initialized && self.external.is_none(),
+            "decoder already initialized"
+        );
+        let started = std::time::Instant::now();
+        let mut stage = "header";
+        let result = (|| -> Result<()> {
+            let mut bs = self.input(startup)?;
+            let mut p = self.parameters(&mut bs)?;
+            stage = "allocator";
+            pool::Pool::install(self, device, &mut p)?;
+            stage = "initialize";
+            check((self.api.init)(self.session, &mut p), "direct initialize")?;
+            self.initialized = true;
+            stage = "ready";
+            Ok(())
+        })();
+        crate::event_log::record(
+            if result.is_ok() { "INFO" } else { "WARN" },
+            "video_vpl_direct_setup",
+            serde_json::json!({"stage":stage,"elapsed_us":started.elapsed().as_micros(),"surfaces":self.external.as_ref().map(|p|p.textures.len())}),
+        );
+        result
+    }
+    pub(super) unsafe fn decode(
+        &mut self,
+        bytes: &[u8],
+        consume: impl FnOnce(&ID3D11Texture2D, u32, u32, crate::direct_output::Lease) -> Result<()>,
+    ) -> Result<()> {
+        let mut bs = self.input(bytes)?;
         if !self.initialized {
-            let mut p = mfxVideoParam::default();
-            p.__bindgen_anon_1.mfx.CodecId = match self.codec {
-                Codec::Av1 => MFX_CODEC_AV1 as u32,
-                Codec::Hevc => MFX_CODEC_HEVC as u32,
-                Codec::H264 => MFX_CODEC_AVC as u32,
-            };
-            check(
-                (self.api.header)(self.session, &mut bs, &mut p),
-                "decode header",
-            )?;
-            p.IOPattern = MFX_IOPATTERN_OUT_VIDEO_MEMORY as u16;
-            p.AsyncDepth = 1;
-            let mut supported = mfxVideoParam::default();
-            supported.__bindgen_anon_1.mfx.CodecId = p.__bindgen_anon_1.mfx.CodecId;
-            check(
-                (self.api.query)(self.session, &mut p, &mut supported),
-                "query",
-            )?;
+            let len = bs.DataLength;
+            let mut p = self.parameters(&mut bs)?;
             check((self.api.init)(self.session, &mut p), "initialize")?;
             self.initialized = true;
             bs.DataOffset = 0;
@@ -235,7 +277,11 @@ impl Decoder {
         let mut sync = null_mut();
         self.timings = None;
         let before = crate::event_log::enabled().then(std::time::Instant::now);
-        let code = (self.api.decode)(self.session, &mut bs, null_mut(), &mut frame, &mut sync);
+        let work = match self.external.as_mut() {
+            Some(pool) => pool.work()?,
+            None => null_mut(),
+        };
+        let code = (self.api.decode)(self.session, &mut bs, work, &mut frame, &mut sync);
         let submit = before.map(|at| at.elapsed());
         if code == MFX_ERR_MORE_DATA {
             // Complete low-delay pictures only. Allow startup buffering but
@@ -246,6 +292,19 @@ impl Decoder {
         }
         self.pending_pictures = 0;
         ensure!(!frame.is_null(), "missing decoded frame");
+        if let Some(pool) = &self.external {
+            check(code, "external decode")?;
+            let start = submit.map(|_| std::time::Instant::now());
+            let (texture, lease) = pool.finish(self.session, frame, sync)?;
+            self.timings = submit.zip(start.map(|at| at.elapsed()));
+            validate_output(self.codec, (*frame).Data.Corrupted, &mut self.damaged)?;
+            let crop = (*frame).Info.__bindgen_anon_1.__bindgen_anon_1;
+            ensure!(
+                crop.CropX == 0 && crop.CropY == 0,
+                "unsupported crop origin"
+            );
+            return consume(texture, crop.CropW.into(), crop.CropH.into(), lease);
+        }
         let interface = (*frame)
             .__bindgen_anon_1
             .FrameInterface
@@ -415,6 +474,7 @@ mod tests {
                 tiles: Default::default(),
                 group_reported: false,
                 initialized: false,
+                external: None,
                 timings: None,
                 pending_pictures: 0,
                 damaged: 0,
