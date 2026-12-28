@@ -14,6 +14,30 @@ pub fn main() {
         return;
     }
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    // Tailcat's Windows networking runtime checks the process version against
+    // the kernel. Without supportedOS Windows can report compatibility mode.
+    if matches!(
+        env::var("CARGO_PKG_NAME").as_deref(),
+        Ok("evoparseq-host" | "evoparseq-client")
+    ) {
+        let manifest = output.join("desktop.manifest");
+        fs::write(
+            &manifest,
+            r#"<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+</assembly>"#,
+        )
+        .expect("Write Windows compatibility manifest");
+        println!("cargo:rustc-link-arg-bins=/MANIFEST:EMBED");
+        println!(
+            "cargo:rustc-link-arg-bins=/MANIFESTINPUT:{}",
+            manifest.display()
+        );
+    }
     let icon = fs::canonicalize("../assets/evoparseq.ico").expect("Application icon missing");
     let icon = icon
         .display()

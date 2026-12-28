@@ -83,6 +83,17 @@ jobs:
           Copy-Item client/THIRD_PARTY_NOTICES.md dist/experimental-client/THIRD_PARTY_NOTICES.md
           git rev-parse HEAD | Set-Content -LiteralPath dist/experimental-client/SOURCE.txt -Encoding ascii
           Get-FileHash -Algorithm SHA256 dist/experimental-client/EvoParseq.exe | Format-List | Out-String | Set-Content -LiteralPath dist/experimental-client/SHA256.txt
+      - name: Verify Windows compatibility for Tailcat
+        shell: pwsh
+        run: |
+          $mt = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/mt.exe" | Sort-Object FullName | Select-Object -Last 1
+          $out = Join-Path $env:RUNNER_TEMP 'desktop.manifest'
+          & $mt.FullName -nologo "-inputresource:dist/experimental-client/EvoParseq.exe;#1" "-out:$out"
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot extract application manifest' }
+          [xml]$manifest = Get-Content -Raw -LiteralPath $out
+          if ($manifest.assembly.compatibility.application.supportedOS.Id -notcontains '{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}') {
+            throw 'Windows 10/11 compatibility declaration missing'
+          }
       - name: Prepare isolated native release package
         shell: pwsh
         run: ./scripts/package-next.ps1 -Component Client
