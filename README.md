@@ -27,7 +27,7 @@ where the contributors have authorized it.
 
 Earlier MIT releases keep their original terms. The original MIT notice,
 third-party terms and attributions are in [THIRD-PARTY.txt](THIRD-PARTY.txt).
-Vendored code, external libraries, imported material and optional drivers
+Vendored code, external libraries, imported material and bundled drivers
 retain their respective licenses. See the [distribution checklist](docs/LICENSING.md)
 for source access, license choices and release requirements.
 
@@ -128,7 +128,7 @@ Use an interactive Windows desktop with a supported GPU and current vendor
 driver. NVIDIA requires the supported NVENC driver API; Intel requires the
 official oneVPL dispatcher runtime (`libvpl.dll`). The host reports unsupported
 or failed hardware initialization rather than silently using software.
-Select the signed Rubylight HID component for remote input and the display component for virtual or headless operation in the Windows host MSI.
+The Windows host MSI automatically checks Rubylight HID and virtual display drivers. It installs missing drivers and updates older EvoParseq versions subject to Windows approval.
 
 For physical capture, select the GPU to which the monitor is attached. For a
 virtual display, select the physical GPU used to render and encode it. Arbitrary

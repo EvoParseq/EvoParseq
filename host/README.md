@@ -194,13 +194,15 @@ guaranteed delivery. HID relative uses foreground camera input. See [session con
 
 ## Xbox controllers
 
-With the optional 8.1.6 input package, the interactive SYSTEM worker tries one session-scoped Xbox 360 XInput device per connected controller (up to four). The same authenticated snapshots and two motor bytes serve Windows and Linux. A missing driver interface, failed plug or submission switches that slot to the existing Xbox One VHF profile. Disconnect or expired input releases the device. Host logs identify each backend. Windows assigns the final player index.
+With the bundled 8.1.6 input package, the interactive SYSTEM worker tries one session-scoped Xbox 360 XInput device per connected controller (up to four). The same authenticated snapshots and two motor bytes serve Windows and Linux. A missing driver interface, failed plug or submission switches that slot to the existing Xbox One VHF profile. Disconnect or expired input releases the device. Host logs identify each backend. Windows assigns the final player index.
 
 For a hardware check, use a Windows or Linux client, connect two controllers, verify independent sticks, triggers and rumble in an XInput game, disconnect one and reconnect. Verify release after loss of focus, stream end and a new connection. Repeat with the old HID package for VHF compatibility.
 
-## Optional signed drivers
+## Automatic signed driver setup
 
-Select Rubylight HID for remote keyboard and mouse. Select Rubylight virtual display for headless use or a session monitor (Windows 11 23H2 or later). Both choices start unchecked on a new install. Windows may require administrator and publisher approval after host setup. Declining leaves the host installed. No publisher certificates are imported. Select the driver checkboxes during upgrade or Repair to stage the verified 8.1.6 packages. Windows ranks compatible drivers for EvoParseq-owned instances. Devices owned by another installer are reused without rebinding. The host worker runs as SYSTEM in the interactive session. The input driver restricts control to privileged processes. Windows manages the shared driver store. Uninstall removes only the private device instances created for EvoParseq.
+Install, upgrade and Repair check Rubylight HID (keyboard, mouse and controllers) and virtual display (Windows 11 23H2 or later). Setup installs missing devices and updates older EvoParseq drivers. Equal or newer versions stay in place. The former display package identified as 10.0.28000.2526 predates 8.1.6. Windows ranks compatible packages. An unreadable version blocks replacement. Devices owned by other installers are checked for compatibility and left under their original management.
+
+Windows may request administrator or publisher approval. No certificates are imported. If policy blocks a driver or silent setup cannot obtain approval, the host remains installed. Run interactive Repair and check Device Manager before relying on remote input or virtual displays. The host worker runs as SYSTEM in the interactive session. The input driver restricts control to privileged processes. Windows manages the shared driver store. Uninstall removes only the private device instances created for EvoParseq.
 
 Automatic mode prefers an available physical target compatible with the selected encoder. It tries a session virtual display if there is no such target or repeated capture timeouts prevent the first desktop frame for two seconds. EvoHEVC requires an NVIDIA adapter. Selecting Physical explicitly disables this fallback. Each session virtual display receives the selected render adapter, resolution and refresh rate. Its owner sends a heartbeat and removes it on disconnect. See [capture trade-offs](../docs/EVOPARSEQ_MEDIA_VDD_AUDIT.md).
 

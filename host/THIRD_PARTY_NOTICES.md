@@ -86,7 +86,7 @@ above apply with these retained copyright notices:
 
 ## Rubylight 8.1.6 display and virtual HID
 
-The host links the two Rust driver protocol crates. The optional MSI payloads contain the unchanged signed driver packages from [Rubylight v8.1.6](https://github.com/RamazanKara/Rubylight/releases/tag/v8.1.6). The display package is used under the MIT option. The gamepad package supplies keyboard, mouse and gamepad HID endpoints. The Rubylight host is not included.
+The host links the two Rust driver protocol crates. The MSI payloads contain the unchanged signed driver packages from [Rubylight v8.1.6](https://github.com/RamazanKara/Rubylight/releases/tag/v8.1.6). The display package is used under the MIT option. The gamepad package supplies keyboard, mouse and gamepad HID endpoints. The Rubylight host is not included.
 
 MIT License
 

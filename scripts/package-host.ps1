@@ -113,7 +113,7 @@ New-Table RemoveFile '`FileKey` CHAR(72) NOT NULL, `Component_` CHAR(72) NOT NUL
 New-Table TextStyle '`TextStyle` CHAR(72) NOT NULL, `FaceName` CHAR(32) NOT NULL, `Size` SHORT NOT NULL, `Color` LONG, `StyleBits` SHORT' @('TextStyle')
 New-Table Dialog '`Dialog` CHAR(72) NOT NULL, `HCentering` SHORT NOT NULL, `VCentering` SHORT NOT NULL, `Width` SHORT NOT NULL, `Height` SHORT NOT NULL, `Attributes` LONG, `Title` CHAR(128) LOCALIZABLE, `Control_First` CHAR(50), `Control_Default` CHAR(50), `Control_Cancel` CHAR(50)' @('Dialog')
 New-Table Control '`Dialog_` CHAR(72) NOT NULL, `Control` CHAR(50) NOT NULL, `Type` CHAR(20) NOT NULL, `X` SHORT NOT NULL, `Y` SHORT NOT NULL, `Width` SHORT NOT NULL, `Height` SHORT NOT NULL, `Attributes` LONG, `Property` CHAR(72), `Text` CHAR(0) LOCALIZABLE, `Control_Next` CHAR(50), `Help` CHAR(50) LOCALIZABLE' @('Dialog_','Control')
-New-Table CheckBox '`Property` CHAR(72) NOT NULL, `Value` CHAR(64)' @('Property')
+
 New-Table ControlEvent '`Dialog_` CHAR(72) NOT NULL, `Control_` CHAR(50) NOT NULL, `Event` CHAR(50) NOT NULL, `Argument` CHAR(255), `Condition` CHAR(255), `Ordering` SHORT' @('Dialog_','Control_','Event','Argument','Condition')
 $upgrade='{14CE465F-A411-482A-BC73-162678C98A82}'
 $properties=@{
@@ -132,11 +132,10 @@ foreach($component in @(@('Host','{A06887E8-D5B7-4396-AD94-9D150A45F350}','HostE
   Add-Row FeatureComponents @('HostFeature',$component[0])
 }
 Add-Row Feature @('HostFeature',$null,'EvoParseq Host','Windows host service and tray',1,1,$null,0)
-foreach ($option in @(@('VDisplay','{F4C4D423-7B7B-4A99-9421-61F9B47F0182}','Virtual display'),@('VInput','{2491F6EC-CCF0-4D05-BDAA-D6365C9129A2}','Virtual keyboard and mouse'))) {
+foreach ($option in @(@('VDisplay','{F4C4D423-7B7B-4A99-9421-61F9B47F0182}'),@('VInput','{2491F6EC-CCF0-4D05-BDAA-D6365C9129A2}'))) {
   $id=$option[0]
   Add-Row Component @($id,$option[1],'INSTALLFOLDER',256,$null,($id+'inf'))
-  Add-Row Feature @($id,$null,$option[2],'Signed Rubylight driver package',2,2,$null,0)
-  Add-Row FeatureComponents @($id,$id)
+  Add-Row FeatureComponents @('HostFeature',$id)
 }
 $sequence=0
 foreach($file in $payload) {
@@ -179,45 +178,39 @@ $execute=@(
   @('PurgeProfile','REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE',6500),@('CommitProfile','NOT REMOVE~="ALL"',6510),@('InstallExecute',$null,6540),@('RemoveExistingProducts',$null,6550),@('InstallFinalize',$null,6600)
 )
 foreach($action in $execute) { Add-Row InstallExecuteSequence $action }
-foreach ($choice in @('display','input','both')) {
-  Add-Row CustomAction @(('Ask'+$choice),66,'InstallerActions',('installer driver-prompt '+$choice),$null)
-}
-Add-Row InstallUISequence @('Askdisplay','VDD AND NOT VHID AND NOT REMOVE',1310)
-Add-Row InstallUISequence @('Askinput','VHID AND NOT VDD AND NOT REMOVE',1320)
-Add-Row InstallUISequence @('Askboth','VDD AND VHID AND NOT REMOVE',1330)
+# Interactive installs run on the installing desktop after ExecuteAction.
+# Lower UI levels use a commit-only, non-interactive action. A policy denial
+# must not roll back a committed host or display a dialog in session zero.
+Add-Row CustomAction @('CheckDrivers',66,'InstallerActions','installer driver-prompt',$null)
+Add-Row InstallUISequence @('CheckDrivers','UILevel = 5 AND NOT REMOVE',1310)
+Add-Row CustomAction @('CheckDriversQuiet',($commit+64),'InstallerActions','installer drivers-quiet',$null)
+Add-Row InstallExecuteSequence @('CheckDriversQuiet','UILevel < 5 AND NOT REMOVE AND NOT UPGRADINGPRODUCTCODE',6520)
 foreach($action in @(@('FindRelatedProducts',$null,25),@('LaunchConditions',$null,100),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('MigrateFeatureStates',$null,1200),@('MaintenanceDialog','Installed',1250),@('SetupDialog','NOT Installed',1260),@('ExecuteAction',$null,1300),@('CompleteDialog',$null,-1))) { Add-Row InstallUISequence $action }
 Add-Row TextStyle @('DefaultFont','Segoe UI',9,$null,$null)
 function Add-Text([string]$Dialog,[string]$Id,[int]$Y,[int]$Height,[string]$Text) { Add-Row Control @($Dialog,$Id,'Text',20,$Y,330,$Height,3,$null,$Text,$null,$null) }
 function Add-Button([string]$Dialog,[string]$Id,[int]$X,[int]$Y,[string]$Text,[string]$Next) { Add-Row Control @($Dialog,$Id,'PushButton',$X,$Y,70,20,3,$null,$Text,$Next,$null) }
 function Add-Event([string]$Dialog,[string]$Control,[string]$Event,[string]$Argument,[int]$Order) { Add-Row ControlEvent @($Dialog,$Control,$Event,$Argument,'1',$Order) }
-Add-Row Dialog @('SetupDialog',50,50,370,198,3,'EvoParseq Host','DisplayOption','Install','Cancel')
+Add-Row Dialog @('SetupDialog',50,50,370,198,3,'EvoParseq Host','Install','Install','Cancel')
 Add-Text SetupDialog Title 12 20 ('Install EvoParseq Host '+(Get-Content (Join-Path $root 'VERSION_NEXT') -Raw).Trim())
 Add-Text SetupDialog Details 39 48 'Installs the host service and tray controller. Updating preserves existing keys, settings and logs. Administrator approval is required.'
-Add-Row CheckBox @('VDD','1')
-Add-Row CheckBox @('VHID','1')
-Add-Row Control @('SetupDialog','DisplayOption','CheckBox',20,90,330,16,3,'VDD','Rubylight virtual display (Windows 11 23H2+)','InputOption',$null)
-Add-Row Control @('SetupDialog','InputOption','CheckBox',20,109,330,16,3,'VHID','Rubylight HID (required for remote keyboard and mouse)','Install',$null)
-Add-Text SetupDialog Approval 131 30 'Windows may ask you to approve the selected signed drivers after host installation. No trusted publishers are added.'
-Add-Row ControlEvent @('SetupDialog','Install','AddLocal','VDisplay','VDD',1)
-Add-Row ControlEvent @('SetupDialog','Install','AddLocal','VInput','VHID',2)
+$driverNotice='Setup automatically installs missing Rubylight HID and virtual display drivers and updates older versions. Virtual display requires Windows 11 23H2 or later.'
+Add-Text SetupDialog Drivers 85 43 $driverNotice
+Add-Text SetupDialog Approval 130 30 'Windows may ask you to approve the signed drivers. Check the publisher before accepting.'
 Add-Button SetupDialog Install 205 166 'Install' Cancel
-Add-Button SetupDialog Cancel 285 166 'Cancel' DisplayOption
+Add-Button SetupDialog Cancel 285 166 'Cancel' Install
 Add-Event SetupDialog Install EndDialog Return 3
 Add-Event SetupDialog Cancel EndDialog Exit 1
 Add-Row Dialog @('MaintenanceDialog',50,50,370,219,3,'EvoParseq Host','Repair','Repair','Cancel')
 Add-Text MaintenanceDialog Title 15 20 'Maintain EvoParseq Host'
 Add-Text MaintenanceDialog Details 45 65 'Repair preserves pairing and settings. Remove deletes the host service, its firewall rule, program files, keys, settings and logs.'
-Add-Row Control @('MaintenanceDialog','DisplayOption','CheckBox',20,97,330,16,3,'VDD','Install or update Rubylight virtual display with Repair','InputOption',$null)
-Add-Row Control @('MaintenanceDialog','InputOption','CheckBox',20,116,330,16,3,'VHID','Install or update Rubylight HID with Repair','Repair',$null)
-Add-Text MaintenanceDialog Approval 139 33 'If Windows requests approval, check the publisher before accepting. Removal preserves unrelated devices.'
+Add-Text MaintenanceDialog Drivers 96 44 $driverNotice
+Add-Text MaintenanceDialog Approval 142 33 'Repair may require publisher approval. Removal preserves unrelated devices.'
 Add-Button MaintenanceDialog Repair 125 184 Repair Remove
 Add-Button MaintenanceDialog Remove 205 184 Remove Cancel
-Add-Button MaintenanceDialog Cancel 285 184 Cancel DisplayOption
+Add-Button MaintenanceDialog Cancel 285 184 Cancel Repair
 Add-Event MaintenanceDialog Repair '[REMOVE]' '{}' 1
 Add-Event MaintenanceDialog Repair '[REINSTALLMODE]' amus 2
-Add-Row ControlEvent @('MaintenanceDialog','Repair','[REINSTALL]','ALL','NOT VDD AND NOT VHID',3)
-Add-Row ControlEvent @('MaintenanceDialog','Repair','AddLocal','VDisplay','VDD',4)
-Add-Row ControlEvent @('MaintenanceDialog','Repair','AddLocal','VInput','VHID',5)
+Add-Event MaintenanceDialog Repair '[REINSTALL]' ALL 3
 Add-Event MaintenanceDialog Repair EndDialog Return 6
 Add-Event MaintenanceDialog Remove '[REMOVE]' ALL 1
 Add-Event MaintenanceDialog Remove EndDialog Return 2
