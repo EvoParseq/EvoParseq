@@ -843,12 +843,13 @@ pub(crate) fn render<T>(
     let instance = platform::instance();
     let requested = (video.width, video.height);
     let zero_copy = window.zero_copy;
+    let unsupported = video.full_chroma && video.is_10bit();
     let mut context = video_vulkan::create_for_output(
         &instance,
         gpu.as_ref(),
         video.codec == evoparseq_core::config::VideoCodec::Av1,
         video.is_10bit(),
-        zero_copy && !video.full_chroma,
+        zero_copy && !unsupported,
     )?;
     let parent = match attached.unwrap_or_else(|| window.take_parent()) {
         Ok(parent) => parent,
@@ -859,12 +860,7 @@ pub(crate) fn render<T>(
     if zero_copy {
         let export = context.export_enabled;
         let unique = Arc::get_mut(&mut context);
-        let stages = direct_blockers(
-            video.full_chroma,
-            export,
-            native.can_attach(),
-            unique.is_some(),
-        );
+        let stages = direct_blockers(unsupported, export, native.can_attach(), unique.is_some());
         if let Some(stage) = stages.first() {
             crate::event_log::record(
                 "INFO",

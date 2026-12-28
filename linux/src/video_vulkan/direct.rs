@@ -1,4 +1,4 @@
-//! Import only decoder-owned, two-plane DMA-BUFs. No staging, pixel access or shader.
+//! Import only decoder-owned, two- or three-plane DMA-BUFs. No staging, pixel access or shader.
 
 use anyhow::{Context as _, Result, ensure};
 use ash::vk;
@@ -108,8 +108,18 @@ fn next_slot(busy: &[bool], start: usize) -> Option<usize> {
         .map(|i| (start + i) % busy.len())
         .find(|&i| !busy[i])
 }
-fn fourcc(ten: bool) -> u32 {
-    u32::from_le_bytes(if ten { *b"P010" } else { *b"NV12" })
+const YU24: u32 = u32::from_le_bytes(*b"YU24");
+fn fourcc(pixel: vk::Format) -> Result<u32> {
+    match pixel {
+        vk::Format::G8_B8R8_2PLANE_420_UNORM => Ok(u32::from_le_bytes(*b"NV12")),
+        vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16 => Ok(u32::from_le_bytes(*b"P010")),
+        vk::Format::G8_B8_R8_3PLANE_444_UNORM => Ok(YU24),
+        // Three-plane 10-bit Vulkan samples are MSB aligned. DRM Y410 is packed.
+        _ => anyhow::bail!(Stage::Unsupported("pixel_format")),
+    }
+}
+fn plane_count(format: u32) -> u32 {
+    if format == YU24 { 3 } else { 2 }
 }
 pub const HANDLE: vk::ExternalMemoryHandleTypeFlags =
     vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT;
@@ -149,12 +159,10 @@ impl Pool {
         physical: vk::PhysicalDevice,
         profile: vk::VideoProfileInfoKHR<'_>,
         pixel: vk::Format,
-        ten: bool,
         usage: vk::ImageUsageFlags,
     ) -> Result<Self> {
         Self::negotiate(
             connection,
-            ten,
             pixel,
             profile,
             usage,
@@ -185,7 +193,6 @@ impl Pool {
     }
     fn negotiate(
         connection: &Connection,
-        ten: bool,
         pixel: vk::Format,
         profile: vk::VideoProfileInfoKHR<'_>,
         usage: vk::ImageUsageFlags,
@@ -195,7 +202,7 @@ impl Pool {
             &mut vk::ExternalImageFormatProperties<'_>,
         ) -> bool,
     ) -> Result<Self> {
-        let mut result = Self::connect(connection, ten)?;
+        let mut result = Self::connect(connection, fourcc(pixel)?)?;
 
         let count = query(&mut []);
         if count == 0 {
@@ -236,7 +243,7 @@ impl Pool {
         selected?;
         Ok(result)
     }
-    fn connect(connection: &Connection, ten: bool) -> Result<Self> {
+    fn connect(connection: &Connection, format: u32) -> Result<Self> {
         let (globals, mut queue) = registry_queue_init::<State>(connection)
             .context(Stage::Transient("wayland_registry"))?;
         let manager: dma::ZwpLinuxDmabufV1 = globals
@@ -246,7 +253,7 @@ impl Pool {
         queue
             .roundtrip(&mut state)
             .context(Stage::Transient("wayland_modifiers"))?;
-        let format = fourcc(ten);
+
         Ok(Self {
             queue,
             state,
@@ -306,7 +313,7 @@ impl Pool {
                 continue;
             }
             common = true;
-            if m.drm_format_modifier_plane_count != 2 {
+            if m.drm_format_modifier_plane_count != plane_count(self.format) {
                 continue;
             }
             compatible = true;
@@ -342,29 +349,43 @@ impl Pool {
                 )?,
             )
         };
-        let layouts = [
-            vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
-            vk::ImageAspectFlags::MEMORY_PLANE_1_EXT,
-        ]
-        .map(|aspect| unsafe {
+        let layout = |aspect| unsafe {
             device.get_image_subresource_layout(
                 image,
                 vk::ImageSubresource::default().aspect_mask(aspect),
             )
-        });
-        self.import(&fd, layouts, size)
+        };
+        let layouts = [
+            vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
+            vk::ImageAspectFlags::MEMORY_PLANE_1_EXT,
+        ]
+        .map(layout);
+        if self.format == YU24 {
+            self.import(
+                &fd,
+                [
+                    layouts[0],
+                    layouts[1],
+                    layout(vk::ImageAspectFlags::MEMORY_PLANE_2_EXT),
+                ],
+                size,
+            )
+        } else {
+            self.import(&fd, layouts, size)
+        }
     }
-    fn import(
+    fn import<const N: usize>(
         &mut self,
         fd: &OwnedFd,
-        layouts: [vk::SubresourceLayout; 2],
+        layouts: [vk::SubresourceLayout; N],
         size: (u32, u32),
     ) -> Result<()> {
         // Validate before allocating a transient params object. No partially
         // described buffer may survive an overflow or an invalid extent.
         let (width, height) = (i32::try_from(size.0)?, i32::try_from(size.1)?);
         ensure!(width > 0 && height > 0, "empty decoder surface");
-        let mut planes = [(0u32, 0u32); 2];
+        ensure!(N == plane_count(self.format) as usize, "wrong plane count");
+        let mut planes = [(0u32, 0u32); N];
         for (i, layout) in layouts.iter().enumerate() {
             planes[i] = (layout.offset.try_into()?, layout.row_pitch.try_into()?);
             ensure!(planes[i].1 > 0, "empty plane stride");
@@ -435,12 +456,19 @@ impl Pool {
 }
 #[test]
 fn leased_surfaces_are_not_overwritten() {
+    assert!(fourcc(vk::Format::G10X6_B10X6_R10X6_3PLANE_444_UNORM_3PACK16).is_err());
     assert_eq!(next_slot(&[], 0), None);
     assert_eq!(next_slot(&[true, true], 1), None);
     assert_eq!(next_slot(&[false, true, true], 1), Some(0));
     assert_eq!(next_slot(&[true, false, false], 2), Some(2));
-    assert_eq!(fourcc(false), 0x3231564e);
-    assert_eq!(fourcc(true), 0x30313050);
+    assert_eq!(
+        fourcc(vk::Format::G8_B8R8_2PLANE_420_UNORM).unwrap(),
+        0x3231564e
+    );
+    assert_eq!(
+        fourcc(vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16).unwrap(),
+        0x30313050
+    );
 }
 
 #[cfg(test)]

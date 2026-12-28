@@ -225,7 +225,8 @@ fn compute_adapter_labels_match_the_device() {
 }
 impl VideoDraft {
     pub fn direct_surface_candidate(&self) -> bool {
-        !self.evohevc && !self.full_chroma
+        !self.evohevc
+            && (!self.full_chroma || (cfg!(target_os = "linux") && !self.hdr && !self.ten_bit))
     }
 
     pub fn bitrate_label(&self) -> &'static str {
@@ -506,6 +507,8 @@ fn direct_surfaces_exclude_conversion_and_unsupported_profiles() {
     }
     // Both eligible bit depths are checked on actual surfaces in direct_output.
     draft.full_chroma = true;
+    assert_eq!(draft.direct_surface_candidate(), cfg!(target_os = "linux"));
+    draft.ten_bit = true;
     assert!(!draft.direct_surface_candidate());
 }
 #[test]
@@ -585,7 +588,9 @@ mod tests {
                     assert_eq!(restored.video.full_chroma, flags & 4 != 0);
                     assert_eq!(
                         restored.zero_copy,
-                        mask & 8 != 0 && direct.contains(&flags),
+                        mask & 8 != 0
+                            && (direct.contains(&flags)
+                                || (cfg!(target_os = "linux") && codec == "HEVC" && flags == 4)),
                         "{codec} {mask:04b}"
                     );
                 }
