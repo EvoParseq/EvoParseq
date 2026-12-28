@@ -974,7 +974,7 @@ impl Session {
         self.slot_ids[job.current.slot] = Some(free);
         let resources = self.resources.as_mut().context("Video session closed")?;
         if let Some(pool) = &mut self.direct {
-            pool.select(&resources.context.blocked)?;
+            pool.select()?;
             resources.direct_slot = Some(pool.slot);
         } else if self.sync.is_none() {
             resources.wait()?;
@@ -1206,7 +1206,7 @@ impl Session {
     fn prepare_unit(&mut self, len: usize) -> Result<(&Resources, u64)> {
         let resources = self.resources.as_mut().context("Video session closed")?;
         if let Some(pool) = &mut self.direct {
-            pool.select(&resources.context.blocked)?;
+            pool.select()?;
             resources.direct_slot = Some(pool.slot);
         } else if self.sync.is_none() {
             resources.wait()?;

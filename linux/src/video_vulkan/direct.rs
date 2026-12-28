@@ -398,17 +398,16 @@ impl Pool {
         );
         Ok(())
     }
-    pub fn select(&mut self, blocked: &std::sync::atomic::AtomicBool) -> Result<()> {
+    pub fn select(&mut self) -> Result<()> {
         self.queue.dispatch_pending(&mut self.state)?;
         let Some(slot) = next_slot(&self.state.busy, self.slot + 1) else {
             // Never wait for wl_buffer.release or switch silently to conversion.
-            blocked.store(true, std::sync::atomic::Ordering::Relaxed);
             crate::event_log::record(
                 "INFO",
-                "zero_copy_unavailable",
+                "zero_copy_busy",
                 serde_json::json!({"stage":"display_busy"}),
             );
-            anyhow::bail!(crate::presentation::ZERO_COPY_UNAVAILABLE);
+            return Err(super::RejectedPicture(-1).into());
         };
         self.slot = slot;
         Ok(())

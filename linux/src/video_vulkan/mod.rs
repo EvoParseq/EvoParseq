@@ -410,7 +410,7 @@ impl Decoder {
         let session = self.session.as_ref().unwrap();
         let key = (visible, crop, full_range, rotation);
         if session.direct.is_some() {
-            check_direct_layout(&self.context.blocked, rotation, full_range, crop)?;
+            check_direct_layout(rotation, full_range, crop)?;
             self.presentation = Some(key);
             return Ok(output.is_some());
         }
@@ -689,21 +689,19 @@ fn direct_diagnostics_follow_the_selected_output() {
     }
 }
 
-fn check_direct_layout(
-    blocked: &std::sync::atomic::AtomicBool,
-    rotation: u8,
-    full_range: bool,
-    crop: [u32; 4],
-) -> Result<()> {
+fn check_direct_layout(rotation: u8, full_range: bool, crop: [u32; 4]) -> Result<()> {
     if rotation != 0 || full_range || crop[0] != 0 || crop[2] != 0 {
-        blocked.store(true, std::sync::atomic::Ordering::Relaxed);
+        crate::event_log::record(
+            "INFO",
+            "zero_copy_unavailable",
+            serde_json::json!({"stage":"unsupported_layout","rotation":rotation,"full_range":full_range,"crop":crop}),
+        );
         anyhow::bail!(crate::presentation::ZERO_COPY_UNAVAILABLE);
     }
     Ok(())
 }
 #[test]
 fn direct_layout_accepts_trailing_padding_but_requires_conversion_for_offsets() {
-    use std::sync::atomic::{AtomicBool, Ordering};
     for (rotation, range, crop, ok) in [
         (0, false, [0, 0, 0, 0], true),
         (0, false, [0, 0, 0, 8], true),
@@ -713,10 +711,8 @@ fn direct_layout_accepts_trailing_padding_but_requires_conversion_for_offsets() 
         (0, false, [1, 0, 0, 0], false),
         (0, false, [0, 0, 1, 0], false),
     ] {
-        let blocked = AtomicBool::new(false);
-        let result = check_direct_layout(&blocked, rotation, range, crop);
+        let result = check_direct_layout(rotation, range, crop);
         assert_eq!(result.is_ok(), ok);
-        assert_eq!(blocked.load(Ordering::Relaxed), !ok);
         if !ok {
             assert_eq!(
                 result.unwrap_err().to_string(),

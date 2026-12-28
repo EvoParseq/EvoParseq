@@ -4,7 +4,6 @@ use super::*;
 use std::{
     io::{Read, Write},
     os::unix::net::UnixStream,
-    sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
 
@@ -188,15 +187,18 @@ fn import_release_and_rejection() {
         let mut timing = crate::video_output::Timing::default();
         assert!(!pool.presented);
         if accept {
-            let blocked = AtomicBool::new(false);
-            pool.select(&blocked).unwrap();
+            pool.select().unwrap();
             assert!(pool.present(&mut timing, |_| Ok(())).unwrap());
             assert!(pool.presented);
             assert!(!pool.present(&mut timing, |_| panic!()).unwrap());
-            assert!(pool.select(&blocked).is_err());
-            assert!(blocked.load(Ordering::Relaxed));
+            assert!(
+                pool.select()
+                    .unwrap_err()
+                    .is::<super::super::RejectedPicture>()
+            );
             pool.queue.roundtrip(&mut pool.state).unwrap();
             assert!(!pool.state.busy[0]);
+            pool.select().unwrap();
             assert!(
                 pool.present(&mut timing, |_| anyhow::bail!("commit failed"))
                     .is_err()

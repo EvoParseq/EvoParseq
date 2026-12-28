@@ -1355,7 +1355,7 @@ fn run(
             }
             let setup_started = Instant::now();
             let created = open_output(
-                zero_requested && !zero_failed && frame.rotation == 0,
+                zero_requested && !zero_failed && (cfg!(evoparseq_product) || frame.rotation == 0),
                 !vendor_failed && !verify_synthetic_pixels,
                 try_mf_surface,
                 |vendor, direct| unsafe {
@@ -1443,6 +1443,7 @@ fn run(
                     );
                 }
             }
+            #[cfg(not(evoparseq_product))]
             if zero_requested && frame.rotation != 0 {
                 native.zero_copy_status =
                     Some("Rotated display uses the normal GPU conversion path".into());
