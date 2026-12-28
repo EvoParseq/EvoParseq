@@ -10,7 +10,7 @@ publish = false
 linux-client = []
 default = []
 host-capture = ["windows/Win32_System_StationsAndDesktops", "windows/Win32_System_Threading", "windows/Win32_System_Power"]
-devices = ["host-capture","windows-sys/Win32_Devices_DeviceAndDriverInstallation","windows-sys/Win32_Storage_FileSystem","windows-sys/Win32_System_IO","windows-sys/Win32_System_Threading","dep:rubylight-vdisplay-proto","dep:rubylight-vgamepad-proto"]
+devices = ["host-capture","windows-sys/Win32_Devices_Enumeration_Pnp","windows-sys/Win32_Devices_Properties","windows-sys/Win32_Devices_DeviceAndDriverInstallation","windows-sys/Win32_Storage_FileSystem","windows-sys/Win32_System_IO","windows-sys/Win32_System_Threading","dep:rubylight-vdisplay-proto","dep:rubylight-vgamepad-proto"]
 nvenc = ["host-capture", "dep:mini-nvcodec"]
 native-encoders = ["host-capture", "dep:evoparseq-native-encode-sys"]
 

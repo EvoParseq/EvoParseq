@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod native;
 const PROFILE: hid::Profile = hid::Profile::XboxOne;
 fn open() -> Result<Device> {
     let dev = Device::open(hid::DEVICE_INTERFACE_GUID)?;
@@ -54,6 +55,9 @@ fn vibration(id: u32, event: hid::FeedbackEvent) -> Option<u16> {
     Some(u16::from_le_bytes([event.payload[1], event.payload[3]]))
 }
 trait Driver {
+    fn ready(&self, _id: u32) -> Result<bool> {
+        Ok(true)
+    }
     fn create(&self, id: u32) -> Result<()>;
     fn destroy(&self, id: u32) -> Result<()>;
     fn submit(&self, id: u32, pad: Pad) -> Result<()>;
@@ -87,6 +91,7 @@ impl Driver for Device {
 }
 #[derive(Default)]
 struct Slots {
+    starting: [bool; 4],
     active: Pads,
     motors: Motors,
 }
@@ -96,7 +101,14 @@ impl Slots {
             let id = i as u32;
             if let Some(value) = pad {
                 if self.active[i].is_none() {
-                    driver.create(id)?;
+                    if !self.starting[i] {
+                        driver.create(id)?;
+                        self.starting[i] = true;
+                    }
+                    if !driver.ready(id)? {
+                        continue;
+                    }
+                    self.starting[i] = false;
                     log::info!(target:crate::diagnostics::TARGET,"gamepad_slot={id} state=connected");
                 }
                 if self.active[i] != pad {
@@ -106,7 +118,8 @@ impl Slots {
                 if let Some(feedback) = driver.feedback(id) {
                     self.motors[i] = feedback;
                 }
-            } else if self.active[i].is_some() {
+            } else if self.active[i].is_some() || self.starting[i] {
+                self.starting[i] = false;
                 driver.destroy(id)?;
                 log::info!(target:crate::diagnostics::TARGET,"gamepad_slot={id} state=disconnected");
                 self.active[i] = None;
@@ -186,7 +199,7 @@ pub(crate) struct Worker {
 }
 impl Worker {
     pub fn start() -> Option<Self> {
-        Self::spawn(open)
+        Self::spawn(|| open().map(native::Router::new))
     }
     fn spawn<D: Driver + 'static>(
         connect: impl Fn() -> Result<D> + Send + 'static,

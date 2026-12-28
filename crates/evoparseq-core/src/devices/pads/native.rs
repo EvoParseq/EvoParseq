@@ -1,0 +1,450 @@
+//! Windows software devices belong to the controller worker, never the media thread.
+use super::{Device, Driver, Duration, Instant, Pad};
+use anyhow::{ensure, Context, Result};
+use rubylight_vgamepad_proto::xinput::{self, host, wire};
+use std::{
+    cell::RefCell,
+    ffi::c_void,
+    ptr::{null, null_mut},
+    sync::{Arc, OnceLock},
+};
+use windows_sys::{
+    core::{w, GUID},
+    Win32::{
+        Devices::Enumeration::Pnp::*,
+        Foundation::CloseHandle,
+        Security::{GetTokenInformation, TokenSessionId, TOKEN_QUERY},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    },
+};
+
+fn identity(player: u8, session: u32) -> Result<host::PadIdentity> {
+    ensure!(
+        player < xinput::MAX_PADS && session != 0 && session != u32::MAX,
+        "invalid XInput seat"
+    );
+    Ok(host::PadIdentity {
+        player,
+        session: Some(session),
+    })
+}
+
+fn session_id() -> Result<u32> {
+    let mut token = null_mut();
+    let mut session = 0u32;
+    let mut bytes = 0;
+    // SAFETY: the query writes one DWORD to session. The token is owned and closed here.
+    unsafe {
+        ensure!(
+            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) != 0,
+            "cannot query worker token"
+        );
+        let ok = GetTokenInformation(
+            token,
+            TokenSessionId,
+            (&raw mut session).cast(),
+            4,
+            &mut bytes,
+        );
+        CloseHandle(token);
+        ensure!(ok != 0 && bytes == 4, "worker session unavailable");
+    }
+    Ok(session)
+}
+
+fn state(pad: Pad) -> host::Submit {
+    let [left_x, left_y, right_x, right_y] = pad.axes;
+    host::Submit {
+        state: wire::PadState {
+            buttons: pad.buttons & wire::BUTTONS,
+            left_trigger: pad.triggers[0],
+            right_trigger: pad.triggers[1],
+            left_x,
+            left_y,
+            right_x,
+            right_y,
+        },
+        ..Default::default()
+    }
+}
+
+fn motors(bytes: &[u8]) -> Result<u16> {
+    let feedback = host::Feedback::from_bytes(bytes).context("invalid XInput feedback")?;
+    Ok(u16::from_le_bytes([
+        feedback.large_motor,
+        feedback.small_motor,
+    ]))
+}
+
+type Arrival = OnceLock<Option<Vec<u16>>>;
+
+unsafe extern "system" fn arrived(
+    _: HSWDEVICE,
+    status: i32,
+    context: *const c_void,
+    id: *const u16,
+) {
+    // SAFETY: Windows supplies a terminated instance ID for a successful enumeration.
+    // The Arc allocation stays live until SwDeviceClose has drained callbacks.
+    let result = if status >= 0 && !id.is_null() {
+        let mut v = Vec::new();
+        for i in 0..200 {
+            let code = unsafe { *id.add(i) };
+            v.push(code);
+            if code == 0 {
+                break;
+            }
+        }
+        (v.len() > 1 && v.last() == Some(&0)).then_some(v)
+    } else {
+        None
+    };
+    let _ = unsafe { &*context.cast::<Arrival>() }.set(result);
+}
+
+struct Node {
+    handle: HSWDEVICE,
+    arrival: Arc<Arrival>,
+}
+impl Drop for Node {
+    fn drop(&mut self) {
+        // SAFETY: unique successful creation. Callback storage is dropped after close.
+        unsafe { SwDeviceClose(self.handle) }
+    }
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+impl Node {
+    fn create(player: u8) -> Result<Self> {
+        let name = wide(&format!("EvoParseqPad{player}"));
+        let mut hardware = wide(xinput::HARDWARE_ID);
+        hardware.push(0);
+        let container = GUID::from_u128(xinput::container_id(player));
+        let info = SW_DEVICE_CREATE_INFO {
+            cbSize: std::mem::size_of::<SW_DEVICE_CREATE_INFO>() as u32,
+            pszInstanceId: name.as_ptr(),
+            pszzHardwareIds: hardware.as_ptr(),
+            pContainerId: &container,
+            CapabilityFlags: (SWDeviceCapabilitiesSilentInstall
+                | SWDeviceCapabilitiesDriverRequired) as u32,
+            pszDeviceDescription: w!("EvoParseq Xbox 360 Controller"),
+            ..Default::default()
+        };
+        let arrival = Arc::new(Arrival::new());
+        let mut handle = null_mut();
+        // SAFETY: all descriptor inputs live through the call. The callback may run inline.
+        let hr = unsafe {
+            SwDeviceCreate(
+                w!("EvoParseq"),
+                w!("HTREE\\ROOT\\0"),
+                &info,
+                0,
+                null(),
+                Some(arrived),
+                Arc::as_ptr(&arrival).cast(),
+                &mut handle,
+            )
+        };
+        ensure!(hr >= 0, "cannot enumerate Xbox controller");
+        Ok(Self { handle, arrival })
+    }
+}
+
+trait Native: Sized {
+    fn start(player: u8) -> Result<Self>;
+    fn ready(&mut self) -> Result<bool>;
+    fn write(&self, pad: Pad) -> Result<()>;
+    fn read(&self) -> Result<u16>;
+}
+
+pub(super) struct Xbox {
+    // Drop the plug handle before destroying the software node.
+    device: Option<Device>,
+    node: Node,
+    identity: host::PadIdentity,
+    started: Instant,
+    retry: Instant,
+}
+impl Native for Xbox {
+    fn start(player: u8) -> Result<Self> {
+        let identity = identity(player, session_id()?)?;
+        let node = Node::create(player)?;
+        let started = Instant::now();
+        Ok(Self {
+            device: None,
+            node,
+            identity,
+            started,
+            retry: started,
+        })
+    }
+    fn ready(&mut self) -> Result<bool> {
+        let now = Instant::now();
+        ensure!(
+            now.duration_since(self.started) < Duration::from_secs(3),
+            "XInput start timed out"
+        );
+        let Some(id) = self.node.arrival.get() else {
+            return Ok(false);
+        };
+        let instance = id.as_deref().context("PnP rejected XInput")?;
+        if now < self.retry {
+            return Ok(false);
+        }
+        // The driver can publish its interface after the enumeration callback.
+        let Ok(device) = Device::open_for(xinput::HOST_INTERFACE_GUID, Some(instance)) else {
+            self.retry = now + Duration::from_millis(50);
+            return Ok(false);
+        };
+        device.send(host::IOCTL_PLUG, &self.identity.to_bytes())?;
+        self.device = Some(device);
+        Ok(true)
+    }
+    fn write(&self, pad: Pad) -> Result<()> {
+        self.device
+            .as_ref()
+            .context("unplugged")?
+            .send(host::IOCTL_SUBMIT, &state(pad).to_bytes())
+    }
+    fn read(&self) -> Result<u16> {
+        motors(
+            &self
+                .device
+                .as_ref()
+                .context("unplugged")?
+                .call::<{ host::Feedback::LEN }>(host::IOCTL_FEEDBACK, &[])?,
+        )
+    }
+}
+
+// One backend per slot. Never plug both representations of the same controller.
+pub(super) struct Router<D, N = Xbox> {
+    legacy: D,
+    slots: RefCell<[Option<N>; 4]>,
+}
+
+impl Router<Device, Xbox> {
+    pub(super) fn new(legacy: Device) -> Self {
+        Self {
+            legacy,
+            slots: RefCell::default(),
+        }
+    }
+}
+impl<D: Driver, N: Native> Router<D, N> {
+    fn fallback(&self, id: u32, reason: &str) -> Result<()> {
+        self.slots.borrow_mut()[id as usize] = None;
+        log::warn!(target:crate::diagnostics::TARGET,"gamepad_slot={id} backend=vhf reason={reason}");
+        self.legacy.create(id)
+    }
+}
+impl<D: Driver, N: Native> Driver for Router<D, N> {
+    fn create(&self, id: u32) -> Result<()> {
+        match N::start(id as u8) {
+            Ok(device) => {
+                self.slots.borrow_mut()[id as usize] = Some(device);
+                Ok(())
+            }
+            Err(_) => self.fallback(id, "enumeration"),
+        }
+    }
+    fn ready(&self, id: u32) -> Result<bool> {
+        let result = match &mut self.slots.borrow_mut()[id as usize] {
+            Some(n) => n.ready(),
+            None => return Ok(true),
+        };
+        match result {
+            Ok(false) => Ok(false),
+            Ok(true) => {
+                log::info!(target:crate::diagnostics::TARGET,"gamepad_slot={id} backend=xinput");
+                Ok(true)
+            }
+            Err(_) => self.fallback(id, "plug").map(|()| true),
+        }
+    }
+    fn destroy(&self, id: u32) -> Result<()> {
+        if self.slots.borrow_mut()[id as usize].take().is_none() {
+            self.legacy.destroy(id)?;
+        }
+        Ok(())
+    }
+    fn submit(&self, id: u32, pad: Pad) -> Result<()> {
+        let native = self.slots.borrow()[id as usize]
+            .as_ref()
+            .map(|n| n.write(pad));
+        match native {
+            Some(Ok(())) => return Ok(()),
+            Some(Err(_)) => self.fallback(id, "submit")?,
+            None => {}
+        }
+        self.legacy.submit(id, pad)
+    }
+    fn feedback(&self, id: u32) -> Option<u16> {
+        match &self.slots.borrow()[id as usize] {
+            Some(n) => Some(n.read().unwrap_or_default()),
+            None => self.legacy.feedback(id),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::Slots;
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn wire_contract() {
+        assert!(session_id().is_ok());
+        for (i, s) in [(0, 0), (1, u32::MAX), (4, 1)] {
+            assert!(identity(i, s).is_err());
+        }
+        for player in 0..4 {
+            let seat = identity(player, 11).unwrap();
+            assert_eq!(host::PadIdentity::from_bytes(&seat.to_bytes()), Some(seat));
+            assert_eq!(seat.session, Some(11));
+        }
+        let pad = Pad {
+            buttons: 0xf3ff,
+            triggers: [1, 255],
+            axes: [i16::MIN, -53, 7, i16::MAX],
+        };
+        let wire = host::Submit::from_bytes(&state(pad).to_bytes()).unwrap();
+        assert_eq!(wire.state.buttons, pad.buttons);
+        assert_eq!(
+            [wire.state.left_trigger, wire.state.right_trigger],
+            pad.triggers
+        );
+        assert_eq!(
+            [
+                wire.state.left_x,
+                wire.state.left_y,
+                wire.state.right_x,
+                wire.state.right_y
+            ],
+            pad.axes
+        );
+        assert_eq!(wire.battery.kind, wire::Battery::WIRED);
+        let mut bytes = host::Feedback {
+            large_motor: 21,
+            small_motor: 52,
+            ..Default::default()
+        }
+        .to_bytes();
+        assert_eq!(motors(&bytes).unwrap().to_le_bytes(), [21, 52]);
+        bytes[4] = 0;
+        assert!(motors(&bytes).is_err());
+        assert_eq!(motors(&host::Feedback::default().to_bytes()).unwrap(), 0);
+    }
+
+    #[test]
+    fn callback_copies_only_successful_bounded_instance_ids() {
+        for (status, id, valid) in [
+            (0, Some(wide("SWD\\test")), true),
+            (-1, None, false),
+            (0, None, false),
+            (0, Some(wide("")), false),
+            (0, Some(vec![65; 200]), false),
+        ] {
+            let slot = Arrival::new();
+            unsafe {
+                arrived(
+                    null_mut(),
+                    status,
+                    (&raw const slot).cast(),
+                    id.as_ref().map_or(null(), |v| v.as_ptr()),
+                )
+            };
+            assert_eq!(slot.into_inner().unwrap(), if valid { id } else { None });
+        }
+    }
+
+    #[derive(Default)]
+    struct Legacy(RefCell<Vec<(u32, u16)>>);
+    impl Driver for Legacy {
+        fn create(&self, id: u32) -> Result<()> {
+            self.0.borrow_mut().push((id, 1));
+            Ok(())
+        }
+        fn destroy(&self, id: u32) -> Result<()> {
+            self.0.borrow_mut().push((id, 0));
+            Ok(())
+        }
+        fn submit(&self, id: u32, pad: Pad) -> Result<()> {
+            self.0.borrow_mut().push((id, pad.buttons));
+            Ok(())
+        }
+        fn feedback(&self, id: u32) -> Option<u16> {
+            Some(10 + id as u16)
+        }
+    }
+    struct TestPad {
+        player: u8,
+        starting: bool,
+        last: Cell<u16>,
+    }
+    impl Native for TestPad {
+        fn start(player: u8) -> Result<Self> {
+            ensure!(player != 1, "no driver");
+            Ok(Self {
+                player,
+                starting: true,
+                last: Cell::default(),
+            })
+        }
+        fn ready(&mut self) -> Result<bool> {
+            ensure!(self.player != 2, "rejected");
+            Ok(!std::mem::take(&mut self.starting))
+        }
+        fn write(&self, pad: Pad) -> Result<()> {
+            ensure!(self.player != 3, "removed");
+            self.last.set(pad.buttons);
+            Ok(())
+        }
+        fn read(&self) -> Result<u16> {
+            Ok(self.last.get())
+        }
+    }
+    #[test]
+    fn async_slots_are_isolated_and_never_replay_an_old_snapshot() {
+        let router: Router<Legacy, TestPad> = Router {
+            legacy: Legacy::default(),
+            slots: RefCell::default(),
+        };
+        let mut slots = Slots::default();
+        let mut pads = [Some(Pad {
+            buttons: 32,
+            ..Default::default()
+        }); 4];
+        slots.sync(&router, pads).unwrap();
+        assert_eq!(slots.motors, [0, 11, 12, 0]);
+        pads[0].as_mut().unwrap().buttons = 64;
+        slots.sync(&router, pads).unwrap();
+        assert_eq!(slots.motors, [64, 11, 12, 13]);
+        slots.sync(&router, [None; 4]).unwrap();
+        assert_eq!(slots.motors, [0; 4]);
+        assert_eq!(
+            *router.legacy.0.borrow(),
+            [
+                (1, 1),
+                (1, 32),
+                (2, 1),
+                (2, 32),
+                (3, 1),
+                (3, 32),
+                (1, 0),
+                (2, 0),
+                (3, 0)
+            ]
+        );
+        // Unplugging while PnP is pending must drop the pending node.
+        pads[1..].fill(None);
+        slots.sync(&router, pads).unwrap();
+        slots.sync(&router, [None; 4]).unwrap();
+        assert!(router.slots.borrow().iter().all(Option::is_none));
+        assert_eq!(slots.starting, [false; 4]);
+    }
+}
