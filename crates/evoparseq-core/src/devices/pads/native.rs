@@ -117,37 +117,40 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
+fn with_descriptor<T>(player: u8, use_info: impl FnOnce(&SW_DEVICE_CREATE_INFO) -> T) -> T {
+    let name = wide(&format!("EvoParseqPad{player}"));
+    let mut hardware = wide(xinput::HARDWARE_ID);
+    hardware.push(0);
+    let container = GUID::from_u128(xinput::container_id(player));
+    let info = SW_DEVICE_CREATE_INFO {
+        cbSize: std::mem::size_of::<SW_DEVICE_CREATE_INFO>() as u32,
+        pszInstanceId: name.as_ptr(),
+        pszzHardwareIds: hardware.as_ptr(),
+        pContainerId: &container,
+        CapabilityFlags: (SWDeviceCapabilitiesSilentInstall | SWDeviceCapabilitiesDriverRequired)
+            as u32,
+        pszDeviceDescription: w!("EvoParseq Xbox 360 Controller"),
+        ..Default::default()
+    };
+    use_info(&info)
+}
 impl Node {
     fn create(player: u8) -> Result<Self> {
-        let name = wide(&format!("EvoParseqPad{player}"));
-        let mut hardware = wide(xinput::HARDWARE_ID);
-        hardware.push(0);
-        let container = GUID::from_u128(xinput::container_id(player));
-        let info = SW_DEVICE_CREATE_INFO {
-            cbSize: std::mem::size_of::<SW_DEVICE_CREATE_INFO>() as u32,
-            pszInstanceId: name.as_ptr(),
-            pszzHardwareIds: hardware.as_ptr(),
-            pContainerId: &container,
-            CapabilityFlags: (SWDeviceCapabilitiesSilentInstall
-                | SWDeviceCapabilitiesDriverRequired) as u32,
-            pszDeviceDescription: w!("EvoParseq Xbox 360 Controller"),
-            ..Default::default()
-        };
         let arrival = Arc::new(Arrival::new());
         let mut handle = null_mut();
         // SAFETY: all descriptor inputs live through the call. The callback may run inline.
-        let hr = unsafe {
+        let hr = with_descriptor(player, |info| unsafe {
             SwDeviceCreate(
                 w!("EvoParseq"),
                 w!("HTREE\\ROOT\\0"),
-                &info,
+                info,
                 0,
                 null(),
                 Some(arrived),
                 Arc::as_ptr(&arrival).cast(),
                 &mut handle,
             )
-        };
+        });
         ensure!(hr >= 0, "cannot enumerate Xbox controller");
         Ok(Self { handle, arrival })
     }
@@ -165,8 +168,39 @@ pub(super) struct Xbox {
     device: Option<Device>,
     node: Node,
     identity: host::PadIdentity,
+    discovery: Discovery,
+}
+struct Discovery {
     started: Instant,
     retry: Instant,
+}
+impl Discovery {
+    fn new(now: Instant) -> Self {
+        Self {
+            started: now,
+            retry: now,
+        }
+    }
+    fn probe<T>(
+        &mut self,
+        now: Instant,
+        arrival: &Arrival,
+        open: impl FnOnce(&[u16]) -> Option<T>,
+    ) -> Result<Option<T>> {
+        ensure!(
+            now.duration_since(self.started) < super::IDLE,
+            "XInput start timed out"
+        );
+        let Some(id) = arrival.get() else {
+            return Ok(None);
+        };
+        let instance = id.as_deref().context("PnP rejected XInput")?;
+        if now < self.retry {
+            return Ok(None);
+        }
+        self.retry = now + Duration::from_millis(50);
+        Ok(open(instance))
+    }
 }
 impl Native for Xbox {
     fn start(player: u8) -> Result<Self> {
@@ -177,26 +211,16 @@ impl Native for Xbox {
             device: None,
             node,
             identity,
-            started,
-            retry: started,
+            discovery: Discovery::new(started),
         })
     }
     fn ready(&mut self) -> Result<bool> {
-        let now = Instant::now();
-        ensure!(
-            now.duration_since(self.started) < Duration::from_secs(3),
-            "XInput start timed out"
-        );
-        let Some(id) = self.node.arrival.get() else {
-            return Ok(false);
-        };
-        let instance = id.as_deref().context("PnP rejected XInput")?;
-        if now < self.retry {
-            return Ok(false);
-        }
-        // The driver can publish its interface after the enumeration callback.
-        let Ok(device) = Device::open_for(xinput::HOST_INTERFACE_GUID, Some(instance)) else {
-            self.retry = now + Duration::from_millis(50);
+        let Some(device) =
+            self.discovery
+                .probe(Instant::now(), &self.node.arrival, |instance| {
+                    Device::open_for(xinput::HOST_INTERFACE_GUID, Some(instance)).ok()
+                })?
+        else {
             return Ok(false);
         };
         device.send(host::IOCTL_PLUG, &self.identity.to_bytes())?;
@@ -282,10 +306,16 @@ impl<D: Driver, N: Native> Driver for Router<D, N> {
         }
         self.legacy.submit(id, pad)
     }
-    fn feedback(&self, id: u32) -> Option<u16> {
-        match &self.slots.borrow()[id as usize] {
-            Some(n) => Some(n.read().unwrap_or_default()),
-            None => self.legacy.feedback(id),
+    fn feedback(&self, id: u32, current: Pad) -> Result<Option<u16>> {
+        let native = self.slots.borrow()[id as usize].as_ref().map(Native::read);
+        match native {
+            Some(Ok(level)) => Ok(Some(level)),
+            Some(Err(_)) => {
+                self.fallback(id, "feedback")?;
+                self.legacy.submit(id, current)?;
+                Ok(Some(0))
+            }
+            None => self.legacy.feedback(id, current),
         }
     }
 }
@@ -296,6 +326,60 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
+    #[test]
+    fn pnp_configuration_and_start_deadline() {
+        for player in 0..4 {
+            with_descriptor(player, |d| {
+                assert_eq!(
+                    d.CapabilityFlags,
+                    (SWDeviceCapabilitiesSilentInstall | SWDeviceCapabilitiesDriverRequired) as u32
+                );
+                // SAFETY: descriptors are live for this call and these lengths include terminators.
+                unsafe {
+                    let hardware = wide(xinput::HARDWARE_ID);
+                    assert_eq!(
+                        std::slice::from_raw_parts(d.pszzHardwareIds, hardware.len()),
+                        hardware
+                    );
+                    assert_eq!(*d.pszzHardwareIds.add(hardware.len()), 0);
+                    let name = wide(&format!("EvoParseqPad{player}"));
+                    assert_eq!(
+                        std::slice::from_raw_parts(d.pszInstanceId, name.len()),
+                        name
+                    );
+                    assert_eq!(
+                        (*d.pContainerId).data1,
+                        GUID::from_u128(xinput::container_id(player)).data1
+                    );
+                }
+            });
+        }
+        let start = Instant::now();
+        let mut d = Discovery::new(start);
+        let arrival = Arrival::new();
+        assert_eq!(d.probe(start, &arrival, |_| Some(1)).unwrap(), None);
+        arrival.set(Some(wide("instance"))).unwrap();
+        assert_eq!(d.probe(start, &arrival, |_| None::<u8>).unwrap(), None);
+        assert_eq!(
+            d.probe(start + Duration::from_millis(49), &arrival, |_| Some(2))
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            d.probe(start + Duration::from_millis(50), &arrival, |id| {
+                assert_eq!(id, wide("instance"));
+                Some(3)
+            })
+            .unwrap(),
+            Some(3)
+        );
+        assert!(d
+            .probe(start + super::super::IDLE, &arrival, |_| Some(4))
+            .is_err());
+        let rejected = Arrival::new();
+        rejected.set(None).unwrap();
+        assert!(d.probe(start, &rejected, |_| Some(5)).is_err());
+    }
     #[test]
     fn wire_contract() {
         assert!(session_id().is_ok());
@@ -377,8 +461,8 @@ mod tests {
             self.0.borrow_mut().push((id, pad.buttons));
             Ok(())
         }
-        fn feedback(&self, id: u32) -> Option<u16> {
-            Some(10 + id as u16)
+        fn feedback(&self, id: u32, _current: Pad) -> Result<Option<u16>> {
+            Ok(Some(10 + id as u16))
         }
     }
     struct TestPad {
@@ -405,8 +489,31 @@ mod tests {
             Ok(())
         }
         fn read(&self) -> Result<u16> {
+            ensure!(self.last.get() != 99, "feedback failed");
             Ok(self.last.get())
         }
+    }
+    #[test]
+    fn failed_feedback_stops_rumble_and_reapplies_the_current_state_once() {
+        let router: Router<Legacy, TestPad> = Router {
+            legacy: Legacy::default(),
+            slots: RefCell::default(),
+        };
+        let mut slots = Slots::default();
+        let mut pads = [None; 4];
+        pads[0] = Some(Pad {
+            buttons: 44,
+            ..Default::default()
+        });
+        slots.sync(&router, pads).unwrap();
+        slots.sync(&router, pads).unwrap();
+        assert_eq!(slots.motors[0], 44);
+        pads[0].as_mut().unwrap().buttons = 99;
+        slots.sync(&router, pads).unwrap();
+        assert_eq!(slots.motors[0], 0);
+        slots.sync(&router, pads).unwrap();
+        assert_eq!(slots.motors[0], 10);
+        assert_eq!(*router.legacy.0.borrow(), [(0, 1), (0, 99)]);
     }
     #[test]
     fn async_slots_are_isolated_and_never_replay_an_old_snapshot() {

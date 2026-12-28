@@ -61,7 +61,7 @@ trait Driver {
     fn create(&self, id: u32) -> Result<()>;
     fn destroy(&self, id: u32) -> Result<()>;
     fn submit(&self, id: u32, pad: Pad) -> Result<()>;
-    fn feedback(&self, id: u32) -> Option<u16>;
+    fn feedback(&self, id: u32, current: Pad) -> Result<Option<u16>>;
 }
 impl Driver for Device {
     fn create(&self, id: u32) -> Result<()> {
@@ -79,14 +79,14 @@ impl Driver for Device {
     fn submit(&self, id: u32, pad: Pad) -> Result<()> {
         self.send(hid::IOCTL_SUBMIT_INPUT_STATE, &request(id, pad).to_bytes())
     }
-    fn feedback(&self, id: u32) -> Option<u16> {
+    fn feedback(&self, id: u32, _current: Pad) -> Result<Option<u16>> {
         let bytes = self
             .call::<{ hid::FeedbackEvent::WIRE_SIZE }>(
                 hid::IOCTL_POLL_FEEDBACK,
                 &hid::ControllerIdRequest::new(id).to_bytes(),
             )
-            .ok()?;
-        vibration(id, hid::FeedbackEvent::from_bytes(&bytes)?)
+            .ok();
+        Ok(bytes.and_then(|b| vibration(id, hid::FeedbackEvent::from_bytes(&b)?)))
     }
 }
 #[derive(Default)]
@@ -115,7 +115,7 @@ impl Slots {
                     driver.submit(id, value)?;
                     self.active[i] = pad;
                 }
-                if let Some(feedback) = driver.feedback(id) {
+                if let Some(feedback) = driver.feedback(id, value)? {
                     self.motors[i] = feedback;
                 }
             } else if self.active[i].is_some() || self.starting[i] {
@@ -247,15 +247,15 @@ mod tests {
             self.0.borrow_mut().push((id, 2));
             Ok(())
         }
-        fn feedback(&self, id: u32) -> Option<u16> {
-            vibration(
+        fn feedback(&self, id: u32, _current: Pad) -> Result<Option<u16>> {
+            Ok(vibration(
                 id,
                 hid::FeedbackEvent::new(
                     id,
                     hid::FeedbackType::XboxRumble,
                     &[0, 12, 0, 34, 0, 0, 0, 0],
                 ),
-            )
+            ))
         }
     }
     #[test]
