@@ -20,6 +20,7 @@ use windows::{
             Direct3D10::ID3D10Multithread,
             Direct3D11::*,
             Dxgi::{Common::*, *},
+            Gdi::HMONITOR,
         },
         Media::MediaFoundation::*,
         System::{Com::*, Variant::*},
@@ -875,15 +876,51 @@ pub(crate) fn topology_transition(error: &anyhow::Error) -> bool {
 fn recovery_ready(retained: bool, pending: usize, requested: bool) -> bool {
     retained && pending == 0 && requested
 }
-// An invalid duplication must be released before DuplicateOutput. Keep
-// the encoder only for a single startup retry on an unchanged SDR VDD.
+// An SDR virtual monitor can lose duplication more than once while the
+// desktop settles. Only retry after progress and never wait for the display.
+struct StartupRecovery {
+    opened: Instant,
+    last_frame: Option<u64>,
+    attempts: u8,
+    monitor: HMONITOR,
+}
+impl StartupRecovery {
+    fn new(enabled: bool, monitor: HMONITOR, opened: Instant) -> Self {
+        Self {
+            opened,
+            last_frame: None,
+            attempts: if enabled { 0 } else { 2 },
+            monitor,
+        }
+    }
+    fn take(&mut self, now: Instant, frames: u64, pending: usize) -> bool {
+        if self.attempts >= 2
+            || pending != 0
+            || self.last_frame == Some(frames)
+            || now.saturating_duration_since(self.opened) > Duration::from_secs(3)
+        {
+            return false;
+        }
+        self.attempts += 1;
+        self.last_frame = Some(frames);
+        true
+    }
+    fn unchanged(&self, desc: &DXGI_OUTPUT_DESC1, bounds: [i32; 4]) -> bool {
+        let rect = desc.DesktopCoordinates;
+        desc.AttachedToDesktop.as_bool()
+            && desc.Monitor == self.monitor
+            && desc.Rotation == DXGI_MODE_ROTATION_IDENTITY
+            && sdr_space(desc.ColorSpace)
+            && [rect.left, rect.top, rect.right, rect.bottom] == bounds
+    }
+}
+// Release the invalid interface before reopening it on the same D3D device.
 fn replace_startup_duplication<T>(
     slot: &mut Option<T>,
-    allowed: &mut bool,
-    frames: u64,
+    allowed: bool,
     reopen: impl FnOnce() -> Option<T>,
 ) -> bool {
-    if frames != 0 || !std::mem::take(allowed) {
+    if !allowed {
         return false;
     }
     *slot = None;
@@ -892,37 +929,74 @@ fn replace_startup_duplication<T>(
 }
 
 #[test]
-fn startup_duplication_retry_is_once_and_only_before_video() {
+fn startup_duplication_retries_require_progress_and_an_idle_encoder() {
+    let now = Instant::now();
+    let monitor = HMONITOR::default();
+    let mut state = StartupRecovery::new(true, monitor, now);
+    assert!(!StartupRecovery::new(false, monitor, now).take(now, 0, 0));
+    assert!(!state.take(now, 0, 1));
     let mut slot = Some(1);
-    let mut allowed = true;
-    assert!(!replace_startup_duplication(
-        &mut slot,
-        &mut allowed,
-        1,
-        || panic!()
-    ));
-    assert_eq!(slot, Some(1));
     assert!(replace_startup_duplication(
         &mut slot,
-        &mut allowed,
-        0,
+        state.take(now, 0, 0),
         || Some(2)
     ));
     assert!(!replace_startup_duplication(
         &mut slot,
-        &mut allowed,
-        0,
+        state.take(now, 0, 0),
         || panic!()
     ));
     assert_eq!(slot, Some(2));
-    allowed = true;
+    assert!(state.take(now + Duration::from_millis(800), 5, 0));
+    assert!(!state.take(now + Duration::from_secs(1), 7, 0));
+    let mut state = StartupRecovery::new(true, monitor, now);
+    assert!(!state.take(now + Duration::from_millis(3001), 8, 0));
     assert!(!replace_startup_duplication(
         &mut slot,
-        &mut allowed,
-        0,
+        state.take(now, 1, 0),
         || None
     ));
     assert!(slot.is_none());
+}
+
+#[test]
+fn startup_duplication_requires_the_original_active_sdr_output() {
+    let state = StartupRecovery::new(true, HMONITOR::default(), Instant::now());
+    let bounds = [-1920, 0, 0, 1080];
+    let desc = DXGI_OUTPUT_DESC1 {
+        AttachedToDesktop: true.into(),
+        DesktopCoordinates: RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        },
+        Rotation: DXGI_MODE_ROTATION_IDENTITY,
+        ColorSpace: DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+        ..Default::default()
+    };
+    assert!(state.unchanged(&desc, bounds));
+    assert!(!state.unchanged(&desc, [0, 0, 1920, 1080]));
+    for changed in [
+        DXGI_OUTPUT_DESC1 {
+            AttachedToDesktop: false.into(),
+            ..desc
+        },
+        DXGI_OUTPUT_DESC1 {
+            Rotation: DXGI_MODE_ROTATION_ROTATE90,
+            ..desc
+        },
+        DXGI_OUTPUT_DESC1 {
+            Monitor: HMONITOR(usize::MAX as *mut _),
+            ..desc
+        },
+        DXGI_OUTPUT_DESC1 {
+            ColorSpace: DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+            ..desc
+        },
+    ] {
+        assert!(!state.unchanged(&changed, bounds));
+    }
 }
 /// All COM and GPU ownership stays on the creating thread; no unsafe Send impl.
 pub struct Capture {
@@ -937,7 +1011,7 @@ pub struct Capture {
     submitted: std::collections::VecDeque<Instant>,
     encoder: Backend,
     duplication: Option<IDXGIOutputDuplication>,
-    startup_duplication_retry: bool,
+    startup_recovery: StartupRecovery,
     output: IDXGIOutput1,
     capture_bounds: [i32; 4],
     conversion: Conversion,
@@ -1620,10 +1694,11 @@ impl Capture {
                 submitted: Default::default(),
                 encoder,
                 duplication,
-                startup_duplication_retry: session_vdd
-                    && !video.hdr
-                    && video.codec == crate::config::VideoCodec::Av1
-                    && identity.vendor_id == 0x1002,
+                startup_recovery: StartupRecovery::new(
+                    session_vdd && !video.hdr && !cursorless_attempted,
+                    output_desc.Monitor,
+                    Instant::now(),
+                ),
                 output,
                 capture_bounds: [rect.left, rect.top, rect.right, rect.bottom],
                 conversion,
@@ -1805,29 +1880,35 @@ impl Capture {
                                     return self.recover_idle();
                                 }
                                 Err(error) if error.code() == DXGI_ERROR_ACCESS_LOST => {
+                                    let lost = Instant::now();
+                                    let allowed = self.startup_recovery.take(
+                                        lost,
+                                        self.frames,
+                                        self.submitted.len(),
+                                    );
                                     if replace_startup_duplication(
                                         &mut self.duplication,
-                                        &mut self.startup_duplication_retry,
-                                        self.frames,
+                                        allowed,
                                         || {
                                             if self._desktop.capture_changed(true).ok()? {
                                                 return None;
                                             }
                                             let output: IDXGIOutput6 = self.output.cast().ok()?;
                                             let desc = output.GetDesc1().ok()?;
-                                            let rect = desc.DesktopCoordinates;
-                                            if !desc.AttachedToDesktop.as_bool()
-                                                || desc.Rotation != DXGI_MODE_ROTATION_IDENTITY
-                                                || !sdr_space(desc.ColorSpace)
-                                                || [rect.left, rect.top, rect.right, rect.bottom]
-                                                    != self.capture_bounds
+                                            if !self
+                                                .startup_recovery
+                                                .unchanged(&desc, self.capture_bounds)
                                             {
                                                 return None;
                                             }
                                             self.output.DuplicateOutput(&self._device).ok()
                                         },
                                     ) {
-                                        log::info!(target:crate::diagnostics::TARGET,"capture_recovery=duplication_only reason=startup_access_lost");
+                                        self.retained = None;
+                                        self.cursor_composition = Default::default();
+                                        self.meters.set_cursor_composition(0);
+                                        self.next_frame = Instant::now();
+                                        log::info!(target:crate::diagnostics::TARGET,"capture_recovery=duplication_only reason=startup_access_lost attempt={} frames={} elapsed_us={}",self.startup_recovery.attempts,self.frames,lost.elapsed().as_micros());
                                         return Ok(None);
                                     }
                                     return Err(capture_error(error, "acquire_frame", || {
