@@ -77,6 +77,7 @@ modules:
       - install -Dm644 linux/tests/data/LOWLAT-LICENSE /app/share/licenses/evoparseq/LOWLAT-LICENSE
       # https://github.com/pdeljanov/Symphonia/blob/v0.5.5/LICENSE (absent from the core crate)
       - install -Dm644 linux/flatpak/SYMPHONIA-MPL-2.0.txt /app/share/licenses/evoparseq/SYMPHONIA-MPL-2.0.txt
+      - install -Dm755 libtailcat.so /app/bin/libtailcat.so
       - /app/bin/evoparseq-linux --version
     sources:
       - type: dir

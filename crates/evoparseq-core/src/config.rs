@@ -146,6 +146,7 @@ impl Settings {
         use crate::route::Mode;
         match self.route.as_str() {
             "automatic" => Ok(Mode::Automatic),
+            "automatic-tailcat" => Ok(Mode::WithTailcat),
             "direct" => Ok(Mode::DirectOnly),
             "relay" => Ok(Mode::RelayOnly),
             "turn-udp" => Ok(Mode::TurnUdpOnly),

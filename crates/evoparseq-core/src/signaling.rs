@@ -38,6 +38,10 @@ pub fn session_id() -> Result<String> {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Description {
+    // Present only in the authenticated Tailcat exchange. The client
+    // acknowledges with an empty value. Never log the server capability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tailcat: Option<String>,
     #[serde(default)]
     pub gpus: Option<Vec<crate::connection_settings::GpuPreference>>,
     pub ufrag: String,
@@ -58,19 +62,30 @@ impl Description {
                 .validate()?;
             }
         }
-        ensure!(
-            (4..=256).contains(&self.ufrag.len()) && (22..=256).contains(&self.password.len()),
-            "invalid ICE credentials"
-        );
-        ensure!(
-            !self.candidates.is_empty()
-                && self.candidates.len() <= 32
-                && self
-                    .candidates
-                    .iter()
-                    .all(|c| !c.is_empty() && c.len() <= 1024),
-            "invalid ICE candidates"
-        );
+        if let Some(address) = &self.tailcat {
+            ensure!(
+                self.ufrag.is_empty()
+                    && self.password.is_empty()
+                    && self.candidates.is_empty()
+                    && address.len() <= 4096
+                    && address.bytes().all(|b| b.is_ascii_graphic()),
+                "invalid Tailcat description"
+            );
+        } else {
+            ensure!(
+                (4..=256).contains(&self.ufrag.len()) && (22..=256).contains(&self.password.len()),
+                "invalid ICE credentials"
+            );
+            ensure!(
+                !self.candidates.is_empty()
+                    && self.candidates.len() <= 32
+                    && self
+                        .candidates
+                        .iter()
+                        .all(|c| !c.is_empty() && c.len() <= 1024),
+                "invalid ICE candidates"
+            );
+        }
         ensure!(
             self.fingerprint.len() == 32,
             "invalid certificate fingerprint"
@@ -153,13 +168,23 @@ impl Signal {
                 stream,
             } => {
                 validate_instance(host_instance)?;
-                ensure!(*route <= 3, "unknown route");
+                ensure!(*route <= 4, "unknown route");
                 stream.validate()?;
             }
             Body::Offer { description } => {
+                ensure!(
+                    description.tailcat.as_ref().is_none_or(|a| !a.is_empty()),
+                    "missing Tailcat address"
+                );
                 description.validate()?;
             }
-            Body::Answer { description } => description.validate()?,
+            Body::Answer { description } => {
+                ensure!(
+                    description.tailcat.as_ref().is_none_or(String::is_empty),
+                    "unexpected Tailcat address"
+                );
+                description.validate()?;
+            }
             Body::Reject | Body::Unavailable => {}
             Body::Candidates { snapshot } => snapshot.validate()?,
             Body::Discover | Body::PresenceQuery => {}
@@ -969,7 +994,7 @@ mod tests {
             Signal {
                 body: Body::Connect {
                     host_instance: session_id().unwrap(),
-                    route: 4,
+                    route: 5,
                     stream: crate::config::Video::default().into(),
                 },
                 ..s.clone()

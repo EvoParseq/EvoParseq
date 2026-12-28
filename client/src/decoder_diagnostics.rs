@@ -1,7 +1,7 @@
 //! Shared, allow-listed session telemetry for native desktop clients.
 use std::time::Instant;
 pub fn request(settings: &evoparseq_core::config::Settings, network: &crate::network::Settings) {
-    log::info!(target:evoparseq_core::diagnostics::TARGET,"connection_policy route={} direct_preferred={} turn_enabled={}",settings.route,network.route == crate::network::Route::Automatic,network.enabled);
+    log::info!(target:evoparseq_core::diagnostics::TARGET,"connection_policy route={} direct_preferred={} turn_enabled={}",settings.route,network.route.automatic(),network.enabled);
     log::info!(target:evoparseq_core::diagnostics::TARGET,"video_request codec={:?} hdr={} ten_bit={} full_chroma={} width={} height={} fps={}",settings.video.codec,settings.video.hdr,settings.video.is_10bit(),settings.video.full_chroma,settings.video.width,settings.video.height,settings.video.fps);
 }
 // Explicit fields only. Snapshot also contains OS strings and adapter names.

@@ -1,0 +1,598 @@
+//! Optional connected UDP carrier. Only authenticated EvoParseq signaling may
+//! start a listener. No forwarding, persistent keys or Tailcat CLI.
+use anyhow::{ensure, Context, Result};
+use serde_json::Value;
+use std::{
+    ffi::{c_char, c_void, CStr, CString},
+    net::SocketAddr,
+    ptr::null_mut,
+    sync::{Arc, OnceLock},
+    time::Instant,
+};
+use tokio::sync::{mpsc, Mutex};
+use webrtc_util::{Error, Result as Io};
+type ErrOut = *mut *mut c_char;
+type New = unsafe extern "C" fn(*mut c_char, *mut u64, ErrOut) -> i32;
+type Open = unsafe extern "C" fn(u64, u64, u16, i32, *mut u64, ErrOut) -> i32;
+type Info = unsafe extern "C" fn(u64, u64, *mut *mut c_char, ErrOut) -> i32;
+type Transfer = unsafe extern "C" fn(u64, u64, *mut c_void, usize, *mut usize, ErrOut) -> i32;
+const UDP: i32 = 2;
+const PORT: u16 = 4433;
+const MTU: usize = 1232;
+const TIMEOUT: i32 = 3;
+#[cfg(any(feature = "host-capture", test))]
+pub(super) const VIDEO_CAP: u32 = 3_500_000;
+
+struct Api {
+    token: unsafe extern "C" fn(i64, *mut u64, ErrOut) -> i32,
+    close: unsafe extern "C" fn(u64, ErrOut) -> i32,
+    free: unsafe extern "C" fn(*mut c_void),
+    client: New,
+    #[cfg(any(feature = "host-capture", test))]
+    server: New,
+    #[cfg(any(feature = "host-capture", test))]
+    listen: Open,
+    dial: Open,
+    #[cfg(any(feature = "host-capture", test))]
+    accept: unsafe extern "C" fn(u64, u64, *mut u64, ErrOut) -> i32,
+    #[cfg(any(feature = "host-capture", test))]
+    info: Info,
+    probe: Info,
+    read: Transfer,
+    write: Transfer,
+}
+fn load() -> Result<&'static Api> {
+    static API: OnceLock<Option<Api>> = OnceLock::new();
+    API.get_or_init(|| load_library().ok())
+        .as_ref()
+        .context("Tailcat unavailable. Install the complete EvoParseq package.")
+}
+fn load_library() -> Result<Api> {
+    let file = std::env::current_exe()?.with_file_name(if cfg!(windows) {
+        "libtailcat.dll"
+    } else {
+        "libtailcat.so"
+    });
+    // SAFETY: absolute application-local path only. The official Go runtime
+    // must never be unloaded, even after an ABI mismatch. ABI v1 tailcat.h.
+    unsafe {
+        let lib = std::mem::ManuallyDrop::new(libloading::Library::new(file)?);
+        let version: unsafe extern "C" fn() -> u32 = *lib.get(b"tc_abi_version")?;
+        ensure!(version() == 1, "unsupported Tailcat ABI");
+        Ok(Api {
+            token: *lib.get(b"tc_token_new")?,
+            close: *lib.get(b"tc_close")?,
+            free: *lib.get(b"tc_free")?,
+            client: *lib.get(b"tc_client_new")?,
+            #[cfg(any(feature = "host-capture", test))]
+            server: *lib.get(b"tc_server_new")?,
+            #[cfg(any(feature = "host-capture", test))]
+            listen: *lib.get(b"tc_server_listen")?,
+            dial: *lib.get(b"tc_client_dial")?,
+            #[cfg(any(feature = "host-capture", test))]
+            accept: *lib.get(b"tc_listener_accept")?,
+            #[cfg(any(feature = "host-capture", test))]
+            info: *lib.get(b"tc_info")?,
+            probe: *lib.get(b"tc_client_disco_ping")?,
+            read: *lib.get(b"tc_conn_read")?,
+            write: *lib.get(b"tc_conn_write")?,
+        })
+    }
+}
+struct Handle(&'static Api, u64);
+impl Drop for Handle {
+    fn drop(&mut self) {
+        // SAFETY: unique nonzero handle, error text deliberately discarded.
+        unsafe {
+            (self.0.close)(self.1, null_mut());
+        }
+    }
+}
+impl Api {
+    fn create(&'static self, call: impl FnOnce(*mut u64) -> i32) -> Result<Handle> {
+        let mut id = 0;
+        let status = call(&mut id);
+        let handle = (id != 0).then(|| Handle(self, id));
+        ensure!(status == 0, "Tailcat operation failed ({status})");
+        handle.context("Tailcat returned no handle")
+    }
+    fn deadline(&'static self, ms: i64) -> Result<Handle> {
+        // SAFETY: synchronous ABI, output valid for the call.
+        self.create(|out| unsafe { (self.token)(ms * 1_000_000, out, null_mut()) })
+    }
+    fn peer(&'static self, make: New, config: &str) -> Result<Handle> {
+        let config = CString::new(config)?;
+        // SAFETY: libtailcat borrows the NUL-terminated input for this call.
+        self.create(|out| unsafe { make(config.as_ptr().cast_mut(), out, null_mut()) })
+    }
+}
+impl Handle {
+    fn json(&self, call: Info, deadline: &Handle) -> Result<Value> {
+        let mut out = null_mut();
+        // SAFETY: caller owns returned string and releases it in the same runtime.
+        unsafe {
+            let status = call(self.1, deadline.1, &mut out, null_mut());
+            ensure!(!out.is_null(), "Tailcat query failed ({status})");
+            let value = serde_json::from_slice(CStr::from_ptr(out).to_bytes());
+            (self.0.free)(out.cast());
+            ensure!(status == 0, "Tailcat query failed ({status})");
+            value.context("invalid Tailcat response")
+        }
+    }
+    fn open(&self, call: Open) -> Result<Handle> {
+        let deadline = self.0.deadline(8000)?;
+        // SAFETY: parent and token stay live through synchronous UDP startup.
+        self.0
+            .create(|out| unsafe { call(self.1, deadline.1, PORT, UDP, out, null_mut()) })
+    }
+}
+#[cfg(any(feature = "host-capture", test))]
+pub(super) struct Listener {
+    listener: Handle,
+    server: Handle,
+}
+#[cfg(any(feature = "host-capture", test))]
+impl Listener {
+    pub async fn start() -> Result<(Self, String)> {
+        tokio::task::spawn_blocking(|| Self::bind(load()?)).await?
+    }
+    fn bind(api: &'static Api) -> Result<(Self, String)> {
+        let server = api.peer(api.server, "{}")?;
+        let listener = server.open(api.listen)?;
+        let info = server.json(api.info, &api.deadline(1000)?)?;
+        let address = info["address"]
+            .as_str()
+            .context("missing Tailcat address")?
+            .to_owned();
+        Ok((Self { listener, server }, address))
+    }
+    pub async fn accept(self) -> Result<Arc<Socket>> {
+        let flow = tokio::task::spawn_blocking(move || self.accept_one()).await??;
+        Socket::start(flow)
+    }
+    fn accept_one(self) -> Result<Flow> {
+        let api = self.server.0;
+        let token = api.deadline(8000)?;
+        // SAFETY: listener outlives accept. Accepted flows belong to the server.
+        let conn =
+            api.create(|out| unsafe { (api.accept)(self.listener.1, token.1, out, null_mut()) })?;
+        Ok(Flow {
+            conn,
+            _owner: self.server,
+        })
+    }
+}
+struct Flow {
+    conn: Handle,
+    _owner: Handle,
+}
+fn connect(api: &'static Api, address: &str) -> Result<Flow> {
+    let client = api.peer(
+        api.client,
+        &serde_json::json!({"address":address}).to_string(),
+    )?;
+    let conn = client.open(api.dial)?;
+    // A discovery ping promotes a direct path when possible. It cannot
+    // establish the path of a subsequent datagram, so never lift the cap.
+    if let Ok(probe) = client.json(api.probe, &api.deadline(250)?) {
+        let direct = probe["endpoint"].as_str().is_some_and(|s| !s.is_empty());
+        log::info!(target:crate::diagnostics::TARGET,"tailcat_probe_direct={direct}");
+    }
+    Ok(Flow {
+        conn,
+        _owner: client,
+    })
+}
+pub(super) async fn dial(address: String) -> Result<Arc<Socket>> {
+    Socket::start(tokio::task::spawn_blocking(move || connect(load()?, &address)).await??)
+}
+
+// Count encrypted DTLS bytes, including repairs, audio and controls. Retain
+// the partial oldest 10 ms bucket so no sliding second exceeds 625000 bytes.
+struct Budget {
+    epoch: Instant,
+    tick: u64,
+    buckets: [usize; 101],
+    total: usize,
+}
+impl Budget {
+    fn new() -> Self {
+        Self {
+            epoch: Instant::now(),
+            tick: 0,
+            buckets: [0; 101],
+            total: 0,
+        }
+    }
+    fn charge(&mut self, bytes: usize) -> bool {
+        self.admit(self.epoch.elapsed().as_millis() as u64 / 10, bytes)
+    }
+    fn admit(&mut self, tick: u64, bytes: usize) -> bool {
+        while self.tick < tick {
+            self.tick = self.tick.max(tick.saturating_sub(101)) + 1;
+            self.total -= std::mem::take(&mut self.buckets[(self.tick % 101) as usize]);
+        }
+        if bytes > 625_000 - self.total {
+            return false;
+        }
+        self.buckets[(tick % 101) as usize] += bytes;
+        self.total += bytes;
+        true
+    }
+}
+struct Datagram {
+    bytes: [u8; MTU],
+    size: usize,
+}
+impl Flow {
+    fn read_loop(&self, tx: mpsc::Sender<Datagram>) -> Result<()> {
+        let api = self.conn.0;
+        while !tx.is_closed() {
+            let token = api.deadline(250)?;
+            loop {
+                let mut packet = Datagram {
+                    bytes: [0; MTU],
+                    size: 0,
+                };
+                // SAFETY: this is the only reader. Storage remains owned until return.
+                let status = unsafe {
+                    (api.read)(
+                        self.conn.1,
+                        token.1,
+                        packet.bytes.as_mut_ptr().cast(),
+                        MTU,
+                        &mut packet.size,
+                        null_mut(),
+                    )
+                };
+                ensure!(packet.size <= MTU, "invalid UDP length");
+                if packet.size > 0 && tx.blocking_send(packet).is_err() {
+                    return Ok(());
+                }
+                if status == TIMEOUT {
+                    break;
+                }
+                ensure!(status == 0, "Tailcat read failed");
+            }
+        }
+        Ok(())
+    }
+    fn send(&self, data: &[u8]) -> Result<()> {
+        let api = self.conn.0;
+        let token = api.deadline(10)?;
+        let mut count = 0;
+        // SAFETY: tc_conn_write borrows input until return. No partial replay.
+        let status = unsafe {
+            (api.write)(
+                self.conn.1,
+                token.1,
+                data.as_ptr().cast_mut().cast(),
+                data.len(),
+                &mut count,
+                null_mut(),
+            )
+        };
+        ensure!(
+            status == 0 && count == data.len(),
+            "Tailcat UDP send failed"
+        );
+        Ok(())
+    }
+}
+pub(super) struct Socket {
+    flow: Arc<Flow>,
+    rx: Mutex<mpsc::Receiver<Datagram>>,
+    budget: Mutex<Budget>,
+    closed: tokio::sync::watch::Sender<bool>,
+}
+fn closed() -> Error {
+    Error::Other("Tailcat UDP flow closed".into())
+}
+impl Socket {
+    fn start(flow: Flow) -> Result<Arc<Self>> {
+        let flow = Arc::new(flow);
+        let reader = flow.clone();
+        let (tx, rx) = mpsc::channel(1);
+        // Synchronous ABI has no pollable descriptor. One packet hands off
+        // directly to the existing DTLS reader, never a frame or jitter queue.
+        std::thread::Builder::new()
+            .name("tailcat-rx".into())
+            .spawn(move || {
+                let _ = reader.read_loop(tx);
+            })?;
+        Ok(Arc::new(Self {
+            flow,
+            rx: Mutex::new(rx),
+            budget: Mutex::new(Budget::new()),
+            closed: tokio::sync::watch::channel(false).0,
+        }))
+    }
+}
+#[async_trait::async_trait]
+impl webrtc_util::Conn for Socket {
+    async fn connect(&self, _: SocketAddr) -> Io<()> {
+        Err(Error::Other("connected Tailcat flow".into()))
+    }
+    async fn recv(&self, buf: &mut [u8]) -> Io<usize> {
+        let mut close = self.closed.subscribe();
+        if *close.borrow() {
+            return Err(closed());
+        }
+        let mut rx = self.rx.lock().await;
+        let packet = tokio::select! { _=close.changed()=>return Err(closed()),packet=rx.recv()=>packet.ok_or_else(closed)?};
+        let target = buf.get_mut(..packet.size).ok_or_else(closed)?;
+        target.copy_from_slice(&packet.bytes[..packet.size]);
+        Ok(packet.size)
+    }
+    async fn recv_from(&self, _: &mut [u8]) -> Io<(usize, SocketAddr)> {
+        Err(closed())
+    }
+    async fn send(&self, buf: &[u8]) -> Io<usize> {
+        if *self.closed.borrow() {
+            return Err(closed());
+        }
+        if buf.len() > MTU {
+            return Err(Error::Other("oversized Tailcat UDP datagram".into()));
+        }
+        let mut budget = self.budget.lock().await;
+        if budget.charge(buf.len()) {
+            self.flow.send(buf).map_err(|_| closed())?;
+        }
+        Ok(buf.len())
+    }
+    async fn send_to(&self, _: &[u8], _: SocketAddr) -> Io<usize> {
+        Err(closed())
+    }
+    fn local_addr(&self) -> Io<SocketAddr> {
+        Err(Error::Other("Tailcat has no local OS socket".into()))
+    }
+    fn remote_addr(&self) -> Option<SocketAddr> {
+        None
+    }
+    async fn close(&self) -> Io<()> {
+        self.closed.send_replace(true);
+        self.rx.lock().await.close();
+        Ok(())
+    }
+    fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        route::Attempt,
+        secure::{Identity, Peer},
+        signaling::{session_id, unix_seconds, Body, Protection, Signal},
+        transport::Endpoint,
+    };
+    use std::{collections::VecDeque, sync::Mutex as StdMutex, time::Duration};
+    use webrtc_util::Conn;
+    #[test]
+    fn encrypted_bytes_stay_below_cap_across_second_boundaries() {
+        let mut budget = Budget::new();
+        assert!(budget.admit(99, 625_000));
+        assert!(!budget.admit(100, 1));
+        assert!(!budget.admit(199, 1));
+        assert!(budget.admit(200, 625_000));
+        assert!(budget.admit(10000, 500_000));
+        assert!(!budget.admit(10000, 125_001));
+        let mut recent = VecDeque::new();
+        let mut sum = 0;
+        for ms in 11010..15500 {
+            while recent.front().is_some_and(|&(sent, _)| sent + 1000 <= ms) {
+                sum -= recent.pop_front().unwrap().1;
+            }
+            let bytes = 900 + ms as usize % 300;
+            if budget.admit(ms / 10, bytes) {
+                recent.push_back((ms, bytes));
+                sum += bytes;
+            }
+            assert!(sum <= 625_000);
+        }
+        assert!(sum > 600_000);
+    }
+    // Two in-process datagram endpoints behind the same ABI as the Go library.
+    // Exercises actual pinned DTLS without network access or production secrets.
+    static QUEUES: [StdMutex<VecDeque<Vec<u8>>>; 2] = [const { StdMutex::new(VecDeque::new()) }; 2];
+    unsafe extern "C" fn token(ns: i64, out: *mut u64, _: ErrOut) -> i32 {
+        if ns <= 0 {
+            return TIMEOUT;
+        }
+        unsafe { *out = 7 };
+        0
+    }
+    unsafe extern "C" fn peer(input: *mut c_char, out: *mut u64, _: ErrOut) -> i32 {
+        let config = unsafe { CStr::from_ptr(input) }.to_bytes();
+        unsafe {
+            *out = match config {
+                b"{}" => 1,
+                br#"{"address":"fixture"}"# => 2,
+                _ => return 1,
+            }
+        };
+        0
+    }
+    unsafe extern "C" fn open(
+        id: u64,
+        token: u64,
+        port: u16,
+        network: i32,
+        out: *mut u64,
+        _: ErrOut,
+    ) -> i32 {
+        if (token, port, network) != (7, PORT, UDP) {
+            return 1;
+        }
+        unsafe {
+            *out = match id {
+                1 => 8,
+                2 => 3,
+                _ => return 1,
+            }
+        };
+        0
+    }
+    unsafe extern "C" fn accept(listener: u64, token: u64, out: *mut u64, _: ErrOut) -> i32 {
+        if (listener, token) != (8, 7) {
+            return 1;
+        }
+        unsafe { *out = 4 };
+        0
+    }
+    unsafe extern "C" fn info(id: u64, _: u64, out: *mut *mut c_char, _: ErrOut) -> i32 {
+        let text = match id {
+            1 => c"{\"address\":\"fixture\"}",
+            2 => c"{\"endpoint\":\"\"}",
+            _ => return 1,
+        };
+        unsafe { *out = text.to_owned().into_raw() };
+        0
+    }
+    unsafe extern "C" fn free(ptr: *mut c_void) {
+        drop(unsafe { CString::from_raw(ptr.cast()) });
+    }
+    unsafe extern "C" fn close(_: u64, _: ErrOut) -> i32 {
+        0
+    }
+    unsafe extern "C" fn read(
+        id: u64,
+        _: u64,
+        buf: *mut c_void,
+        n: usize,
+        count: *mut usize,
+        _: ErrOut,
+    ) -> i32 {
+        let Some(queue) = QUEUES.get((id % 2) as usize) else {
+            return 1;
+        };
+        let packet = queue.lock().unwrap().pop_front();
+        if let Some(packet) = packet {
+            if packet.len() > n {
+                return 1;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(packet.as_ptr(), buf.cast(), packet.len());
+                *count = packet.len();
+            }
+            0
+        } else {
+            std::thread::sleep(Duration::from_millis(1));
+            TIMEOUT
+        }
+    }
+    unsafe extern "C" fn write(
+        id: u64,
+        _: u64,
+        buf: *mut c_void,
+        n: usize,
+        count: *mut usize,
+        _: ErrOut,
+    ) -> i32 {
+        let bytes = unsafe { std::slice::from_raw_parts(buf.cast::<u8>(), n) };
+        QUEUES[1 - (id % 2) as usize]
+            .lock()
+            .unwrap()
+            .push_back(bytes.to_vec());
+        unsafe { *count = n };
+        0
+    }
+    static MOCK: Api = Api {
+        token,
+        close,
+        free,
+        client: peer,
+        server: peer,
+        listen: open,
+        dial: open,
+        accept,
+        info,
+        probe: info,
+        read,
+        write,
+    };
+    #[test]
+    fn invalid_handles_and_queries_fail_closed() {
+        assert!(MOCK.create(|_| 0).is_err());
+        assert!(MOCK.deadline(0).is_err());
+        assert!(MOCK.peer(peer, "abc\0def").is_err());
+        assert!(connect(&MOCK, "wrong").is_err());
+        let token = MOCK.deadline(10).unwrap();
+        assert!(token.json(info, &token).is_err());
+        assert!(token.open(open).is_err());
+    }
+    #[tokio::test]
+    async fn paired_udp_round_trip() -> Result<()> {
+        let mut client = Endpoint::new(Attempt::Direct, None, true).await?;
+        let mut server = Endpoint::new(Attempt::Direct, None, true).await?;
+        assert!(client.tailcat_description(String::new()).is_err());
+        let a = Identity::generate();
+        let b = Identity::generate();
+        let ap = Peer::parse(&a.public.to_string())?;
+        client.secure(Some(&Arc::new(Protection {
+            identity: a.into(),
+            peer: b.public,
+        })))?;
+        server.secure(Some(&Arc::new(Protection {
+            identity: b.into(),
+            peer: ap,
+        })))?;
+        let (listener, address) = Listener::bind(&MOCK)?;
+        let offer = server.tailcat_description(address.clone())?;
+        let answer = client.tailcat_description(String::new())?;
+        let id = session_id()?;
+        let valid = |body| Signal::new(id.clone(), body)?.validate(unix_seconds()?);
+        valid(Body::Offer {
+            description: offer.clone(),
+        })?;
+        valid(Body::Answer {
+            description: answer.clone(),
+        })?;
+        assert!(valid(Body::Offer {
+            description: answer.clone()
+        })
+        .is_err());
+        assert!(valid(Body::Answer {
+            description: offer.clone()
+        })
+        .is_err());
+        assert!(server.tailcat_description("a".repeat(4097)).is_err());
+        assert!(server.tailcat_description("bad address".into()).is_err());
+        let mut mixed = offer.clone();
+        mixed.candidates.push("unexpected".into());
+        assert!(mixed.validate().is_err());
+        let tx = Socket::start(connect(&MOCK, &address)?)?;
+        let rx = listener.accept().await?;
+        let addr = "127.0.0.1:1234".parse()?;
+        assert!(tx.connect(addr).await.is_err());
+        assert!(tx.send_to(b"data", addr).await.is_err());
+        assert!(tx.recv_from(&mut [0; 16]).await.is_err());
+        assert!(tx.local_addr().is_err());
+        assert!(tx.remote_addr().is_none());
+        assert!(tx.as_any().is::<Socket>());
+        assert!(tx.send(&[0; MTU + 1]).await.is_err());
+        let now = Instant::now();
+        let (left, right) = tokio::join!(
+            client.authenticate(tx.clone(), &offer, true, now),
+            server.authenticate(rx, &answer, false, now)
+        );
+        let (left, right) = (left?, right?);
+        let mut buf = [0; 1100];
+        for size in [1, 512, 1100] {
+            let data = vec![42; size];
+            assert_eq!(right.write(&data, None).await?, size);
+            let received = left.read(&mut buf, Some(Duration::from_secs(2))).await?;
+            assert_eq!(data, &buf[..received]);
+        }
+        let _ = left.close().await;
+        let _ = right.close().await;
+        tx.close().await?;
+        assert!(tx.send(b"closed").await.is_err());
+        assert!(tx.recv(&mut buf).await.is_err());
+        client.close().await;
+        server.close().await;
+        Ok(())
+    }
+}

@@ -169,7 +169,7 @@ async fn exercise_carrier(directory: &Path, attempt: Attempt) -> Result<()> {
         Attempt::TurnUdp => format!("turn:127.0.0.1:{}?transport=udp", address.port()),
         Attempt::TurnTcp => format!("turn:127.0.0.1:{}?transport=tcp", tcp.port()),
         Attempt::TurnTls => format!("turns:127.0.0.1:{}?transport=tcp", tls.port()),
-        Attempt::Direct => unreachable!(),
+        Attempt::Direct | Attempt::Tailcat => unreachable!(),
     };
     let mut url = Url::parse_url(&url)?;
     url.username = "fixture-user".into();

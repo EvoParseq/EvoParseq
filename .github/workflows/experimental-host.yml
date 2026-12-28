@@ -73,6 +73,10 @@ jobs:
           '### NAT coordination' >> $env:GITHUB_STEP_SUMMARY
           'MODEL measures synthetic mapping and timing overlap, not Internet success. LOOPBACK measures real local ICE and DTLS.' >> $env:GITHUB_STEP_SUMMARY
           $metrics | ForEach-Object { "- $_" >> $env:GITHUB_STEP_SUMMARY }
+      - name: Build pinned Tailcat C ABI
+        shell: bash
+        run: |
+          bash scripts/build-tailcat.sh
       - name: Package and exercise Windows installer lifecycle
         shell: pwsh
         env:
@@ -91,6 +95,7 @@ jobs:
           path: |
             host/target/x86_64-pc-windows-msvc/release/evoparseq-host.exe
             host/target/x86_64-pc-windows-msvc/release/evoparseq-host-tray.exe
+            libtailcat.dll
             host/EvoParseqHost-win64.msi
             dist/next-release/*
             host/SOURCE.txt

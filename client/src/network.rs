@@ -19,16 +19,23 @@ pub enum Route {
     TurnUdp,
     TurnTcp,
     TurnTls,
+    AutomaticTailcat,
 }
 impl Route {
-    pub const LABELS: [&'static str; 4] = [
+    pub const LABELS: [&'static str; 5] = [
         "Automatic (direct preferred)",
         "TURN: UDP",
         "TURN: TCP",
         "TURN: TLS",
+        "Automatic + Tailcat",
     ];
+    pub fn automatic(self) -> bool {
+        matches!(self, Self::Automatic | Self::AutomaticTailcat)
+    }
     pub fn explanation(self) -> &'static str {
-        if self == Self::Automatic {
+        if self == Self::AutomaticTailcat {
+            "Direct first, then configured Cloudflare TURN, then Tailcat (direct preferred, DERP fallback, 5 Mbps limit)."
+        } else if self == Self::Automatic {
             "Direct preferred on LAN, VPN and Internet; optional Cloudflare TURN fallback."
         } else {
             "TURN-only mode: direct connections are skipped, including over a VPN."
@@ -40,6 +47,7 @@ impl Route {
             1 => Ok(Self::TurnUdp),
             2 => Ok(Self::TurnTcp),
             3 => Ok(Self::TurnTls),
+            4 => Ok(Self::AutomaticTailcat),
             _ => bail!("Select a valid connection route"),
         }
     }
@@ -49,6 +57,7 @@ impl Route {
             Self::TurnUdp => 1,
             Self::TurnTcp => 2,
             Self::TurnTls => 3,
+            Self::AutomaticTailcat => 4,
         }
     }
     pub fn mode(self) -> &'static str {
@@ -57,6 +66,7 @@ impl Route {
             Self::TurnUdp => "turn-udp",
             Self::TurnTcp => "turn-tcp",
             Self::TurnTls => "turn-tls",
+            Self::AutomaticTailcat => "automatic-tailcat",
         }
     }
 }
@@ -110,7 +120,7 @@ impl Settings {
             "Cloudflare settings exceed limits"
         );
         ensure!(
-            self.route == Route::Automatic || self.enabled,
+            self.route.automatic() || self.enabled,
             "TURN-only mode requires Cloudflare TURN to be enabled"
         );
         if self.enabled {
@@ -332,7 +342,9 @@ fn carrier_url(attempt: Attempt) -> Result<&'static str> {
         Attempt::TurnUdp => Ok("turn:turn.cloudflare.com:3478?transport=udp"),
         Attempt::TurnTcp => Ok("turn:turn.cloudflare.com:3478?transport=tcp"),
         Attempt::TurnTls => Ok("turns:turn.cloudflare.com:443?transport=tcp"),
-        Attempt::Direct => bail!("Direct connections do not request TURN credentials"),
+        Attempt::Direct | Attempt::Tailcat => {
+            bail!("Direct connections do not request TURN credentials")
+        }
     }
 }
 fn parse(raw: &[u8], url: &str, expires: u64, now: u64) -> Result<(Turn, Vec<String>)> {
@@ -384,7 +396,7 @@ fn parse(raw: &[u8], url: &str, expires: u64, now: u64) -> Result<(Turn, Vec<Str
 }
 impl TurnProvider for Provider {
     fn port_mapping(&self) -> bool {
-        self.settings.route == Route::Automatic && self.settings.port_mapping
+        self.settings.route.automatic() && self.settings.port_mapping
     }
     fn available(&self) -> bool {
         self.settings.enabled
@@ -594,16 +606,13 @@ mod tests {
     fn modes_secrets_and_lifetime_are_validated_without_profiles() {
         let empty = Settings::default();
         empty.validate().unwrap();
-        for i in 0..4 {
+        for i in 0..5 {
             let route = Route::from_index(i).unwrap();
-            assert_eq!(
-                route.explanation().contains("skipped"),
-                route != Route::Automatic
-            );
+            assert_eq!(route.explanation().contains("skipped"), !route.automatic());
             assert_eq!(route.index(), i);
             assert!(!route.mode().is_empty());
         }
-        assert!(Route::from_index(4).is_err());
+        assert!(Route::from_index(5).is_err());
         for route in [Route::TurnUdp, Route::TurnTcp, Route::TurnTls] {
             let mut next = empty.clone();
             next.route = route;

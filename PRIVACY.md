@@ -78,3 +78,15 @@ are public. For a privacy question about information you shared with the
 project, contact the [project maintainer](https://github.com/vampywiz17)
 through the contact information on the maintainer profile. You can also open
 an issue requesting a private response without posting personal information.
+
+### Optional Tailcat fallback
+
+Automatic + Tailcat is off by default. After direct and configured Cloudflare
+routes fail, a paired desktop client can ask the Windows host to open a
+temporary Tailcat UDP listener. Its capability is sent inside encrypted Nostr
+signaling. Both peers contact Tailcat's default DERP infrastructure, which
+can observe network addresses, timing and traffic volume. The session still
+requires EvoParseq peer authentication and DTLS. No Tailcat keys are saved.
+A probe cannot guarantee the route of subsequent packets. Both direct and
+relayed Tailcat sessions limit outgoing DTLS datagrams to 5 Mbps per sender.
+Lower-layer encapsulation and Tailcat's own control traffic are outside this meter.

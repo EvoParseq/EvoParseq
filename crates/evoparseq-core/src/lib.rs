@@ -80,6 +80,8 @@ pub mod signaling;
 #[cfg(windows)]
 pub mod sound;
 pub mod subframe;
+#[cfg(any(windows, all(target_os = "linux", feature = "linux-client")))]
+mod tailcat;
 pub mod transport;
 #[cfg(all(windows, feature = "devices"))]
 mod vdd;

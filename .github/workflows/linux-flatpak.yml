@@ -56,6 +56,11 @@ jobs:
           cd "$stage"
           rustfmt --edition 2024 --config skip_children=true --check linux/src/*.rs linux/src/video_vulkan/*.rs linux/tests/*.rs
           cargo vendor --manifest-path linux/Cargo.toml --locked --versioned-dirs .cargo-vendor > .cargo/config.toml
+      - name: Build pinned Tailcat C ABI
+        shell: bash
+        run: |
+          bash scripts/build-tailcat.sh
+          cp libtailcat.so "$RUNNER_TEMP/linux-flatpak-src/"
       - name: Install Flatpak SDK
         run: |
           sudo apt-get update
