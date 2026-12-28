@@ -765,6 +765,7 @@ impl Session {
         network: crate::network::Settings,
         turn: crate::network::Service,
         decoder: Option<crate::connection_settings::GpuPreference>,
+        zero_copy: bool,
     ) -> anyhow::Result<Self> {
         let (ready, rx) = std::sync::mpsc::sync_channel(1);
         let result = Arc::new(Mutex::new(None));
@@ -774,7 +775,7 @@ impl Session {
             .spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                     || -> anyhow::Result<()> {
-                        let window = Window::create_for_gpu(decoder)?;
+                        let window = Window::create_with_output(decoder, zero_copy)?;
                         window.manual_input(settings.defaults.input);
                         window.panel.change(|s| *s = settings.defaults.state());
                         window.panel.configure(evoparseq_core::control::LiveVideo {

@@ -1,8 +1,26 @@
 //! Canonical product copy/layout. Adapters never invent capability or metrics.
 pub const SESSION_METRICS: &str = "Decode N/A | Encode N/A | RTT N/A";
 pub const STATS: &str = "Network N/A\nVideo N/A\nAudio N/A";
+pub const ZERO_COPY_UNAVAILABLE:&str="Zero copy is unavailable for this decoder, video format or display. Turn off Zero copy in Settings and reconnect.";
+#[test]
+fn direct_failures_explain_how_to_reconnect() {
+    for stage in [
+        "video-zero-copy-unavailable",
+        "video-direct-manager",
+        "video-direct-attributes",
+        "video-direct-allocate",
+        "video-zero-copy-process",
+    ] {
+        assert_eq!(video_error(stage), ZERO_COPY_UNAVAILABLE);
+    }
+}
 pub fn video_error(stage: &str) -> String {
     match stage {
+        "video-zero-copy-unavailable"
+        | "video-direct-manager"
+        | "video-direct-attributes"
+        | "video-direct-allocate"
+        | "video-zero-copy-process" => ZERO_COPY_UNAVAILABLE.into(),
         "video-selected-gpu-unavailable-select-automatic-in-settings" => {
             "Selected decoder GPU is unavailable. Choose Automatic or another GPU in Settings."
                 .into()
@@ -44,6 +62,34 @@ pub fn input_mode(index: usize) -> Option<u8> {
     ]
     .get(index)
     .copied()
+}
+#[test]
+fn zero_copy_labels_are_shared_and_never_expose_backend_errors() {
+    let mut s = crate::video_output::Snapshot::default();
+    assert_eq!(s.zero_copy_label(), None);
+    for (raw, label) in [
+        ("Starting", "Starting"),
+        ("Active · NV12", "Active"),
+        ("Active · P010", "Active"),
+        ("Active", "Active"),
+        ("GPU rendering", "GPU rendering"),
+        ("Unavailable · normal GPU rendering", "GPU rendering"),
+        ("Fallback: private details", "GPU rendering"),
+    ] {
+        s.zero_copy_status = Some(raw.into());
+        assert_eq!(s.zero_copy_label(), Some(label));
+    }
+}
+impl crate::video_output::Snapshot {
+    /// Keep diagnostic detail local to the backend and use the same public vocabulary everywhere.
+    pub fn zero_copy_label(&self) -> Option<&'static str> {
+        match self.zero_copy_status.as_deref() {
+            Some("Active" | "Active · NV12" | "Active · P010") => Some("Active"),
+            Some("Starting") => Some("Starting"),
+            Some(_) => Some("GPU rendering"),
+            None => self.decoder.map(|_| "Off"),
+        }
+    }
 }
 pub fn local_metrics(snapshot: &crate::video_output::Snapshot) -> String {
     let t = &snapshot.local_timing;
@@ -427,6 +473,11 @@ fn stats_groups_at(
                     "",
                 ),
                 metric(
+                    "Zero copy",
+                    client.and_then(|c| c.zero_copy_label().map(String::from)),
+                    "",
+                ),
+                metric(
                     "Decoder fallback",
                     client.and_then(|c| {
                         c.decoder.map(|_| {
@@ -775,6 +826,15 @@ mod tests {
             )
             .value,
             "No"
+        );
+        assert_eq!(
+            metric(stats_groups(&panel, None, Some(&client)), "Zero copy").value,
+            "Off"
+        );
+        client.zero_copy_status = Some("Active · NV12".into());
+        assert_eq!(
+            metric(stats_groups(&panel, None, Some(&client)), "Zero copy").value,
+            "Active"
         );
         client.decoder_initialized = true;
         host.pad_protocol = Some(true);

@@ -54,7 +54,7 @@ pub struct Sample {
 impl Sample {
     pub fn diagnostics(self) -> serde_json::Value {
         let pct = |v: Option<u16>| v.map(|n| f64::from(n) / 10.);
-        serde_json::json!({"interval_ms":self.interval.as_millis(),"cpu_process_pct":pct(self.load.cpu),"gpu_process_busiest_engine_pct":pct(self.load.gpu())})
+        serde_json::json!({"interval_ms":self.interval.as_millis(),"cpu_process_pct":pct(self.load.cpu),"gpu_process_busiest_engine_pct":pct(self.load.gpu()),"gpu_process_video_decode_pct":pct(self.load.engines[3])})
     }
 }
 
@@ -122,11 +122,14 @@ mod tests {
         };
         assert!(sample.diagnostics()["cpu_process_pct"].is_null());
         sample.load.cpu = Some(15);
+        assert!(sample.diagnostics()["gpu_process_video_decode_pct"].is_null());
+        sample.load.record("videodecode", 2.4);
         sample.load.record("compute", 3.7);
         slot.publish(sample);
         let log = slot.get(at).unwrap().diagnostics();
         assert_eq!(log["interval_ms"], 1000);
         assert_eq!(log["cpu_process_pct"], 1.5);
+        assert_eq!(log["gpu_process_video_decode_pct"], 2.4);
         assert_eq!(log["gpu_process_busiest_engine_pct"], 3.7);
         assert!(slot.get(at + Duration::from_secs(3)).is_none());
         assert_eq!(slot.take(), Some(sample.load));

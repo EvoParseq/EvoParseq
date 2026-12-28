@@ -224,6 +224,10 @@ fn compute_adapter_labels_match_the_device() {
     assert_eq!(compute_adapter_index([(0x10de, true)]), None);
 }
 impl VideoDraft {
+    pub fn direct_surface_candidate(&self) -> bool {
+        !self.evohevc && !self.full_chroma
+    }
+
     pub fn bitrate_label(&self) -> &'static str {
         if self.evohevc {
             "Budget (Mbps)"
@@ -344,6 +348,7 @@ impl VideoDraft {
     }
 }
 pub struct Editor {
+    pub zero_copy: bool,
     pub decoder: Option<crate::connection_settings::GpuPreference>,
     pub local_gpus: Vec<crate::connection_settings::GpuPreference>,
     pub controls: crate::session_controls::Controls,
@@ -361,6 +366,7 @@ pub struct Editor {
 impl Editor {
     pub fn new(book: &Book) -> Self {
         Self {
+            zero_copy: book.zero_copy,
             decoder: book.decoder.clone(),
             local_gpus: Vec::new(),
             controls: book.controls,
@@ -403,6 +409,7 @@ impl Editor {
         protect: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
     ) -> Result<Book> {
         let mut next = book.clone();
+        next.zero_copy = self.zero_copy && self.video.direct_surface_candidate();
         next.decoder = self.decoder.clone();
         next.video = self.video.video()?;
         next.slice_rows = self.slice_rows;
@@ -489,6 +496,17 @@ pub fn overlay_size(expanded: bool) -> (f32, f32) {
             OVERLAY_COLLAPSED
         },
     )
+}
+#[test]
+fn direct_surfaces_exclude_conversion_and_unsupported_profiles() {
+    let mut draft = VideoDraft::from_video(Default::default());
+    for codec in ["AV1", "H.264", EVOHEVC, "HEVC"] {
+        draft.select_codec(codec);
+        assert_eq!(draft.direct_surface_candidate(), codec != EVOHEVC);
+    }
+    // Both eligible bit depths are checked on actual surfaces in direct_output.
+    draft.full_chroma = true;
+    assert!(!draft.direct_surface_candidate());
 }
 #[test]
 fn compute_is_an_explicit_profile_and_never_changes_regular_hevc() {

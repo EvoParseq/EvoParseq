@@ -784,6 +784,53 @@ impl Drop for Pipeline {
     }
 }
 
+// A second backend may supply a compatible original surface. Never relax the direct requirement.
+fn open_output<T, E>(
+    direct: bool,
+    vendor: bool,
+    mf_surface: bool,
+    mut create: impl FnMut(bool, bool) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    let first = create(vendor && !mf_surface, direct);
+    if cfg!(evoparseq_product) && direct && vendor && !mf_surface && first.is_err() {
+        create(false, true)
+    } else {
+        first
+    }
+}
+#[cfg(all(test, evoparseq_product))]
+#[test]
+fn direct_open_retries_only_the_failed_request() {
+    for vendor in [true, false] {
+        for mf in [true, false] {
+            for requested in [true, false] {
+                for fail in [true, false] {
+                    let mut attempts = Vec::new();
+                    let retry = requested && vendor && !mf && fail;
+                    let result = open_output(requested, vendor, mf, |v, d| {
+                        attempts.push((v, d));
+                        if fail && attempts.len() == 1 {
+                            Err(1)
+                        } else {
+                            Ok(())
+                        }
+                    });
+                    assert_eq!(attempts[0], (vendor && !mf, requested));
+                    if retry {
+                        assert_eq!(attempts[1], (false, true));
+                        assert_eq!(attempts.len(), 2);
+                    } else {
+                        assert_eq!(attempts.len(), 1);
+                    }
+                    assert_eq!(result.is_err(), fail && !retry);
+                }
+            }
+        }
+    }
+    let failure: std::result::Result<(), _> =
+        open_output(true, true, false, |_, direct| Err(direct));
+    assert_eq!(failure, Err(true));
+}
 fn update(shared: &Shared, f: impl FnOnce(&mut Snapshot)) {
     f(&mut shared.0.lock().unwrap_or_else(|e| e.into_inner()).report);
 }
@@ -943,11 +990,15 @@ fn run(
     let mut vendor_failed = false;
     let mut vendor_fallback = None;
     let mut zero_failed = false;
+    #[cfg(evoparseq_product)]
+    let mut try_mf_surface = false;
+    #[cfg(not(evoparseq_product))]
+    let try_mf_surface = false;
     let mut zero_fallback = None;
     let vsr_quality = window.ai_upscale_quality();
-    #[cfg(feature = "vendor-video")]
+    #[cfg(any(feature = "vendor-video", evoparseq_product))]
     let zero_requested = window.zero_copy() && vsr_quality == 0;
-    #[cfg(not(feature = "vendor-video"))]
+    #[cfg(not(any(feature = "vendor-video", evoparseq_product)))]
     let zero_requested = false;
     loop {
         let retry_display = session.as_ref().is_some_and(Session::has_pending_display);
@@ -1298,22 +1349,27 @@ fn run(
                 q.recycle(frame.bytes);
                 continue;
             }
+            #[cfg(evoparseq_product)]
+            if zero_requested && frame.rotation != 0 {
+                return Err(unavailable("video-zero-copy-unavailable"));
+            }
             let setup_started = Instant::now();
-            let created = unsafe {
-                Session::create(
-                    HWND(hwnd as *mut _),
-                    (verify_synthetic_pixels, window.as_ref()),
-                    preferred_gpu,
-                    (frame.codec, &frame.bytes, prepared.take()),
-                    hevc,
-                    surface_generation,
-                    (
-                        !vendor_failed && !verify_synthetic_pixels,
-                        zero_requested && !zero_failed && frame.rotation == 0,
-                        presentation_mode,
-                    ),
-                )
-            };
+            let created = open_output(
+                zero_requested && !zero_failed && (cfg!(evoparseq_product) || frame.rotation == 0),
+                !vendor_failed && !verify_synthetic_pixels,
+                try_mf_surface,
+                |vendor, direct| unsafe {
+                    Session::create(
+                        HWND(hwnd as *mut _),
+                        (verify_synthetic_pixels, window.as_ref()),
+                        preferred_gpu,
+                        (frame.codec, &frame.bytes, prepared.take()),
+                        hevc,
+                        surface_generation,
+                        (vendor, direct, presentation_mode),
+                    )
+                },
+            );
             let mut native = match created {
                 Ok(native) => native,
                 Err(error)
@@ -1334,6 +1390,10 @@ fn run(
                 }
                 Err(error) => return Err(error),
             };
+            #[cfg(evoparseq_product)]
+            if zero_requested && native.direct.is_none() {
+                return Err(unavailable("video-zero-copy-unavailable"));
+            }
             if !vendor_failed && native.decoder.is_some() && native.fallback.is_some() {
                 vendor_failed = true;
                 vendor_fallback = native.fallback.clone();
@@ -1383,6 +1443,7 @@ fn run(
                     );
                 }
             }
+            #[cfg(not(evoparseq_product))]
             if zero_requested && frame.rotation != 0 {
                 native.zero_copy_status =
                     Some("Rotated display uses the normal GPU conversion path".into());
@@ -1551,7 +1612,15 @@ fn run(
             ) {
                 return Err(error);
             }
-            if error.stage == "video-zero-copy-process" {
+            #[cfg(evoparseq_product)]
+            if error.stage == "video-zero-copy-process"
+                && session.as_ref().is_some_and(|s| s.hardware.is_some())
+            {
+                try_mf_surface = true;
+            } else if error.stage == "video-zero-copy-process" {
+                return Err(unavailable("video-zero-copy-unavailable"));
+            }
+            if !cfg!(evoparseq_product) && error.stage == "video-zero-copy-process" {
                 zero_failed = true;
                 vendor_failed = true;
                 vendor_fallback = Some(
@@ -1798,6 +1867,88 @@ fn av1_preparation_is_optional_and_never_locks_the_input_queue_during_setup() {
     assert_eq!(prepare_av1(&shared, true, skip), None);
 }
 
+#[cfg(evoparseq_product)]
+fn direct_output<T>(
+    requested: bool,
+    compute: bool,
+    full_chroma: bool,
+    synthetic: bool,
+    create: impl FnOnce() -> anyhow::Result<T>,
+    configure: impl FnOnce() -> Result<()>,
+) -> Result<Option<T>> {
+    if !requested || compute || full_chroma || synthetic {
+        return Ok(None);
+    }
+    let presenter = create().map_err(|_| unavailable("video-direct-manager"))?;
+    configure()?;
+    Ok(Some(presenter))
+}
+#[cfg(evoparseq_product)]
+fn request_displayable(output: windows::core::Result<IMFAttributes>) -> Result<()> {
+    let attributes = api("video-direct-attributes", output)?;
+    // SAFETY: the live transform attributes belong to this decoder thread.
+    api("video-direct-allocate", unsafe {
+        attributes.SetUINT32(&MF_SA_D3D11_ALLOCATE_DISPLAYABLE_RESOURCES, 1)
+    })
+}
+#[cfg(all(test, evoparseq_product))]
+#[test]
+fn direct_allocation_is_opt_in_and_only_changes_the_decoder_output() {
+    for (enabled, compute, full, probe) in [
+        (false, false, false, false),
+        (true, true, false, false),
+        (true, false, true, false),
+        (true, false, false, true),
+    ] {
+        let skipped =
+            direct_output::<()>(enabled, compute, full, probe, || panic!(), || panic!()).unwrap();
+        assert!(skipped.is_none());
+    }
+    let missing = direct_output::<()>(
+        true,
+        false,
+        false,
+        false,
+        || anyhow::bail!("no presenter"),
+        || panic!(),
+    )
+    .unwrap_err();
+    assert_eq!(missing.stage, "video-direct-manager");
+    let lease = std::rc::Rc::new(());
+    let failure = direct_output(
+        true,
+        false,
+        false,
+        false,
+        || Ok(lease.clone()),
+        || {
+            request_displayable(Err(windows::core::Error::from_hresult(
+                windows::core::HRESULT(0x80004005u32 as i32),
+            )))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(failure.stage, "video-direct-attributes");
+    assert_eq!(std::rc::Rc::strong_count(&lease), 1);
+    // SAFETY: isolated attribute store with matching MF/COM lifetime on this thread.
+    unsafe {
+        let _runtime = Runtime::start().unwrap();
+        let attributes: IMFAttributes = MFCreateMediaType().unwrap().cast().unwrap();
+        let key = &MF_SA_D3D11_ALLOCATE_DISPLAYABLE_RESOURCES;
+        assert!(attributes.GetUINT32(key).is_err());
+        let shown = direct_output(
+            true,
+            false,
+            false,
+            false,
+            || Ok(7),
+            || request_displayable(Ok(attributes.clone())),
+        )
+        .unwrap();
+        assert_eq!(shown, Some(7));
+        assert_eq!(attributes.GetUINT32(key).unwrap(), 1);
+    }
+}
 struct Runtime;
 impl Runtime {
     unsafe fn start() -> Result<Self> {
@@ -1959,6 +2110,8 @@ enum Hardware {
 }
 struct Session {
     #[cfg(evoparseq_product)]
+    direct: Option<crate::direct_output::Presenter>,
+    #[cfg(evoparseq_product)]
     hardware: Option<Hardware>,
     hevc: Option<crate::video_stream::HevcConfiguration>,
     rotation: u8,
@@ -2006,6 +2159,10 @@ impl Session {
             }
             // Retire cached decoder views before replacing its reference pool. RGB
             // effect textures and the SDK instance stay on the original device.
+            #[cfg(evoparseq_product)]
+            if self.direct.is_some() {
+                return Ok(false);
+            }
             let renderer = self.renderer.as_mut().unwrap();
             renderer.processor = None;
             renderer.pending_present = false;
@@ -2393,12 +2550,16 @@ impl Session {
                         .map(Hardware::Amd)
                     },
                     || {
-                        if let Some(decoder) = _intel {
-                            return Ok(Hardware::Intel(decoder));
+                        let mut decoder = match _intel {
+                            Some(warm) => warm,
+                            None => Box::new(crate::vpl_decode::Decoder::open(device, codec)?),
+                        };
+                        if _zero_copy {
+                            // Fail before consuming the startup picture. The MF transform
+                            // below can use the same device and compressed input immediately.
+                            decoder.prepare_direct(device, _startup)?;
                         }
-                        crate::vpl_decode::Decoder::open(device, codec)
-                            .map(Box::new)
-                            .map(Hardware::Intel)
+                        Ok(Hardware::Intel(decoder))
                     },
                 )
                 .unwrap_or_else(|_| {
@@ -2412,7 +2573,30 @@ impl Session {
                 })
             };
             if hardware.is_some() {
+                let mut direct = direct_output(
+                    _zero_copy,
+                    compute,
+                    request.full_chroma,
+                    verify_synthetic_pixels,
+                    || crate::direct_output::Presenter::new(&renderer.device, hwnd),
+                    || Ok(()),
+                )?;
+                if let (Some(presenter), Some(Hardware::Intel(decoder))) = (&mut direct, &hardware)
+                {
+                    presenter
+                        .register_target(
+                            decoder
+                                .direct_target()
+                                .ok_or_else(|| unavailable("video-zero-copy-unavailable"))?,
+                        )
+                        .map_err(|_| unavailable("video-zero-copy-unavailable"))?;
+                }
+                let zero_copy_status = direct
+                    .as_ref()
+                    .map(|_| "Starting".to_string())
+                    .or(zero_copy_status);
                 return Ok(Self {
+                    direct,
                     hardware,
                     hevc,
                     rotation: 0,
@@ -2491,6 +2675,18 @@ impl Session {
             "video-decoder-set-manager",
             decoder.ProcessMessage(MFT_MESSAGE_SET_D3D_MANAGER, manager.as_raw() as usize),
         )?;
+        #[cfg(evoparseq_product)]
+        let direct = direct_output(
+            _zero_copy,
+            compute,
+            request.full_chroma,
+            verify_synthetic_pixels,
+            || crate::direct_output::Presenter::new(&renderer.device, hwnd),
+            // The decoder reads this from its transform attributes before BEGIN_STREAMING.
+            || request_displayable(Ok(attrs.clone())),
+        )?;
+        #[cfg(evoparseq_product)]
+        let zero_copy_status = direct.as_ref().map(|_| String::from("Starting"));
         let input = api("video-input-type-create", MFCreateMediaType())?;
         api(
             "video-input-major",
@@ -2560,6 +2756,8 @@ impl Session {
             low_latency_request_accepted,
             #[cfg(evoparseq_product)]
             hardware: None,
+            #[cfg(evoparseq_product)]
+            direct,
             decoder: Some(decoder),
             #[cfg(feature = "vendor-video")]
             vendor: None,
@@ -2752,81 +2950,86 @@ impl Session {
                 return Ok(());
             }
             let mut presentation_error = None;
-            let consume =
-                |texture: &ID3D11Texture2D, width: u32, height: u32| -> anyhow::Result<()> {
-                    let ready = Instant::now();
-                    let mut desc = D3D11_TEXTURE2D_DESC::default();
-                    texture.GetDesc(&mut desc);
-                    anyhow::ensure!(
-                        texture.GetDevice()?.as_raw() == renderer.device.as_raw()
-                            && desc.CPUAccessFlags == 0
-                            && desc.ArraySize == 1
-                            && desc.Format
-                                == if self.hevc.is_some_and(|h| h.chroma == 3) {
-                                    DXGI_FORMAT_AYUV
-                                } else if self.ten_bit {
-                                    DXGI_FORMAT_P010
-                                } else {
-                                    DXGI_FORMAT_NV12
-                                }
-                            && width > 0
-                            && height > 0
-                            && width <= desc.Width
-                            && height <= desc.Height,
-                        "invalid decoder surface"
-                    );
-                    let height = av1_visible_height(renderer.av1_1080, width, height);
-                    let source = RECT {
-                        left: 0,
-                        top: 0,
-                        right: width as i32,
-                        bottom: height as i32,
-                    };
-                    let color = crate::video_color::processor_color(Some(1), Some(2));
-                    // AMF/oneVPL may have freed a DXGI slot during decode.
-                    // Retry the existing RGB backbuffer only with playout slack.
-                    if renderer.pending_present && retry_after_work(shared, frame) {
-                        renderer
-                            .retry_output(shared, window, generation, false)
-                            .map_err(|e| {
-                                presentation_error = Some(e);
-                                anyhow::anyhow!("presentation retry failed")
-                            })?;
-                    }
-                    let presented = renderer
-                        .present_ready(texture, 0, source, color, shared, window, ready)
-                        .map_err(|e| {
-                            presentation_error = Some(e);
-                            anyhow::anyhow!("presentation failed")
-                        })?;
+            let consume = |texture: &ID3D11Texture2D,
+                           width: u32,
+                           height: u32,
+                           lease: crate::direct_output::Lease|
+             -> anyhow::Result<()> {
+                let ready = Instant::now();
+                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                texture.GetDesc(&mut desc);
+                let source = vendor_rect(
+                    &desc,
+                    texture.GetDevice()?.as_raw() == renderer.device.as_raw(),
+                    (width, height),
+                    self.hevc.is_some_and(|h| h.chroma == 3),
+                    self.ten_bit,
+                    renderer.av1_1080,
+                )?;
+                let height = source.bottom as u32;
+                let color = crate::video_color::processor_color(Some(1), Some(2));
+                if let Some(direct) = self.direct.as_mut() {
+                    let size = renderer.compute_size().map_err(|e| {
+                        presentation_error = Some(e);
+                        anyhow::anyhow!("viewport unavailable")
+                    })?;
+                    let shown = crate::direct_output::submit_surface(
+                        &desc,
+                        0,
+                        renderer.hdr,
+                        None,
+                        Some(2),
+                        size,
+                        |space| direct.submit(lease, texture, source, size, space),
+                    )
+                    .inspect_err(|_| {
+                        presentation_error = Some(unavailable("video-zero-copy-process"));
+                    })?;
                     update(shared, |s| {
-                        s.local_timing
-                            .decoder_residence
-                            .record(ready.duration_since(start));
-                        s.frames_decoded += 1;
-                        s.gpu_surface_output = true;
-                        s.d3d11_decoder_surface =
-                            Some(desc.BindFlags & D3D11_BIND_DECODER.0 as u32 != 0);
-                        s.width = Some(width);
-                        s.height = Some(height);
-                        s.nominal_range = Some(2);
-                        s.decoded_bit_depth = Some(if self.ten_bit { 10 } else { 8 });
-                        s.decoded_chroma = Some(if matches!(desc.Format, DXGI_FORMAT_AYUV) {
-                            "4:4:4"
-                        } else {
-                            "4:2:0"
-                        });
-                        match presented {
-                            Presentation::Presented => s.frames_presented += 1,
-                            Presentation::Busy => s.presentations_busy += 1,
-                            Presentation::NotVisible => s.presentations_not_visible += 1,
-                        }
+                        crate::direct_output::record_decode(
+                            s,
+                            (width, height),
+                            self.ten_bit,
+                            ready.duration_since(start),
+                        );
+                        crate::direct_output::record_present(s, shown, self.ten_bit);
                     });
-                    if presented == Presentation::Presented {
+                    if shown {
                         window.set_video_ready_for(generation, true);
                     }
-                    Ok(())
-                };
+                    return Ok(());
+                }
+                // AMF/oneVPL may have freed a DXGI slot during decode.
+                // Retry the existing RGB backbuffer only with playout slack.
+                if renderer.pending_present && retry_after_work(shared, frame) {
+                    renderer
+                        .retry_output(shared, window, generation, false)
+                        .map_err(|e| {
+                            presentation_error = Some(e);
+                            anyhow::anyhow!("presentation retry failed")
+                        })?;
+                }
+                let presented = renderer
+                    .present_ready(texture, 0, source, color, shared, window, ready)
+                    .map_err(|e| {
+                        presentation_error = Some(e);
+                        anyhow::anyhow!("presentation failed")
+                    })?;
+                update(shared, |s| {
+                    record_vendor(
+                        s,
+                        &desc,
+                        (width, height),
+                        self.ten_bit,
+                        ready.duration_since(start),
+                        &presented,
+                    )
+                });
+                if presented == Presentation::Presented {
+                    window.set_video_ready_for(generation, true);
+                }
+                Ok(())
+            };
             match vendor {
                 Hardware::Evo(..) => unreachable!("compute presents directly"),
                 Hardware::Amd(d) => d.decode(&frame.bytes, consume),
@@ -3153,6 +3356,27 @@ impl Session {
             let decoder_surface = texture_desc.BindFlags & D3D11_BIND_DECODER.0 as u32 != 0;
             let subresource = api("video-output-subresource", dxgi.GetSubresourceIndex())?;
             if self.output_format.is_none() {
+                #[cfg(evoparseq_product)]
+                if crate::event_log::enabled() {
+                    let vendor = texture
+                        .GetDevice()
+                        .and_then(|d| d.cast::<IDXGIDevice>())
+                        .and_then(|d| d.GetAdapter())
+                        .and_then(|a| a.GetDesc())
+                        .ok()
+                        .map(|a| a.VendorId);
+                    crate::event_log::record(
+                        "INFO",
+                        "video_mf_output",
+                        serde_json::json!({
+                            "vendor_id":vendor,"d3d11_aware":true,"dxgi_manager":true,
+                            "decoder_bind":decoder_surface,"format":texture_desc.Format.0,
+                            "shared_displayable":texture_desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED_DISPLAYABLE.0 as u32 != 0,
+                            "array_size":texture_desc.ArraySize,"subresource":subresource,
+                            "direct_requested":self.direct.is_some()
+                        }),
+                    );
+                }
                 let media = api(
                     "video-output-current-type",
                     self.mf()?.GetOutputCurrentType(0),
@@ -3204,6 +3428,34 @@ impl Session {
                 s.color_matrix = matrix;
                 s.nominal_range = nominal;
             });
+            #[cfg(evoparseq_product)]
+            if let Some(presenter) = self.direct.as_mut() {
+                let renderer = self.renderer.as_ref().unwrap();
+                let size = renderer.compute_size()?;
+                let shown = present_media_surface(shared, size, self.ten_bit, || {
+                    crate::direct_output::submit_surface(
+                        &texture_desc,
+                        subresource,
+                        renderer.hdr,
+                        matrix,
+                        nominal,
+                        size,
+                        |space| {
+                            presenter.submit(
+                                crate::direct_output::Lease::Media { _sample: sample },
+                                &texture,
+                                source,
+                                size,
+                                space,
+                            )
+                        },
+                    )
+                })?;
+                if shown {
+                    window.set_video_ready_for(self.surface_generation, true);
+                }
+                continue;
+            }
             let presented = self.renderer.as_mut().unwrap().present_ready(
                 &texture,
                 subresource,
@@ -3242,6 +3494,8 @@ impl Drop for Session {
                 .unwrap_or_else(|e| e.into_inner())
                 .begin_native_call(NativeOperation::Release, Instant::now());
         }
+        #[cfg(evoparseq_product)]
+        drop(self.direct.take());
         unsafe {
             if let Some(decoder) = &self.decoder {
                 let _ = decoder.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
@@ -3250,6 +3504,198 @@ impl Drop for Session {
     }
 }
 
+#[cfg(evoparseq_product)]
+fn present_media_surface(
+    shared: &Shared,
+    size: (u32, u32),
+    ten: bool,
+    submit: impl FnOnce() -> anyhow::Result<bool>,
+) -> Result<bool> {
+    if size.0 == 0
+        || size.1 == 0
+        || shared
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .should_skip_display()
+    {
+        update(shared, |s| s.display_updates_skipped += 1);
+        return Ok(false);
+    }
+
+    let shown = submit().map_err(|_| {
+        update(shared, |s| {
+            s.zero_copy_status = Some("Surface unavailable".into())
+        });
+        unavailable("video-zero-copy-process")
+    })?;
+    update(shared, |s| {
+        crate::direct_output::record_present(s, shown, ten)
+    });
+
+    Ok(shown)
+}
+
+#[test]
+#[cfg(evoparseq_product)]
+fn direct_media_skips_obsolete_frames_and_reports_only_successful_submissions() {
+    let shared = Arc::new((Mutex::new(Queue::default()), Condvar::new(), None));
+    let full = (1920, 1080);
+    for size in [(0, 1080), (1920, 0)] {
+        assert!(!present_media_surface(&shared, size, true, || panic!("minimized")).unwrap());
+    }
+    assert!(!present_media_surface(&shared, full, true, || Ok(false)).unwrap());
+    update(&shared, |s| {
+        assert_eq!(s.display_updates_skipped, 2);
+        assert_eq!(s.presentations_busy, 1);
+        assert_eq!(s.frames_presented, 0);
+        assert!(s.zero_copy_status.is_none());
+    });
+    let failure =
+        present_media_surface(&shared, full, true, || anyhow::bail!("unsupported surface"))
+            .unwrap_err();
+    assert_eq!(failure.stage, "video-zero-copy-process");
+    update(&shared, |s| {
+        assert_eq!(s.zero_copy_status.as_deref(), Some("Surface unavailable"));
+        assert_eq!(s.frames_presented, 0);
+    });
+    for (ten, expected) in [(true, "Active · P010"), (false, "Active · NV12")] {
+        assert!(present_media_surface(&shared, full, ten, || Ok(true)).unwrap());
+        update(&shared, |s| {
+            assert_eq!(s.zero_copy_status.as_deref(), Some(expected))
+        });
+    }
+    update(&shared, |s| assert_eq!(s.frames_presented, 2));
+}
+#[cfg(evoparseq_product)]
+fn vendor_rect(
+    desc: &D3D11_TEXTURE2D_DESC,
+    same_device: bool,
+    (width, height): (u32, u32),
+    full: bool,
+    ten: bool,
+    crop: bool,
+) -> anyhow::Result<RECT> {
+    anyhow::ensure!(
+        same_device
+            && desc.CPUAccessFlags == 0
+            && desc.ArraySize == 1
+            && desc.Format
+                == if full {
+                    DXGI_FORMAT_AYUV
+                } else if ten {
+                    DXGI_FORMAT_P010
+                } else {
+                    DXGI_FORMAT_NV12
+                }
+            && width > 0
+            && height > 0
+            && width <= desc.Width
+            && height <= desc.Height,
+        "invalid decoder surface"
+    );
+    let height = av1_visible_height(crop, width, height);
+    let source = RECT {
+        left: 0,
+        top: 0,
+        right: width as i32,
+        bottom: height as i32,
+    };
+
+    Ok(source)
+}
+#[cfg(evoparseq_product)]
+fn record_vendor(
+    s: &mut Snapshot,
+    desc: &D3D11_TEXTURE2D_DESC,
+    (width, height): (u32, u32),
+    ten: bool,
+    elapsed: Duration,
+    presented: &Presentation,
+) {
+    s.local_timing.decoder_residence.record(elapsed);
+    s.frames_decoded += 1;
+    s.gpu_surface_output = true;
+    s.d3d11_decoder_surface = Some(desc.BindFlags & D3D11_BIND_DECODER.0 as u32 != 0);
+    s.width = Some(width);
+    s.height = Some(height);
+    s.nominal_range = Some(2);
+    s.decoded_bit_depth = Some(if ten { 10 } else { 8 });
+    s.decoded_chroma = Some(if matches!(desc.Format, DXGI_FORMAT_AYUV) {
+        "4:4:4"
+    } else {
+        "4:2:0"
+    });
+    match presented {
+        Presentation::Presented => s.frames_presented += 1,
+        Presentation::Busy => s.presentations_busy += 1,
+        Presentation::NotVisible => s.presentations_not_visible += 1,
+    }
+}
+#[cfg(evoparseq_product)]
+#[test]
+fn native_surfaces_keep_cropping_format_and_presentation_outcomes() {
+    let mut desc = D3D11_TEXTURE2D_DESC {
+        Width: 1920,
+        Height: 1088,
+        ArraySize: 1,
+        BindFlags: D3D11_BIND_DECODER.0 as u32,
+        ..Default::default()
+    };
+    for (format, full, ten, depth, chroma) in [
+        (DXGI_FORMAT_NV12, false, false, 8, "4:2:0"),
+        (DXGI_FORMAT_P010, false, true, 10, "4:2:0"),
+        (DXGI_FORMAT_AYUV, true, false, 8, "4:4:4"),
+    ] {
+        desc.Format = format;
+        let size = (1920, 1082);
+        let crop = vendor_rect(&desc, true, size, full, ten, true).unwrap();
+        assert_eq!(
+            (crop.left, crop.top, crop.right, crop.bottom),
+            (0, 0, 1920, 1080)
+        );
+        assert_eq!(
+            vendor_rect(&desc, true, size, full, ten, false)
+                .unwrap()
+                .bottom,
+            1082
+        );
+        assert!(vendor_rect(&desc, false, size, full, ten, true).is_err());
+        assert!(vendor_rect(&desc, true, size, !full, ten, true).is_err());
+        for invalid in [(0, 1080), (1920, 0), (1921, 1080), (1920, 1089)] {
+            assert!(vendor_rect(&desc, true, invalid, full, ten, true).is_err());
+        }
+        let mut report = Snapshot::default();
+        for result in [
+            Presentation::Busy,
+            Presentation::NotVisible,
+            Presentation::Presented,
+        ] {
+            record_vendor(
+                &mut report,
+                &desc,
+                (1920, 1080),
+                ten,
+                Duration::from_millis(1),
+                &result,
+            );
+        }
+        assert_eq!(report.frames_decoded, 3);
+        assert_eq!(report.frames_presented, 1);
+        assert_eq!(report.presentations_busy, 1);
+        assert_eq!(report.presentations_not_visible, 1);
+        assert_eq!(report.decoded_chroma, Some(chroma));
+        assert_eq!(report.decoded_bit_depth, Some(depth));
+        assert_eq!(report.d3d11_decoder_surface, Some(true));
+        assert_eq!((report.width, report.height), (Some(1920), Some(1080)));
+        assert_eq!(report.local_timing.decoder_residence.count, 3);
+    }
+    desc.ArraySize = 2;
+    assert!(vendor_rect(&desc, true, (1920, 1080), true, false, false).is_err());
+    desc.ArraySize = 1;
+    desc.CPUAccessFlags = 1;
+    assert!(vendor_rect(&desc, true, (1920, 1080), true, false, false).is_err());
+}
 #[derive(Debug, PartialEq, Eq)]
 enum Presentation {
     Presented,

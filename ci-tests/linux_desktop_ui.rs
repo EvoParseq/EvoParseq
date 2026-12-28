@@ -228,7 +228,8 @@ fn active_stream_uses_the_desktop_bar_flyouts_and_compact_dimensions() {
 fn secondary_windows_wait_for_attachment_and_retire_without_the_primary() {
     use std::sync::atomic::Ordering;
     let mut app = App::fixture(PathBuf::new(), Book::default(), window::Id::unique());
-    let session = platform::Session::fixture();
+    let mut session = platform::Session::fixture();
+    Arc::get_mut(&mut session.window).unwrap().zero_copy = true;
     let w = session.window.clone();
     w.panel.configure(Default::default()).unwrap();
     let result = Arc::new(std::sync::Mutex::new(Some(Ok(session))));
@@ -246,6 +247,7 @@ fn secondary_windows_wait_for_attachment_and_retire_without_the_primary() {
         let _ = view::view(&app, id);
         let child = app.secondary(id).unwrap();
         assert_eq!(child.layout.lock().unwrap().scale, 1.25);
+        assert!(child.zero_copy);
         assert_eq!(child.index, i + 1);
     }
     let _ = app.update(Message::Close(ids[0]));

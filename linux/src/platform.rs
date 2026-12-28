@@ -102,6 +102,7 @@ pub fn open_release_url(url: &str) -> Result<()> {
 }
 pub struct Window {
     pub index: usize,
+    pub zero_copy: bool,
     children: [Mutex<Option<Arc<Window>>>; 2],
     pub initial_key: AtomicBool,
     pub next_key: Mutex<Option<std::time::Instant>>,
@@ -128,6 +129,7 @@ impl Window {
     pub(crate) fn new(panel: Arc<Panel>) -> Self {
         Window {
             index: 0,
+            zero_copy: false,
             children: Default::default(),
             initial_key: Default::default(),
             next_key: Default::default(),
@@ -290,6 +292,7 @@ impl Session {
         network: network::Settings,
         turn: network::Service,
         decoder: Option<GpuPreference>,
+        zero_copy: bool,
     ) -> Result<Self> {
         ensure!(!settings.video.evohevc, "EvoHEVC is unavailable on Linux.");
         let panel = Arc::new(Panel::default());
@@ -298,7 +301,9 @@ impl Session {
             video: settings.video,
             slice_rows: settings.slice_rows,
         })?;
-        let window = Arc::new(Window::new(panel));
+        let mut primary = Window::new(panel);
+        primary.zero_copy = zero_copy;
+        let window = Arc::new(primary);
         let scan_guard = crate::bgscan::Guard::new(network.wifi_guard_enabled());
         let gpu = decoder.clone();
         let owner = std::thread::Builder::new()
@@ -340,6 +345,7 @@ impl Session {
         mut open: impl FnMut() -> iced::window::Id,
         mut close: impl FnMut(iced::window::Id),
     ) -> Result<()> {
+        let mut outcome = Ok(());
         for index in 1..=2 {
             let count = self.window.count();
             let slot = &mut self.extra[index - 1];
@@ -358,13 +364,17 @@ impl Session {
                         .join()
                         .map_err(|_| anyhow::anyhow!("Display worker stopped unexpectedly"))
                         .and_then(|r| r);
-                    if result.is_err() {
+                    if let Err(error) = result {
                         self.reduce(index);
                         crate::event_log::record(
                             "WARN",
                             "secondary_display_failed",
                             serde_json::json!({"display_index":index}),
                         );
+                        if self.window.zero_copy && index < count {
+                            // Only retire the failed output. Never convert a surviving surface.
+                            outcome = Err(error);
+                        }
                     }
                 } else if extra.window.controls() != self.window.controls() {
                     *extra.window.controls.lock().unwrap() = self.window.controls();
@@ -382,6 +392,7 @@ impl Session {
                 let gpu = self.gpu.clone();
                 let mut child = Window::new(self.window.panel.clone());
                 child.index = index;
+                child.zero_copy = self.window.zero_copy;
                 *child.controls.get_mut().unwrap() = self.window.controls();
                 let window = Arc::new(child);
                 let primary = self.window.clone();
@@ -403,7 +414,7 @@ impl Session {
                 });
             }
         }
-        Ok(())
+        outcome
     }
     pub fn finished(&mut self) -> Option<Result<(), String>> {
         if !self.owner.as_ref()?.is_finished() {
@@ -436,6 +447,39 @@ impl Drop for Session {
             let _ = worker.join();
         }
     }
+}
+
+#[test]
+fn secondary_direct_failure_preserves_the_primary() {
+    let mut session = Session::fixture();
+    Arc::get_mut(&mut session.window).unwrap().zero_copy = true;
+    let primary = session.window.clone();
+    primary
+        .panel
+        .multiple_displays
+        .store(true, Ordering::Release);
+    primary.panel.change(|s| s.display = 4);
+    let id = iced::window::Id::unique();
+    let worker = std::thread::spawn(|| anyhow::bail!(crate::presentation::ZERO_COPY_UNAVAILABLE));
+    while !worker.is_finished() {
+        std::thread::yield_now();
+    }
+    session.extra[0] = Some(Extra {
+        id,
+        window: Arc::new(Window::new(primary.panel.clone())),
+        worker,
+    });
+    let mut closed = None;
+    let error = session
+        .reconcile(|| panic!(), |i| closed = Some(i))
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        crate::presentation::ZERO_COPY_UNAVAILABLE
+    );
+    assert_eq!(closed, Some(id));
+    assert_eq!(primary.count(), 1);
+    assert!(!primary.closing.load(Ordering::Acquire));
 }
 
 #[test]

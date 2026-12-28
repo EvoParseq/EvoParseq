@@ -4,6 +4,9 @@ use ash::vk;
 use std::{ffi::CStr, sync::Arc};
 
 pub struct Context {
+    pub(crate) export_enabled: bool,
+    pub(super) blocked: std::sync::atomic::AtomicBool,
+    pub(crate) direct: Option<wayland_client::Connection>,
     pub adapter_name: String,
     pub instance: ash::Instance,
     pub raw: ash::Device,
@@ -92,6 +95,15 @@ pub fn create_for(
     require_av1: bool,
     ten_bit: bool,
 ) -> Result<Arc<Context>> {
+    create_for_output(instance, preference, require_av1, ten_bit, false)
+}
+pub fn create_for_output(
+    instance: &wgpu::Instance,
+    preference: Option<&crate::connection_settings::GpuPreference>,
+    require_av1: bool,
+    ten_bit: bool,
+    direct: bool,
+) -> Result<Arc<Context>> {
     crate::event_log::record(
         "INFO",
         "vulkan_adapter_requested",
@@ -114,7 +126,15 @@ pub fn create_for(
         if preferred_index.is_some_and(|selected| index != selected) {
             continue;
         }
-        match unsafe { create_on(instance, &adapter, require_av1, ten_bit) } {
+        match unsafe {
+            create_on(instance, &adapter, require_av1, ten_bit, direct).or_else(|e| {
+                if direct {
+                    create_on(instance, &adapter, require_av1, ten_bit, false)
+                } else {
+                    Err(e)
+                }
+            })
+        } {
             Ok(context) => {
                 crate::event_log::record(
                     "INFO",
@@ -340,6 +360,7 @@ unsafe fn create_on(
     adapter: &wgpu::Adapter,
     require_av1: bool,
     ten_bit: bool,
+    direct: bool,
 ) -> Result<Context> {
     let hal_instance = unsafe { instance.as_hal::<wgpu::hal::api::Vulkan>() }
         .context("Vulkan instance unavailable")?;
@@ -355,6 +376,7 @@ unsafe fn create_on(
             .any(|e| unsafe { CStr::from_ptr(e.extension_name.as_ptr()) == name })
     };
     let mut required = hal_adapter.required_device_extensions(features);
+    let export_enabled = enable_export(direct, &mut required, available);
     for extension in [
         ash::khr::video_queue::NAME,
         ash::khr::video_decode_queue::NAME,
@@ -518,6 +540,9 @@ unsafe fn create_on(
         )
     }?;
     Ok(Context {
+        blocked: Default::default(),
+        export_enabled,
+        direct: None,
         adapter_name: adapter.get_info().name,
         instance: raw_instance.clone(),
         physical,
@@ -579,4 +604,43 @@ fn codec_available(
         },
         format,
     )
+}
+
+fn enable_export(
+    direct: bool,
+    required: &mut Vec<&'static CStr>,
+    available: impl Fn(&CStr) -> bool,
+) -> bool {
+    let export = [
+        ash::khr::external_memory_fd::NAME,
+        ash::ext::external_memory_dma_buf::NAME,
+        ash::ext::image_drm_format_modifier::NAME,
+        ash::ext::queue_family_foreign::NAME,
+    ];
+    let export_enabled = direct && export.into_iter().all(available);
+    if export_enabled {
+        for ext in export {
+            if !required.contains(&ext) {
+                required.push(ext);
+            }
+        }
+    }
+    export_enabled
+}
+#[test]
+fn export_extensions_are_optional_atomic_and_idempotent() {
+    let mut required = vec![ash::khr::external_memory_fd::NAME];
+    assert!(!enable_export(false, &mut required, |_| panic!()));
+    assert_eq!(required.len(), 1);
+    let mut all = Vec::new();
+    assert!(enable_export(true, &mut all, |_| true));
+    assert_eq!(all.len(), 4);
+    for missing in &all {
+        assert!(!enable_export(true, &mut required, |name| name != *missing));
+        assert_eq!(required.len(), 1);
+    }
+    for _ in 0..2 {
+        assert!(enable_export(true, &mut required, |_| true));
+        assert_eq!(required, all);
+    }
 }

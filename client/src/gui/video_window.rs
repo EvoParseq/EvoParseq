@@ -33,6 +33,7 @@ pub struct Window {
     pub(crate) companions: [std::sync::OnceLock<Arc<Window>>; 2],
     primary: std::sync::Weak<Window>,
     decoder: Option<GpuPreference>,
+    zero_copy: bool,
     pub panel: Arc<evoparseq_core::control::Panel>,
     pub local: Mutex<String>,
     pub overlay_collapsed: AtomicBool,
@@ -60,14 +61,22 @@ impl Window {
     pub fn create_native() -> Result<Arc<Self>> {
         Self::create_for_gpu(None)
     }
+    #[cfg(any(test, feature = "ui-preview"))]
     pub fn create_for_gpu(decoder: Option<GpuPreference>) -> Result<Arc<Self>> {
-        Self::create_output(decoder, None, 0)
+        Self::create_with_output(decoder, false)
+    }
+    pub fn create_with_output(
+        decoder: Option<GpuPreference>,
+        zero_copy: bool,
+    ) -> Result<Arc<Self>> {
+        Self::create_output(decoder, None, 0, zero_copy)
     }
     // Created on the existing UI thread only. Hidden shells have no active decoder.
     pub fn show_group(self: &Arc<Self>, count: usize) -> Result<()> {
         for (i, slot) in self.companions.iter().enumerate() {
             if i + 1 < count && slot.get().is_none() {
-                let other = Self::create_output(self.decoder.clone(), Some(self), i + 1)?;
+                let other =
+                    Self::create_output(self.decoder.clone(), Some(self), i + 1, self.zero_copy)?;
                 *other.controls.lock().unwrap() = self.controls();
                 slot.set(other)
                     .map_err(|_| anyhow::anyhow!("duplicate display"))?;
@@ -106,6 +115,7 @@ impl Window {
         decoder: Option<GpuPreference>,
         owner: Option<&Arc<Self>>,
         index: usize,
+        zero_copy: bool,
     ) -> Result<Arc<Self>> {
         // State::default remains the fail-safe released/off state. Only a new
         // product session requests input; host authorization still gates use.
@@ -118,6 +128,7 @@ impl Window {
         };
         let window = Arc::new(Self {
             decoder,
+            zero_copy,
             companions: Default::default(),
             primary: owner.map(Arc::downgrade).unwrap_or_default(),
             panel,
@@ -479,7 +490,7 @@ impl Window {
         false
     }
     pub fn zero_copy(&self) -> bool {
-        false
+        self.zero_copy
     }
     pub fn direct_presentation_allowed(&self) -> bool {
         true
@@ -1087,7 +1098,7 @@ mod tests {
     use super::*;
     #[test]
     fn overlay_resizes_the_group_on_its_ui_thread() {
-        let window = Window::create_native().unwrap();
+        let window = Window::create_with_output(None, true).unwrap();
         window.panel.change(|s| s.display = 5);
         assert_eq!(window.group_size(), 1);
         window
@@ -1100,6 +1111,7 @@ mod tests {
             assert_eq!(window.paired(), n > 1);
             for (i, slot) in window.companions.iter().enumerate() {
                 if let Some(other) = slot.get() {
+                    assert!(other.zero_copy());
                     assert_eq!(other.display_stream.load(Ordering::Acquire), i + 1);
                     assert!(Arc::ptr_eq(&window.panel, &other.panel));
                     if i + 1 < n {

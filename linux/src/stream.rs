@@ -375,8 +375,10 @@ impl PlaybackStats {
         status: bool,
         timeline: bool,
         timeouts: u64,
+        zero_copy: (bool, &str),
     ) -> serde_json::Value {
         serde_json::json!({
+        "zero_copy_requested":zero_copy.0,"zero_copy_status":zero_copy.1,
         "catch_up_activations":catch_ups,
         "picture_status_supported":status,
         "timeline_sync":timeline,
@@ -486,7 +488,9 @@ fn completed_job_failure_at_any_slot_boundary_stops_presentation() {
             stats.display.local_timing.decoder_slot_wait.count,
             u64::from(step == 2 || step == 3)
         );
-        let sample = stats.vulkan_sample(2, true, false, 3);
+        let sample = stats.vulkan_sample(2, true, false, 3, (true, "GPU rendering"));
+        assert_eq!(sample["zero_copy_status"], "GPU rendering");
+        assert_eq!(sample["zero_copy_requested"], true);
         assert_eq!(sample["acquire_timeouts"], 3);
         assert_eq!(sample["catch_up_activations"], 2);
         assert_eq!(sample["picture_status_supported"], true);
@@ -675,6 +679,22 @@ fn fatal_surface_error_and_timeout_cannot_trigger_retry() {
         |err, _, _| Err(err),
     );
     assert!(result.unwrap_err().is::<wgpu::SurfaceError>());
+    let mut attempts = 0;
+    let failure = stats.present_once(
+        &window,
+        (),
+        &mut (),
+        |_, _| {
+            attempts += 1;
+            anyhow::bail!(crate::presentation::ZERO_COPY_UNAVAILABLE)
+        },
+        |err, _, _| Err(err),
+    );
+    assert_eq!(
+        failure.unwrap_err().to_string(),
+        crate::presentation::ZERO_COPY_UNAVAILABLE
+    );
+    assert_eq!(attempts, 1);
     for shown in [false, true] {
         stats
             .present_once(
@@ -819,11 +839,13 @@ pub(crate) fn render<T>(
     }
     let instance = platform::instance();
     let requested = (video.width, video.height);
-    let context = video_vulkan::create_for(
+    let zero_copy = window.zero_copy;
+    let mut context = video_vulkan::create_for_output(
         &instance,
         gpu.as_ref(),
         video.codec == evoparseq_core::config::VideoCodec::Av1,
         video.is_10bit(),
+        zero_copy && !video.hdr && !video.full_chroma,
     )?;
     let parent = match attached.unwrap_or_else(|| window.take_parent()) {
         Ok(parent) => parent,
@@ -831,6 +853,26 @@ pub(crate) fn render<T>(
         Err(error) => return Err(error),
     };
     let mut native = wayland::Native::new(window.clone(), requested, Some(parent))?;
+    if zero_copy {
+        let export = context.export_enabled;
+        let unique = Arc::get_mut(&mut context);
+        let stages = direct_blockers(
+            video.hdr || video.full_chroma,
+            export,
+            native.can_attach(),
+            unique.is_some(),
+        );
+        if let Some(stage) = stages.first() {
+            crate::event_log::record(
+                "INFO",
+                "zero_copy_unavailable",
+                serde_json::json!({"stage":stage,"blockers":stages}),
+            );
+            anyhow::bail!(crate::presentation::ZERO_COPY_UNAVAILABLE);
+        } else if let Some(ctx) = unique {
+            ctx.direct = Some(native.connection.clone());
+        }
+    }
     let mut surface = video_surface(&instance, &native, video.hdr)?;
     let mut config = configure_surface(
         &surface,
@@ -868,8 +910,13 @@ pub(crate) fn render<T>(
                 let mut snapshot = queue_snapshot(&window, decoder.decoded, now);
                 decoder.snapshot(&mut snapshot);
                 let catch_ups = snapshot.adaptive_display_catch_up_activations;
+                if zero_copy && snapshot.zero_copy_status.is_none() {
+                    snapshot.zero_copy_status = Some("Starting".into());
+                }
+                let presentation = crate::event_log::enabled()
+                    .then(|| snapshot.zero_copy_label().unwrap_or("Off"));
                 stats.publish(&window, now, snapshot);
-                if crate::event_log::enabled() {
+                if let Some(presentation) = presentation {
                     let mut data = session_sample(&window, extent, native.size, native.source);
                     data["display_index"] = serde_json::json!(window.index);
                     data["wayland"] = native.sample();
@@ -878,6 +925,7 @@ pub(crate) fn render<T>(
                         context.decode_status,
                         context.timeline_sync,
                         decoder.acquire_timeouts,
+                        (zero_copy, presentation),
                     );
                     crate::event_log::record("INFO", "linux_session_sample", data);
                 }
@@ -913,6 +961,13 @@ pub(crate) fn render<T>(
                         surface,
                         &mut native,
                         |surface, native| {
+                            if let Some(shown) =
+                                decoder.present_direct(|b| native.attach_original(b))?
+                            {
+                                return Ok(shown);
+                            }
+                            ensure!(!zero_copy, crate::presentation::ZERO_COPY_UNAVAILABLE);
+                            native.restore_rendering();
                             decoder.present_with(surface, extent, || {
                                 native.before_present(crate::event_log::enabled())
                             })
@@ -1049,8 +1104,14 @@ fn incompatible_video_settings_are_refused_before_starting_a_worker() {
         settings.video.hdr = hdr;
         settings.video.evohevc = evohevc;
         assert!(
-            platform::Session::start(settings, Default::default(), Default::default(), None)
-                .is_err()
+            platform::Session::start(
+                settings,
+                Default::default(),
+                Default::default(),
+                None,
+                false
+            )
+            .is_err()
         );
     }
     assert!(platform::open_release_url("https://example.invalid/fixture").is_err());
@@ -1074,6 +1135,7 @@ fn isolated_linux_missing_adapter_fails_before_network() {
         Default::default(),
         Default::default(),
         Some(missing),
+        false,
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1183,4 +1245,41 @@ fn restart_before_or_during_submission_never_presents_or_acknowledges_the_old_id
     .unwrap_err();
     assert_eq!(error.to_string(), "decoder failure");
     assert!(window.frames.lock().unwrap().report.waiting_for_idr);
+}
+
+fn direct_blockers(
+    unsupported: bool,
+    export: bool,
+    attach: bool,
+    unique: bool,
+) -> Vec<&'static str> {
+    [
+        (unsupported, "unsupported_stream_format"),
+        // Export is deliberately not requested on unsupported formats. Disabled does not imply driver support is missing.
+        (!export, "external_memory_export_disabled"),
+        (!attach, "wayland_surface"),
+        (!unique, "shared_context"),
+    ]
+    .into_iter()
+    .filter_map(|(blocked, stage)| blocked.then_some(stage))
+    .collect()
+}
+#[test]
+fn report_all_direct_output_blockers() {
+    assert!(direct_blockers(false, true, true, true).is_empty());
+    assert_eq!(
+        direct_blockers(false, false, false, false),
+        [
+            "external_memory_export_disabled",
+            "wayland_surface",
+            "shared_context"
+        ]
+    );
+    assert_eq!(
+        direct_blockers(true, false, true, true),
+        [
+            "unsupported_stream_format",
+            "external_memory_export_disabled"
+        ]
+    );
 }

@@ -23,7 +23,7 @@ fn decoder_sample(s: &crate::video_output::Snapshot) -> serde_json::Value {
     "handoff":timing(&t.surface_dispatch),"prepare":timing(&t.presentation_prepare),
     "present_interval":timing(&t.present_interval),"present":timing(&t.present_call)});
     let mut sample = serde_json::json!({
-    "decode_submission":s.decoder_initialized.then_some("complete_picture"),"codec":s.codec,"initialized":s.decoder_initialized,"hardware":s.hardware_decode,
+    "zero_copy_status":s.zero_copy_label(),"decode_submission":s.decoder_initialized.then_some("complete_picture"),"codec":s.codec,"initialized":s.decoder_initialized,"hardware":s.hardware_decode,
     "d3d11_surface":s.d3d11_decoder_surface,"low_latency_accepted":s.low_latency_request_accepted,
     "fallback":s.decoder_fallback.is_some(),"width":s.width,"height":s.height,
     "bit_depth":s.decoded_bit_depth,"matrix":s.color_matrix,"range":s.nominal_range,
@@ -62,6 +62,7 @@ mod tests {
     #[test]
     fn decoder_sample_excludes_private_strings_and_preserves_unknowns() {
         let mut s = crate::video_output::Snapshot {
+            zero_copy_status: Some("Fallback: PrivateUser".into()),
             adapter: Some("PrivateUser".into()),
             decoder_fallback: Some("PrivateUser".into()),
             failure_hresult: Some("PrivateUser".into()),
@@ -82,6 +83,7 @@ mod tests {
         assert_eq!(gap["last_av1_present_gap"]["since_arrival_us"], 7000);
         assert_eq!(sample["refresh_active_at_gap_end"], 0);
         assert!(!sample.to_string().contains("PrivateUser"));
+        assert_eq!(sample["zero_copy_status"], "GPU rendering");
         assert_eq!(sample["fallback"], true);
         assert!(sample["hardware"].is_null());
         for key in ["vpl_submit", "vpl_sync", "audio_wait"] {

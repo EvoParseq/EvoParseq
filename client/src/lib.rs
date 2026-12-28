@@ -9,6 +9,8 @@ mod cloudflare_api;
 #[path = "../../shared/src/codec_initialization.rs"]
 pub mod codec_initialization;
 #[cfg(windows)]
+mod direct_output;
+#[cfg(windows)]
 pub mod hevc_compute;
 #[cfg(windows)]
 mod vpl_decode;
