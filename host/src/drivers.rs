@@ -115,7 +115,20 @@ fn matches_id(ids: &[u16], wanted: &str) -> bool {
         .take_while(|id| !id.is_empty())
         .any(|id| String::from_utf16_lossy(id).eq_ignore_ascii_case(wanted))
 }
-const BUNDLED: &str = "8.1.6.8658";
+const BUNDLED: [u16; 4] = [8, 1, 6, 8658];
+fn parse_version(text: &str) -> Option<[u16; 4]> {
+    let mut fields = text.split('.');
+    let mut v = [0; 4];
+    for field in &mut v {
+        *field = fields.next()?.parse().ok()?;
+    }
+    fields.next().is_none().then_some(v)
+}
+fn current(display: bool, version: Option<&str>) -> bool {
+    version
+        .and_then(parse_version)
+        .is_some_and(|v| v >= BUNDLED && !(display && v == [10, 0, 28000, 2526]))
+}
 
 fn driver_version(key: HKEY) -> Option<String> {
     let mut buf = [0u16; 64];
@@ -159,11 +172,12 @@ fn installed_version(list: &Devices, data: &SP_DEVINFO_DATA) -> Option<String> {
 }
 
 fn refresh(
+    display: bool,
     version: Option<&str>,
     stage: impl FnOnce() -> Result<()>,
     bind: impl FnOnce() -> Result<bool>,
 ) -> Result<bool> {
-    if version == Some(BUNDLED) {
+    if current(display, version) {
         return Ok(false);
     }
     // Windows ranks by hardware match, signature and date before version.
@@ -244,12 +258,21 @@ impl Package {
                 null_mut(),
             ))?;
         }
+        let display = self.hardware == DISPLAY.hardware;
+        let version = installed_version(list, data);
         if !matches_id(&id, self.instance) {
+            // A second device makes the single control interface ambiguous. Only its owner may update it.
+            ensure!(
+                current(display, version.as_deref()),
+                "Shared Rubylight device. Update it with its original installer first."
+            );
             return Ok(false);
         }
         refresh(
-            installed_version(list, data).as_deref(),
+            display,
+            version.as_deref(),
             || {
+                verify(path.parent().context("missing driver directory")?, self.inf)?;
                 // SAFETY: verified, pinned package. Leave signature and publisher policy to Windows.
                 unsafe {
                     check(SetupCopyOEMInfW(
@@ -284,12 +307,11 @@ impl Package {
     fn install(self, folder: &Path) -> Result<bool> {
         let list = self.devices()?;
         let existing = self.existing(&list, None)?;
-        verify(folder, self.inf)?;
         let path = folder.join(self.inf);
-        ensure!(path.is_file(), "Selected driver payload missing");
         if let Some(data) = existing {
             return self.update(&list, &data, &path);
         }
+        verify(folder, self.inf)?;
         let mut data = blank();
         let mut ids = wide(self.hardware);
         ids.push(0);
@@ -402,20 +424,33 @@ mod tests {
             .unwrap();
         }
         assert_eq!(installed_version(&list, &data), None);
-        assert!(!INPUT.update(&list, &data, Path::new("")).unwrap());
+        assert!(INPUT.update(&list, &data, Path::new("")).is_err());
         assert!(INPUT.existing(&list, None).unwrap().is_none());
     }
     #[test]
     fn update_ranks_old_vdd_and_hid_and_preserves_existing_nodes_on_failure() {
-        assert!(!refresh(Some(BUNDLED), || panic!(), || panic!()).unwrap());
+        for version in [
+            "8.1.6.8658",
+            "8.1.6.8669",
+            "8.2.0.0",
+            "9.0.0.0",
+            "10.0.28000.2527",
+        ] {
+            assert!(!refresh(true, Some(version), || panic!(), || panic!()).unwrap());
+        }
+        assert!(current(false, Some("10.0.28000.2526")));
         for v in [
             None,
             Some("7.9.6.8416"),
             Some("10.0.28000.2526"),
-            Some("8.2.0.0"),
+            Some("8.1.6.8657"),
+            Some("8.1.6"),
+            Some("8.1.6.9000.0"),
+            Some("8.1.6.bad"),
         ] {
             let staged = std::cell::Cell::new(false);
             assert!(refresh(
+                true,
                 v,
                 || {
                     staged.set(true);
@@ -424,9 +459,9 @@ mod tests {
                 || Ok(staged.get())
             )
             .unwrap());
-            assert!(!refresh(v, || Ok(()), || Ok(false)).unwrap());
-            assert!(refresh(v, || bail!("approval denied"), || panic!()).is_err());
-            assert!(refresh(v, || Ok(()), || bail!("device removed")).is_err());
+            assert!(!refresh(true, v, || Ok(()), || Ok(false)).unwrap());
+            assert!(refresh(true, v, || bail!("approval denied"), || panic!()).is_err());
+            assert!(refresh(true, v, || Ok(()), || bail!("device removed")).is_err());
         }
     }
     #[test]
