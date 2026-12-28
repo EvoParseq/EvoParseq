@@ -54,6 +54,27 @@ fn vibration(id: u32, event: hid::FeedbackEvent) -> Option<u16> {
     }
     Some(u16::from_le_bytes([event.payload[1], event.payload[3]]))
 }
+fn vhf_feedback(
+    id: u32,
+    reply: Result<[u8; hid::FeedbackEvent::WIRE_SIZE]>,
+) -> Result<Option<u16>> {
+    match reply {
+        Ok(b) => {
+            let event = hid::FeedbackEvent::from_bytes(&b)
+                .ok_or_else(|| anyhow::anyhow!("invalid VHF feedback"))?;
+            Ok(vibration(id, event))
+        }
+        // STATUS_NO_MORE_ENTRIES is the driver's normal empty queue response.
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .and_then(std::io::Error::raw_os_error)
+                == Some(windows_sys::Win32::Foundation::ERROR_NO_MORE_ITEMS as i32) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
 trait Driver {
     fn ready(&self, _id: u32) -> Result<bool> {
         Ok(true)
@@ -80,51 +101,81 @@ impl Driver for Device {
         self.send(hid::IOCTL_SUBMIT_INPUT_STATE, &request(id, pad).to_bytes())
     }
     fn feedback(&self, id: u32, _current: Pad) -> Result<Option<u16>> {
-        let bytes = self
-            .call::<{ hid::FeedbackEvent::WIRE_SIZE }>(
+        vhf_feedback(
+            id,
+            self.call::<{ hid::FeedbackEvent::WIRE_SIZE }>(
                 hid::IOCTL_POLL_FEEDBACK,
                 &hid::ControllerIdRequest::new(id).to_bytes(),
-            )
-            .ok();
-        Ok(bytes.and_then(|b| vibration(id, hid::FeedbackEvent::from_bytes(&b)?)))
+            ),
+        )
     }
 }
 #[derive(Default)]
 struct Slots {
+    retry: [Option<Instant>; 4],
     starting: [bool; 4],
     active: Pads,
     motors: Motors,
 }
 impl Slots {
     fn sync(&mut self, driver: &impl Driver, next: Pads) -> Result<()> {
+        let mut failed = false;
         for (i, pad) in next.into_iter().enumerate() {
-            let id = i as u32;
-            if let Some(value) = pad {
-                if self.active[i].is_none() {
-                    if !self.starting[i] {
-                        driver.create(id)?;
-                        self.starting[i] = true;
-                    }
-                    if !driver.ready(id)? {
-                        continue;
-                    }
-                    self.starting[i] = false;
-                    log::info!(target:crate::diagnostics::TARGET,"gamepad_slot={id} state=connected");
-                }
-                if self.active[i] != pad {
-                    driver.submit(id, value)?;
-                    self.active[i] = pad;
-                }
-                if let Some(feedback) = driver.feedback(id, value)? {
-                    self.motors[i] = feedback;
-                }
-            } else if self.active[i].is_some() || self.starting[i] {
-                self.starting[i] = false;
-                driver.destroy(id)?;
-                log::info!(target:crate::diagnostics::TARGET,"gamepad_slot={id} state=disconnected");
-                self.active[i] = None;
-                self.motors[i] = 0;
+            if pad.is_none() {
+                self.retry[i] = None;
             }
+            if self.retry[i].is_some_and(|retry| Instant::now() < retry) {
+                continue;
+            }
+            if self.sync_one(driver, i, pad).is_err() {
+                log::warn!(target:crate::diagnostics::TARGET,"gamepad_slot={i} state=failed");
+                self.motors[i] = 0;
+                failed = true;
+                // Keep healthy peers live when one backend fails. The shared
+                // VHF handle must close if a previously plugged pad cannot be removed.
+                if self.active[i].is_some() || self.starting[i] {
+                    driver.destroy(i as u32)?;
+                }
+                self.active[i] = None;
+                self.starting[i] = false;
+                self.retry[i] = Some(Instant::now() + Duration::from_secs(3));
+            } else {
+                self.retry[i] = None;
+            }
+        }
+        ensure!(
+            !failed || self.active.iter().any(Option::is_some) || self.starting.contains(&true),
+            "all controller backends unavailable"
+        );
+        Ok(())
+    }
+    fn sync_one(&mut self, driver: &impl Driver, i: usize, pad: Option<Pad>) -> Result<()> {
+        let id = i as u32;
+        if let Some(value) = pad {
+            if self.active[i].is_none() {
+                if !self.starting[i] {
+                    driver.create(id)?;
+                    self.starting[i] = true;
+                }
+                if !driver.ready(id)? {
+                    return Ok(());
+                }
+                log::info!(target:crate::diagnostics::TARGET,"gamepad_slot={id} state=connected");
+            }
+            if self.active[i] != pad {
+                driver.submit(id, value)?;
+                self.active[i] = pad;
+                self.starting[i] = false;
+            }
+            if let Some(feedback) = driver.feedback(id, value)? {
+                self.motors[i] = feedback;
+            }
+        } else if self.active[i].is_some() || self.starting[i] {
+            self.starting[i] = false;
+            driver.destroy(id)?;
+            log::info!(target:crate::diagnostics::TARGET,"gamepad_slot={id} state=disconnected");
+            self.active[i] = None;
+            self.motors[i] = 0;
         }
         Ok(())
     }
@@ -257,6 +308,23 @@ mod tests {
                 ),
             ))
         }
+    }
+    #[test]
+    fn feedback_distinguishes_empty_queue_from_device_loss() {
+        use windows_sys::Win32::Foundation::{ERROR_DEVICE_NOT_CONNECTED, ERROR_NO_MORE_ITEMS};
+        let os = |code: u32| Err(std::io::Error::from_raw_os_error(code as i32).into());
+        assert_eq!(vhf_feedback(2, os(ERROR_NO_MORE_ITEMS)).unwrap(), None);
+        assert!(vhf_feedback(2, os(ERROR_DEVICE_NOT_CONNECTED)).is_err());
+        let reply = hid::FeedbackEvent::new(
+            2,
+            hid::FeedbackType::XboxRumble,
+            &[0, 12, 0, 34, 0, 0, 0, 0],
+        )
+        .to_bytes();
+        assert_eq!(
+            vhf_feedback(2, Ok(reply)).unwrap(),
+            Some(u16::from_le_bytes([12, 34]))
+        );
     }
     #[test]
     fn worker_refreshes_and_releases_without_physical_hardware() {
