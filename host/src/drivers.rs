@@ -109,7 +109,7 @@ fn check_packages(
     for package in PACKAGES {
         let outcome = run(package);
         if quiet {
-            incomplete |= matches!(outcome, Err(_) | Ok(Install::Local(true)));
+            incomplete |= matches!(outcome, Err(_) | Ok(Install::RestartRequired));
         } else if let Some(text) = package.notice(outcome) {
             notify(&text);
         }
@@ -159,7 +159,8 @@ fn matches_id(ids: &[u16], wanted: &str) -> bool {
 }
 #[derive(Debug, PartialEq, Eq)]
 enum Install {
-    Local(bool),
+    Active,
+    RestartRequired,
     Shared,
 }
 fn shared_device(display: bool, version: Option<&str>, started: bool) -> Result<Install> {
@@ -310,8 +311,8 @@ impl Package {
 
     fn notice(self, outcome: Result<Install>) -> Option<String> {
         match outcome {
-            Ok(Install::Local(false)) => None,
-            Ok(Install::Local(true)) => {
+            Ok(Install::Active) => None,
+            Ok(Install::RestartRequired) => {
                 Some("Windows requires a restart to finish driver installation.".into())
             }
             Ok(Install::Shared) => Some(format!(
@@ -332,14 +333,16 @@ impl Package {
         reboot: bool,
         read: impl FnOnce() -> Option<String>,
     ) -> Result<Install> {
-        if !reboot {
-            let active = read().context("Windows did not report the active driver version")?;
-            ensure!(
-                current(self.hardware == DISPLAY.hardware, Some(&active)),
-                "Windows retained an older driver. Check the device in Device Manager."
-            );
+        if reboot {
+            // The final binding is checked by verify_after_restart, never report Active yet.
+            return Ok(Install::RestartRequired);
         }
-        Ok(Install::Local(reboot))
+        let active = read().context("Windows did not report the active driver version")?;
+        ensure!(
+            current(self.hardware == DISPLAY.hardware, Some(&active)),
+            "Windows retained an older driver. Check the device in Device Manager."
+        );
+        Ok(Install::Active)
     }
 
     fn devices(self) -> Result<Devices> {
@@ -515,10 +518,7 @@ impl Package {
                 return Err(error.into());
             }
         }
-        if reboot != 0 {
-            return Ok(Install::Local(true));
-        }
-        self.confirm_update(false, || installed_version(&list, &data))
+        self.confirm_update(reboot != 0, || installed_version(&list, &data))
     }
 }
 // A reboot may have been required after SetupAPI returned. Recheck at every
@@ -653,6 +653,7 @@ mod tests {
             let restart = package
                 .confirm_update(true, || panic!("version is not final until reboot"))
                 .unwrap();
+            assert_eq!(restart, Install::RestartRequired);
             assert!(package.notice(Ok(restart)).unwrap().contains("restart"));
             let shared = package.notice(Ok(Install::Shared)).unwrap();
             assert!(shared.contains(package.name));
@@ -661,7 +662,7 @@ mod tests {
                 let result = package
                     .confirm_update(false, || Some(version.into()))
                     .unwrap();
-                assert_eq!(result, Install::Local(false));
+                assert_eq!(result, Install::Active);
                 assert_eq!(package.notice(Ok(result)), None);
             }
             for version in [None, Some("7.9.6.8416"), Some("8.1.6.8657"), Some("bad")] {
@@ -859,7 +860,7 @@ mod tests {
                         if (p.instance == DISPLAY.instance) == first {
                             bail!("approval denied")
                         }
-                        Ok(Install::Local(false))
+                        Ok(Install::Active)
                     },
                     |text| messages.push(text.to_owned()),
                 );
@@ -874,8 +875,8 @@ mod tests {
             }
         }
         assert!(check_packages(true, |_| Ok(Install::Shared), |_| panic!()).is_ok());
-        assert!(check_packages(true, |_| Ok(Install::Local(true)), |_| panic!()).is_err());
-        assert!(check_packages(false, |_| Ok(Install::Local(false)), |_| panic!()).is_ok());
+        assert!(check_packages(true, |_| Ok(Install::RestartRequired), |_| panic!()).is_err());
+        assert!(check_packages(false, |_| Ok(Install::Active), |_| panic!()).is_ok());
     }
     #[test]
     fn exact_hardware_and_verified_payload_only() {

@@ -181,9 +181,11 @@ foreach($action in $execute) { Add-Row InstallExecuteSequence $action }
 # Interactive installs run on the installing desktop after ExecuteAction.
 # Lower UI levels use a commit-only, non-interactive action. A policy denial
 # must not roll back a committed host or display a dialog in session zero.
-Add-Row CustomAction @('CheckDrivers',66,'InstallerActions','installer driver-prompt',$null)
+# msidbCustomActionTypeContinue logs a declined elevation without failing host setup.
+$continueOnError=64
+Add-Row CustomAction @('CheckDrivers',(2+$continueOnError),'InstallerActions','installer driver-prompt',$null)
 Add-Row InstallUISequence @('CheckDrivers','UILevel = 5 AND NOT REMOVE',1310)
-Add-Row CustomAction @('CheckDriversQuiet',($commit+64),'InstallerActions','installer drivers-quiet',$null)
+Add-Row CustomAction @('CheckDriversQuiet',($commit+$continueOnError),'InstallerActions','installer drivers-quiet',$null)
 Add-Row InstallExecuteSequence @('CheckDriversQuiet','UILevel < 5 AND NOT REMOVE AND NOT UPGRADINGPRODUCTCODE',6520)
 foreach($action in @(@('FindRelatedProducts',$null,25),@('LaunchConditions',$null,100),@('CostInitialize',$null,800),@('FileCost',$null,900),@('CostFinalize',$null,1000),@('MaintenanceDialog','Installed',1250),@('SetupDialog','NOT Installed',1260),@('ExecuteAction',$null,1300),@('CompleteDialog',$null,-1))) { Add-Row InstallUISequence $action }
 Add-Row TextStyle @('DefaultFont','Segoe UI',9,$null,$null)
