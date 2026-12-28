@@ -371,12 +371,8 @@ mod tests {
             assert_eq!(free(ctx, &mut out), MFX_ERR_INVALID_HANDLE);
         }
     }
-    #[test]
-    fn submitted_texture_is_leased_until_presenter_release() -> Result<()> {
+    fn warp() -> Result<ID3D11Device> {
         use windows::Win32::{Foundation::HMODULE, Graphics::Direct3D::D3D_DRIVER_TYPE_WARP};
-        unsafe extern "C" fn done(_: mfxSession, _: mfxSyncPoint, _: u32) -> mfxStatus {
-            MFX_ERR_NONE
-        }
         // WARP supplies actual COM lifetimes, without pretending to support hardware decode.
         let mut device = None;
         unsafe {
@@ -391,17 +387,90 @@ mod tests {
                 None,
                 None,
             )?;
-            let device = device.context("WARP device")?;
-            let req = request();
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: 16,
-                Height: 16,
-                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                MiscFlags: 0,
-                ..descriptor(&req)?
-            };
-            let pool = Pool::create(&device, desc, &req, done)?;
+            device.context("WARP device")
+        }
+    }
+    unsafe fn test_pool(device: &ID3D11Device) -> Result<Pool> {
+        unsafe extern "C" fn done(_: mfxSession, _: mfxSyncPoint, _: u32) -> mfxStatus {
+            MFX_ERR_NONE
+        }
+        let req = request();
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: 16,
+            Height: 16,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            MiscFlags: 0,
+            ..descriptor(&req)?
+        };
+        Pool::create(device, desc, &req, done)
+    }
+    #[test]
+    fn unavailable_allocator_preserves_startup_sample_and_never_submits() -> Result<()> {
+        let device = warp()?;
+        let mut decoder = super::super::tests::fixture(Codec::Av1);
+        let idr = [0x12, 0, 0x0a, 1, 1];
+        unsafe {
+            assert!(decoder.prepare_direct(&device, &[]).is_err());
+            let err = decoder.prepare_direct(&device, &idr).unwrap_err();
+            assert!(err.to_string().contains("missing dispatcher"));
+        }
+        assert_eq!(idr, [0x12, 0, 0x0a, 1, 1]);
+        assert!(!decoder.initialized);
+        assert!(decoder.direct_target().is_none());
+        assert_eq!(decoder.pending_pictures, 0);
+        Ok(())
+    }
+    #[test]
+    fn external_decode_delivers_the_original_target_and_rejects_offset_crops() -> Result<()> {
+        unsafe extern "C" fn output(
+            _: mfxSession,
+            _: *mut mfxBitstream,
+            work: *mut mfxFrameSurface1,
+            frame: *mut *mut mfxFrameSurface1,
+            sync: *mut mfxSyncPoint,
+        ) -> mfxStatus {
+            if work.is_null() {
+                return MFX_ERR_NULL_PTR;
+            }
+            *frame = work;
+            *sync = std::ptr::dangling_mut();
+            MFX_ERR_NONE
+        }
+        let device = warp()?;
+        let mut decoder = super::super::tests::fixture(Codec::H264);
+        decoder.api.decode = output;
+        decoder.initialized = true;
+        unsafe {
+            decoder.external = Some(test_pool(&device)?);
+            let original = decoder.direct_target().unwrap().as_raw();
+            let work = decoder.external.as_ref().unwrap().work()?;
+            (*work).Info.__bindgen_anon_1.__bindgen_anon_1.CropW = 16;
+            (*work).Info.__bindgen_anon_1.__bindgen_anon_1.CropH = 16;
+            let mut received = None;
+            decoder.decode(&[1; 64], |texture, w, h, lease| {
+                assert_eq!((texture.as_raw(), w, h), (original, 16, 16));
+                received = Some(lease);
+                Ok(())
+            })?;
+            assert!(received.is_some());
+            assert_ne!(decoder.external.as_ref().unwrap().work()?, work);
+            drop(received);
+            (*work).Info.__bindgen_anon_1.__bindgen_anon_1.CropX = 1;
+            let e = decoder
+                .decode(&[2; 64], |_, _, _, _| {
+                    panic!("offset crop must not be submitted")
+                })
+                .unwrap_err();
+            assert!(e.to_string().contains("crop origin"));
+        }
+        Ok(())
+    }
+    #[test]
+    fn submitted_texture_is_leased_until_presenter_release() -> Result<()> {
+        let device = warp()?;
+        unsafe {
+            let pool = test_pool(&device)?;
             let first = pool.work()?;
             assert!(pool.finish(null_mut(), first, null_mut()).is_err());
             let sync = std::ptr::dangling_mut();

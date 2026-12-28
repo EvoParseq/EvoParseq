@@ -445,6 +445,35 @@ mod tests {
         COUNTS.with(|v| v.set((v.get().0, v.get().1 + 1, (*b).DataLength as usize)));
         MFX_ERR_MORE_DATA
     }
+    pub(super) fn fixture(codec: Codec) -> Decoder {
+        let api = Api {
+            load,
+            unload,
+            config,
+            filter,
+            create,
+            close,
+            header,
+            query,
+            init,
+            decode,
+            _library: None,
+        };
+        Decoder {
+            api,
+            session: std::ptr::dangling_mut(),
+            loader: std::ptr::dangling_mut(),
+            codec,
+            buffer: vec![],
+            tiles: Default::default(),
+            group_reported: false,
+            initialized: false,
+            external: None,
+            timings: None,
+            pending_pictures: 0,
+            damaged: 0,
+        }
+    }
     #[test]
     fn headers_use_selected_codec_and_keep_input_aligned() {
         for (codec, id) in [
@@ -452,33 +481,7 @@ mod tests {
             (Codec::Hevc, MFX_CODEC_HEVC),
             (Codec::Av1, MFX_CODEC_AV1),
         ] {
-            let api = Api {
-                load,
-                unload,
-                config,
-                filter,
-                create,
-                close,
-                header,
-                query,
-                init,
-                decode,
-                _library: None,
-            };
-            let mut d = Decoder {
-                api,
-                session: std::ptr::dangling_mut(),
-                loader: std::ptr::dangling_mut(),
-                codec,
-                buffer: vec![],
-                tiles: Default::default(),
-                group_reported: false,
-                initialized: false,
-                external: None,
-                timings: None,
-                pending_pictures: 0,
-                damaged: 0,
-            };
+            let mut d = fixture(codec);
             unsafe {
                 assert!(d.decode(&[], |_, _, _, _| Ok(())).is_err());
                 for n in [65, 4, 256] {
