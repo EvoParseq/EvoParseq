@@ -58,16 +58,23 @@ pub(super) fn status() -> Result<()> {
         let list = p.devices()?;
         let data = match p.existing(&list, None)? {
             Existing::Private(data) | Existing::Shared(data) => data,
-            Existing::Missing => return Ok(false),
+            Existing::Missing => return Ok("missing"),
         };
-        Ok(p.check_shared(&list, &data).is_ok())
+        p.node_state(&list, &data)
+            .map(|(state, _)| state)
+            .map_err(|(operation, code)| anyhow::anyhow!("{operation} ({code})"))
     })
 }
 
-fn driver_readiness(mut ready: impl FnMut(Package) -> Result<bool>) -> Result<()> {
-    let display = ready(DISPLAY).unwrap_or(false);
-    let hid = ready(INPUT).unwrap_or(false);
-    ensure!(display && hid,"Driver readiness not confirmed (display={display}, hid={hid}). Check Windows policy and run Repair or restart.");
+fn driver_readiness(mut ready: impl FnMut(Package) -> Result<&'static str>) -> Result<()> {
+    let report = |result: Result<&'static str>| match result {
+        Ok(state) => state.to_owned(),
+        Err(error) => format!("query failed ({error})"),
+    };
+    let display = report(ready(DISPLAY));
+    let hid = report(ready(INPUT));
+    ensure!(display=="current" && hid=="current",
+        "Driver readiness not confirmed (display={display}, hid={hid}). Check Windows policy and run Repair or restart.");
     Ok(())
 }
 
@@ -285,21 +292,26 @@ impl Package {
         }
         let list = Devices(handle);
         let mut data = blank();
-        let mut flags = 0;
-        let mut problem = 0;
         let instance = wide(self.instance);
-        // SAFETY: the instance string and output structures live through both calls.
+        // SAFETY: the instance string and device data live through the call.
         unsafe {
             if SetupDiOpenDeviceInfoW(list.0, instance.as_ptr(), null_mut(), 0, &mut data) == 0 {
                 return Err(("open_device", GetLastError()));
             }
+        }
+        self.node_state(&list, &data)
+    }
+    fn node_state(self, list: &Devices, data: &SP_DEVINFO_DATA) -> StartupCheck {
+        let (mut flags, mut problem) = (0, 0);
+        // SAFETY: list owns this devnode and both outputs are writable.
+        unsafe {
             let status = CM_Get_DevNode_Status(&mut flags, &mut problem, data.DevInst, 0);
             if status != CR_SUCCESS {
                 return Err(("devnode_status", status));
             }
         }
         Ok(self.health(
-            installed_version(&list, &data).as_deref(),
+            installed_version(list, data).as_deref(),
             flags & DN_STARTED != 0,
         ))
     }
@@ -821,8 +833,8 @@ mod tests {
     }
     #[test]
     fn silent_deployment_requires_both_drivers_to_be_confirmed() {
-        for display in [false, true] {
-            for hid in [false, true] {
+        for display in ["current", "missing", "not_started", "unknown", "older"] {
+            for hid in ["current", "missing", "not_started", "unknown", "older"] {
                 let mut queried = Vec::new();
                 let result = driver_readiness(|p| {
                     queried.push(p.instance);
@@ -833,7 +845,7 @@ mod tests {
                     })
                 });
                 assert_eq!(queried, [DISPLAY.instance, INPUT.instance]);
-                assert_eq!(result.is_ok(), display && hid);
+                assert_eq!(result.is_ok(), display == "current" && hid == "current");
                 if let Err(error) = result {
                     assert!(error
                         .to_string()
@@ -841,7 +853,17 @@ mod tests {
                 }
             }
         }
-        assert!(driver_readiness(|_| bail!("query failed")).is_err());
+        let error = driver_readiness(|p| {
+            if p.instance == DISPLAY.instance {
+                bail!("denied")
+            } else {
+                Ok("current")
+            }
+        })
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("display=query failed (denied), hid=current"));
     }
     #[test]
     fn repair_requires_positive_evidence_of_a_missing_driver() {
