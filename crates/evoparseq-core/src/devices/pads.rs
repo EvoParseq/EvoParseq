@@ -131,10 +131,11 @@ impl Slots {
                 log::warn!(target:crate::diagnostics::TARGET,"gamepad_slot={i} state=failed");
                 self.motors[i] = 0;
                 failed = true;
-                // Keep healthy peers live when one backend fails. The shared
-                // VHF handle must close if a previously plugged pad cannot be removed.
-                if self.active[i].is_some() || self.starting[i] {
-                    driver.destroy(i as u32)?;
+                // The router drops this slot's owning handle even if the IOCTL fails.
+                if (self.active[i].is_some() || self.starting[i])
+                    && driver.destroy(i as u32).is_err()
+                {
+                    log::warn!(target:crate::diagnostics::TARGET,"gamepad_slot={i} cleanup=handle_close");
                 }
                 self.active[i] = None;
                 self.starting[i] = false;
@@ -172,10 +173,10 @@ impl Slots {
             }
         } else if self.active[i].is_some() || self.starting[i] {
             self.starting[i] = false;
-            driver.destroy(id)?;
-            log::info!(target:crate::diagnostics::TARGET,"gamepad_slot={id} state=disconnected");
             self.active[i] = None;
             self.motors[i] = 0;
+            driver.destroy(id)?;
+            log::info!(target:crate::diagnostics::TARGET,"gamepad_slot={id} state=disconnected");
         }
         Ok(())
     }
@@ -250,7 +251,7 @@ pub(crate) struct Worker {
 }
 impl Worker {
     pub fn start() -> Option<Self> {
-        Self::spawn(|| open().map(native::Router::new))
+        Self::spawn(|| Ok(native::router()))
     }
     fn spawn<D: Driver + 'static>(
         connect: impl Fn() -> Result<D> + Send + 'static,

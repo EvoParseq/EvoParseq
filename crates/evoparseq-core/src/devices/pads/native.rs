@@ -163,7 +163,7 @@ trait Native: Sized {
     fn read(&self) -> Result<u16>;
 }
 
-pub(super) struct Xbox {
+struct Xbox {
     // Drop the plug handle before destroying the software node.
     device: Option<Device>,
     node: Node,
@@ -245,31 +245,38 @@ impl Native for Xbox {
 }
 
 // One backend per slot. Never plug both representations of the same controller.
-pub(super) struct Router<D, N = Xbox> {
-    legacy: D,
-    vhf_mask: std::cell::Cell<u8>,
+pub(super) fn router() -> impl Driver {
+    Router::<_, Xbox, _>::new(super::open)
+}
+struct Router<D, N, F> {
+    open: F,
+    legacy: RefCell<[Option<D>; 4]>,
     slots: RefCell<[Option<N>; 4]>,
 }
-
-impl Router<Device, Xbox> {
-    pub(super) fn new(legacy: Device) -> Self {
+impl<D: Driver, N: Native, F: Fn() -> Result<D>> Router<D, N, F> {
+    fn new(open: F) -> Self {
         Self {
-            legacy,
-            vhf_mask: Default::default(),
+            open,
+            legacy: RefCell::default(),
             slots: RefCell::default(),
         }
     }
-}
-impl<D: Driver, N: Native> Router<D, N> {
     fn fallback(&self, id: u32, reason: &str) -> Result<()> {
         self.slots.borrow_mut()[id as usize] = None;
         log::warn!(target:crate::diagnostics::TARGET,"gamepad_slot={id} backend=vhf reason={reason}");
-        self.legacy.create(id)?;
-        self.vhf_mask.set(self.vhf_mask.get() | (1 << id));
+        // Cleanup is per owning file object. Never share a handle between players.
+        let dev = (self.open)()?;
+        dev.create(id)?;
+        self.legacy.borrow_mut()[id as usize] = Some(dev);
         Ok(())
     }
+    fn vhf(&self, id: u32) -> Result<std::cell::Ref<'_, D>> {
+        std::cell::Ref::filter_map(self.legacy.borrow(), |pads| pads[id as usize].as_ref())
+            .ok()
+            .context("missing HID pad")
+    }
 }
-impl<D: Driver, N: Native> Driver for Router<D, N> {
+impl<D: Driver, N: Native, F: Fn() -> Result<D>> Driver for Router<D, N, F> {
     fn create(&self, id: u32) -> Result<()> {
         match N::start(id as u8) {
             Ok(device) => {
@@ -295,9 +302,8 @@ impl<D: Driver, N: Native> Driver for Router<D, N> {
     }
     fn destroy(&self, id: u32) -> Result<()> {
         self.slots.borrow_mut()[id as usize] = None;
-        if self.vhf_mask.get() & (1 << id) != 0 {
-            self.legacy.destroy(id)?;
-            self.vhf_mask.set(self.vhf_mask.get() & !(1 << id));
+        if let Some(dev) = self.legacy.borrow_mut()[id as usize].take() {
+            dev.destroy(id)?;
         }
         Ok(())
     }
@@ -310,7 +316,7 @@ impl<D: Driver, N: Native> Driver for Router<D, N> {
             Some(Err(_)) => self.fallback(id, "submit")?,
             None => {}
         }
-        self.legacy.submit(id, pad)
+        self.vhf(id)?.submit(id, pad)
     }
     fn feedback(&self, id: u32, current: Pad) -> Result<Option<u16>> {
         let native = self.slots.borrow()[id as usize].as_ref().map(Native::read);
@@ -318,10 +324,10 @@ impl<D: Driver, N: Native> Driver for Router<D, N> {
             Some(Ok(level)) => Ok(Some(level)),
             Some(Err(_)) => {
                 self.fallback(id, "feedback")?;
-                self.legacy.submit(id, current)?;
+                self.vhf(id)?.submit(id, current)?;
                 Ok(Some(0))
             }
-            None => self.legacy.feedback(id, current),
+            None => self.vhf(id)?.feedback(id, current),
         }
     }
 }
@@ -452,8 +458,8 @@ mod tests {
         }
     }
 
-    #[derive(Default)]
-    struct Legacy(RefCell<Vec<(u32, u16)>>);
+    #[derive(Default, Clone)]
+    struct Legacy(std::rc::Rc<RefCell<Vec<(u32, u16)>>>);
     impl Driver for Legacy {
         fn create(&self, id: u32) -> Result<()> {
             self.0.borrow_mut().push((id, 1));
@@ -461,6 +467,7 @@ mod tests {
         }
         fn destroy(&self, id: u32) -> Result<()> {
             self.0.borrow_mut().push((id, 0));
+            ensure!(id != 0, "fixture destroy failed");
             Ok(())
         }
         fn submit(&self, id: u32, pad: Pad) -> Result<()> {
@@ -502,11 +509,8 @@ mod tests {
     }
     #[test]
     fn broken_fallback_releases_only_that_slot_and_does_not_skip_the_next() {
-        let router: Router<Legacy, TestPad> = Router {
-            legacy: Legacy::default(),
-            vhf_mask: Default::default(),
-            slots: RefCell::default(),
-        };
+        let legacy = Legacy::default();
+        let router = Router::<_, TestPad, _>::new(|| Ok(legacy.clone()));
         let mut slots = Slots::default();
         let mut pads = [None; 4];
         pads[0] = Some(Pad {
@@ -523,20 +527,18 @@ mod tests {
         slots.sync(&router, pads).unwrap();
         assert_eq!(slots.motors, [0, 11, 0, 0]);
         assert!(slots.retry[0].is_some());
-        assert_eq!(router.vhf_mask.get(), 2);
+        assert!(router.legacy.borrow()[0].is_none());
+        assert!(router.legacy.borrow()[1].is_some());
         slots.sync(&router, pads).unwrap();
-        assert_eq!(*router.legacy.0.borrow(), [(0, 1), (0, 0), (1, 1), (1, 11)]);
+        assert_eq!(*legacy.0.borrow(), [(0, 1), (0, 0), (1, 1), (1, 11)]);
         slots.sync(&router, [None; 4]).unwrap();
-        assert_eq!(router.vhf_mask.get(), 0);
+        assert!(router.legacy.borrow().iter().all(Option::is_none));
         assert!(slots.retry[0].is_none());
     }
     #[test]
     fn failed_feedback_stops_rumble_and_reapplies_the_current_state_once() {
-        let router: Router<Legacy, TestPad> = Router {
-            legacy: Legacy::default(),
-            vhf_mask: Default::default(),
-            slots: RefCell::default(),
-        };
+        let legacy = Legacy::default();
+        let router = Router::<_, TestPad, _>::new(|| Ok(legacy.clone()));
         let mut slots = Slots::default();
         let mut pads = [None; 4];
         pads[0] = Some(Pad {
@@ -551,15 +553,12 @@ mod tests {
         assert_eq!(slots.motors[0], 0);
         slots.sync(&router, pads).unwrap();
         assert_eq!(slots.motors[0], 10);
-        assert_eq!(*router.legacy.0.borrow(), [(0, 1), (0, 99)]);
+        assert_eq!(*legacy.0.borrow(), [(0, 1), (0, 99)]);
     }
     #[test]
     fn async_slots_are_isolated_and_never_replay_an_old_snapshot() {
-        let router: Router<Legacy, TestPad> = Router {
-            legacy: Legacy::default(),
-            vhf_mask: Default::default(),
-            slots: RefCell::default(),
-        };
+        let legacy = Legacy::default();
+        let router = Router::<_, TestPad, _>::new(|| Ok(legacy.clone()));
         let mut slots = Slots::default();
         let mut pads = [Some(Pad {
             buttons: 32,
@@ -573,7 +572,7 @@ mod tests {
         slots.sync(&router, [None; 4]).unwrap();
         assert_eq!(slots.motors, [0; 4]);
         assert_eq!(
-            *router.legacy.0.borrow(),
+            *legacy.0.borrow(),
             [
                 (1, 1),
                 (1, 32),
