@@ -589,6 +589,9 @@ fn broker(handle: SERVICE_STATUS_HANDLE) -> Result<()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(wake.0 as usize);
     let result: Result<()> = (|| {
         report(handle, SERVICE_RUNNING, ERROR_SUCCESS)?;
+        if let Some(folder) = executable.parent() {
+            super::drivers::verify_after_restart(folder);
+        }
 
         let tray_exe = executable.with_file_name("evoparseq-host-tray.exe");
         let mut worker: Option<Child> = None;

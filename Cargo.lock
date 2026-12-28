@@ -2013,12 +2013,12 @@ dependencies = [
 [[package]]
 name = "rubylight-vdisplay-proto"
 version = "0.1.0"
-source = "git+https://github.com/RamazanKara/Rubylight?rev=0e4c6cef33a0766dc0a81ca4b2eb56b39c9fac3c#0e4c6cef33a0766dc0a81ca4b2eb56b39c9fac3c"
+source = "git+https://github.com/RamazanKara/Rubylight?rev=16f67e120b7915c6653bb2445a043888a3f6f76c#16f67e120b7915c6653bb2445a043888a3f6f76c"
 
 [[package]]
 name = "rubylight-vgamepad-proto"
 version = "0.1.0"
-source = "git+https://github.com/RamazanKara/Rubylight?rev=0e4c6cef33a0766dc0a81ca4b2eb56b39c9fac3c#0e4c6cef33a0766dc0a81ca4b2eb56b39c9fac3c"
+source = "git+https://github.com/RamazanKara/Rubylight?rev=16f67e120b7915c6653bb2445a043888a3f6f76c#16f67e120b7915c6653bb2445a043888a3f6f76c"
 
 [[package]]
 name = "rustc-hash"

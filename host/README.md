@@ -192,9 +192,13 @@ timeout release held keys/buttons. Failed devices are released and may reopen
 on fresh snapshots after a bounded retry delay. Short best-effort taps are not
 guaranteed delivery. HID relative uses foreground camera input. See [session controls](../docs/native-session-controls.md).
 
-## Optional signed drivers
+## Automatic signed driver setup
 
-Select Rubylight HID for remote keyboard and mouse. Select Rubylight virtual display for headless use or a session monitor (Windows 11 23H2 or later). Both choices start unchecked on a new install. Windows may require administrator and publisher approval after host setup. Declining leaves the host installed. No publisher certificates are imported. Existing driver installations are preserved. Windows manages the shared driver store. Uninstall removes only the private device instances created for EvoParseq.
+Install, upgrade and Repair check Rubylight HID (keyboard, mouse and controllers) and virtual display (Windows 11 23H2 or later). Setup installs missing devices and updates older EvoParseq drivers. Equal or newer versions stay in place. The former display package identified as 10.0.28000.2526 predates 8.1.6. Windows ranks compatible packages. An unreadable version blocks replacement. Devices owned by other installers are checked for compatibility and left under their original management.
+
+For silent deployments, run `evoparseq-host.exe installer driver-status` after setup and any required restart. Exit code 0 confirms both devices are started and current. A nonzero code means readiness could not be confirmed. MSI success alone confirms host installation only.
+
+Windows may request administrator or publisher approval. No certificates are imported. If policy blocks a driver or silent setup cannot obtain approval, the host remains installed. Run interactive Repair and check Device Manager before relying on remote input or virtual displays. The host worker runs as SYSTEM in the interactive session. The input driver restricts control to privileged processes. Windows manages the shared driver store. Uninstall removes only the private device instances created for EvoParseq.
 
 Automatic mode prefers an available physical target compatible with the selected encoder. It tries a session virtual display if there is no such target or repeated capture timeouts prevent the first desktop frame for two seconds. EvoHEVC requires an NVIDIA adapter. Selecting Physical explicitly disables this fallback. Each session virtual display receives the selected render adapter, resolution and refresh rate. Its owner sends a heartbeat and removes it on disconnect. See [capture trade-offs](../docs/EVOPARSEQ_MEDIA_VDD_AUDIT.md).
 
@@ -478,4 +482,4 @@ The compact tray menu contains Settings, the product version, connection status,
 
 ### Virtual display color mode
 
-For each session-owned display, the host requests Windows HDR only for an HDR stream. SDR, including 10-bit SDR, turns HDR off on that target. The host checks the DXGI output color space before starting capture. Physical display settings are left unchanged. The signed Rubylight 7.9.6 driver always advertises HDR capability in its EDID, so Windows can still show the HDR switch when SDR is active.
+For each session-owned display, the host requests Windows HDR only for an HDR stream. SDR, including 10-bit SDR, turns HDR off on that target. The host checks the DXGI output color space before starting capture. Physical display settings are left unchanged. The signed Rubylight 8.1.6 driver always advertises HDR capability in its EDID, so Windows can still show the HDR switch when SDR is active.
