@@ -3,7 +3,7 @@ use super::{
     Connection, Dispatch, GlobalListContents, Native, QueueHandle, WEnum, delegate_noop,
     registry_queue_init, wl_registry,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use wayland_protocols::wp::{
     color_management::v1::client::{
         wp_color_management_surface_v1 as surface, wp_color_manager_v1 as cm,
@@ -126,6 +126,13 @@ impl Drop for Description {
     }
 }
 
+fn log_hdr(reason: &'static str, caps: &Caps) {
+    crate::event_log::record(
+        "WARN",
+        "wayland_hdr_unavailable",
+        serde_json::json!({"reason":reason,"parametric":caps.parametric,"perceptual":caps.perceptual,"pq":caps.pq,"bt2020":caps.bt2020,"limited":caps.limited,"cause":caps.failure}),
+    );
+}
 pub(crate) fn configure(native: &Native) -> Result<Description> {
     configure_surface(&native.connection, &native.handles.surface)
 }
@@ -137,12 +144,24 @@ fn configure_surface(
     let (globals, mut queue) = registry_queue_init::<Caps>(connection)?;
     let q = queue.handle();
     let mut caps = Caps::default();
-    let manager: cm::WpColorManagerV1 = globals.bind(&q, 1..=1, ())?;
+    let manager: cm::WpColorManagerV1 = globals
+        .bind(&q, 1..=1, ())
+        .inspect_err(|_| log_hdr("color_management_missing", &caps))
+        .context("Wayland color management is unavailable")?;
     let result = (|| {
-        let representation: rep::WpColorRepresentationManagerV1 = globals.bind(&q, 1..=1, ())?;
+        let representation: rep::WpColorRepresentationManagerV1 = globals
+            .bind(&q, 1..=1, ())
+            .inspect_err(|_| log_hdr("color_representation_missing", &caps))
+            .context("Wayland YUV color representation is unavailable")?;
         let result = (|| {
             queue.roundtrip(&mut caps)?;
-            ensure!(caps.supported(), "Unsupported Wayland color description");
+            if !caps.supported() {
+                log_hdr("unsupported_color_description", &caps);
+            }
+            ensure!(
+                caps.supported(),
+                "The compositor cannot describe limited-range PQ/BT.2020 video"
+            );
             let creator = manager.create_parametric_creator(&q, ());
             creator.set_tf_named(cm::TransferFunction::St2084Pq);
             creator.set_primaries_named(cm::Primaries::Bt2020);
@@ -160,6 +179,14 @@ fn configure_surface(
             image.destroy();
             sync?;
             description.ok_or_else(|| {
+                log_hdr(
+                    if caps.failure.is_some() {
+                        "description_rejected"
+                    } else {
+                        "description_not_ready"
+                    },
+                    &caps,
+                );
                 anyhow::anyhow!(
                     "Wayland PQ description unavailable, cause {:?}",
                     caps.failure

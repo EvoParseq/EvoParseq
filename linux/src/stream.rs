@@ -177,7 +177,19 @@ fn render_details(stage: &'static str, error: &anyhow::Error) -> serde_json::Val
         .downcast_ref::<video_vulkan::RejectedPicture>()
         .map(|r| r.0);
     let vk = error.downcast_ref::<ash::vk::Result>().map(|r| r.as_raw());
-    serde_json::json!({"stage":stage,"surface":surface,"picture_status":status,"vk_result":vk})
+    let category = if error.is::<crate::video_profile::SurfaceFormat>() {
+        "surface_format"
+    } else {
+        match stage {
+            "decoder_preflight" => "decoder_setup",
+            "hdr_surface" | "hdr_swapchain" | "hdr_wayland_description" => "hdr_output",
+            "wayland_surface" | "wayland_swapchain" | "wayland_window" | "present"
+            | "present_retry" => "presentation",
+            _ if status.is_some() => "picture_status",
+            _ => "video",
+        }
+    };
+    serde_json::json!({"stage":stage,"category":category,"surface":surface,"picture_status":status,"vk_result":vk})
 }
 
 #[test]
@@ -187,6 +199,22 @@ fn render_diagnostics_keep_codes_without_driver_text() {
         &anyhow::Error::new(video_vulkan::RejectedPicture(-3)).context("private"),
     );
     assert_eq!(data["picture_status"], -3);
+    assert_eq!(data["category"], "picture_status");
+    for (stage, category) in [
+        ("decoder_preflight", "decoder_setup"),
+        ("hdr_surface", "hdr_output"),
+        ("hdr_swapchain", "hdr_output"),
+        ("hdr_wayland_description", "hdr_output"),
+        ("present", "presentation"),
+    ] {
+        let data = render_details(stage, &anyhow::anyhow!("private"));
+        assert_eq!(data["category"], category);
+        assert_eq!(data["stage"], stage);
+    }
+    assert_eq!(
+        render_details("submit", &crate::video_profile::SurfaceFormat.into())["category"],
+        "surface_format"
+    );
     assert!(!data.to_string().contains("private"));
     assert_eq!(
         render_details("present", &wgpu::SurfaceError::Lost.into())["surface"],
@@ -844,19 +872,16 @@ pub(crate) fn render<T>(
     let requested = (video.width, video.height);
     let zero_copy = window.zero_copy;
     let unsupported = video.full_chroma && video.is_10bit();
-    let mut context = video_vulkan::create_for_output(
-        &instance,
-        gpu.as_ref(),
-        video.codec == evoparseq_core::config::VideoCodec::Av1,
-        video.is_10bit(),
-        zero_copy && !unsupported,
-    )?;
+    let mut context =
+        video_vulkan::create_for_output(&instance, gpu.as_ref(), video, zero_copy && !unsupported)
+            .inspect_err(|e| render_error("decoder_preflight", e))?;
     let parent = match attached.unwrap_or_else(|| window.take_parent()) {
         Ok(parent) => parent,
         Err(_) if window.closing.load(Ordering::Acquire) => return Ok(()),
         Err(error) => return Err(error),
     };
-    let mut native = wayland::Native::new(window.clone(), requested, Some(parent))?;
+    let mut native = wayland::Native::new(window.clone(), requested, Some(parent))
+        .inspect_err(|e| render_error("wayland_window", e))?;
     if zero_copy {
         let export = context.export_enabled;
         let unique = Arc::get_mut(&mut context);
@@ -873,11 +898,21 @@ pub(crate) fn render<T>(
         }
     }
     let _direct_hdr = if zero_copy && video.hdr {
-        Some(wayland::hdr::configure(&native).context("HDR Zero copy requires Wayland PQ, BT.2020 and limited-range YUV support. Disable Zero copy or HDR in Settings.")?)
+        Some(wayland::hdr::configure(&native).inspect_err(|e|render_error("hdr_wayland_description",e)).context("HDR Zero copy requires Wayland PQ, BT.2020 and limited-range YUV support. Disable Zero copy or HDR in Settings.")?)
     } else {
         None
     };
-    let mut surface = video_surface(&instance, &native, video.hdr && !zero_copy)?;
+    let mut surface =
+        video_surface(&instance, &native, video.hdr && !zero_copy).inspect_err(|e| {
+            render_error(
+                if video.hdr && !zero_copy {
+                    "hdr_surface"
+                } else {
+                    "wayland_surface"
+                },
+                e,
+            )
+        })?;
     let mut config = configure_surface(
         &surface,
         &context.adapter,
@@ -885,7 +920,17 @@ pub(crate) fn render<T>(
         native.buffer_size(),
         video.hdr,
         zero_copy,
-    )?;
+    )
+    .inspect_err(|e| {
+        render_error(
+            if video.hdr && !zero_copy {
+                "hdr_swapchain"
+            } else {
+                "wayland_swapchain"
+            },
+            e,
+        )
+    })?;
     let mut decoder = Decoder::for_stream(context.clone(), config.format, video, requested);
     if window.index != 0 {
         window.initial_key.store(true, Ordering::Release);

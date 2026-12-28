@@ -1,6 +1,86 @@
 //! One Vulkan device for decode and the presentation adapter.
 use anyhow::{Context as _, Result, bail, ensure};
 use ash::vk;
+use evoparseq_core::config::{Video, VideoCodec};
+
+fn require_hevc(video: Video, caps: crate::video_format::Capabilities) -> Result<()> {
+    if video.codec != VideoCodec::Hevc {
+        return Ok(());
+    }
+    ensure!(
+        caps.hevc8,
+        "HEVC Main decoding is unavailable on this Vulkan adapter. Choose H.264 or another GPU."
+    );
+    ensure!(
+        !video.is_10bit() || caps.hevc10,
+        "HEVC Main10 decoding is unavailable on this Vulkan adapter. Turn off HDR and 10-bit or select another GPU."
+    );
+    ensure!(
+        !video.full_chroma || caps.full_chroma(video.is_10bit()),
+        "HEVC {}-bit 4:4:4 decoding is unavailable. Turn off 4:4:4 or select another GPU.",
+        if video.is_10bit() { 10 } else { 8 }
+    );
+    Ok(())
+}
+
+#[test]
+fn hevc_is_checked_before_selecting_the_adapter() {
+    use crate::video_format::Capabilities;
+    let mut caps = Capabilities::default();
+    let mut v = Video {
+        codec: VideoCodec::Hevc,
+        ..Default::default()
+    };
+    assert!(
+        require_hevc(v, caps)
+            .unwrap_err()
+            .to_string()
+            .contains("Main ")
+    );
+    caps.hevc8 = true;
+    require_hevc(v, caps).unwrap();
+    v.full_chroma = true;
+    assert!(
+        require_hevc(v, caps)
+            .unwrap_err()
+            .to_string()
+            .contains("8-bit 4:4:4")
+    );
+    caps.full8 = true;
+    require_hevc(v, caps).unwrap();
+    for hdr in [true, false] {
+        v.hdr = hdr;
+        v.ten_bit = !hdr;
+        assert!(
+            require_hevc(v, caps)
+                .unwrap_err()
+                .to_string()
+                .contains("Main10")
+        );
+        let mut deep = Capabilities {
+            hevc10: true,
+            ..caps
+        };
+        assert!(
+            require_hevc(v, deep)
+                .unwrap_err()
+                .to_string()
+                .contains("10-bit 4:4:4")
+        );
+        deep.full10 = true;
+        require_hevc(v, deep).unwrap();
+    }
+    for codec in [VideoCodec::H264, VideoCodec::Av1] {
+        require_hevc(
+            Video {
+                codec,
+                ..Default::default()
+            },
+            Capabilities::default(),
+        )
+        .unwrap();
+    }
+}
 use std::{ffi::CStr, sync::Arc};
 
 pub struct Context {
@@ -95,15 +175,29 @@ pub fn create_for(
     require_av1: bool,
     ten_bit: bool,
 ) -> Result<Arc<Context>> {
-    create_for_output(instance, preference, require_av1, ten_bit, false)
+    create_for_output(
+        instance,
+        preference,
+        Video {
+            codec: if require_av1 {
+                VideoCodec::Av1
+            } else {
+                VideoCodec::H264
+            },
+            ten_bit,
+            ..Default::default()
+        },
+        false,
+    )
 }
 pub fn create_for_output(
     instance: &wgpu::Instance,
     preference: Option<&crate::connection_settings::GpuPreference>,
-    require_av1: bool,
-    ten_bit: bool,
+    video: Video,
     direct: bool,
 ) -> Result<Arc<Context>> {
+    let require_av1 = video.codec == VideoCodec::Av1;
+    let ten_bit = video.is_10bit();
     crate::event_log::record(
         "INFO",
         "vulkan_adapter_requested",
@@ -136,6 +230,24 @@ pub fn create_for_output(
             })
         } {
             Ok(context) => {
+                let caps = context.formats;
+                let check = require_hevc(video, caps);
+                crate::event_log::record(
+                    "INFO",
+                    "linux_video_preflight",
+                    serde_json::json!({
+                        "codec": video.codec.label(), "ten_bit": ten_bit, "hdr": video.hdr,
+                        "full_chroma": video.full_chroma, "direct_requested": direct,
+                        "hevc_main": caps.hevc8, "hevc_main10": caps.hevc10,
+                        "hevc_444_8": caps.full8, "hevc_444_10": caps.full10,
+                        "accepted": check.is_ok(), "vendor_id": info.vendor, "device_id": info.device
+                    }),
+                );
+                if let Err(reason) = check {
+                    reasons.push(reason.to_string());
+                    continue;
+                }
+
                 crate::event_log::record(
                     "INFO",
                     "vulkan_adapter_selected",
@@ -152,7 +264,7 @@ pub fn create_for_output(
                     "vulkan_adapter_rejected",
                     serde_json::json!({
                         "vendor_id":info.vendor,"device_id":info.device,"av1_required":require_av1,"ten_bit":ten_bit,
-                        "reason":error.to_string()
+                        "reason":probe_stage(&error),"vk_result":error.downcast_ref::<vk::Result>().map(|r|r.as_raw())
                     }),
                 );
                 reasons.push(format!("{}: {error:#}", info.name));
@@ -368,7 +480,7 @@ unsafe fn create_on(
         .context("Vulkan adapter unavailable")?;
     let raw_instance = hal_instance.shared_instance().raw_instance();
     let physical = hal_adapter.raw_physical_device();
-    let features = sampling_features(adapter.features(), ten_bit)?;
+    let features = sampling_features(adapter.features(), ten_bit).context(Sampling)?;
     let extensions = unsafe { raw_instance.enumerate_device_extension_properties(physical)? };
     let available = |name: &CStr| {
         extensions
@@ -439,6 +551,7 @@ unsafe fn create_on(
                 full_chroma: false,
             },
         )
+        .context(Profile)
         .context("AV1 Main original-surface path unavailable")?;
     } else {
         codec_available(
@@ -586,6 +699,53 @@ impl Context {
     }
 }
 
+fn probe_stage(error: &anyhow::Error) -> &'static str {
+    if error.is::<crate::video_profile::SurfaceFormat>() {
+        "surface_format"
+    } else if error.is::<Sampling>() {
+        "sampling_format"
+    } else if error.is::<Profile>() {
+        "decode_profile"
+    } else {
+        "adapter_setup"
+    }
+}
+#[derive(Debug)]
+struct Sampling;
+impl std::fmt::Display for Sampling {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "The selected GPU cannot sample this video format. Try 8-bit SDR or a different GPU.",
+        )
+    }
+}
+#[derive(Debug)]
+struct Profile;
+impl std::fmt::Display for Profile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Vulkan decode profile unavailable")
+    }
+}
+#[test]
+fn stages_use_structured_causes() {
+    let err = anyhow::anyhow!("sensitive");
+    assert_eq!(probe_stage(&err), "adapter_setup");
+    assert_eq!(probe_stage(&err.context(Profile)), "decode_profile");
+    assert_eq!(
+        probe_stage(&anyhow::anyhow!("private").context(Sampling)),
+        "sampling_format"
+    );
+    assert_eq!(
+        probe_stage(
+            &anyhow::anyhow!("private")
+                .context(crate::video_profile::SurfaceFormat)
+                .context(Profile)
+        ),
+        "surface_format"
+    );
+    assert!(Sampling.to_string().contains("8-bit"));
+    assert!(Profile.to_string().contains("profile"));
+}
 fn codec_available(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
@@ -604,6 +764,15 @@ fn codec_available(
         },
         format,
     )
+    .context(Profile)
+    .inspect_err(|error| {
+        if hevc {
+            crate::event_log::record("INFO", "linux_hevc_probe_failed", serde_json::json!({
+                "stage": probe_stage(error), "ten_bit": format.ten_bit, "full_chroma": format.full_chroma,
+                "vk_result": error.downcast_ref::<vk::Result>().map(|r|r.as_raw())
+            }));
+        }
+    })
 }
 
 fn enable_export(
