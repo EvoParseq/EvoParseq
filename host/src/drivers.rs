@@ -89,6 +89,24 @@ pub(super) fn install(choice: &str) -> Result<()> {
     }
     Ok(())
 }
+enum Existing {
+    Private(SP_DEVINFO_DATA),
+    Shared(SP_DEVINFO_DATA),
+    Missing,
+}
+
+impl Existing {
+    fn consider(&mut self, data: SP_DEVINFO_DATA, owned: bool) -> bool {
+        if owned {
+            *self = Self::Private(data);
+            true
+        } else {
+            *self = Self::Shared(data);
+            false
+        }
+    }
+}
+
 struct Devices(HDEVINFO);
 impl Drop for Devices {
     fn drop(&mut self) {
@@ -221,15 +239,12 @@ impl Package {
         self,
         result: Result<(&'static str, Option<[u16; 4]>)>,
     ) -> (&'static str, serde_json::Value) {
+        let query_failed = result.is_err();
         let (state, version) = result.unwrap_or(("unknown", None));
-        let level = if matches!(state, "older" | "not_started") {
-            "WARN"
-        } else {
-            "INFO"
-        };
+        let level = if state != "current" { "WARN" } else { "INFO" };
         (
             level,
-            serde_json::json!({"component":self.name,"private_instance":state,"version":version,"bundled":BUNDLED}),
+            serde_json::json!({"component":self.name,"private_instance":state,"query_failed":query_failed,"version":version,"bundled":BUNDLED}),
         )
     }
 
@@ -291,16 +306,16 @@ impl Package {
     fn accepts(self, owner: Option<u32>, node: u32, instance: &[u16]) -> bool {
         owner.is_none_or(|owned| owned == node && matches_id(instance, self.instance))
     }
-    fn existing(self, list: &Devices, owner: Option<u32>) -> Result<Option<SP_DEVINFO_DATA>> {
+    fn existing(self, list: &Devices, owner: Option<u32>) -> Result<Existing> {
         let mut index = 0;
-        let mut shared = None;
+        let mut found = Existing::Missing;
         loop {
             let mut data = blank();
             // SAFETY: SetupAPI receives initialized structures and explicit buffer lengths.
             unsafe {
                 if SetupDiEnumDeviceInfo(list.0, index, &mut data) == 0 {
                     if GetLastError() == ERROR_NO_MORE_ITEMS {
-                        return Ok(shared);
+                        return Ok(found);
                     }
                     return Err(std::io::Error::last_os_error().into());
                 }
@@ -330,41 +345,35 @@ impl Package {
                         id.len() as u32,
                         null_mut(),
                     ))?;
-                    if self.accepts(owner, data.DevInst, &id) {
-                        if matches_id(&id, self.instance) {
-                            return Ok(Some(data));
-                        }
-                        shared = Some(data);
+                    if self.accepts(owner, data.DevInst, &id)
+                        && found.consider(data, matches_id(&id, self.instance))
+                    {
+                        return Ok(found);
                     }
                 }
             }
         }
     }
-    fn update(self, list: &Devices, data: &SP_DEVINFO_DATA, path: &Path) -> Result<Install> {
-        let mut id = [0u16; 256];
-        // SAFETY: the device list owns data, id is sized in UTF-16 units.
-        unsafe {
-            check(SetupDiGetDeviceInstanceIdW(
-                list.0,
-                data,
-                id.as_mut_ptr(),
-                id.len() as u32,
-                null_mut(),
-            ))?;
-        }
+    fn check_shared(self, list: &Devices, data: &SP_DEVINFO_DATA) -> Result<Install> {
+        // A second device makes the single control interface ambiguous. Only its owner may update it.
+        let (mut status, mut problem) = (0, 0);
+        // SAFETY: status and problem are writable and the node belongs to this list.
+        let cr = unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, data.DevInst, 0) };
+        shared_device(
+            self.hardware == DISPLAY.hardware,
+            installed_version(list, data).as_deref(),
+            cr == CR_SUCCESS && status & DN_STARTED != 0,
+        )
+    }
+
+    fn update_private(
+        self,
+        list: &Devices,
+        data: &SP_DEVINFO_DATA,
+        path: &Path,
+    ) -> Result<Install> {
         let display = self.hardware == DISPLAY.hardware;
         let version = installed_version(list, data);
-        if !matches_id(&id, self.instance) {
-            // A second device makes the single control interface ambiguous. Only its owner may update it.
-            let (mut status, mut problem) = (0, 0);
-            // SAFETY: status and problem are writable and the node belongs to this list.
-            let cr = unsafe { CM_Get_DevNode_Status(&mut status, &mut problem, data.DevInst, 0) };
-            return shared_device(
-                display,
-                version.as_deref(),
-                cr == CR_SUCCESS && status & DN_STARTED != 0,
-            );
-        }
         refresh(
             display,
             version.as_deref(),
@@ -406,8 +415,10 @@ impl Package {
         let list = self.devices()?;
         let existing = self.existing(&list, None)?;
         let path = folder.join(self.inf);
-        if let Some(data) = existing {
-            return self.update(&list, &data, &path);
+        match existing {
+            Existing::Private(data) => return self.update_private(&list, &data, &path),
+            Existing::Shared(data) => return self.check_shared(&list, &data),
+            Existing::Missing => {}
         }
         verify(folder, self.inf)?;
         let mut data = blank();
@@ -477,7 +488,7 @@ pub(super) fn uninstall() -> Result<()> {
         }
         ensure!(state == CR_SUCCESS, "Cannot check virtual device ownership");
         let list = package.devices()?;
-        if let Some(data) = package.existing(&list, Some(node))? {
+        if let Existing::Private(data) = package.existing(&list, Some(node))? {
             let mut reboot = 0;
             unsafe {
                 check(DiUninstallDevice(null_mut(), list.0, &data, 0, &mut reboot))?;
@@ -521,7 +532,8 @@ mod tests {
             };
             assert!(absent.private_state().is_err());
             let (level, missing) = absent.startup_event(absent.private_state());
-            assert_eq!(level, "INFO");
+            assert_eq!(level, "WARN");
+            assert_eq!(missing["query_failed"], true);
             assert_eq!(missing["private_instance"], "unknown");
             assert!(missing["version"].is_null());
             assert!(!missing.to_string().contains("MISSINGFIXTURE"));
@@ -529,11 +541,13 @@ mod tests {
                 ("8.1.6.8658", true, "current", "INFO"),
                 ("8.1.6.8658", false, "not_started", "WARN"),
                 ("7.9.6.8416", true, "older", "WARN"),
+                ("unknown", true, "unknown", "WARN"),
             ] {
                 let (level, details) =
                     package.startup_event(Ok(package.health(Some(version), started)));
                 assert_eq!(level, severity);
                 assert_eq!(details["component"], package.name);
+                assert_eq!(details["query_failed"], false);
                 assert_eq!(details["private_instance"], expected);
                 assert_eq!(details["bundled"], serde_json::json!(BUNDLED));
                 assert_eq!(
@@ -613,7 +627,7 @@ mod tests {
         let list = Devices(unsafe { SetupDiCreateDeviceInfoList(&INPUT.class, null_mut()) });
         assert_ne!(list.0, -1);
         let mut data = blank();
-        assert!(INPUT.update(&list, &data, Path::new("")).is_err());
+        assert!(INPUT.check_shared(&list, &data).is_err());
         assert_eq!(driver_version(INVALID_HANDLE_VALUE), None);
         unsafe {
             check(SetupDiCreateDeviceInfoW(
@@ -628,8 +642,12 @@ mod tests {
             .unwrap();
         }
         assert_eq!(installed_version(&list, &data), None);
-        assert!(INPUT.update(&list, &data, Path::new("")).is_err());
-        assert!(INPUT.existing(&list, None).unwrap().is_none());
+        assert!(INPUT.check_shared(&list, &data).is_err());
+        assert!(matches!(
+            INPUT.existing(&list, None).unwrap(),
+            Existing::Missing
+        ));
+        assert!(INPUT.update_private(&list, &data, Path::new("")).is_err());
     }
     #[test]
     fn update_ranks_old_vdd_and_hid_and_preserves_existing_nodes_on_failure() {
@@ -666,6 +684,29 @@ mod tests {
             assert!(!refresh(true, v, || Ok(()), || Ok(false)).unwrap());
             assert!(refresh(true, v, || bail!("approval denied"), || panic!()).is_err());
             assert!(refresh(true, v, || Ok(()), || bail!("device removed")).is_err());
+        }
+    }
+    #[test]
+    fn only_a_private_instance_can_enter_the_update_path() {
+        for package in [DISPLAY, INPUT] {
+            let mut found = Existing::Missing;
+            let mut other = blank();
+            other.DevInst = 13;
+            assert!(!found.consider(
+                other,
+                matches_id(&wide("ROOT\\OTHER\\0000"), package.instance)
+            ));
+            assert!(matches!(found, Existing::Shared(device) if device.DevInst == 13));
+            let mut own = blank();
+            own.DevInst = 15;
+            assert!(found.consider(
+                own,
+                matches_id(
+                    &wide(&package.instance.to_ascii_lowercase()),
+                    package.instance
+                )
+            ));
+            assert!(matches!(found, Existing::Private(device) if device.DevInst == 15));
         }
     }
     #[test]
