@@ -718,7 +718,7 @@ mod tests {
             assert!(found.consider(
                 own,
                 matches_id(
-                    &wide(&package.instance.to_ascii_lowercase()),
+                    &wide(package.instance.to_ascii_lowercase()),
                     package.instance
                 )
             ));
