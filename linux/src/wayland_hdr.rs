@@ -127,7 +127,14 @@ impl Drop for Description {
 }
 
 pub(crate) fn configure(native: &Native) -> Result<Description> {
-    let (globals, mut queue) = registry_queue_init::<Caps>(&native.connection)?;
+    configure_surface(&native.connection, &native.handles.surface)
+}
+
+fn configure_surface(
+    connection: &Connection,
+    target: &wayland_client::protocol::wl_surface::WlSurface,
+) -> Result<Description> {
+    let (globals, mut queue) = registry_queue_init::<Caps>(connection)?;
     let q = queue.handle();
     let mut caps = Caps::default();
     let manager: cm::WpColorManagerV1 = globals.bind(&q, 1..=1, ())?;
@@ -142,7 +149,6 @@ pub(crate) fn configure(native: &Native) -> Result<Description> {
             let image = creator.create(&q, ());
             let sync = queue.roundtrip(&mut caps);
             let description = if caps.ready && caps.failure.is_none() {
-                let target = &native.handles.surface;
                 let color = manager.get_surface(target, &q, ());
                 let yuv = representation.get_surface(target, &q, ());
                 color.set_image_description(&image, cm::RenderIntent::Perceptual);
@@ -209,3 +215,7 @@ fn direct_hdr_requires_both_color_protocols() {
     });
     assert_eq!(caps.failure, Some(123));
 }
+
+#[cfg(test)]
+#[path = "wayland_hdr_tests.rs"]
+mod tests;
