@@ -192,6 +192,12 @@ timeout release held keys/buttons. Failed devices are released and may reopen
 on fresh snapshots after a bounded retry delay. Short best-effort taps are not
 guaranteed delivery. HID relative uses foreground camera input. See [session controls](../docs/native-session-controls.md).
 
+## Xbox controllers
+
+With the bundled 8.1.6 input package, the interactive SYSTEM worker tries one session-scoped Xbox 360 XInput device per connected controller (up to four). The same authenticated snapshots and two motor bytes serve Windows and Linux. A missing driver interface, failed plug or submission switches that slot to the existing Xbox One VHF profile. Disconnect or expired input releases the device. Host logs identify each backend. Windows assigns the final player index.
+
+For a hardware check, use a Windows or Linux client, connect two controllers, verify independent sticks, triggers and rumble in an XInput game, disconnect one and reconnect. Verify release after loss of focus, stream end and a new connection. Repeat with the old HID package for VHF compatibility.
+
 ## Automatic signed driver setup
 
 Install, upgrade and Repair check Rubylight HID (keyboard, mouse and controllers) and virtual display (Windows 11 23H2 or later). Setup installs missing devices and updates older EvoParseq drivers. Equal or newer versions stay in place. The former display package identified as 10.0.28000.2526 predates 8.1.6. Windows ranks compatible packages. An unreadable version blocks replacement. Devices owned by other installers are checked for compatibility and left under their original management.
