@@ -89,7 +89,7 @@ fn query(flow: Arc<Flow>, limit: u64) -> Probe {
 #[derive(Default)]
 struct History {
     last: Option<(&'static str, Instant)>,
-    previous_direct: bool,
+    previous_direct: Option<Instant>,
     failures: u32,
     deadline_ms: u64,
 }
@@ -97,7 +97,13 @@ impl History {
     fn deadline(&self) -> u64 {
         self.deadline_ms.clamp(BUDGET_MS, 1000)
     }
-    fn record(&mut self, probe: &Probe, elapsed: u64, now: Instant) -> TailcatStatus {
+    fn record(
+        &mut self,
+        probe: &Probe,
+        elapsed: u64,
+        now: Instant,
+        direct_budget: bool,
+    ) -> TailcatStatus {
         let known = probe.path != "unknown";
         if known {
             self.failures = 0;
@@ -113,11 +119,21 @@ impl History {
         }
         let direct = probe.path == "direct";
         let confirmed = match probe.path {
-            "direct" if self.previous_direct => Some("Direct"),
+            "direct"
+                if self
+                    .previous_direct
+                    .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(3)) =>
+            {
+                Some(if direct_budget {
+                    "Direct"
+                } else {
+                    "Direct (limited)"
+                })
+            }
             "derp" => Some("DERP"),
             _ => None,
         };
-        self.previous_direct = direct;
+        self.previous_direct = direct.then_some(now);
         if let Some(method) = confirmed {
             self.last = Some((method, now));
         }
@@ -199,7 +215,7 @@ pub(crate) async fn observe(
         let (probe, elapsed) =
             result.unwrap_or_else(|_| (Probe::failed("worker_failed"), start.elapsed()));
         let ms = elapsed.as_millis() as u64;
-        let status = history.record(&probe, ms, start + elapsed);
+        let status = history.record(&probe, ms, start + elapsed, direct);
         let key = (
             probe.path,
             probe.region.clone(),
@@ -273,27 +289,32 @@ mod tests {
         let direct = Probe::parse(&json!({"endpoint":"private","derp_region_id":5}));
         let error = Probe::failed("timeout");
         assert_eq!(h.deadline(), 300);
-        assert_eq!(h.record(&direct, 10, now).method, "Checking…");
-        assert_eq!(h.record(&direct, 10, now).method, "Direct");
-        let s = h.record(&derp, 100, now);
+        assert_eq!(h.record(&direct, 10, now, false).method, "Checking…");
+        assert_eq!(h.record(&direct, 10, now, true).method, "Direct");
+        let s = h.record(&derp, 100, now, false);
         assert_eq!((s.method, s.detail.as_str()), ("DERP", "FRA"));
-        let s = h.record(&error, 300, now);
+        let s = h.record(&error, 300, now, false);
         assert_eq!((s.method, s.detail.as_str()), ("Checking…", "DERP"));
         assert_eq!(h.deadline(), 600);
-        assert_eq!(h.record(&error, 600, now).method, "Checking…");
+        assert_eq!(h.record(&error, 600, now, false).method, "Checking…");
         assert_eq!(h.deadline(), 1000);
-        assert_eq!(h.record(&error, 1000, now).method, "Unknown");
-        assert_eq!(h.record(&direct, 400, now).method, "Checking…");
-        assert_eq!(h.record(&direct, 420, now).method, "Direct");
+        assert_eq!(h.record(&error, 1000, now, false).method, "Unknown");
+        assert_eq!(h.record(&direct, 400, now, false).method, "Checking…");
+        assert_eq!(
+            h.record(&direct, 420, now, false).method,
+            "Direct (limited)"
+        );
         assert_eq!(h.deadline(), 840);
         assert_eq!(budget_path(&direct, Duration::from_millis(300)), "direct");
         assert_eq!(budget_path(&direct, Duration::from_millis(301)), "unknown");
         assert_eq!(
-            h.record(&error, 300, now + Duration::from_secs(3)).method,
+            h.record(&error, 300, now + Duration::from_secs(3), false)
+                .method,
             "Unknown"
         );
         assert_eq!(
-            h.record(&direct, 1, now + Duration::from_secs(4)).method,
+            h.record(&direct, 1, now + Duration::from_secs(4), false)
+                .method,
             "Checking…"
         );
         assert_eq!(
@@ -304,6 +325,11 @@ mod tests {
         );
         assert_eq!(Probe::parse(&json!({})).reason, "no_evidence");
         assert!(direct.region.is_none());
+        assert_eq!(
+            h.record(&direct, 10, now + Duration::from_secs(8), true)
+                .method,
+            "Checking…"
+        );
     }
     #[test]
     fn only_fresh_negotiated_reports_can_raise_the_ceiling() {

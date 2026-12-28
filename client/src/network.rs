@@ -19,7 +19,7 @@ pub enum Route {
     TurnUdp,
     TurnTcp,
     TurnTls,
-    #[serde(alias = "automatic-tailcat")]
+    #[serde(alias = "automatic-tailcat", alias = "tailcat-only")]
     DirectThenTailcat,
 }
 impl Route {
@@ -668,6 +668,11 @@ mod tests {
         }
         assert!(Route::from_index(Route::LABELS.len()).is_err());
         assert!(Route::from_index(5).is_err());
+        let migrated: Settings = serde_json::from_str(r#"{"route":"tailcat-only"}"#).unwrap();
+        assert_eq!(migrated.route.mode(), "direct-then-tailcat");
+        assert!(!serde_json::to_string(&migrated)
+            .unwrap()
+            .contains("tailcat-only"));
         let cfg: evoparseq_core::config::Settings = serde_json::from_value(
             serde_json::json!({"identity":"unused","peer":"unused","route":"tailcat-only"}),
         )
