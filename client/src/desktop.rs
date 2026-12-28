@@ -122,7 +122,7 @@ pub fn gpu_choices(
     (choices, selected)
 }
 pub const DECODER_GPU: &str = "Decoder GPU · applies on next connection";
-pub const ROUTES: [&str; 5] = network::Route::LABELS;
+pub const ROUTES: &[&str] = network::Route::LABELS;
 pub const RESOLUTIONS: [&str; 5] = [
     "1280 × 720",
     "1920 × 1080",

@@ -167,6 +167,15 @@ struct Flow {
     conn: Handle,
     _owner: Handle,
 }
+fn probe_route(probe: &Value) -> &'static str {
+    if probe["endpoint"].as_str().is_some_and(|s| !s.is_empty()) {
+        "direct"
+    } else if probe["derp_region_id"].as_u64().is_some_and(|id| id > 0) {
+        "derp"
+    } else {
+        "unknown"
+    }
+}
 fn connect(api: &'static Api, address: &str) -> Result<Flow> {
     let client = api.peer(
         api.client,
@@ -175,10 +184,11 @@ fn connect(api: &'static Api, address: &str) -> Result<Flow> {
     let conn = client.open(api.dial)?;
     // A discovery ping promotes a direct path when possible. It cannot
     // establish the path of a subsequent datagram, so never lift the cap.
-    if let Ok(probe) = client.json(api.probe, &api.deadline(250)?) {
-        let direct = probe["endpoint"].as_str().is_some_and(|s| !s.is_empty());
-        log::info!(target:crate::diagnostics::TARGET,"tailcat_probe_direct={direct}");
-    }
+    let probe = api
+        .deadline(250)
+        .and_then(|token| client.json(api.probe, &token));
+    let path = probe.as_ref().map_or("unknown", probe_route);
+    log::info!(target:crate::diagnostics::TARGET,"tailcat_probe_route={path}");
     Ok(Flow {
         conn,
         _owner: client,
@@ -580,6 +590,20 @@ pub(crate) mod tests {
                 ..MOCK
             }))
             .is_ok());
+    }
+    #[test]
+    fn discovery_reports_only_observed_probe_paths() {
+        use serde_json::json;
+        assert_eq!(
+            probe_route(&json!({"endpoint":"test","derp_region_id":1})),
+            "direct"
+        );
+        assert_eq!(
+            probe_route(&json!({"endpoint":"","derp_region_id":1})),
+            "derp"
+        );
+        assert_eq!(probe_route(&json!({"derp_region_id":0})), "unknown");
+        assert_eq!(probe_route(&Value::Null), "unknown");
     }
     #[test]
     fn invalid_handles_and_queries_fail_closed() {

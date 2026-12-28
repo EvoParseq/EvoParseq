@@ -147,6 +147,7 @@ impl Settings {
         match self.route.as_str() {
             "automatic" => Ok(Mode::Automatic),
             "automatic-tailcat" => Ok(Mode::WithTailcat),
+            "tailcat-only" if crate::route::TAILCAT_TEST => Ok(Mode::TailcatOnly),
             "direct" => Ok(Mode::DirectOnly),
             "relay" => Ok(Mode::RelayOnly),
             "turn-udp" => Ok(Mode::TurnUdpOnly),

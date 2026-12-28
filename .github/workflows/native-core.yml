@@ -48,6 +48,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          if ($env:GITHUB_REF -eq 'refs/pull/114/merge') {
+            $env:EVOPARSEQ_TAILCAT_TEST = '1'
+          }
           cargo fmt --manifest-path client/Cargo.toml -- --check
           if ($LASTEXITCODE -ne 0) { throw 'EvoParseq client formatting failed' }
           cargo clippy --locked --manifest-path client/Cargo.toml --all-targets --no-deps -- -D warnings

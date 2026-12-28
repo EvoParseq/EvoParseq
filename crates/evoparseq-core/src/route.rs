@@ -1,11 +1,14 @@
 //! Initial-route policy for the new host only. Does not touch client transports.
 use anyhow::{ensure, Result};
+/// Set only when packaging the two desktop test clients for PR #114.
+pub const TAILCAT_TEST: bool = option_env!("EVOPARSEQ_TAILCAT_TEST").is_some();
 pub(crate) const TAILCAT_ID: u8 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Automatic,
     WithTailcat,
+    TailcatOnly,
     DirectOnly,
     RelayOnly,
     TurnUdpOnly,
@@ -46,6 +49,13 @@ pub struct Plan {
 }
 impl Plan {
     pub fn new(mode: Mode, turn_available: bool) -> Result<Self> {
+        if mode == Mode::TailcatOnly {
+            return Ok(Self {
+                attempts: vec![Attempt::Tailcat],
+                index: 0,
+                established: false,
+            });
+        }
         ensure!(
             matches!(mode, Mode::Automatic | Mode::WithTailcat | Mode::DirectOnly)
                 || turn_available,
@@ -99,6 +109,15 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn forced_tailcat_never_attempts_ice_or_turn() {
+        for turn in [false, true] {
+            let mut plan = Plan::new(Mode::TailcatOnly, turn).unwrap();
+            assert_eq!(plan.current(), Some(Attempt::Tailcat));
+            assert_eq!(plan.attempts, [Attempt::Tailcat]);
+            assert_eq!(plan.failed(Failure::Unreachable), None);
+        }
+    }
     #[test]
     fn tailcat_is_opt_in_last_and_only_for_unreachable_routes() {
         for turn in [false, true] {
