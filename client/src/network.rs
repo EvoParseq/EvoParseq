@@ -19,7 +19,8 @@ pub enum Route {
     TurnUdp,
     TurnTcp,
     TurnTls,
-    AutomaticTailcat,
+    #[serde(alias = "automatic-tailcat")]
+    DirectThenTailcat,
     #[serde(skip)]
     TailcatOnly,
 }
@@ -38,18 +39,18 @@ impl Route {
         Self::ALL_LABELS.split_at(5).0
     };
     pub fn tailcat(self) -> bool {
-        matches!(self, Self::AutomaticTailcat | Self::TailcatOnly)
+        matches!(self, Self::DirectThenTailcat | Self::TailcatOnly)
     }
     fn test_only(&self) -> bool {
         *self == Self::TailcatOnly
     }
     pub fn automatic(self) -> bool {
-        matches!(self, Self::Automatic | Self::AutomaticTailcat)
+        matches!(self, Self::Automatic | Self::DirectThenTailcat)
     }
     pub fn explanation(self) -> &'static str {
         if self.test_only() {
             "Test only until restart. ICE and Cloudflare TURN are skipped. DERP and unknown paths are limited to 5 Mbps."
-        } else if self == Self::AutomaticTailcat {
+        } else if self == Self::DirectThenTailcat {
             "Direct first, then Tailcat. Cloudflare TURN is skipped. DERP and unknown paths are limited to 5 Mbps."
         } else if self == Self::Automatic {
             "Direct preferred on LAN, VPN and Internet; optional Cloudflare TURN fallback."
@@ -63,7 +64,7 @@ impl Route {
             1 => Ok(Self::TurnUdp),
             2 => Ok(Self::TurnTcp),
             3 => Ok(Self::TurnTls),
-            4 => Ok(Self::AutomaticTailcat),
+            4 => Ok(Self::DirectThenTailcat),
             5 if evoparseq_core::route::TAILCAT_TEST => Ok(Self::TailcatOnly),
             _ => bail!("Select a valid connection route"),
         }
@@ -74,7 +75,7 @@ impl Route {
             Self::TurnUdp => 1,
             Self::TurnTcp => 2,
             Self::TurnTls => 3,
-            Self::AutomaticTailcat => 4,
+            Self::DirectThenTailcat => 4,
             Self::TailcatOnly => 5,
         }
     }
@@ -84,7 +85,7 @@ impl Route {
             Self::TurnUdp => "turn-udp",
             Self::TurnTcp => "turn-tcp",
             Self::TurnTls => "turn-tls",
-            Self::AutomaticTailcat => "automatic-tailcat",
+            Self::DirectThenTailcat => "direct-then-tailcat",
             Self::TailcatOnly => "tailcat-only",
         }
     }
@@ -228,7 +229,7 @@ impl Draft {
     pub fn use_tailcat(&mut self, active: bool) {
         if active && !self.route.tailcat() {
             self.normal = self.route;
-            self.route = Route::AutomaticTailcat;
+            self.route = Route::DirectThenTailcat;
         }
         if !active && self.route.tailcat() {
             self.route = self.normal;
@@ -239,7 +240,7 @@ impl Draft {
             self.route = if active {
                 Route::TailcatOnly
             } else {
-                Route::AutomaticTailcat
+                Route::DirectThenTailcat
             };
         }
     }
@@ -656,14 +657,14 @@ mod tests {
         d.route = Route::TurnTcp;
         d.enabled = true;
         d.use_tailcat(true);
-        assert!(d.route == Route::AutomaticTailcat);
+        assert!(d.route == Route::DirectThenTailcat);
         d.force_tailcat(true);
         assert_eq!(d.route.test_only(), evoparseq_core::route::TAILCAT_TEST);
         d.use_tailcat(false);
         assert!(d.route == Route::TurnTcp && d.enabled);
         let s = Settings {
             enabled: true,
-            route: Route::AutomaticTailcat,
+            route: Route::DirectThenTailcat,
             ..Settings::default()
         };
         assert!(!s.turn_active());

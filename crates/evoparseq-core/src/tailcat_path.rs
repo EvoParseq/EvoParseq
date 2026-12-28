@@ -83,7 +83,8 @@ pub(crate) async fn observe(
 #[cfg(any(feature = "host-capture", test))]
 pub(crate) struct Policy {
     lease: Arc<Lease>,
-    pub requested: u32,
+    requested: u32,
+    applied: u32,
     last: Option<u32>,
     enabled: bool,
 }
@@ -93,6 +94,7 @@ impl Policy {
         Self {
             lease: socket.lease.clone(),
             requested,
+            applied: requested.min(super::VIDEO_CAP),
             last: None,
             enabled,
         }
@@ -110,6 +112,15 @@ impl Policy {
         }
         true
     }
+    // Each encoded unit repeats the worker's initial, capped configuration.
+    // Only a changed control value replaces the user's requested ceiling.
+    pub fn configured(&mut self, rate: u32) -> u32 {
+        if self.applied != rate {
+            self.applied = rate;
+            self.requested = rate;
+        }
+        self.cap()
+    }
     pub fn cap(&self) -> u32 {
         if self.lease.direct() {
             self.requested
@@ -125,6 +136,7 @@ mod tests {
     fn only_fresh_negotiated_reports_can_raise_the_ceiling() {
         let mut p = Policy {
             requested: 50_000_000,
+            applied: super::super::VIDEO_CAP,
             lease: Arc::default(),
             last: None,
             enabled: false,
@@ -135,14 +147,16 @@ mod tests {
         p.enabled = true;
         assert!(!p.report(1, b"bad"));
         assert!(p.report(2, direct));
-        assert_eq!(p.cap(), 50_000_000);
+        assert_eq!(p.configured(super::super::VIDEO_CAP), 50_000_000);
+        assert_eq!(p.configured(super::super::VIDEO_CAP), 50_000_000);
+        assert_eq!(p.configured(20_000_000), 20_000_000);
         assert!(p.report(3, b"TC\x01\x01"));
         assert!(p.report(2, direct));
         assert_eq!(p.cap(), super::super::VIDEO_CAP);
         assert!(p.report(4, direct));
         p.lease.until.store(0, Ordering::Release);
         assert_eq!(p.cap(), super::super::VIDEO_CAP);
-        p.requested = 1_000_000;
+        assert_eq!(p.configured(1_000_000), 1_000_000);
         assert!(p.report(5, b"TC\x01\x00"));
         assert_eq!(p.cap(), 1_000_000);
     }

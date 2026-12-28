@@ -1837,7 +1837,7 @@ async fn unavailable_direct_reaches_pinned_tailcat_media() -> Result<()> {
     crate::tailcat::tests::install_session_fixture();
     let mut host = Inbox::Manual(Box::new(host));
     let settings: crate::config::Settings = serde_json::from_str(
-        r#"{"identity":"unused","peer":"unused","route":"automatic-tailcat"}"#,
+        r#"{"identity":"unused","peer":"unused","route":"direct-then-tailcat"}"#,
     )?;
     let (done, received) = tokio::sync::oneshot::channel();
     let (stop, wait) = tokio::sync::oneshot::channel();

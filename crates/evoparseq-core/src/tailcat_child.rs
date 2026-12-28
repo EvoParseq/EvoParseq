@@ -83,7 +83,7 @@ pub fn run() -> Result<()> {
     }
 }
 
-#[cfg(all(windows, feature = "host-capture", not(test)))]
+#[cfg(all(windows, any(feature = "host-capture", test)))]
 mod parent {
     use super::super::Socket;
     use super::*;
@@ -110,10 +110,13 @@ mod parent {
     }
     pub(crate) struct Pending(Guard, ChildStdin, ChildStdout);
     impl Pending {
+        #[cfg(not(test))]
         pub(crate) async fn start() -> Result<(Self, String)> {
+            Self::launch(Command::new(std::env::current_exe()?).arg("--tailcat-udp-worker")).await
+        }
+        pub(super) async fn launch(command: &mut Command) -> Result<(Self, String)> {
             let mut child = Guard(
-                Command::new(std::env::current_exe()?)
-                    .arg("--tailcat-udp-worker")
+                command
                     .creation_flags(0x08000000)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
@@ -162,12 +165,66 @@ mod parent {
         }
     }
 }
+#[cfg(all(windows, any(feature = "host-capture", test)))]
+pub(crate) use parent::Guard;
 #[cfg(all(windows, feature = "host-capture", not(test)))]
-pub(crate) use parent::{Guard, Pending};
+pub(crate) use parent::Pending;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(windows)]
+    fn helper_uses_private_pipes_and_survives_peer_exit() -> Result<()> {
+        use std::process::Command;
+        use webrtc_util::Conn;
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()?
+            .block_on(async {
+                let helper = r#"
+import sys
+r,w=sys.stdin.buffer,sys.stdout.buffer
+assert r.read(4)==b'EPT1'
+w.write(bytes([0,4])+b'test')
+w.flush()
+assert r.read(4)==b'EPT2'
+w.write(bytes([0,2])+b'OK')
+w.flush()
+n=r.read(2)
+w.write(n+r.read(int.from_bytes(n,'big')))
+w.flush()
+"#;
+                let (pending, addr) = parent::Pending::launch(
+                    Command::new("python").args(["-I", "-B", "-c", helper]),
+                )
+                .await?;
+                assert_eq!(addr, "test");
+                let socket = pending.accept().await?;
+                socket.send(b"dtls").await?;
+                let mut buf = [0; MTU];
+                let n =
+                    tokio::time::timeout(std::time::Duration::from_secs(3), socket.recv(&mut buf))
+                        .await??;
+                assert_eq!(&buf[..n], b"dtls");
+                assert!(tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    socket.recv(&mut buf)
+                )
+                .await?
+                .is_err());
+                socket.close().await?;
+                assert!(parent::Pending::launch(Command::new("python").args([
+                    "-I",
+                    "-B",
+                    "-c",
+                    "import sys; sys.exit(2)"
+                ]))
+                .await
+                .is_err());
+                Ok(())
+            })
+    }
     #[test]
     fn framing_round_trip_rejects_truncation_and_invalid_secrets() -> Result<()> {
         let mut data = vec![];

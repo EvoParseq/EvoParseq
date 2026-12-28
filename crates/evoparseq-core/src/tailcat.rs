@@ -66,19 +66,26 @@ pub fn register_tailcat_image(image: &'static [u8]) {
 
 #[cfg(windows)]
 fn client_image(image: &[u8]) -> Result<(std::path::PathBuf, std::fs::File)> {
+    let root = std::path::PathBuf::from(
+        std::env::var_os("LOCALAPPDATA").context("missing local app data")?,
+    )
+    .join("EvoParseq")
+    .join("runtime");
+    verify_image(&root, image)
+}
+#[cfg(windows)]
+fn verify_image(
+    root: &std::path::Path,
+    image: &[u8],
+) -> Result<(std::path::PathBuf, std::fs::File)> {
     use sha2::{Digest, Sha256};
     use std::{
         fs::OpenOptions,
         io::{Read, Write},
         os::windows::fs::OpenOptionsExt,
     };
-    let root = std::path::PathBuf::from(
-        std::env::var_os("LOCALAPPDATA").context("missing local app data")?,
-    )
-    .join("EvoParseq")
-    .join("runtime");
     ensure!(root.is_absolute(), "invalid application location");
-    std::fs::create_dir_all(&root)?;
+    std::fs::create_dir_all(root)?;
     let path = root.join(format!("tailcat-{:x}.dll", Sha256::digest(image)));
     if !path.try_exists()? {
         let temp = root.join(format!("tailcat-{}.tmp", crate::signaling::session_id()?));
@@ -390,7 +397,7 @@ fn allowance(host: bool) -> usize {
 pub(super) struct Socket {
     writer: std::sync::Mutex<Option<mpsc::Sender<Write>>>,
     rx: Mutex<mpsc::Receiver<Datagram>>,
-    #[cfg(all(windows, feature = "host-capture", not(test)))]
+    #[cfg(all(windows, any(feature = "host-capture", test)))]
     child: std::sync::Mutex<Option<child::Guard>>,
     lease: Arc<path::Lease>,
     probe: Option<Arc<Flow>>,
@@ -452,7 +459,7 @@ impl Socket {
         Ok(Arc::new(Self {
             writer: std::sync::Mutex::new(Some(writer)),
             rx: Mutex::new(rx),
-            #[cfg(all(windows, feature = "host-capture", not(test)))]
+            #[cfg(all(windows, any(feature = "host-capture", test)))]
             child: std::sync::Mutex::new(None),
             closed: closed_tx,
             lease,
@@ -523,7 +530,7 @@ impl webrtc_util::Conn for Socket {
         self.closed.send_replace(true);
         drop(self.writer.lock().map_err(|_| closed())?.take());
         self.rx.lock().await.close();
-        #[cfg(all(windows, feature = "host-capture", not(test)))]
+        #[cfg(all(windows, any(feature = "host-capture", test)))]
         drop(self.child.lock().map_err(|_| closed())?.take());
         Ok(())
     }
@@ -710,6 +717,23 @@ pub(crate) mod tests {
         );
         assert_eq!(probe_route(&json!({"derp_region_id":0})), "unknown");
         assert_eq!(probe_route(&Value::Null), "unknown");
+    }
+    #[test]
+    #[cfg(windows)]
+    fn embedded_image_requires_exact_immutable_bytes() -> Result<()> {
+        let dir = std::env::temp_dir().join(crate::signaling::session_id()?);
+        let sample = vec![42; 17123];
+        let (file, guard) = verify_image(&dir, &sample)?;
+        assert!(std::fs::write(&file, b"denied").is_err());
+        drop(guard);
+        assert!(verify_image(&dir, &sample).is_ok());
+        std::fs::write(&file, vec![43; sample.len()])?;
+        assert!(verify_image(&dir, &sample).is_err());
+        std::fs::write(&file, b"short")?;
+        assert!(verify_image(&dir, &sample).is_err());
+        std::fs::remove_file(file)?;
+        std::fs::remove_dir(dir)?;
+        Ok(())
     }
     #[test]
     fn invalid_handles_and_queries_fail_closed() {

@@ -2067,7 +2067,7 @@ async fn send_monitored(
                     }
                 };
                 if let Some(mut configuration)=encoded.configuration {
-                    if let Some(policy)=&mut route_cap {if generation.is_some(){policy.requested=configuration.video.bitrate;} configuration.video.bitrate=policy.cap();}
+                    if let Some(policy)=&mut route_cap {configuration.video.bitrate=policy.configured(configuration.video.bitrate);}
                     if configuration.video.bitrate!=video.bitrate{controller.set_cap(configuration.video.bitrate)?;worker.set_rate(controller.bitrate());pacer.set_bitrate(controller.wire_budget())?;}
                     video=configuration.video;
                     repair.frame_period_us = 1_000_000 / u64::from(video.fps.max(1));

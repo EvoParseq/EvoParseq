@@ -146,7 +146,7 @@ impl Settings {
         use crate::route::Mode;
         match self.route.as_str() {
             "automatic" => Ok(Mode::Automatic),
-            "automatic-tailcat" => Ok(Mode::WithTailcat),
+            "direct-then-tailcat" => Ok(Mode::DirectThenTailcat),
             "tailcat-only" if crate::route::TAILCAT_TEST => Ok(Mode::TailcatOnly),
             "direct" => Ok(Mode::DirectOnly),
             "relay" => Ok(Mode::RelayOnly),

@@ -7,7 +7,8 @@ pub(crate) const TAILCAT_ID: u8 = 4;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Automatic,
-    WithTailcat,
+    /// Explicit desktop override. Bypasses Cloudflare even with saved TURN credentials.
+    DirectThenTailcat,
     TailcatOnly,
     DirectOnly,
     RelayOnly,
@@ -57,15 +58,20 @@ impl Plan {
             });
         }
         ensure!(
-            matches!(mode, Mode::Automatic | Mode::WithTailcat | Mode::DirectOnly)
-                || turn_available,
+            matches!(
+                mode,
+                Mode::Automatic | Mode::DirectThenTailcat | Mode::DirectOnly
+            ) || turn_available,
             "TURN credentials are required"
         );
         let mut attempts = Vec::with_capacity(4);
-        if matches!(mode, Mode::Automatic | Mode::WithTailcat | Mode::DirectOnly) {
+        if matches!(
+            mode,
+            Mode::Automatic | Mode::DirectThenTailcat | Mode::DirectOnly
+        ) {
             attempts.push(Attempt::Direct);
         }
-        if !matches!(mode, Mode::DirectOnly | Mode::WithTailcat) && turn_available {
+        if !matches!(mode, Mode::DirectOnly | Mode::DirectThenTailcat) && turn_available {
             match mode {
                 Mode::TurnUdpOnly => attempts.push(Attempt::TurnUdp),
                 Mode::TurnTcpOnly => attempts.push(Attempt::TurnTcp),
@@ -73,7 +79,7 @@ impl Plan {
                 _ => attempts.extend([Attempt::TurnUdp, Attempt::TurnTcp, Attempt::TurnTls]),
             }
         }
-        if mode == Mode::WithTailcat {
+        if mode == Mode::DirectThenTailcat {
             attempts.push(Attempt::Tailcat);
         }
         Ok(Self {
@@ -123,14 +129,16 @@ mod tests {
         for turn in [false, true] {
             let plain = Plan::new(Mode::Automatic, turn).unwrap();
             assert!(!plain.allows(Attempt::Tailcat));
-            let mut plan = Plan::new(Mode::WithTailcat, turn).unwrap();
+            let mut plan = Plan::new(Mode::DirectThenTailcat, turn).unwrap();
             assert_eq!(plan.attempts, [Attempt::Direct, Attempt::Tailcat]);
             plan.failed(Failure::Unreachable);
             assert_eq!(plan.current(), Some(Attempt::Tailcat));
             assert_eq!(plan.failed(Failure::Unreachable), None);
             for why in [Failure::Authentication, Failure::Protocol, Failure::Closed] {
                 assert_eq!(
-                    Plan::new(Mode::WithTailcat, turn).unwrap().failed(why),
+                    Plan::new(Mode::DirectThenTailcat, turn)
+                        .unwrap()
+                        .failed(why),
                     None
                 );
             }
