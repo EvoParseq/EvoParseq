@@ -1,6 +1,6 @@
-//! Interactive opt-in after MSI commit. Never import certificates or alter driver policy.
+//! Automatic driver checks for host installation, upgrade and repair. Never import certificates or alter driver policy.
 use super::platform::{self, check, wide};
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use std::{
     path::Path,
     ptr::{null, null_mut},
@@ -34,13 +34,12 @@ const INPUT: Package = Package {
     inf: "rubylight_vgamepad.inf",
     class: GUID_DEVCLASS_SYSTEM,
 };
-fn selected(choice: &str) -> Result<&'static [Package]> {
-    match choice {
-        "display" => Ok(&[DISPLAY]),
-        "input" => Ok(&[INPUT]),
-        "both" => Ok(&[DISPLAY, INPUT]),
-        _ => bail!("unknown driver selection"),
-    }
+const PACKAGES: [Package; 2] = [DISPLAY, INPUT];
+
+fn needs_setup(mut state: impl FnMut(Package) -> StartupCheck) -> bool {
+    PACKAGES
+        .into_iter()
+        .any(|package| !matches!(state(package), Ok(("current", _))))
 }
 fn message(text: &str) {
     unsafe {
@@ -52,10 +51,13 @@ fn message(text: &str) {
         );
     }
 }
-pub(super) fn prompt(choice: &str) -> Result<()> {
-    selected(choice)?;
+pub(super) fn prompt() -> Result<()> {
+    // An uncertain read only requests elevated inspection. The installer checks again.
+    if !needs_setup(Package::private_state) {
+        return Ok(());
+    }
     let exe = wide(platform::installed_executable()?);
-    let args = wide(format!("installer drivers {choice}"));
+    let args = wide("installer drivers");
     let verb = wide("runas");
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
@@ -70,23 +72,51 @@ pub(super) fn prompt(choice: &str) -> Result<()> {
     // installing user's desktop, so Windows can display publisher approval.
     unsafe {
         if ShellExecuteExW(&mut info) == 0 {
-            message("Host installed. Optional drivers require administrator approval. Reopen host setup to retry.");
+            message("Host installed. Driver setup requires administrator approval. Run Repair to retry.");
             return Ok(());
         }
         let process = platform::Handle::new(info.hProcess)?;
-        WaitForSingleObject(process.0, INFINITE);
+        let mut exit = 0;
+        if WaitForSingleObject(process.0, INFINITE) != WAIT_OBJECT_0
+            || GetExitCodeProcess(process.0, &mut exit) == 0
+            || exit != 0
+        {
+            message("Driver setup could not finish. Run Repair to retry.");
+        }
     }
     Ok(())
 }
-pub(super) fn install(choice: &str) -> Result<()> {
+pub(super) fn install(quiet: bool) -> Result<()> {
+    // This dedicated MSI process exits after setup. Never prompt in session zero.
+    if quiet {
+        unsafe {
+            SetupSetNonInteractiveMode(1);
+        }
+    }
     let exe = platform::installed_executable()?;
     let folder = exe.parent().context("missing program directory")?;
     let _pin = platform::protected_directory(folder, super::installer::PROGRAM_ACL)?;
-    for package in selected(choice)? {
-        if let Some(text) = package.notice(package.install(folder)) {
-            message(&text);
+    check_packages(quiet, |package| package.install(folder, quiet), message)
+}
+
+fn check_packages(
+    quiet: bool,
+    mut run: impl FnMut(Package) -> Result<Install>,
+    mut notify: impl FnMut(&str),
+) -> Result<()> {
+    let mut incomplete = false;
+    for package in PACKAGES {
+        let outcome = run(package);
+        if quiet {
+            incomplete |= matches!(outcome, Err(_) | Ok(Install::Local(true)));
+        } else if let Some(text) = package.notice(outcome) {
+            notify(&text);
         }
     }
+    ensure!(
+        !incomplete,
+        "Driver setup requires interactive Repair or restart"
+    );
     Ok(())
 }
 enum Existing {
@@ -198,6 +228,10 @@ fn refresh(
     stage: impl FnOnce() -> Result<()>,
     bind: impl FnOnce() -> Result<bool>,
 ) -> Result<bool> {
+    ensure!(
+        version.and_then(parse_version).is_some(),
+        "Cannot compare installed driver version. Check Device Manager before retrying."
+    );
     if current(display, version) {
         return Ok(false);
     }
@@ -414,7 +448,7 @@ impl Package {
         )
         .and_then(|reboot| self.confirm_update(reboot, || installed_version(list, data)))
     }
-    fn install(self, folder: &Path) -> Result<Install> {
+    fn install(self, folder: &Path, quiet: bool) -> Result<Install> {
         let list = self.devices()?;
         let existing = self.existing(&list, None)?;
         let path = folder.join(self.inf);
@@ -452,7 +486,7 @@ impl Package {
                 null_mut(),
                 ids.as_ptr(),
                 wide(path).as_ptr(),
-                0,
+                if quiet { INSTALLFLAG_NONINTERACTIVE } else { 0 },
                 &mut reboot,
             ) == 0
             {
@@ -462,13 +496,13 @@ impl Package {
                 return Err(error.into());
             }
         }
-        Ok(Install::Local(reboot != 0))
+        self.confirm_update(reboot != 0, || installed_version(&list, &data))
     }
 }
 // A reboot may have been required after SetupAPI returned. Recheck at every
 // service start without persistent markers, independent of the media session.
 pub(super) fn verify_after_restart(folder: &Path) {
-    for package in [DISPLAY, INPUT] {
+    for package in PACKAGES {
         if folder.join(package.inf).is_file() {
             let (level, details) = package.startup_event(package.private_state());
             crate::event_log::record(level, "driver_startup_check", details);
@@ -526,6 +560,7 @@ fn verify(folder: &Path, inf: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::bail;
     #[test]
     fn reboot_checks_are_read_only_and_never_report_unavailable_versions_as_current() {
         for package in [DISPLAY, INPUT] {
@@ -678,13 +713,9 @@ mod tests {
         }
         assert!(current(false, Some("10.0.28000.2526")));
         for v in [
-            None,
             Some("7.9.6.8416"),
             Some("10.0.28000.2526"),
             Some("8.1.6.8657"),
-            Some("8.1.6"),
-            Some("8.1.6.9000.0"),
-            Some("8.1.6.bad"),
         ] {
             let staged = std::cell::Cell::new(false);
             assert!(refresh(
@@ -745,13 +776,65 @@ mod tests {
         }
     }
     #[test]
-    fn explicit_selection_and_exact_hardware_only() {
-        for (choice, n) in [("display", 1), ("input", 1), ("both", 2)] {
-            assert_eq!(selected(choice).unwrap().len(), n);
+    fn automatic_setup_never_downgrades_or_guesses_unknown_versions() {
+        for display in [false, true] {
+            for invalid in [None, Some("8.1.6"), Some("8.1.6.9000.0"), Some("8.1.6.bad")] {
+                assert!(refresh(display, invalid, || panic!(), || panic!()).is_err());
+            }
+            for version in ["8.1.6.8658", "8.1.7.0", "9.0.0.0"] {
+                assert!(!refresh(display, Some(version), || panic!(), || panic!()).unwrap());
+            }
         }
-        for bad in ["", "all", "../input"] {
-            assert!(selected(bad).is_err());
+        assert!(!needs_setup(|p| Ok(p.health(Some("8.1.6.8658"), true))));
+        for target in PACKAGES {
+            assert!(needs_setup(|p| if p.instance == target.instance {
+                Err(("open_device", ERROR_NOT_FOUND))
+            } else {
+                Ok(p.health(Some("9.0.0.0"), true))
+            }));
+            assert!(needs_setup(|p| Ok(p.health(
+                Some(if p.instance == target.instance {
+                    "7.9.6.8416"
+                } else {
+                    "8.1.6.8658"
+                }),
+                true
+            ))));
         }
+    }
+    #[test]
+    fn both_packages_are_checked_even_after_denial_and_quiet_never_prompts() {
+        for quiet in [true, false] {
+            for first in [true, false] {
+                let mut seen = Vec::new();
+                let mut messages = Vec::new();
+                let result = check_packages(
+                    quiet,
+                    |p| {
+                        seen.push(p.name);
+                        if (p.instance == DISPLAY.instance) == first {
+                            bail!("approval denied")
+                        }
+                        Ok(Install::Local(false))
+                    },
+                    |text| messages.push(text.to_owned()),
+                );
+                assert_eq!(seen, [DISPLAY.name, INPUT.name]);
+                assert_eq!(result.is_err(), quiet);
+                if quiet {
+                    assert!(messages.is_empty())
+                } else {
+                    assert_eq!(messages.len(), 1);
+                    assert!(messages[0].contains("approval denied"));
+                }
+            }
+        }
+        assert!(check_packages(true, |_| Ok(Install::Shared), |_| panic!()).is_ok());
+        assert!(check_packages(true, |_| Ok(Install::Local(true)), |_| panic!()).is_err());
+        assert!(check_packages(false, |_| Ok(Install::Local(false)), |_| panic!()).is_ok());
+    }
+    #[test]
+    fn exact_hardware_and_verified_payload_only() {
         for package in [DISPLAY, INPUT] {
             let ids = wide(format!("test\0{}\0", package.hardware.to_uppercase()));
             assert!(matches_id(&ids, package.hardware));
