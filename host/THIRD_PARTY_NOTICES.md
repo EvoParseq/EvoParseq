@@ -84,9 +84,9 @@ above apply with these retained copyright notices:
 - tracing 0.1.44: Copyright (c) 2019 Tokio Contributors.
 - base64 0.23.1: Copyright (c) 2025 Alice Maz, Marshall Pierce.
 
-## Rubylight 7.9.6 display and virtual HID
+## Rubylight 8.1.6 display and virtual HID
 
-The host links the two Rust driver protocol crates. The optional MSI payloads contain the unchanged signed driver packages from [Rubylight v7.9.6](https://github.com/RamazanKara/Rubylight/releases/tag/v7.9.6). The display package is used under the MIT option. The gamepad package supplies keyboard, mouse and gamepad HID endpoints. The Rubylight host is not included.
+The host links the two Rust driver protocol crates. The optional MSI payloads contain the unchanged signed driver packages from [Rubylight v8.1.6](https://github.com/RamazanKara/Rubylight/releases/tag/v8.1.6). The display package is used under the MIT option. The gamepad package supplies keyboard, mouse and gamepad HID endpoints. The Rubylight host is not included.
 
 MIT License
 

@@ -19,13 +19,13 @@ $payload = @(
 )
 $payload += @(& (Join-Path $PSScriptRoot 'package-licenses.ps1'))
 # Only the two upstream driver packages are distributed. Never execute upstream scripts.
-$driverCache = Join-Path $env:RUNNER_TEMP 'evoparseq-rubylight-7.9.6'
+$driverCache = Join-Path $env:RUNNER_TEMP 'evoparseq-rubylight-8.1.6'
 [IO.Directory]::CreateDirectory($driverCache) | Out-Null
 $archive = Join-Path $driverCache 'release.zip'
 if (-not (Test-Path -LiteralPath $archive)) {
-  Invoke-WebRequest -Uri 'https://github.com/RamazanKara/Rubylight/releases/download/v7.9.6/rubylight-7.9.6-windows-x64.zip' -OutFile $archive -MaximumRetryCount 3
+  Invoke-WebRequest -Uri 'https://github.com/RamazanKara/Rubylight/releases/download/v8.1.6/rubylight-8.1.6-windows-x64.zip' -OutFile $archive -MaximumRetryCount 3
 }
-if ((Get-FileHash -LiteralPath $archive).Hash -ne '97eb1e1fff0778c125654fede1cbefb58ed171d3303e22aed5e93d8b7be5cdb7') { throw 'Unexpected driver release digest' }
+if ((Get-FileHash -LiteralPath $archive).Hash -ne '3a99603759f6ac731a95a48f4d2a4ff6593e2f6c10994f73c0d754b6191d9716') { throw 'Unexpected driver release digest' }
 $bundle = [IO.Compression.ZipFile]::OpenRead($archive)
 try {
   foreach ($line in Get-Content (Join-Path $root 'host/drivers.sha256')) {
@@ -207,8 +207,8 @@ Add-Event SetupDialog Cancel EndDialog Exit 1
 Add-Row Dialog @('MaintenanceDialog',50,50,370,219,3,'EvoParseq Host','Repair','Repair','Cancel')
 Add-Text MaintenanceDialog Title 15 20 'Maintain EvoParseq Host'
 Add-Text MaintenanceDialog Details 45 65 'Repair preserves pairing and settings. Remove deletes the host service, its firewall rule, program files, keys, settings and logs.'
-Add-Row Control @('MaintenanceDialog','DisplayOption','CheckBox',20,97,330,16,3,'VDD','Install or retry Rubylight virtual display with Repair','InputOption',$null)
-Add-Row Control @('MaintenanceDialog','InputOption','CheckBox',20,116,330,16,3,'VHID','Install or retry Rubylight keyboard and mouse with Repair','Repair',$null)
+Add-Row Control @('MaintenanceDialog','DisplayOption','CheckBox',20,97,330,16,3,'VDD','Install or update Rubylight virtual display with Repair','InputOption',$null)
+Add-Row Control @('MaintenanceDialog','InputOption','CheckBox',20,116,330,16,3,'VHID','Install or update Rubylight HID with Repair','Repair',$null)
 Add-Text MaintenanceDialog Approval 139 33 'If Windows requests approval, check the publisher before accepting. Removal preserves unrelated devices.'
 Add-Button MaintenanceDialog Repair 125 184 Repair Remove
 Add-Button MaintenanceDialog Remove 205 184 Remove Cancel

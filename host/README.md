@@ -194,7 +194,7 @@ guaranteed delivery. HID relative uses foreground camera input. See [session con
 
 ## Optional signed drivers
 
-Select Rubylight HID for remote keyboard and mouse. Select Rubylight virtual display for headless use or a session monitor (Windows 11 23H2 or later). Both choices start unchecked on a new install. Windows may require administrator and publisher approval after host setup. Declining leaves the host installed. No publisher certificates are imported. Existing driver installations are preserved. Windows manages the shared driver store. Uninstall removes only the private device instances created for EvoParseq.
+Select Rubylight HID for remote keyboard and mouse. Select Rubylight virtual display for headless use or a session monitor (Windows 11 23H2 or later). Both choices start unchecked on a new install. Windows may require administrator and publisher approval after host setup. Declining leaves the host installed. No publisher certificates are imported. Select the driver checkboxes during upgrade or Repair to stage the verified 8.1.6 packages. Windows ranks compatible drivers for EvoParseq-owned instances. Devices owned by another installer are reused without rebinding. The host worker runs as SYSTEM in the interactive session. The input driver restricts control to privileged processes. Windows manages the shared driver store. Uninstall removes only the private device instances created for EvoParseq.
 
 Automatic mode prefers an available physical target compatible with the selected encoder. It tries a session virtual display if there is no such target or repeated capture timeouts prevent the first desktop frame for two seconds. EvoHEVC requires an NVIDIA adapter. Selecting Physical explicitly disables this fallback. Each session virtual display receives the selected render adapter, resolution and refresh rate. Its owner sends a heartbeat and removes it on disconnect. See [capture trade-offs](../docs/EVOPARSEQ_MEDIA_VDD_AUDIT.md).
 
@@ -478,4 +478,4 @@ The compact tray menu contains Settings, the product version, connection status,
 
 ### Virtual display color mode
 
-For each session-owned display, the host requests Windows HDR only for an HDR stream. SDR, including 10-bit SDR, turns HDR off on that target. The host checks the DXGI output color space before starting capture. Physical display settings are left unchanged. The signed Rubylight 7.9.6 driver always advertises HDR capability in its EDID, so Windows can still show the HDR switch when SDR is active.
+For each session-owned display, the host requests Windows HDR only for an HDR stream. SDR, including 10-bit SDR, turns HDR off on that target. The host checks the DXGI output color space before starting capture. Physical display settings are left unchanged. The signed Rubylight 8.1.6 driver always advertises HDR capability in its EDID, so Windows can still show the HDR switch when SDR is active.

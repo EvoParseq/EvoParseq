@@ -8,7 +8,7 @@ use std::{
 use windows_sys::Win32::{
     Devices::DeviceAndDriverInstallation::*,
     Foundation::*,
-    System::Threading::*,
+    System::{Registry::*, Threading::*},
     UI::{Shell::*, WindowsAndMessaging::*},
 };
 
@@ -115,6 +115,63 @@ fn matches_id(ids: &[u16], wanted: &str) -> bool {
         .take_while(|id| !id.is_empty())
         .any(|id| String::from_utf16_lossy(id).eq_ignore_ascii_case(wanted))
 }
+const BUNDLED: &str = "8.1.6.8658";
+
+fn driver_version(key: HKEY) -> Option<String> {
+    let mut buf = [0u16; 64];
+    let mut bytes = std::mem::size_of_val(&buf) as u32;
+    // SAFETY: RegGetValue receives a fixed writable buffer and its size in bytes.
+    let status = unsafe {
+        RegGetValueW(
+            key,
+            null(),
+            wide("DriverVersion").as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return None;
+    }
+    String::from_utf16(&buf[..buf.iter().position(|v| *v == 0)?]).ok()
+}
+
+fn installed_version(list: &Devices, data: &SP_DEVINFO_DATA) -> Option<String> {
+    // SAFETY: data belongs to this live list. Only read the device's software key.
+    unsafe {
+        let key = SetupDiOpenDevRegKey(
+            list.0,
+            data,
+            DICS_FLAG_GLOBAL,
+            0,
+            DIREG_DRV,
+            KEY_QUERY_VALUE,
+        );
+        if key == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let version = driver_version(key);
+        RegCloseKey(key);
+        version
+    }
+}
+
+fn refresh(
+    version: Option<&str>,
+    stage: impl FnOnce() -> Result<()>,
+    bind: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    if version == Some(BUNDLED) {
+        return Ok(false);
+    }
+    // Windows ranks by hardware match, signature and date before version.
+    // In particular, the older VDD reports 10.0.28000.2526.
+    stage()?;
+    bind()
+}
+
 impl Package {
     fn devices(self) -> Result<Devices> {
         let list = unsafe { SetupDiGetClassDevsW(&self.class, null(), null_mut(), 0) };
@@ -128,13 +185,14 @@ impl Package {
     }
     fn existing(self, list: &Devices, owner: Option<u32>) -> Result<Option<SP_DEVINFO_DATA>> {
         let mut index = 0;
+        let mut shared = None;
         loop {
             let mut data = blank();
             // SAFETY: SetupAPI receives initialized structures and explicit buffer lengths.
             unsafe {
                 if SetupDiEnumDeviceInfo(list.0, index, &mut data) == 0 {
                     if GetLastError() == ERROR_NO_MORE_ITEMS {
-                        return Ok(None);
+                        return Ok(shared);
                     }
                     return Err(std::io::Error::last_os_error().into());
                 }
@@ -165,20 +223,73 @@ impl Package {
                         null_mut(),
                     ))?;
                     if self.accepts(owner, data.DevInst, &id) {
-                        return Ok(Some(data));
+                        if matches_id(&id, self.instance) {
+                            return Ok(Some(data));
+                        }
+                        shared = Some(data);
                     }
                 }
             }
         }
     }
-    fn install(self, folder: &Path) -> Result<bool> {
-        let list = self.devices()?;
-        if self.existing(&list, None)?.is_some() {
+    fn update(self, list: &Devices, data: &SP_DEVINFO_DATA, path: &Path) -> Result<bool> {
+        let mut id = [0u16; 256];
+        // SAFETY: the device list owns data, id is sized in UTF-16 units.
+        unsafe {
+            check(SetupDiGetDeviceInstanceIdW(
+                list.0,
+                data,
+                id.as_mut_ptr(),
+                id.len() as u32,
+                null_mut(),
+            ))?;
+        }
+        if !matches_id(&id, self.instance) {
             return Ok(false);
         }
+        refresh(
+            installed_version(list, data).as_deref(),
+            || {
+                // SAFETY: verified, pinned package. Leave signature and publisher policy to Windows.
+                unsafe {
+                    check(SetupCopyOEMInfW(
+                        wide(path).as_ptr(),
+                        null(),
+                        SPOST_PATH,
+                        0,
+                        null_mut(),
+                        0,
+                        null_mut(),
+                        null_mut(),
+                    ))
+                }
+            },
+            || {
+                let mut reboot = 0;
+                // SAFETY: bind the best staged match only to our instance. Never uninstall on update failure.
+                unsafe {
+                    check(DiInstallDevice(
+                        null_mut(),
+                        list.0,
+                        data,
+                        null(),
+                        0,
+                        &mut reboot,
+                    ))?;
+                }
+                Ok(reboot != 0)
+            },
+        )
+    }
+    fn install(self, folder: &Path) -> Result<bool> {
+        let list = self.devices()?;
+        let existing = self.existing(&list, None)?;
         verify(folder, self.inf)?;
         let path = folder.join(self.inf);
         ensure!(path.is_file(), "Selected driver payload missing");
+        if let Some(data) = existing {
+            return self.update(&list, &data, &path);
+        }
         let mut data = blank();
         let mut ids = wide(self.hardware);
         ids.push(0);
@@ -270,6 +381,54 @@ fn verify(folder: &Path, inf: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn inspect_unregistered_fixture_without_changing_installed_devices() {
+        // A private in-memory SetupAPI set. Never register or install the fixture.
+        let list = Devices(unsafe { SetupDiCreateDeviceInfoList(&INPUT.class, null_mut()) });
+        assert_ne!(list.0, -1);
+        let mut data = blank();
+        assert!(INPUT.update(&list, &data, Path::new("")).is_err());
+        assert_eq!(driver_version(INVALID_HANDLE_VALUE), None);
+        unsafe {
+            check(SetupDiCreateDeviceInfoW(
+                list.0,
+                wide("EvoParseqFixture").as_ptr(),
+                &INPUT.class,
+                null(),
+                null_mut(),
+                DICD_GENERATE_ID,
+                &mut data,
+            ))
+            .unwrap();
+        }
+        assert_eq!(installed_version(&list, &data), None);
+        assert!(!INPUT.update(&list, &data, Path::new("")).unwrap());
+        assert!(INPUT.existing(&list, None).unwrap().is_none());
+    }
+    #[test]
+    fn update_ranks_old_vdd_and_hid_and_preserves_existing_nodes_on_failure() {
+        assert!(!refresh(Some(BUNDLED), || panic!(), || panic!()).unwrap());
+        for v in [
+            None,
+            Some("7.9.6.8416"),
+            Some("10.0.28000.2526"),
+            Some("8.2.0.0"),
+        ] {
+            let staged = std::cell::Cell::new(false);
+            assert!(refresh(
+                v,
+                || {
+                    staged.set(true);
+                    Ok(())
+                },
+                || Ok(staged.get())
+            )
+            .unwrap());
+            assert!(!refresh(v, || Ok(()), || Ok(false)).unwrap());
+            assert!(refresh(v, || bail!("approval denied"), || panic!()).is_err());
+            assert!(refresh(v, || Ok(()), || bail!("device removed")).is_err());
+        }
+    }
     #[test]
     fn removal_finds_private_node_after_a_shared_hardware_match() {
         for package in [DISPLAY, INPUT] {
