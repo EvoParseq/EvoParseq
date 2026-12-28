@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Build the official shared library only on packaging runners.
 set -euo pipefail
-test "${GITHUB_ACTIONS:-}" = true
+[[ "${GITHUB_ACTIONS:-}" == true ]]
 revision=99a157626aa205966c71d416d581069b551a178e
 src="$RUNNER_TEMP/tailcat"
 git init -q "$src"
 cd "$src"
 git fetch --depth=1 https://github.com/tailscale/tailcat.git "$revision"
 git checkout -q --detach FETCH_HEAD
-test "$(git rev-parse HEAD)" = "$revision"
+[[ "$(git rev-parse HEAD)" == "$revision" ]]
 case "$RUNNER_OS" in
  Windows) name=libtailcat.dll ;;
  Linux) name=libtailcat.so ;;
@@ -21,7 +21,7 @@ go build -mod=readonly -trimpath -tags "$(tr -d '\r\n' <build-tags.txt)" -buildm
 if [[ "$RUNNER_OS" == Linux ]]; then
   strip --strip-unneeded "$name"
 fi
-test -s "$name"
+[[ -s "$name" ]]
 python - "$name" <<'PY'
 import ctypes as c
 from pathlib import Path
@@ -35,7 +35,7 @@ if lib.tc_abi_version() != 1:
     raise RuntimeError("Unsupported Tailcat ABI")
 for fn in ("token_new", "close", "free", "client_new", "server_new",
            "server_listen", "listener_accept", "client_dial", "info",
-           "client_disco_ping", "conn_read", "conn_write"):
+           "client_disco_ping", "address_parse", "conn_read", "conn_write"):
     getattr(lib, "tc_" + fn)
 handle = c.c_uint64()
 if lib.tc_server_new(b"{}", c.byref(handle), None) or not handle.value:

@@ -42,6 +42,7 @@ const INTERVAL: Duration = Duration::from_millis(750);
 struct Probe {
     path: &'static str,
     region: Option<String>,
+    region_id: Option<u64>,
     reason: &'static str,
 }
 impl Probe {
@@ -58,6 +59,11 @@ impl Probe {
         };
         Self {
             path,
+            region_id: if path == "derp" {
+                value["derp_region_id"].as_u64()
+            } else {
+                None
+            },
             region,
             reason: if path == "unknown" {
                 "no_evidence"
@@ -70,6 +76,7 @@ impl Probe {
         Self {
             path: "unknown",
             region: None,
+            region_id: None,
             reason,
         }
     }
@@ -152,6 +159,7 @@ impl History {
             _ => ("Unknown", "Missed probes", self.failures.to_string()),
         };
         TailcatStatus {
+            region_id: probe.region_id,
             method,
             detail_label,
             detail,

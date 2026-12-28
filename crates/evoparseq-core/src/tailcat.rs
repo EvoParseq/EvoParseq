@@ -23,6 +23,7 @@ pub(super) use Listener as HostListener;
 type ErrOut = *mut *mut c_char;
 type New = unsafe extern "C" fn(*mut c_char, *mut u64, ErrOut) -> i32;
 type Open = unsafe extern "C" fn(u64, u64, u16, i32, *mut u64, ErrOut) -> i32;
+type ParseAddress = unsafe extern "C" fn(*mut c_char, *mut *mut c_char, ErrOut) -> i32;
 type Info = unsafe extern "C" fn(u64, u64, *mut *mut c_char, ErrOut) -> i32;
 type Transfer = unsafe extern "C" fn(u64, u64, *mut c_void, usize, *mut usize, ErrOut) -> i32;
 const UDP: i32 = 2;
@@ -47,6 +48,7 @@ struct Api {
     accept: unsafe extern "C" fn(u64, u64, *mut u64, ErrOut) -> i32,
     #[cfg(any(feature = "host-capture", test))]
     info: Info,
+    parse_address: Option<ParseAddress>,
     probe: Info,
     read: Transfer,
     write: Transfer,
@@ -153,6 +155,10 @@ fn load_library() -> Result<Api> {
             accept: *lib.get(b"tc_listener_accept")?,
             #[cfg(any(feature = "host-capture", test))]
             info: *lib.get(b"tc_info")?,
+            parse_address: lib
+                .get::<ParseAddress>(b"tc_address_parse")
+                .ok()
+                .map(|symbol| *symbol),
             probe: *lib.get(b"tc_client_disco_ping")?,
             read: *lib.get(b"tc_conn_read")?,
             write: *lib.get(b"tc_conn_write")?,
@@ -268,6 +274,54 @@ fn probe_route(probe: &Value) -> &'static str {
     } else {
         "unknown"
     }
+}
+// Resolve only public node identities. Neither the address nor returned keys
+// cross into the desktop or logs. A missing optional symbol disables naming only.
+fn relay_nodes(api: &Api, address: &str) -> Option<crate::control::RelayNodes> {
+    let parse = api.parse_address?;
+    let text = CString::new(address).ok()?;
+    let mut out = null_mut();
+    // SAFETY: ABI v1 borrows the NUL-terminated input for this call and
+    // returns independently allocated metadata released by the same library.
+    let metadata: Value = unsafe {
+        let rc = parse(text.as_ptr().cast_mut(), &mut out, null_mut());
+        if out.is_null() {
+            return None;
+        }
+        let result = serde_json::from_slice(CStr::from_ptr(out).to_bytes());
+        (api.free)(out.cast());
+        if rc != 0 {
+            return None;
+        }
+        result.ok()?
+    };
+    let mut nodes = crate::control::RelayNodes::new();
+    for region in metadata["regions"].as_array()? {
+        let id = region["RegionID"].as_u64()?;
+        let mut names = Vec::new();
+        for node in region["Nodes"].as_array()? {
+            let name = node["HostName"].as_str()?;
+            if name.is_empty() || name.len() > 253 {
+                return None;
+            }
+            names.push(name.to_owned());
+        }
+        if names.is_empty() || id == 0 || nodes.insert(id, names).is_some() {
+            return None;
+        }
+    }
+    (!nodes.is_empty()).then_some(nodes)
+}
+pub(super) fn discover_nodes(panel: &Arc<crate::control::Panel>, address: String) {
+    let weak = Arc::downgrade(panel);
+    tokio::task::spawn_blocking(move || {
+        let Some(nodes) = load().ok().and_then(|api| relay_nodes(api, &address)) else {
+            return;
+        };
+        if let Some(panel) = weak.upgrade() {
+            *panel.tailcat_nodes.lock().unwrap() = Some(nodes);
+        }
+    });
 }
 fn connect(api: &'static Api, address: &str) -> Result<Flow> {
     let client = api.peer(
@@ -706,6 +760,7 @@ pub(crate) mod tests {
         dial: open,
         accept,
         info,
+        parse_address: None,
         probe: info,
         read: read::<0>,
         write: write::<0>,
@@ -719,6 +774,28 @@ pub(crate) mod tests {
                 ..MOCK
             }))
             .is_ok());
+    }
+    #[test]
+    fn address_metadata_is_local_and_names_require_unambiguous_ids() {
+        unsafe extern "C" fn parse(input: *mut c_char, out: *mut *mut c_char, _: ErrOut) -> i32 {
+            // SAFETY: test fixture follows the same borrowed input and owned output ABI.
+            unsafe {
+                *out = CStr::from_ptr(input).to_owned().into_raw();
+            }
+            0
+        }
+        let api = Api {
+            parse_address: Some(parse),
+            ..MOCK
+        };
+        assert!(relay_nodes(&MOCK, "{}").is_none());
+        assert!(relay_nodes(&api, "invalid").is_none());
+        assert!(relay_nodes(&api, r#"{"regions":[]}"#).is_none());
+        let r = r#"{"RegionID":1,"Nodes":[{"HostName":"tc303a.ipn.dev"}]}"#;
+        let nodes = relay_nodes(&api, &format!(r#"{{"regions":[{r}]}}"#)).unwrap();
+        assert_eq!(nodes[&1], ["tc303a.ipn.dev"]);
+        assert!(relay_nodes(&api, &format!(r#"{{"regions":[{r},{r}]}}"#)).is_none());
+        assert!(relay_nodes(&api, r#"{"regions":[{"RegionID":1,"Nodes":[]}]}"#).is_none());
     }
     #[test]
     fn discovery_reports_only_observed_probe_paths() {

@@ -295,7 +295,16 @@ fn stats_groups_at(
             {
                 (
                     Some(s.method.to_owned()),
-                    metric(s.detail_label, Some(s.detail.clone()), ""),
+                    metric(
+                        s.detail_label,
+                        Some(
+                            s.region_id
+                                .and_then(|id| panel.tailcat_names.get()?.get(&id))
+                                .unwrap_or(&s.detail)
+                                .clone(),
+                        ),
+                        "",
+                    ),
                 )
             }
             Some(_) => (
@@ -739,6 +748,7 @@ mod tests {
         assert_eq!(rows(now)[1].value, "Unknown");
         *panel.tailcat.lock().unwrap() = Some(evoparseq_core::control::TailcatStatus {
             method: "DERP",
+            region_id: Some(1),
             detail_label: "DERP region",
             detail: "FRA".into(),
             updated: now,
@@ -748,6 +758,11 @@ mod tests {
         assert_eq!(v[1].value, "DERP");
         assert_eq!(v[2].label, "DERP region");
         assert_eq!(v[2].value, "FRA");
+        panel
+            .tailcat_names
+            .set([(1, "Frankfurt (FRA)".to_string())].into())
+            .unwrap();
+        assert_eq!(rows(now)[2].value, "Frankfurt (FRA)");
         assert_eq!(
             rows(now + std::time::Duration::from_secs(3))[1].value,
             "Unknown"

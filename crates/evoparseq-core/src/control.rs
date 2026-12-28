@@ -578,9 +578,11 @@ impl IcePath {
         )
     }
 }
+pub type RelayNodes = std::collections::HashMap<u64, Vec<String>>;
 /// Local discovery evidence only. Never used to select a transport or bitrate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TailcatStatus {
+    pub region_id: Option<u64>,
     pub method: &'static str,
     pub detail_label: &'static str,
     pub detail: String,
@@ -616,6 +618,8 @@ pub struct Panel {
     pub cursor_ack: std::sync::atomic::AtomicU32,
     pub route: Mutex<String>,
     pub tailcat: Mutex<Option<TailcatStatus>>,
+    pub tailcat_nodes: Mutex<Option<RelayNodes>>,
+    pub tailcat_names: std::sync::OnceLock<std::collections::HashMap<u64, String>>,
     pub ice: Mutex<Option<IcePath>>,
     /// Local address of the authenticated media path, never serialized or logged.
     #[cfg(all(target_os = "linux", feature = "linux-client"))]

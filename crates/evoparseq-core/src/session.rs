@@ -268,6 +268,7 @@ async fn receive_attempts(
                 let panel=sink.panel();
                 if let Some(p)=&panel{
                     *p.tailcat.lock().unwrap()=None;
+                    if let Some(address)=description.tailcat.clone(){crate::tailcat::discover_nodes(p,address);}
                     p.negotiate_displays(agreed.features.contains(&crate::negotiation::FEATURE_DISPLAYS));
                     p.absolute.store(agreed.features.contains(&crate::negotiation::FEATURE_ABSOLUTE),Ordering::Relaxed);
                     *p.ice.lock().unwrap()=None;
