@@ -42,6 +42,9 @@ fn preserve_policy(root: &Path, owner: &str) -> Result<bool> {
 
 /// No caller-supplied paths or executables are accepted by the elevated actions.
 pub fn run(action: &str, owner: Option<&str>) -> Result<()> {
+    if action == "driver-status" {
+        return super::drivers::status();
+    }
     if action == "driver-prompt" {
         return super::drivers::prompt();
     }
