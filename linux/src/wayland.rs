@@ -1263,6 +1263,23 @@ fn isolated_linux_wayland_session() {
         let cursor = &video.state.cursor;
         cursor.update(&video.state, &q);
         cursor.update(&video.state, &q);
+        session.panel.change(|s| {
+            s.input = ABSOLUTE;
+            s.buttons = 1;
+            s.display = 2;
+        });
+        *session.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
+            cursor: Some(0),
+            cursor_embedded: Some(false),
+            hidden_during_drag: true,
+            display: 2,
+            ..Default::default()
+        });
+        cursor.update(&video.state, &q);
+        assert_eq!(cursor.applied.get(), Some(pointer::Shape::Hidden));
+        session.panel.change(|s| s.buttons = 0);
+        cursor.update(&video.state, &q);
+        assert_eq!(cursor.applied.get(), Some(pointer::Shape::Standard(32512)));
         session.panel.change(|s| s.input = RELATIVE);
         cursor.update(&video.state, &q);
         assert_eq!(cursor.applied.get(), Some(pointer::Shape::Hidden));

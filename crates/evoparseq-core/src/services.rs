@@ -593,6 +593,7 @@ impl Host {
                     .then_some(worker.permissions.input && self.input_enabled),
                 motors,
                 host_probe: worker.host_probe,
+                hidden_during_drag: false,
                 load,
                 capture_health: Some(worker.meters.capture_progress.snapshot()),
                 audio_codec: self
@@ -674,6 +675,11 @@ impl Receiver {
                 if self.last.is_none_or(|seq| newer(h.sequence, seq)) {
                     let mut report: Stats = serde_json::from_slice(payload)?;
                     report.host_probe = status_probe(h.frame);
+                    if report.cursor == Some(0) {
+                        let state = panel.state();
+                        report.hidden_during_drag =
+                            state.input == crate::control::ABSOLUTE && state.buttons & 1 != 0;
+                    }
                     if !self.motor_seen && report.motors.is_some_and(|levels| levels != [0; 4]) {
                         self.motor_seen = true;
                         log::info!(target:crate::diagnostics::TARGET,"controller_feedback=client_received");
@@ -777,6 +783,50 @@ mod tests {
         assert_eq!(r.repair_path(), Some((5000, 1000)));
         r.repair_path = Some((now - Duration::from_secs(3), 5000, 1000));
         assert_eq!(r.repair_path(), None);
+    }
+    #[test]
+    fn drag_context_expires_only_on_newer_feedback() {
+        use crate::control::{ABSOLUTE, RELATIVE};
+        let panel = Arc::new(Panel::default());
+        let mut receiver = Receiver {
+            panel: Some(panel.clone()),
+            ..Default::default()
+        };
+        let mut send = |sequence, cursor| {
+            let header = Header {
+                channel: Channel::Control,
+                keyframe: false,
+                sequence,
+                frame: 0,
+                part: 0,
+                parts: 1,
+                timestamp_us: 0,
+                generation: 0,
+                budget_10ms: 0,
+            };
+            let report = Stats {
+                cursor: Some(cursor),
+                ..Default::default()
+            };
+            receiver
+                .receive(header, &serde_json::to_vec(&report).unwrap())
+                .unwrap();
+            let guard = panel.stats.lock().unwrap();
+            let stats = guard.as_ref().unwrap();
+            (stats.cursor, stats.hidden_during_drag)
+        };
+        panel.change(|s| {
+            s.input = ABSOLUTE;
+            s.buttons = 1;
+        });
+        assert_eq!(send(2, 0), (Some(0), true));
+        panel.change(|s| s.buttons = 0);
+        assert_eq!(send(1, 1), (Some(0), true));
+        assert_eq!(send(3, 0), (Some(0), false));
+        panel.change(|s| s.buttons = 1);
+        assert_eq!(send(4, 15), (Some(15), false));
+        panel.change(|s| s.input = RELATIVE);
+        assert_eq!(send(5, 0), (Some(0), false));
     }
     #[test]
     fn asynchronous_cursor_reports_are_fresh_without_another_input_command() {
