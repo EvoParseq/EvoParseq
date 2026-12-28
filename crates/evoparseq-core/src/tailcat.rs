@@ -278,7 +278,7 @@ impl Flow {
             )
         };
         ensure!(
-            status == 0 && count == data.len(),
+            status == TIMEOUT || (status == 0 && count == data.len()),
             "Tailcat UDP send failed"
         );
         Ok(())
@@ -297,7 +297,7 @@ fn allowance(host: bool) -> usize {
     }
 }
 pub(super) struct Socket {
-    writer: mpsc::Sender<Write>,
+    writer: std::sync::Mutex<Option<mpsc::Sender<Write>>>,
     rx: Mutex<mpsc::Receiver<Datagram>>,
 
     closed: tokio::sync::watch::Sender<bool>,
@@ -339,7 +339,7 @@ impl Socket {
             }
         })?;
         Ok(Arc::new(Self {
-            writer,
+            writer: std::sync::Mutex::new(Some(writer)),
             rx: Mutex::new(rx),
             closed: closed_tx,
         }))
@@ -371,15 +371,29 @@ impl webrtc_util::Conn for Socket {
         if buf.len() > MTU {
             return Err(Error::Other("oversized Tailcat UDP datagram".into()));
         }
-        let slot = self.writer.reserve().await.map_err(|_| closed())?;
+        let writer = self
+            .writer
+            .lock()
+            .map_err(|_| closed())?
+            .clone()
+            .ok_or_else(closed)?;
+        let slot = match writer.try_reserve_owned() {
+            Ok(slot) => slot,
+            Err(mpsc::error::TrySendError::Full(_)) => return Ok(buf.len()),
+            Err(mpsc::error::TrySendError::Closed(_)) => return Err(closed()),
+        };
         let (done, result) = tokio::sync::oneshot::channel();
         let mut packet = Datagram {
             bytes: [0; MTU],
             size: buf.len(),
         };
         packet.bytes[..buf.len()].copy_from_slice(buf);
-        slot.send(Write { packet, done });
-        result.await.map_err(|_| closed())?
+        drop(slot.send(Write { packet, done }));
+        // A timeout may already have transmitted bytes. Never replay a stale datagram.
+        match tokio::time::timeout(std::time::Duration::from_millis(10), result).await {
+            Ok(completion) => completion.map_err(|_| closed())?,
+            Err(_) => Ok(buf.len()),
+        }
     }
     async fn send_to(&self, _: &[u8], _: SocketAddr) -> Io<usize> {
         Err(closed())
@@ -392,6 +406,7 @@ impl webrtc_util::Conn for Socket {
     }
     async fn close(&self) -> Io<()> {
         self.closed.send_replace(true);
+        drop(self.writer.lock().map_err(|_| closed())?.take());
         self.rx.lock().await.close();
         Ok(())
     }
@@ -423,7 +438,7 @@ mod tests {
         assert!(!budget.admit(10000, 125_001));
         let mut recent = VecDeque::new();
         let mut sum = 0;
-        for ms in 11010..15500 {
+        for ms in 101010..105500 {
             while recent.front().is_some_and(|&(sent, _)| sent + 1000 <= ms) {
                 sum -= recent.pop_front().unwrap().1;
             }
@@ -630,6 +645,8 @@ mod tests {
         }
         let _ = left.close().await;
         let _ = right.close().await;
+        tx.close().await?;
+        assert!(tx.writer.lock().unwrap().is_none());
         tx.close().await?;
         assert!(tx.send(b"closed").await.is_err());
         assert!(tx.recv(&mut buf).await.is_err());

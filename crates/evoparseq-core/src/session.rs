@@ -295,7 +295,9 @@ async fn receive_attempts(
             let mut local=match step("ice_initial_candidates",gathering.initial(&endpoint)).await{
                 Err(error) if plan.allows(Attempt::Tailcat) && (error.is::<crate::transport::NoCandidates>()||error.is::<Unreachable>())=>{
                     // Release the host's outstanding answer wait before the next request.
-                    signaling.local().send(&Signal::new(id.clone(),Body::Unavailable)?).await?;
+                    if signaling.local().send(&Signal::new(id.clone(),Body::Unavailable)?).await.is_err(){
+                        log::warn!(target:crate::diagnostics::TARGET,"ice_release_notice_failed=true");
+                    }
                     return Err(Unreachable.into());
                 }
                 other=>other?,
