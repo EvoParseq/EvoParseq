@@ -190,6 +190,63 @@ fn refresh(
 }
 
 impl Package {
+    // Read the two private nodes by instance ID. Do not enumerate unrelated devices,
+    // rebind anything or open a publisher dialog during service startup.
+    fn private_state(self) -> Result<(&'static str, Option<[u16; 4]>)> {
+        // SAFETY: the empty info set is owned here and data has the required cbSize.
+        let list = Devices(unsafe { SetupDiCreateDeviceInfoList(&self.class, null_mut()) });
+        ensure!(list.0 != -1, "cannot allocate device list");
+        let mut data = blank();
+        let mut flags = 0;
+        let mut problem = 0;
+        unsafe {
+            check(SetupDiOpenDeviceInfoW(
+                list.0,
+                wide(self.instance).as_ptr(),
+                null_mut(),
+                0,
+                &mut data,
+            ))?;
+            ensure!(
+                CM_Get_DevNode_Status(&mut flags, &mut problem, data.DevInst, 0) == CR_SUCCESS,
+                "device status unknown"
+            );
+        }
+        Ok(self.health(
+            installed_version(&list, &data).as_deref(),
+            flags & DN_STARTED != 0,
+        ))
+    }
+    fn startup_event(
+        self,
+        result: Result<(&'static str, Option<[u16; 4]>)>,
+    ) -> (&'static str, serde_json::Value) {
+        let (state, version) = result.unwrap_or(("unknown", None));
+        let level = if matches!(state, "older" | "not_started") {
+            "WARN"
+        } else {
+            "INFO"
+        };
+        (
+            level,
+            serde_json::json!({"component":self.name,"private_instance":state,"version":version,"bundled":BUNDLED}),
+        )
+    }
+
+    fn health(self, version: Option<&str>, started: bool) -> (&'static str, Option<[u16; 4]>) {
+        let number = version.and_then(parse_version);
+        let state = if !started {
+            "not_started"
+        } else if number.is_none() {
+            "unknown"
+        } else if current(self.hardware == DISPLAY.hardware, version) {
+            "current"
+        } else {
+            "older"
+        };
+        (state, number)
+    }
+
     fn notice(self, outcome: Result<Install>) -> Option<String> {
         match outcome {
             Ok(Install::Local(false)) => None,
@@ -394,6 +451,17 @@ impl Package {
         Ok(Install::Local(reboot != 0))
     }
 }
+// A reboot may have been required after SetupAPI returned. Recheck at every
+// service start without persistent markers, independent of the media session.
+pub(super) fn verify_after_restart(folder: &Path) {
+    for package in [DISPLAY, INPUT] {
+        if folder.join(package.inf).is_file() {
+            let (level, details) = package.startup_event(package.private_state());
+            crate::event_log::record(level, "driver_startup_check", details);
+        }
+    }
+}
+
 pub(super) fn uninstall() -> Result<()> {
     for package in [DISPLAY, INPUT] {
         let mut node = 0;
@@ -444,6 +512,54 @@ fn verify(folder: &Path, inf: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn reboot_checks_are_read_only_and_never_report_unavailable_versions_as_current() {
+        for package in [DISPLAY, INPUT] {
+            let absent = Package {
+                instance: r"ROOT\EVOPARSEQMISSINGFIXTURE\0000",
+                ..package
+            };
+            assert!(absent.private_state().is_err());
+            let (level, missing) = absent.startup_event(absent.private_state());
+            assert_eq!(level, "INFO");
+            assert_eq!(missing["private_instance"], "unknown");
+            assert!(missing["version"].is_null());
+            assert!(!missing.to_string().contains("MISSINGFIXTURE"));
+            for (version, started, expected, severity) in [
+                ("8.1.6.8658", true, "current", "INFO"),
+                ("8.1.6.8658", false, "not_started", "WARN"),
+                ("7.9.6.8416", true, "older", "WARN"),
+            ] {
+                let (level, details) =
+                    package.startup_event(Ok(package.health(Some(version), started)));
+                assert_eq!(level, severity);
+                assert_eq!(details["component"], package.name);
+                assert_eq!(details["private_instance"], expected);
+                assert_eq!(details["bundled"], serde_json::json!(BUNDLED));
+                assert_eq!(
+                    details["version"],
+                    serde_json::json!(parse_version(version))
+                );
+            }
+            assert_eq!(
+                package.health(Some("8.1.6.8658"), true),
+                ("current", Some(BUNDLED))
+            );
+            assert_eq!(
+                package.health(Some("8.1.6.8658"), false),
+                ("not_started", Some(BUNDLED))
+            );
+            assert_eq!(package.health(Some("8.1.6.8669"), true).0, "current");
+            assert_eq!(package.health(None, true), ("unknown", None));
+            assert_eq!(
+                package.health(Some("private untrusted text"), true),
+                ("unknown", None)
+            );
+            assert_eq!(package.health(Some("7.9.6.8416"), true).0, "older");
+        }
+        assert_eq!(DISPLAY.health(Some("10.0.28000.2526"), true).0, "older");
+        verify_after_restart(Path::new("missing-fixture"));
+    }
     #[test]
     fn report_selected_package_and_verify_what_windows_actually_bound() {
         for package in [DISPLAY, INPUT] {
