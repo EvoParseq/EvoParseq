@@ -26,10 +26,19 @@ impl Chooser {
         ))
         .unwrap();
         if name != "stall.jsonl" {
-            let code = u32::from(name == "cancel.jsonl");
+            let code = match name {
+                "cancel.jsonl" => 1u32,
+                "error.jsonl" => 2,
+                _ => 0,
+            };
             let mut fields = HashMap::new();
-            if code == 0 {
-                fields.insert("uris", Value::from(vec!["file:///tmp/test%20log.jsonl"]));
+            if code == 0 && name != "empty.jsonl" {
+                let uri = if name == "remote.jsonl" {
+                    "https://example.invalid/test"
+                } else {
+                    "file:///tmp/test%20log.jsonl"
+                };
+                fields.insert("uris", Value::from(vec![uri]));
             }
             bus.emit_signal(
                 Some(sender),
@@ -63,6 +72,9 @@ async fn isolated_linux_log_dialog_retries_after_timeout_and_cancel() {
     assert!(error.to_string().contains("timed out"));
     tokio::time::timeout(Duration::from_secs(5), async {
         assert!(log_destination("cancel.jsonl").await.unwrap().is_none());
+        for name in ["error.jsonl", "empty.jsonl", "remote.jsonl"] {
+            assert!(log_destination(name).await.is_err());
+        }
         let file = log_destination("test.jsonl").await.unwrap().unwrap();
         assert_eq!(file, std::path::Path::new("/tmp/test log.jsonl"));
     })

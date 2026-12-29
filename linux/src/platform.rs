@@ -84,15 +84,31 @@ pub async fn log_destination(name: &str) -> Result<Option<PathBuf>> {
 }
 
 async fn choose_log_file(name: &str, limit: Duration) -> Result<Option<PathBuf>> {
-    let result = tokio::time::timeout(limit, request_log_file(name)).await;
-    let stage = match &result {
-        Err(_) => "timeout",
-        Ok(Err(_)) => "failed",
-        Ok(Ok(None)) => "cancelled",
-        Ok(Ok(Some(_))) => "selected",
-    };
-    export_event(stage);
-    result.context("The desktop file chooser timed out. Please try again.")?
+    // ashpd caches the default bus across runtimes. The Secret portal can
+    // initialize it on a temporary runtime which has already shut down here.
+    export_event("connecting");
+    let connection = tokio::time::timeout(Duration::from_secs(5), zbus::Connection::session())
+        .await
+        .inspect_err(|_| export_event("bus_timeout"))
+        .context("Desktop session bus timed out")?
+        .inspect_err(|_| export_event("bus_unavailable"))
+        .context("Desktop session bus unavailable")?;
+    export_event("requesting_dialog");
+    match tokio::time::timeout(limit, request_log_file(name, connection.clone())).await {
+        Err(_) => {
+            export_event("dialog_timeout");
+            // ashpd returns Request only after Response. Disconnect its dedicated
+            // bus on timeout so the portal sees the sender disappear.
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(1), connection.close()).await,
+                Ok(Ok(()))
+            ) {
+                export_event("disconnect_failed");
+            }
+            anyhow::bail!("The desktop file chooser timed out. Please try again.")
+        }
+        Ok(result) => result,
+    }
 }
 
 fn export_event(stage: &'static str) {
@@ -103,33 +119,37 @@ fn export_event(stage: &'static str) {
     );
 }
 
-async fn request_log_file(name: &str) -> Result<Option<PathBuf>> {
+async fn request_log_file(name: &str, connection: zbus::Connection) -> Result<Option<PathBuf>> {
     use ashpd::desktop::file_chooser::SelectedFiles;
-    // ashpd caches the default bus across runtimes. The Secret portal can
-    // initialize it on a temporary runtime which has already shut down here.
-    export_event("connecting");
-    let connection = tokio::time::timeout(Duration::from_secs(5), zbus::Connection::session())
-        .await
-        .context("Desktop session bus timed out")?
-        .context("Desktop session bus unavailable")?;
-    export_event("requesting_dialog");
     let request = SelectedFiles::save_file()
         .connection(Some(connection))
         .title(crate::log_export::LABEL)
         .current_name(name)
         .send()
         .await
+        .inspect_err(|_| export_event("open_failed"))
         .context("Could not open the desktop file chooser")?;
     let selection = match request.response() {
-        Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => return Ok(None),
-        result => result.context("The desktop file chooser failed")?,
+        Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => {
+            export_event("cancelled");
+            return Ok(None);
+        }
+        result => result
+            .inspect_err(|_| export_event("response_failed"))
+            .context("The desktop file chooser failed")?,
     };
     let [uri] = selection.uris() else {
+        export_event("invalid_selection");
         anyhow::bail!("Choose one local file")
     };
-    let dest = reqwest::Url::parse(uri.as_str())?
-        .to_file_path()
-        .map_err(|_| anyhow::anyhow!("Choose a local file"))?;
+    let Some(dest) = reqwest::Url::parse(uri.as_str())
+        .ok()
+        .and_then(|url| url.to_file_path().ok())
+    else {
+        export_event("invalid_uri");
+        anyhow::bail!("Choose a local file")
+    };
+    export_event("selected");
     Ok(Some(dest))
 }
 
