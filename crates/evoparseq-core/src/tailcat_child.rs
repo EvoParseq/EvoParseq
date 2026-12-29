@@ -14,6 +14,34 @@ fn put(out: &mut impl Write, bytes: &[u8]) -> Result<()> {
     out.flush()?;
     Ok(())
 }
+// Same wire format as the startup records, with no second payload copy.
+fn put_packet(out: &mut impl Write, packet: &mut Datagram) -> Result<()> {
+    ensure!((1..=MTU).contains(&packet.size), "invalid Tailcat datagram");
+    packet.bytes[..2].copy_from_slice(&(packet.size as u16).to_be_bytes());
+    out.write_all(&packet.bytes[..2 + packet.size])?;
+    out.flush()?;
+    Ok(())
+}
+
+#[cfg(any(test, windows))]
+#[derive(Default)]
+struct PipeTiming {
+    count: u32,
+    peak_us: u128,
+    slow: u32,
+}
+impl PipeTiming {
+    fn record(&mut self, elapsed: std::time::Duration) {
+        self.count += 1;
+        self.peak_us = self.peak_us.max(elapsed.as_micros());
+        self.slow += u32::from(elapsed.as_millis() >= 10);
+        if self.count == 4096 {
+            log::info!(target:crate::diagnostics::TARGET,"tailcat_pipe_writes={} peak_us={} over_budget={}",self.count,self.peak_us,self.slow);
+            *self = Self::default();
+        }
+    }
+}
+
 fn get(input: &mut impl Read, buf: &mut [u8]) -> Result<usize> {
     let mut size = [0; 2];
     input.read_exact(&mut size)?;
@@ -25,10 +53,10 @@ fn get(input: &mut impl Read, buf: &mut [u8]) -> Result<usize> {
 fn reader(mut input: impl Read, tx: tokio::sync::mpsc::Sender<Datagram>) -> Result<()> {
     while !tx.is_closed() {
         let mut packet = Datagram {
-            bytes: [0; MTU],
+            bytes: [0; MTU + 2],
             size: 0,
         };
-        packet.size = get(&mut input, &mut packet.bytes)?;
+        packet.size = get(&mut input, &mut packet.bytes[2..])?;
         if tx.blocking_send(packet).is_err() {
             break;
         }
@@ -69,17 +97,15 @@ pub fn run() -> Result<()> {
         .name("tailcat-pipe".into())
         .spawn(move || {
             let mut out = std::io::stdout().lock();
-            let _ = read.pump(
-                || true,
-                |packet| put(&mut out, &packet.bytes[..packet.size]),
-            );
+            let _ = read.pump(|| true, |mut packet| put_packet(&mut out, &mut packet));
             // A dead UDP reader must close both pipes even when stdin is idle.
             std::process::exit(1)
         })?;
+    let mut deadline = super::WriteDeadline::default();
     let mut buf = [0; MTU];
     loop {
         let len = get(&mut input, &mut buf)?;
-        flow.send(&buf[..len])?;
+        flow.send(&buf[..len], &mut deadline)?;
     }
 }
 
@@ -153,11 +179,17 @@ mod parent {
                 }),
             )
             .await???;
+            let mut timing = PipeTiming::default();
             let socket = Socket::workers(
                 true,
                 None,
                 move |queue| reader(rx, queue),
-                move |bytes| put(&mut tx, bytes),
+                move |packet| {
+                    let start = std::time::Instant::now();
+                    put_packet(&mut tx, packet)?;
+                    timing.record(start.elapsed());
+                    Ok(())
+                },
             )?;
             socket.child.lock().unwrap().replace(child);
             log::info!(target:crate::diagnostics::TARGET,"tailcat_helper=accepted");
@@ -228,18 +260,35 @@ $w.Flush()
             })
     }
     #[test]
+    fn pipe_timing_tracks_deadline_and_resets() {
+        let mut timing = PipeTiming::default();
+        for _ in 0..4094 {
+            timing.record(std::time::Duration::from_micros(80));
+        }
+        timing.record(std::time::Duration::from_millis(10));
+        assert_eq!((timing.slow, timing.peak_us), (1, 10000));
+        timing.record(std::time::Duration::ZERO);
+        assert_eq!((timing.count, timing.slow, timing.peak_us), (0, 0, 0));
+    }
+    #[test]
     fn framing_round_trip_rejects_truncation_and_invalid_secrets() -> Result<()> {
         let mut data = vec![];
         put(&mut data, b"fixture")?;
         put(&mut data, b"first")?;
-        put(&mut data, &[7; MTU])?;
+        let mut packet = Datagram {
+            bytes: [7; MTU + 2],
+            size: MTU,
+        };
+        put_packet(&mut data, &mut packet)?;
+        packet.size = 0;
+        assert!(put_packet(&mut data, &mut packet).is_err());
         let (address, rx) = ready(data.as_slice())?;
         assert_eq!(address, "fixture");
         let (tx, mut queue) = tokio::sync::mpsc::channel(2);
         assert!(reader(rx, tx).is_err());
         let first = queue.try_recv()?;
-        assert_eq!(&first.bytes[..first.size], b"first");
-        assert_eq!(queue.try_recv()?.bytes, [7; MTU]);
+        assert_eq!(first.payload(), b"first");
+        assert_eq!(queue.try_recv()?.payload(), &[7; MTU]);
         for bad in [&[0u8, 0][..], &[0, 2, 1], &[0, 1, 32], &[255, 255]] {
             assert!(ready(bad).is_err());
         }

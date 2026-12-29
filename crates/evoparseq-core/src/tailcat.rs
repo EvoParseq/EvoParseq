@@ -378,8 +378,32 @@ impl Budget {
     }
 }
 struct Datagram {
-    bytes: [u8; MTU],
+    // Leave room for the anonymous pipe length prefix in the same datagram.
+    bytes: [u8; MTU + 2],
     size: usize,
+}
+impl Datagram {
+    fn payload(&self) -> &[u8] {
+        &self.bytes[2..2 + self.size]
+    }
+}
+
+// One writer per flow. Reuse only the first 2 ms of a 10 ms deadline;
+// never wait to form a batch or replay a possibly transmitted datagram.
+#[derive(Default)]
+struct WriteDeadline(Option<(Instant, Handle)>);
+impl WriteDeadline {
+    fn token(&mut self, api: &'static Api, now: Instant) -> Result<u64> {
+        if let Some((start, token)) = &self.0 {
+            if now.duration_since(*start) < std::time::Duration::from_millis(2) {
+                return Ok(token.1);
+            }
+        }
+        let token = api.deadline(10)?;
+        let id = token.1;
+        self.0 = Some((now, token));
+        Ok(id)
+    }
 }
 impl Flow {
     fn read_loop(&self, tx: mpsc::Sender<Datagram>) -> Result<()> {
@@ -401,7 +425,7 @@ impl Flow {
             let token = api.deadline(250)?;
             loop {
                 let mut packet = Datagram {
-                    bytes: [0; MTU],
+                    bytes: [0; MTU + 2],
                     size: 0,
                 };
                 // SAFETY: this is the only reader. Storage remains owned until return.
@@ -409,7 +433,7 @@ impl Flow {
                     (api.read)(
                         self.conn.1,
                         token.1,
-                        packet.bytes.as_mut_ptr().cast(),
+                        packet.bytes[2..].as_mut_ptr().cast(),
                         MTU,
                         &mut packet.size,
                         null_mut(),
@@ -427,21 +451,24 @@ impl Flow {
         }
         Ok(())
     }
-    fn send(&self, data: &[u8]) -> Result<()> {
+    fn send(&self, data: &[u8], deadline: &mut WriteDeadline) -> Result<()> {
         let api = self.conn.0;
-        let token = api.deadline(10)?;
+        let token = deadline.token(api, Instant::now())?;
         let mut count = 0;
         // SAFETY: tc_conn_write borrows input until return. No partial replay.
         let status = unsafe {
             (api.write)(
                 self.conn.1,
-                token.1,
+                token,
                 data.as_ptr().cast_mut().cast(),
                 data.len(),
                 &mut count,
                 null_mut(),
             )
         };
+        if status != 0 {
+            deadline.0 = None;
+        }
         ensure!(
             status == TIMEOUT || (status == 0 && count == data.len()),
             "Tailcat UDP send failed"
@@ -478,20 +505,21 @@ fn closed() -> Error {
 impl Socket {
     fn start(flow: Flow, host: bool) -> Result<Arc<Self>> {
         let flow = Arc::new(flow);
+        let mut deadline = WriteDeadline::default();
         let reader = flow.clone();
         let probe = (!host).then(|| flow.clone());
         Self::workers(
             host,
             probe,
             move |tx| reader.read_loop(tx),
-            move |data| flow.send(data),
+            move |packet| flow.send(packet.payload(), &mut deadline),
         )
     }
     fn workers(
         host: bool,
         probe: Option<Arc<Flow>>,
         receive: impl FnOnce(mpsc::Sender<Datagram>) -> Result<()> + Send + 'static,
-        mut send: impl FnMut(&[u8]) -> Result<()> + Send + 'static,
+        mut send: impl FnMut(&mut Datagram) -> Result<()> + Send + 'static,
     ) -> Result<Arc<Self>> {
         let lease = Arc::new(path::Lease::default());
         let meter = lease.clone();
@@ -510,11 +538,11 @@ impl Socket {
         std::thread::Builder::new().name("tailcat-tx".into()).spawn(move||{
             let mut budget=Budget::new(allowance(host));
             let mut dropped=0u64;
-            while let Some(Write{packet,done})=jobs.blocking_recv(){
+            while let Some(Write{mut packet,done})=jobs.blocking_recv(){
                 if *closed_rx.borrow(){break;}
                 if done.is_closed(){continue;}
                 let result=if meter.direct() || budget.charge(packet.size){
-                    send(&packet.bytes[..packet.size]).map(|()|packet.size).map_err(|_|closed())
+                    send(&mut packet).map(|()|packet.size).map_err(|_|closed())
                 }else{
                     // Model an outbound UDP drop instead of delaying live video.
                     dropped=dropped.saturating_add(1);
@@ -548,7 +576,7 @@ impl webrtc_util::Conn for Socket {
         let mut rx = self.rx.lock().await;
         let packet = tokio::select! { _=close.changed()=>return Err(closed()),packet=rx.recv()=>packet.ok_or_else(closed)?};
         let target = buf.get_mut(..packet.size).ok_or_else(closed)?;
-        target.copy_from_slice(&packet.bytes[..packet.size]);
+        target.copy_from_slice(packet.payload());
         Ok(packet.size)
     }
     async fn recv_from(&self, _: &mut [u8]) -> Io<(usize, SocketAddr)> {
@@ -574,10 +602,10 @@ impl webrtc_util::Conn for Socket {
         };
         let (done, result) = tokio::sync::oneshot::channel();
         let mut packet = Datagram {
-            bytes: [0; MTU],
+            bytes: [0; MTU + 2],
             size: buf.len(),
         };
-        packet.bytes[..buf.len()].copy_from_slice(buf);
+        packet.bytes[2..2 + buf.len()].copy_from_slice(buf);
         drop(slot.send(Write { packet, done }));
         // A timeout may already have transmitted bytes. Never replay a stale datagram.
         match tokio::time::timeout(std::time::Duration::from_millis(10), result).await {
@@ -618,6 +646,39 @@ pub(crate) mod tests {
     };
     use std::{collections::VecDeque, sync::Mutex as StdMutex, time::Duration};
     use webrtc_util::Conn;
+    #[test]
+    fn writer_reuses_only_fresh_tokens() -> Result<()> {
+        let start = Instant::now();
+        let mut deadline = WriteDeadline::default();
+        assert_eq!(deadline.token(&MOCK, start)?, 7);
+        deadline.token(&MOCK, start + Duration::from_micros(1999))?;
+        assert_eq!(deadline.0.as_ref().unwrap().0, start);
+        let next = start + Duration::from_millis(2);
+        deadline.token(&MOCK, next)?;
+        assert_eq!(deadline.0.as_ref().unwrap().0, next);
+        unsafe extern "C" fn timeout(
+            _: u64,
+            _: u64,
+            _: *mut c_void,
+            _: usize,
+            _: *mut usize,
+            _: ErrOut,
+        ) -> i32 {
+            TIMEOUT
+        }
+        static EXPIRED: Api = Api {
+            write: timeout,
+            ..MOCK
+        };
+        let flow = Flow {
+            conn: Handle(&EXPIRED, 3),
+            _owner: Handle(&EXPIRED, 2),
+        };
+        let mut expired = WriteDeadline::default();
+        flow.send(b"dtls", &mut expired)?;
+        assert!(expired.0.is_none());
+        Ok(())
+    }
     #[test]
     fn encrypted_bytes_stay_below_cap_across_second_boundaries() {
         assert_eq!(VIDEO_CAP, 7_000_000);

@@ -38,8 +38,20 @@ impl Lease {
 }
 use crate::control::{Panel, TailcatStatus};
 const BUDGET_MS: u64 = 300;
-const INTERVAL: Duration = Duration::from_millis(750);
+fn cadence(previous: &str, path: &str, failures: u32) -> Duration {
+    let ms = match (previous == path, path) {
+        (false, _) => 250,
+        (_, "direct") => 750,
+        (_, "derp") => 500,
+        _ if failures >= 4 => 2000,
+        _ if failures >= 2 => 1000,
+        _ => 500,
+    };
+    Duration::from_millis(ms)
+}
+
 struct Probe {
+    rtt_us: Option<u64>,
     path: &'static str,
     region: Option<String>,
     region_id: Option<u64>,
@@ -58,6 +70,10 @@ impl Probe {
             None
         };
         Self {
+            rtt_us: value["latency"]
+                .as_f64()
+                .filter(|s| (0.0..=1.0).contains(s) && path != "unknown")
+                .map(|s| (s * 1_000_000.0).round() as u64),
             path,
             region_id: if path == "derp" {
                 value["derp_region_id"].as_u64()
@@ -75,12 +91,24 @@ impl Probe {
     fn failed(reason: &'static str) -> Self {
         Self {
             path: "unknown",
+            rtt_us: None,
             region: None,
             region_id: None,
             reason,
         }
     }
 }
+// Use the RTT from the same discovery response that identified DERP.
+fn relay_sample_us(probe: &Probe, last: &mut Option<Instant>, now: Instant) -> Option<u64> {
+    if probe.path != "derp" || last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(30))
+    {
+        return None;
+    }
+    let us = probe.rtt_us.filter(|&us| us > 0)?;
+    *last = Some(now);
+    Some(us)
+}
+
 fn query(flow: Arc<Flow>, limit: u64) -> Probe {
     let owner = &flow._owner;
     let api = owner.0;
@@ -150,7 +178,10 @@ impl History {
         let (method, detail_label, detail) = match (confirmed, recent) {
             (Some(method), _) => match &probe.region {
                 Some(region) => (method, "DERP region", region.clone()),
-                None => (method, "Probe time", format!("{elapsed} ms")),
+                None => match probe.rtt_us {
+                    Some(us) => (method, "Path RTT", format!("{:.1} ms", us as f64 / 1000.0)),
+                    None => (method, "Probe time", format!("{elapsed} ms")),
+                },
             },
             (None, _) if direct => ("Checking…", "Candidate", "Direct".into()),
             (None, Some((last, _))) if self.failures < 3 => {
@@ -189,6 +220,7 @@ pub(crate) async fn observe(
     let mut previous = "";
     let mut history = History::default();
     let mut last_log = None;
+    let mut relay_sample = None;
     loop {
         let flow = socket
             .probe
@@ -215,7 +247,7 @@ pub(crate) async fn observe(
             _ => 0,
         };
         crate::services::send(conn, Channel::Feedback, sequence, &[b'T', b'C', 1, state]).await?;
-        let next = tokio::time::Instant::now() + INTERVAL;
+        let sent = tokio::time::Instant::now();
         let result = match early {
             Some(result) => result,
             None => job.await,
@@ -224,6 +256,14 @@ pub(crate) async fn observe(
             result.unwrap_or_else(|_| (Probe::failed("worker_failed"), start.elapsed()));
         let ms = elapsed.as_millis() as u64;
         let status = history.record(&probe, ms, start + elapsed, direct);
+        if previous == "derp"
+            && log::log_enabled!(target:crate::diagnostics::TARGET, log::Level::Info)
+        {
+            if let Some(us) = relay_sample_us(&probe, &mut relay_sample, Instant::now()) {
+                log::info!(target:crate::diagnostics::TARGET,"tailcat_derp_rtt_ms={}.{:03} source=discovery", us / 1000, us % 1000);
+            }
+        }
+        let interval = cadence(previous, path, history.failures);
         let key = (
             probe.path,
             probe.region.clone(),
@@ -232,7 +272,14 @@ pub(crate) async fn observe(
             direct,
         );
         if last_log.as_ref() != Some(&key) || sequence.is_multiple_of(10) {
-            log::info!(target:crate::diagnostics::TARGET,"tailcat_probe_route={} direct_budget={direct} method={} region={} probe_ms={ms} timeout_ms={limit} reason={} misses={} last_confirmed={}",probe.path,status.method,probe.region.as_deref().unwrap_or("-"),probe.reason,history.failures,history.last.map_or("none",|v|v.0));
+            let region = probe.region.as_deref().unwrap_or("-");
+            let rtt = probe
+                .rtt_us
+                .map_or_else(|| "unknown".to_owned(), |us| us.to_string());
+            let interval_ms = interval.as_millis();
+            log::info!(target:crate::diagnostics::TARGET,
+                "tailcat_probe_route={} direct_budget={direct} method={} region={region} probe_ms={ms} discovery_rtt_us={rtt} interval_ms={interval_ms} timeout_ms={limit} reason={} misses={} last_confirmed={}",
+                probe.path, status.method, probe.reason, history.failures, history.last.map_or("none", |v| v.0));
             last_log = Some(key);
         }
         if let Some(p) = panel {
@@ -240,7 +287,7 @@ pub(crate) async fn observe(
         }
         previous = path;
         sequence = sequence.wrapping_add(1);
-        tokio::time::sleep_until(next).await;
+        tokio::time::sleep_until(sent + interval).await;
     }
 }
 
@@ -288,6 +335,65 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn relay_sample_requires_native_derp_latency_and_respects_interval() {
+        use serde_json::json;
+        let mut last = None;
+        let now = Instant::now();
+        for value in [
+            json!({"endpoint":"test","derp_region_id":1,"latency":0.001}),
+            json!({"derp_region_id":1}),
+            json!({"derp_region_id":1,"latency":0}),
+            json!({"latency":0.050}),
+        ] {
+            assert_eq!(relay_sample_us(&Probe::parse(&value), &mut last, now), None);
+            assert!(last.is_none());
+        }
+        let derp = Probe::parse(&json!({"derp_region_id":1,"latency":0.062345}));
+        assert_eq!(relay_sample_us(&derp, &mut last, now), Some(62345));
+        assert_eq!(
+            relay_sample_us(&derp, &mut last, now + Duration::from_secs(29)),
+            None
+        );
+        let fresh = Probe::parse(&json!({"derp_region_id":1,"latency":0.053123}));
+        assert_eq!(
+            relay_sample_us(&fresh, &mut last, now + Duration::from_secs(30)),
+            Some(53123)
+        );
+    }
+    #[test]
+    fn cadence_recovers_immediately_on_path_change() {
+        for (prev, path, misses, ms) in [
+            ("", "derp", 0, 250),
+            ("direct", "derp", 0, 250),
+            ("derp", "derp", 0, 500),
+            ("derp", "direct", 0, 250),
+            ("direct", "direct", 0, 750),
+            ("unknown", "unknown", 1, 500),
+            ("unknown", "unknown", 2, 1000),
+            ("unknown", "unknown", 10, 2000),
+            ("unknown", "direct", 0, 250),
+        ] {
+            assert_eq!(cadence(prev, path, misses), Duration::from_millis(ms));
+        }
+    }
+    #[test]
+    fn native_latency_is_distinct_from_probe_wall_time() {
+        let mut h = History::default();
+        for latency in [-1.0, 1.1] {
+            assert_eq!(
+                Probe::parse(&serde_json::json!({"endpoint":"test","latency":latency})).rtt_us,
+                None
+            );
+        }
+        let p = Probe::parse(&serde_json::json!({"endpoint":"test","latency":0.012345}));
+        assert_eq!(p.rtt_us, Some(12345));
+        let now = Instant::now();
+        h.record(&p, 30, now, false);
+        let s = h.record(&p, 30, now, true);
+        assert_eq!((s.detail_label, s.detail.as_str()), ("Path RTT", "12.3 ms"));
+        assert_eq!(budget_path(&p, Duration::from_millis(301)), "unknown");
+    }
     #[test]
     fn evidence_is_bounded_and_late_diagnostics_cannot_unlock_direct() {
         use serde_json::json;
