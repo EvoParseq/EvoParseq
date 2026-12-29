@@ -98,32 +98,15 @@ impl Probe {
         }
     }
 }
-// Diagnostic only. A relay ping must never renew a route lease or block discovery.
-fn relay_rtt(owner: &super::Handle) -> Option<i32> {
-    let ping = owner.0.relay_ping?;
-    let token = owner.0.deadline(300).ok()?;
-    let mut ms = -1;
-    // SAFETY: the owner and deadline stay live through the synchronous call.
-    let status = unsafe { ping(owner.1, token.1, &mut ms, std::ptr::null_mut()) };
-    (status == 0 && ms >= 0).then_some(ms)
-}
-
-fn sample_relay(socket: &Socket, last: &mut Option<Instant>, now: Instant) {
-    if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(30))
-        || !log::log_enabled!(target:crate::diagnostics::TARGET, log::Level::Info)
+// Use the RTT from the same discovery response that identified DERP.
+fn relay_sample_us(probe: &Probe, last: &mut Option<Instant>, now: Instant) -> Option<u64> {
+    if probe.path != "derp" || last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(30))
     {
-        return;
+        return None;
     }
-    let Some(flow) = socket.probe.as_ref() else {
-        return;
-    };
-    let weak = Arc::downgrade(flow);
+    let us = probe.rtt_us.filter(|&us| us > 0)?;
     *last = Some(now);
-    tokio::task::spawn_blocking(move || {
-        if let Some(ms) = weak.upgrade().and_then(|flow| relay_rtt(&flow._owner)) {
-            log::info!(target:crate::diagnostics::TARGET,"tailcat_derp_rtt_ms={ms}");
-        }
-    });
+    Some(us)
 }
 
 fn query(flow: Arc<Flow>, limit: u64) -> Probe {
@@ -273,8 +256,12 @@ pub(crate) async fn observe(
             result.unwrap_or_else(|_| (Probe::failed("worker_failed"), start.elapsed()));
         let ms = elapsed.as_millis() as u64;
         let status = history.record(&probe, ms, start + elapsed, direct);
-        if probe.path == "derp" && previous == "derp" {
-            sample_relay(socket, &mut relay_sample, Instant::now());
+        if previous == "derp"
+            && log::log_enabled!(target:crate::diagnostics::TARGET, log::Level::Info)
+        {
+            if let Some(us) = relay_sample_us(&probe, &mut relay_sample, Instant::now()) {
+                log::info!(target:crate::diagnostics::TARGET,"tailcat_derp_rtt_ms={}.{:03} source=discovery", us / 1000, us % 1000);
+            }
         }
         let interval = cadence(previous, path, history.failures);
         let key = (
@@ -349,26 +336,30 @@ impl Policy {
 mod tests {
     use super::*;
     #[test]
-    fn relay_ping_handles_zero_and_missing_evidence() {
-        use super::super::{tests::MOCK, Api, ErrOut, Handle};
-        unsafe extern "C" fn ping(id: u64, token: u64, out: *mut i32, _: ErrOut) -> i32 {
-            if token != 7 || id == 3 {
-                return 3;
-            }
-            // SAFETY: the fixture is called with an exclusive output pointer.
-            unsafe {
-                *out = id as i32 - 1;
-            }
-            0
+    fn relay_sample_requires_native_derp_latency_and_respects_interval() {
+        use serde_json::json;
+        let mut last = None;
+        let now = Instant::now();
+        for value in [
+            json!({"endpoint":"test","derp_region_id":1,"latency":0.001}),
+            json!({"derp_region_id":1}),
+            json!({"derp_region_id":1,"latency":0}),
+            json!({"latency":0.050}),
+        ] {
+            assert_eq!(relay_sample_us(&Probe::parse(&value), &mut last, now), None);
+            assert!(last.is_none());
         }
-        static API: Api = Api {
-            relay_ping: Some(ping),
-            ..MOCK
-        };
-        assert_eq!(relay_rtt(&Handle(&MOCK, 1)), None);
-        for (id, expected) in [(0, None), (1, Some(0)), (2, Some(1)), (3, None)] {
-            assert_eq!(relay_rtt(&Handle(&API, id)), expected);
-        }
+        let derp = Probe::parse(&json!({"derp_region_id":1,"latency":0.062345}));
+        assert_eq!(relay_sample_us(&derp, &mut last, now), Some(62345));
+        assert_eq!(
+            relay_sample_us(&derp, &mut last, now + Duration::from_secs(29)),
+            None
+        );
+        let fresh = Probe::parse(&json!({"derp_region_id":1,"latency":0.053123}));
+        assert_eq!(
+            relay_sample_us(&fresh, &mut last, now + Duration::from_secs(30)),
+            Some(53123)
+        );
     }
     #[test]
     fn cadence_recovers_immediately_on_path_change() {

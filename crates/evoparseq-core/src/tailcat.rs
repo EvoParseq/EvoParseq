@@ -24,7 +24,6 @@ type ErrOut = *mut *mut c_char;
 type New = unsafe extern "C" fn(*mut c_char, *mut u64, ErrOut) -> i32;
 type Open = unsafe extern "C" fn(u64, u64, u16, i32, *mut u64, ErrOut) -> i32;
 type ParseAddress = unsafe extern "C" fn(*mut c_char, *mut *mut c_char, ErrOut) -> i32;
-type RelayPing = unsafe extern "C" fn(u64, u64, *mut i32, ErrOut) -> i32;
 type Info = unsafe extern "C" fn(u64, u64, *mut *mut c_char, ErrOut) -> i32;
 type Transfer = unsafe extern "C" fn(u64, u64, *mut c_void, usize, *mut usize, ErrOut) -> i32;
 const UDP: i32 = 2;
@@ -52,7 +51,6 @@ struct Api {
     info: Info,
     parse_address: Option<ParseAddress>,
     probe: Info,
-    relay_ping: Option<RelayPing>,
     read: Transfer,
     write: Transfer,
 }
@@ -163,10 +161,6 @@ fn load_library() -> Result<Api> {
                 .ok()
                 .map(|symbol| *symbol),
             probe: *lib.get(b"tc_client_disco_ping")?,
-            relay_ping: lib
-                .get::<RelayPing>(b"tc_client_ping")
-                .ok()
-                .map(|symbol| *symbol),
             read: *lib.get(b"tc_conn_read")?,
             write: *lib.get(b"tc_conn_write")?,
         })
@@ -823,7 +817,7 @@ pub(crate) mod tests {
         unsafe { *count = n };
         0
     }
-    pub(super) static MOCK: Api = Api {
+    static MOCK: Api = Api {
         token,
         close,
         free,
@@ -835,7 +829,6 @@ pub(crate) mod tests {
         info,
         parse_address: None,
         probe: info,
-        relay_ping: None,
         read: read::<0>,
         write: write::<0>,
     };
