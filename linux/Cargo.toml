@@ -20,7 +20,7 @@ getrandom = "0.3"
 libc = "0.2"
 log = "=0.4.35"
 anyhow = "1"
-ashpd = { version = "=0.13.13", default-features = false, features = ["tokio", "secret", "open_uri"] }
+ashpd = { version = "=0.13.13", default-features = false, features = ["tokio", "secret", "open_uri", "file_chooser"] }
 zbus = { version = "=5.19.0", default-features = false, features = ["tokio"] }
 ring = "=0.17.14"
 sha2 = "0.10"

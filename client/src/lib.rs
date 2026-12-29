@@ -32,6 +32,8 @@ pub mod gpu_windows;
 pub mod gui;
 #[cfg(windows)]
 mod loading_windows;
+#[path = "../../shared/src/log_export.rs"]
+pub mod log_export;
 pub mod logging;
 #[cfg(windows)]
 #[path = "../../shared/src/media_scheduling.rs"]

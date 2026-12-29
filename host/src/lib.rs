@@ -33,8 +33,15 @@ mod connection_log;
 #[cfg(windows)]
 mod diagnostics;
 #[cfg(windows)]
+mod export;
+#[cfg(windows)]
+pub use export::send_logs;
+#[cfg(windows)]
 #[path = "../../shared/src/event_log.rs"]
 mod event_log;
+#[cfg(windows)]
+#[path = "../../shared/src/log_export.rs"]
+pub mod log_export;
 #[cfg(windows)]
 pub use diagnostics::configure as configure_diagnostics;
 

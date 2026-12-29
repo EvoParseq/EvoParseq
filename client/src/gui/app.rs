@@ -12,6 +12,37 @@ use evoparseq_core::identity;
 use iced::{window, Subscription, Task, Theme};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use zeroize::Zeroizing;
+async fn export_client_logs(source: PathBuf) -> String {
+    match export_snapshot(source, platform::log_destination).await {
+        Ok(Some(path)) => format!("Logs saved to {}", path.display()),
+        Ok(None) => "Download cancelled.".into(),
+        Err(e) => format!("Could not download logs. {e}"),
+    }
+}
+
+async fn export_snapshot(
+    source: PathBuf,
+    destination: impl AsyncFnOnce(&str) -> Result<Option<PathBuf>>,
+) -> Result<Option<PathBuf>> {
+    let bytes = tokio::task::spawn_blocking(move || crate::log_export::snapshot(&source)).await??;
+    anyhow::ensure!(
+        !bytes.is_empty(),
+        "No diagnostic records yet. Enable logging and start a session."
+    );
+    let name = format!(
+        "EvoParseq-client-{}.jsonl",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_millis()
+    );
+    let Some(path) = destination(&name).await? else {
+        return Ok(None);
+    };
+    let dest = path.clone();
+    tokio::task::spawn_blocking(move || crate::log_export::save(&dest, &bytes)).await??;
+    Ok(Some(path))
+}
+
 pub struct App {
     #[cfg(target_os = "linux")]
     pub scan_support: network::ScanSupport,
@@ -23,6 +54,8 @@ pub struct App {
     pub public: String,
     pub pairing_qr: Option<evoparseq_core::pairing_qr::PairingQr>,
     pub log_path: PathBuf,
+    pub exporting: bool,
+    pub export_status: String,
     logging_initialized: bool,
     identity: PathBuf,
     path: PathBuf,
@@ -61,6 +94,8 @@ pub enum Message {
     UpdatesChecked(Result<evoparseq_core::updates::Outcome, String>),
     DismissUpdate,
     OpenUpdate(bool),
+    DownloadLogs,
+    LogsSaved(String),
     Logging(bool),
     Presence(Vec<evoparseq_core::presence::Entry>),
     Opened(window::Id),
@@ -251,6 +286,8 @@ pub fn run() -> Result<()> {
             pairing_qr: None,
             public: public.clone(),
             log_path: log_path.clone(),
+            exporting: false,
+            export_status: String::new(),
             logging_initialized,
             identity: identity.clone(),
             path: path.clone(),
@@ -353,6 +390,8 @@ impl App {
                 .to_string(),
             identity: directory.join("unused.dpapi"),
             log_path: directory.join("connection.jsonl"),
+            exporting: false,
+            export_status: String::new(),
             logging_initialized: false,
             path: directory.join("isolated-hosts.json"),
             main,
@@ -764,6 +803,19 @@ impl App {
                     .into_iter()
                     .filter(|entry| self.book.hosts.iter().any(|h| h.public_key == entry.key))
                     .collect();
+            }
+            Message::DownloadLogs if !self.exporting => {
+                self.exporting = true;
+                self.export_status.clear();
+                return Task::perform(
+                    export_client_logs(self.log_path.clone()),
+                    Message::LogsSaved,
+                );
+            }
+            Message::DownloadLogs => {}
+            Message::LogsSaved(status) => {
+                self.exporting = false;
+                self.export_status = status;
             }
             Message::Logging(enabled) => {
                 let was_enabled = crate::event_log::enabled();
@@ -1550,6 +1602,40 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let app = App::fixture(dir.clone(), Book::default(), window::Id::unique());
         (app, dir)
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn export_saves_only_after_destination_selection() {
+        let (app, dir) = fixture();
+        let log = app.log_path.clone();
+        let status = export_client_logs(log.clone()).await;
+        assert!(status.contains("No diagnostic records"));
+        std::fs::write(&log, b"1\n").unwrap();
+        assert!(export_snapshot(log.clone(), async |_| Ok(None))
+            .await
+            .unwrap()
+            .is_none());
+        let dest = export_snapshot(log, async |name: &str| {
+            assert!(name.starts_with("EvoParseq-client-") && name.ends_with(".jsonl"));
+            Ok(Some(dir.join(name)))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(std::fs::read(dest).unwrap(), b"1\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
+    fn log_export_is_single_flight_and_independent_of_logging() {
+        let (mut app, dir) = fixture();
+        let logging = app.book.logging;
+        let _ = app.update(Message::DownloadLogs);
+        assert!(app.exporting);
+        let _ = app.update(Message::DownloadLogs);
+        let _ = app.update(Message::LogsSaved("Done".into()));
+        assert!(!app.exporting);
+        assert_eq!(app.export_status, "Done");
+        assert_eq!(app.book.logging, logging);
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn sharing_public_key_is_explicit_and_dismissible() {

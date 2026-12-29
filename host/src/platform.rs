@@ -1,7 +1,7 @@
 //! Documented Win32 ownership boundary; no media buffers cross this module.
 use anyhow::{ensure, Context, Result};
 use std::{
-    os::windows::ffi::{OsStrExt, OsStringExt},
+    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
@@ -9,7 +9,7 @@ use windows_sys::Win32::{
     Foundation::*,
     Security::{Authorization::*, *},
     Storage::FileSystem::*,
-    System::{Com::CoTaskMemFree, SystemServices::ACCESS_ALLOWED_ACE_TYPE},
+    System::SystemServices::ACCESS_ALLOWED_ACE_TYPE,
     UI::Shell::*,
 };
 pub const SERVICE: &str = "EvoParseqHost";
@@ -69,30 +69,7 @@ impl Drop for Descriptor {
         }
     }
 }
-pub fn known_folder(id: &windows_sys::core::GUID) -> Result<PathBuf> {
-    unsafe {
-        let mut p = null_mut();
-        let hr = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT as _, null_mut(), &mut p);
-        ensure!(hr >= 0, "Windows known folder: 0x{:08X}", hr as u32);
-        struct Free(*mut u16);
-        impl Drop for Free {
-            fn drop(&mut self) {
-                unsafe {
-                    CoTaskMemFree(self.0.cast());
-                }
-            }
-        }
-        let _owned = Free(p);
-        let mut len = 0;
-        while *p.add(len) != 0 {
-            len += 1;
-            ensure!(len <= 32767, "Known folder path too long");
-        }
-        Ok(PathBuf::from(std::ffi::OsString::from_wide(
-            std::slice::from_raw_parts(p, len),
-        )))
-    }
-}
+pub use crate::log_export::known_folder;
 pub fn installed_executable() -> Result<PathBuf> {
     Ok(known_folder(&FOLDERID_ProgramFiles)?
         .join(SERVICE)
@@ -249,7 +226,7 @@ pub fn atomic_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
     }
     result
 }
-fn existing_directory_is_protected(handle: HANDLE) -> Result<()> {
+pub(super) fn existing_directory_is_protected(handle: HANDLE) -> Result<()> {
     unsafe {
         let (mut owner, mut dacl, mut descriptor) = (null_mut(), null_mut(), null_mut());
         let error = GetSecurityInfo(
