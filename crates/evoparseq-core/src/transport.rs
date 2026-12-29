@@ -30,6 +30,9 @@ mod nat_window;
 #[cfg(test)]
 #[path = "turn_tests.rs"]
 mod turn_tests;
+#[cfg(windows)]
+#[path = "windows_qos.rs"]
+mod windows_qos;
 
 fn ice_pair_note(
     pair: &CandidatePairStats,
@@ -376,7 +379,15 @@ impl Endpoint {
         let direct = measure_mapping
             && !loopback
             && candidate_types.contains(&CandidateType::ServerReflexive);
+        #[cfg(windows)]
+        webrtc_ice::socket_qos::observe(|transport, status| {
+            log::info!(target: crate::diagnostics::TARGET,
+                "qwave route={transport} applied={} dscp={:?} l2={:?} error={:?}",
+                status.applied,status.configured_dscp,status.configured_l2,status.error);
+        });
         let agent = Agent::new(AgentConfig {
+            #[cfg(windows)]
+            turn_tcp_qos: !loopback,
             ip_filter: Arc::new(direct.then(|| {
                 Box::new(usable_direct_ip) as webrtc_ice::agent::agent_config::IpFilterFn
             })),
@@ -393,6 +404,10 @@ impl Endpoint {
             ..Default::default()
         })
         .await?;
+        #[cfg(windows)]
+        if !loopback {
+            windows_qos::install(&agent);
+        }
         let certificate = Certificate::generate_self_signed(vec!["evoparseq.invalid".into()])?;
         Ok(Self {
             gateway: None,

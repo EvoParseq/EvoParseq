@@ -21,3 +21,5 @@ pub mod use_candidate;
 pub mod util;
 
 pub use error::Error;
+#[cfg(windows)]
+pub use evoparseq_socket_qos as socket_qos;

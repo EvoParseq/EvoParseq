@@ -31,8 +31,28 @@ impl Flow {
     ) -> Self {
         let flow = windows::create(
             socket,
+            None,
             Status {
                 requested,
+                ..Status::default()
+            },
+        );
+        flow.report(transport);
+        flow
+    }
+    /// Mark only datagrams addressed to this peer. ICE sockets must stay
+    /// unconnected so that connectivity checks from other peers still arrive.
+    #[cfg(windows)]
+    pub fn udp(
+        socket: &impl std::os::windows::io::AsRawSocket,
+        peer: std::net::SocketAddr,
+        transport: &str,
+    ) -> Self {
+        let flow = windows::create(
+            socket,
+            Some(peer),
+            Status {
+                requested: true,
                 ..Status::default()
             },
         );
@@ -143,7 +163,37 @@ mod windows {
         })
         .as_ref()
     }
-    pub(super) fn create(socket: &impl AsRawSocket, status: Status) -> Flow {
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_INET};
+
+    fn destination(peer: std::net::SocketAddr) -> SOCKADDR_INET {
+        let mut addr = SOCKADDR_INET::default();
+        // SAFETY: start from zeroed storage and populate a single union arm
+        // matching the family. Ports and addresses are in network byte order.
+        unsafe {
+            match peer {
+                std::net::SocketAddr::V4(v4) => {
+                    let a = &mut addr.Ipv4;
+                    a.sin_family = AF_INET;
+                    a.sin_port = v4.port().to_be();
+                    a.sin_addr.S_un.S_addr = u32::from_ne_bytes(v4.ip().octets());
+                }
+                std::net::SocketAddr::V6(v6) => {
+                    let a = &mut addr.Ipv6;
+                    a.sin6_family = AF_INET6;
+                    a.sin6_port = v6.port().to_be();
+                    a.sin6_addr.u.Byte = v6.ip().octets();
+                    a.Anonymous.sin6_scope_id = v6.scope_id();
+                }
+            }
+        }
+        addr
+    }
+
+    pub(super) fn create(
+        socket: &impl AsRawSocket,
+        peer: Option<std::net::SocketAddr>,
+        status: Status,
+    ) -> Flow {
         let mut flow = Flow { status, handle: 0 };
         if !flow.status.requested {
             return flow;
@@ -160,12 +210,14 @@ mod windows {
             }
             flow.handle = handle as usize;
             let mut id = 0;
-            // Connected TCP: never reconnect/disconnect it to apply a mark.
+            let addr = peer.map(destination);
+            // Connected TCP needs no destination. Unconnected UDP requires one.
             // AudioVideo=3; NON_ADAPTIVE=2: no path probes or bandwidth shaping.
             if (api.add)(
                 handle,
                 socket.as_raw_socket() as usize,
-                std::ptr::null(),
+                addr.as_ref()
+                    .map_or(std::ptr::null(), |a| std::ptr::from_ref(a).cast()),
                 3,
                 2,
                 &mut id,
@@ -206,6 +258,36 @@ mod windows {
                 }
             }
         }
+    }
+
+    #[test]
+    fn udp_destinations_preserve_port_address_and_scope() {
+        let v4 = destination("192.0.2.7:3478".parse().unwrap());
+        let v6 = destination("[fe80::a%4]:5001".parse().unwrap());
+        unsafe {
+            assert_eq!(v4.Ipv4.sin_family, AF_INET);
+            assert_eq!(v4.Ipv4.sin_port.to_be(), 3478);
+            assert_eq!(v4.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes(), [192, 0, 2, 7]);
+            assert_eq!(v6.Ipv6.sin6_family, AF_INET6);
+            assert_eq!(v6.Ipv6.sin6_port.to_be(), 5001);
+            assert_eq!(v6.Ipv6.Anonymous.sin6_scope_id, 4);
+            assert_eq!(
+                v6.Ipv6.sin6_addr.u.Byte,
+                "fe80::a".parse::<std::net::Ipv6Addr>().unwrap().octets()
+            );
+        }
+    }
+
+    #[test]
+    fn optional_udp_marking_never_connects_or_owns_the_socket() {
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = peer.local_addr().unwrap();
+        let flow = Flow::udp(&socket, addr, "fixture");
+        assert!(flow.status.requested);
+        assert!(socket.peer_addr().is_err());
+        drop(flow);
+        assert_eq!(socket.send_to(b"x", addr).unwrap(), 1);
     }
 }
 
