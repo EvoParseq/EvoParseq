@@ -38,8 +38,20 @@ impl Lease {
 }
 use crate::control::{Panel, TailcatStatus};
 const BUDGET_MS: u64 = 300;
-const INTERVAL: Duration = Duration::from_millis(750);
+fn cadence(previous: &str, path: &str, failures: u32) -> Duration {
+    let ms = match (previous == path, path) {
+        (false, _) => 250,
+        (_, "direct") => 750,
+        (_, "derp") => 500,
+        _ if failures >= 4 => 2000,
+        _ if failures >= 2 => 1000,
+        _ => 500,
+    };
+    Duration::from_millis(ms)
+}
+
 struct Probe {
+    rtt_us: Option<u64>,
     path: &'static str,
     region: Option<String>,
     region_id: Option<u64>,
@@ -58,6 +70,10 @@ impl Probe {
             None
         };
         Self {
+            rtt_us: value["latency"]
+                .as_f64()
+                .filter(|s| (0.0..=1.0).contains(s) && path != "unknown")
+                .map(|s| (s * 1_000_000.0).round() as u64),
             path,
             region_id: if path == "derp" {
                 value["derp_region_id"].as_u64()
@@ -75,12 +91,41 @@ impl Probe {
     fn failed(reason: &'static str) -> Self {
         Self {
             path: "unknown",
+            rtt_us: None,
             region: None,
             region_id: None,
             reason,
         }
     }
 }
+// Diagnostic only. A relay ping must never renew a route lease or block discovery.
+fn relay_rtt(owner: &super::Handle) -> Option<i32> {
+    let ping = owner.0.relay_ping?;
+    let token = owner.0.deadline(300).ok()?;
+    let mut ms = -1;
+    // SAFETY: the owner and deadline stay live through the synchronous call.
+    let status = unsafe { ping(owner.1, token.1, &mut ms, std::ptr::null_mut()) };
+    (status == 0 && ms >= 0).then_some(ms)
+}
+
+fn sample_relay(socket: &Socket, last: &mut Option<Instant>, now: Instant) {
+    if last.is_some_and(|t| now.duration_since(t) < Duration::from_secs(30))
+        || !log::log_enabled!(target:crate::diagnostics::TARGET, log::Level::Info)
+    {
+        return;
+    }
+    let Some(flow) = socket.probe.as_ref() else {
+        return;
+    };
+    let weak = Arc::downgrade(flow);
+    *last = Some(now);
+    tokio::task::spawn_blocking(move || {
+        if let Some(ms) = weak.upgrade().and_then(|flow| relay_rtt(&flow._owner)) {
+            log::info!(target:crate::diagnostics::TARGET,"tailcat_derp_rtt_ms={ms}");
+        }
+    });
+}
+
 fn query(flow: Arc<Flow>, limit: u64) -> Probe {
     let owner = &flow._owner;
     let api = owner.0;
@@ -150,7 +195,10 @@ impl History {
         let (method, detail_label, detail) = match (confirmed, recent) {
             (Some(method), _) => match &probe.region {
                 Some(region) => (method, "DERP region", region.clone()),
-                None => (method, "Probe time", format!("{elapsed} ms")),
+                None => match probe.rtt_us {
+                    Some(us) => (method, "Path RTT", format!("{:.1} ms", us as f64 / 1000.0)),
+                    None => (method, "Probe time", format!("{elapsed} ms")),
+                },
             },
             (None, _) if direct => ("Checking…", "Candidate", "Direct".into()),
             (None, Some((last, _))) if self.failures < 3 => {
@@ -189,6 +237,7 @@ pub(crate) async fn observe(
     let mut previous = "";
     let mut history = History::default();
     let mut last_log = None;
+    let mut relay_sample = None;
     loop {
         let flow = socket
             .probe
@@ -215,7 +264,7 @@ pub(crate) async fn observe(
             _ => 0,
         };
         crate::services::send(conn, Channel::Feedback, sequence, &[b'T', b'C', 1, state]).await?;
-        let next = tokio::time::Instant::now() + INTERVAL;
+        let sent = tokio::time::Instant::now();
         let result = match early {
             Some(result) => result,
             None => job.await,
@@ -224,6 +273,10 @@ pub(crate) async fn observe(
             result.unwrap_or_else(|_| (Probe::failed("worker_failed"), start.elapsed()));
         let ms = elapsed.as_millis() as u64;
         let status = history.record(&probe, ms, start + elapsed, direct);
+        if probe.path == "derp" && previous == "derp" {
+            sample_relay(socket, &mut relay_sample, Instant::now());
+        }
+        let interval = cadence(previous, path, history.failures);
         let key = (
             probe.path,
             probe.region.clone(),
@@ -232,7 +285,7 @@ pub(crate) async fn observe(
             direct,
         );
         if last_log.as_ref() != Some(&key) || sequence.is_multiple_of(10) {
-            log::info!(target:crate::diagnostics::TARGET,"tailcat_probe_route={} direct_budget={direct} method={} region={} probe_ms={ms} timeout_ms={limit} reason={} misses={} last_confirmed={}",probe.path,status.method,probe.region.as_deref().unwrap_or("-"),probe.reason,history.failures,history.last.map_or("none",|v|v.0));
+            log::info!(target:crate::diagnostics::TARGET,"tailcat_probe_route={} direct_budget={direct} method={} region={} probe_ms={ms} discovery_rtt_us={:?} interval_ms={} timeout_ms={limit} reason={} misses={} last_confirmed={}",probe.path,status.method,probe.rtt_us,interval.as_millis(),probe.region.as_deref().unwrap_or("-"),probe.reason,history.failures,history.last.map_or("none",|v|v.0));
             last_log = Some(key);
         }
         if let Some(p) = panel {
@@ -240,7 +293,7 @@ pub(crate) async fn observe(
         }
         previous = path;
         sequence = sequence.wrapping_add(1);
-        tokio::time::sleep_until(next).await;
+        tokio::time::sleep_until(sent + interval).await;
     }
 }
 
@@ -288,6 +341,61 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn relay_ping_handles_zero_and_missing_evidence() {
+        use super::super::{tests::MOCK, Api, ErrOut, Handle};
+        unsafe extern "C" fn ping(id: u64, token: u64, out: *mut i32, _: ErrOut) -> i32 {
+            if token != 7 || id == 3 {
+                return 3;
+            }
+            // SAFETY: the fixture is called with an exclusive output pointer.
+            unsafe {
+                *out = id as i32 - 1;
+            }
+            0
+        }
+        static API: Api = Api {
+            relay_ping: Some(ping),
+            ..MOCK
+        };
+        assert_eq!(relay_rtt(&Handle(&MOCK, 1)), None);
+        for (id, expected) in [(0, None), (1, Some(0)), (2, Some(1)), (3, None)] {
+            assert_eq!(relay_rtt(&Handle(&API, id)), expected);
+        }
+    }
+    #[test]
+    fn cadence_recovers_immediately_on_path_change() {
+        for (prev, path, misses, ms) in [
+            ("", "derp", 0, 250),
+            ("direct", "derp", 0, 250),
+            ("derp", "derp", 0, 500),
+            ("derp", "direct", 0, 250),
+            ("direct", "direct", 0, 750),
+            ("unknown", "unknown", 1, 500),
+            ("unknown", "unknown", 2, 1000),
+            ("unknown", "unknown", 10, 2000),
+            ("unknown", "direct", 0, 250),
+        ] {
+            assert_eq!(cadence(prev, path, misses), Duration::from_millis(ms));
+        }
+    }
+    #[test]
+    fn native_latency_is_distinct_from_probe_wall_time() {
+        let mut h = History::default();
+        for latency in [-1.0, 1.1] {
+            assert_eq!(
+                Probe::parse(&serde_json::json!({"endpoint":"test","latency":latency})).rtt_us,
+                None
+            );
+        }
+        let p = Probe::parse(&serde_json::json!({"endpoint":"test","latency":0.012345}));
+        assert_eq!(p.rtt_us, Some(12345));
+        let now = Instant::now();
+        h.record(&p, 30, now, false);
+        let s = h.record(&p, 30, now, true);
+        assert_eq!((s.detail_label, s.detail.as_str()), ("Path RTT", "12.3 ms"));
+        assert_eq!(budget_path(&p, Duration::from_millis(301)), "unknown");
+    }
     #[test]
     fn evidence_is_bounded_and_late_diagnostics_cannot_unlock_direct() {
         use serde_json::json;
