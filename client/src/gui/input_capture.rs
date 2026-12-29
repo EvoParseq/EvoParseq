@@ -140,7 +140,9 @@ impl Capture {
                 log::warn!("raw_mouse_registration_failed error={}", GetLastError());
             }
         }
-        if crate::session_controls::confine(controls, mode, focused) {
+        if (!window.paired() || self.camera)
+            && crate::session_controls::confine(controls, mode, focused)
+        {
             let mut client = RECT::default();
             let mut origin = POINT::default();
             let target = if GetClientRect(hwnd, &mut client) != 0

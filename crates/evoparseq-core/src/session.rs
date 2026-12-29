@@ -70,6 +70,7 @@ fn route_id(attempt: Attempt) -> u8 {
         Attempt::TurnUdp => 1,
         Attempt::TurnTcp => 2,
         Attempt::TurnTls => 3,
+        Attempt::Tailcat => crate::route::TAILCAT_ID,
     }
 }
 #[cfg(any(feature = "host-capture", test))]
@@ -79,6 +80,7 @@ fn route(value: u8) -> Result<Attempt> {
         1 => Ok(Attempt::TurnUdp),
         2 => Ok(Attempt::TurnTcp),
         3 => Ok(Attempt::TurnTls),
+        crate::route::TAILCAT_ID => Ok(Attempt::Tailcat),
         _ => bail!("unknown route"),
     }
 }
@@ -104,6 +106,10 @@ pub async fn receive(settings: &Settings, output: &Path) -> Result<()> {
 /// A complete encoded access unit, borrowed until submission finishes. Native
 /// clients feed their existing decoder; no decoded pixels cross this boundary.
 pub trait VideoSink {
+    fn select_display(&mut self, index: usize) -> Result<()> {
+        anyhow::ensure!(index == 0, "unexpected companion video");
+        Ok(())
+    }
     fn configuration_changed(&mut self) {}
     fn panel(&self) -> Option<std::sync::Arc<crate::control::Panel>> {
         None
@@ -150,7 +156,7 @@ pub(crate) async fn request_offer(
 ) -> Result<(Signal, Option<Turn>)> {
     let mut stream = stream.into();
     stream.port_mapping = attempt == Attempt::Direct && provider.port_mapping();
-    let turn = if attempt == Attempt::Direct {
+    let turn = if matches!(attempt, Attempt::Direct | Attempt::Tailcat) {
         None
     } else {
         Some(step("turn_credentials", provider.credentials(attempt)).await?)
@@ -181,11 +187,20 @@ pub async fn receive_into_with_turn(
     stop: impl std::future::Future<Output = Result<()>>,
     provider: &mut impl TurnProvider,
 ) -> Result<()> {
-    let mut standby = None;
     #[cfg(windows)]
     let opening = mailbox(settings);
     #[cfg(target_os = "linux")]
     let opening = paired_mailbox(settings, keys);
+    receive_with_inbox(settings, sink, stop, provider, opening).await
+}
+pub(crate) async fn receive_with_inbox(
+    settings: &Settings,
+    sink: &mut impl VideoSink,
+    stop: impl std::future::Future<Output = Result<()>>,
+    provider: &mut impl TurnProvider,
+    opening: impl std::future::Future<Output = Result<Inbox>>,
+) -> Result<()> {
+    let mut standby = None;
     let result = receive_attempts(settings, sink, stop, provider, &mut standby, opening).await;
     standby::discard(&mut standby).await;
     result
@@ -198,6 +213,9 @@ async fn receive_attempts(
     standby: &mut Option<standby::Ready>,
     opening: impl std::future::Future<Output = Result<Inbox>>,
 ) -> Result<()> {
+    if let Some(panel) = sink.panel() {
+        panel.multiple_displays.store(false, Ordering::Release);
+    }
     tokio::pin!(stop);
     let mut mailbox =
         tokio::select! {biased;result=&mut stop=>return result,result=opening=>result?};
@@ -211,10 +229,15 @@ async fn receive_attempts(
         {
             standby::discard(standby).await;
         }
+        if let Some(panel) = sink.panel() {
+            panel.multiple_displays.store(false, Ordering::Release);
+        }
+        let mut initial = settings.stream();
+        initial.display = crate::control::initial_display(initial.display);
         let (offer, turn) = if standby.is_some() {
-            tokio::select! {result=&mut stop=>return result, result=signal_offer(&mut mailbox,&id,attempt,settings.stream())=>(result?,None)}
+            tokio::select! {result=&mut stop=>return result, result=signal_offer(&mut mailbox,&id,attempt,initial)=>(result?,None)}
         } else {
-            tokio::select! {result=&mut stop=>return result,result=request_offer(&mut mailbox,&id,attempt,settings.stream(),provider)=>result?}
+            tokio::select! {result=&mut stop=>return result,result=request_offer(&mut mailbox,&id,attempt,initial,provider)=>result?}
         };
         let received = tokio::time::Instant::now();
         let id = offer.session.clone();
@@ -229,6 +252,41 @@ async fn receive_attempts(
         if let Some(panel) = sink.panel() {
             *panel.gpus.lock().unwrap() = description.gpus.clone();
         }
+        if attempt == Attempt::Tailcat {
+            let mut signaling = SessionInbox::new(mailbox);
+            let mut endpoint = Endpoint::for_route(Attempt::Direct, None, true, false).await?;
+            let mut active = None;
+            let result = tokio::select! { result=&mut stop=>result,result=async{
+                endpoint.secure(signaling.local().protection())?;
+                let local=endpoint.tailcat_description(String::new())?;
+                let address=description.tailcat.clone().ok_or_else(||anyhow::anyhow!("expected Tailcat address"))?;
+                let agreed=crate::tailcat::path::hello().negotiate(&crate::negotiation::Hello::decode(&description.hello)?,settings.video.codec as u16)?;
+                let raw=crate::tailcat::dial(address).await?;
+                signaling.local().send(&Signal::new(id,Body::Answer{description:local})?).await?;
+                active=Some(endpoint.authenticate(raw.clone(),&description,true,Instant::now()).await?);
+                plan.selected(attempt)?;
+                let panel=sink.panel();
+                if let Some(p)=&panel{
+                    *p.tailcat.lock().unwrap()=None;
+                    let directory=std::sync::Arc::new(crate::control::RelayDirectory::default());
+                    *p.tailcat_directory.lock().unwrap()=Some(directory.clone());
+                    if let Some(address)=description.tailcat.clone(){crate::tailcat::discover_nodes(&directory,address);}
+                    p.negotiate_displays(agreed.features.contains(&crate::negotiation::FEATURE_DISPLAYS));
+                    p.absolute.store(agreed.features.contains(&crate::negotiation::FEATURE_ABSOLUTE),Ordering::Relaxed);
+                    *p.ice.lock().unwrap()=None;
+                    *p.route.lock().unwrap()="Tailcat".into();
+                }
+                let link=crate::link::monitor::Monitor::new(None,&agreed.features);
+                let conn=active.as_ref().unwrap();
+                tokio::select!{result=crate::tailcat::path::observe(&raw,conn,panel.as_deref(),agreed.features.contains(&crate::tailcat::path::FEATURE))=>result,result=receive_monitored(conn,sink,agreed.max_datagram,settings.video.codec,link)=>result,_=maintain_tailcat(&mut signaling)=>bail!("signaling stopped")}
+            }=>result};
+            if let Some(connection) = active {
+                let _ = connection.close().await;
+            }
+            endpoint.close().await;
+            return result;
+        }
+        anyhow::ensure!(description.tailcat.is_none(), "unexpected Tailcat offer");
         let (mut endpoint, started) = if let Some(mut ready) = standby.take() {
             let snapshot = ready.gathering.snapshot();
             log::info!(target:crate::diagnostics::TARGET,"turn_prepare=reused carrier=udp relay_ready={}",!snapshot.candidates.is_empty());
@@ -249,7 +307,16 @@ async fn receive_attempts(
         let mut signaling = SessionInbox::new(mailbox);
         let result = tokio::select! {result=&mut stop=>result,result=async {
             let mut gathering=match started {Some(g)=>g,None=>endpoint.start_gathering()?};
-            let mut local=step("ice_initial_candidates",gathering.initial(&endpoint)).await?;
+            let mut local=match step("ice_initial_candidates",gathering.initial(&endpoint)).await{
+                Err(error) if plan.allows(Attempt::Tailcat) && (error.is::<crate::transport::NoCandidates>()||error.is::<Unreachable>())=>{
+                    // Release the host's outstanding answer wait before the next request.
+                    if signaling.local().send(&Signal::new(id.clone(),Body::Unavailable)?).await.is_err(){
+                        log::warn!(target:crate::diagnostics::TARGET,"ice_release_notice_failed=true");
+                    }
+                    return Err(Unreachable.into());
+                }
+                other=>other?,
+            };
             gathering.ready(&endpoint,&mut local,Some((&description.candidates,received)));
             let local_candidates=local.candidates.clone();
             step("nostr_answer_publish",signaling.local().send(&Signal::new(id.clone(),Body::Answer {description:local})?)).await?;
@@ -265,14 +332,15 @@ async fn receive_attempts(
             endpoint.require_receiver_route(attempt)?;
             let agreed=crate::negotiation::Hello::implemented().negotiate(&crate::negotiation::Hello::decode(&description.hello)?,settings.video.codec as u16)?;
             let datagram=agreed.max_datagram;
-            if let Some(p)=sink.panel(){p.absolute.store(agreed.features.contains(&crate::negotiation::FEATURE_ABSOLUTE),std::sync::atomic::Ordering::Relaxed);}
+            let multi=agreed.features.contains(&crate::negotiation::FEATURE_DISPLAYS);
+            if let Some(p)=sink.panel(){p.negotiate_displays(multi);p.absolute.store(agreed.features.contains(&crate::negotiation::FEATURE_ABSOLUTE),std::sync::atomic::Ordering::Relaxed);}
             plan.selected(attempt)?;
             if attempt==Attempt::Direct && endpoint.selected_route()==Some("Direct"){
                 remember(&endpoint);
             }
             println!("Authenticated EvoParseq {}; route={}",settings.video.codec.label(),endpoint.selected_route().unwrap_or("Unknown"));
             let path=endpoint.report_selection(attempt);
-            if let Some(p)=sink.panel(){*p.ice.lock().unwrap()=path;*p.route.lock().unwrap()=format!("{} ({attempt:?})",endpoint.selected_route().unwrap_or("Unknown"));}
+            if let Some(p)=sink.panel(){*p.tailcat.lock().unwrap()=None;*p.tailcat_directory.lock().unwrap()=None;*p.ice.lock().unwrap()=path;*p.route.lock().unwrap()=format!("{} ({attempt:?})",endpoint.selected_route().unwrap_or("Unknown"));}
 
             let media_ip=endpoint.media_ip();
             #[cfg(all(target_os="linux",feature="linux-client"))]
@@ -293,6 +361,10 @@ async fn receive_attempts(
         }
     }
     bail!("no permitted route established an authenticated session")
+}
+async fn maintain_tailcat(signaling: &mut SessionInbox) {
+    signaling.maintain().await;
+    std::future::pending::<()>().await;
 }
 /// No ICE resources or offer wait are created until the request targets this
 /// process instance. Historical gift wraps remain encrypted but harmless.
@@ -357,7 +429,10 @@ pub async fn serve_monitored(
         Video::MAXIMUM,
         inbox,
         false,
-        |stream| {
+        |mut stream| {
+            if !settings.permissions.display {
+                stream.display = 0;
+            }
             let mut worker = capture(stream);
             worker.permissions = settings.permissions;
             worker
@@ -369,7 +444,26 @@ pub async fn serve_monitored(
 }
 
 #[cfg(feature = "host-capture")]
-fn capture(stream: crate::config::Stream) -> Worker {
+fn capture(mut stream: crate::config::Stream) -> Worker {
+    let mode = stream.display;
+    if crate::control::display_count(mode) > 1 {
+        stream.display = 2;
+    }
+    let mut primary = capture_one(stream.clone());
+    primary
+        .meters
+        .requested_group
+        .store(mode, Ordering::Relaxed);
+    #[cfg(feature = "devices")]
+    resize_group(&mut primary, mode, stream.video, stream.video.bitrate);
+    primary
+}
+#[cfg(all(feature = "host-capture", feature = "devices"))]
+fn resize_group(worker: &mut Worker, mode: u8, video: Video, rate: u32) {
+    worker.resize_group(mode, video, rate, capture_one);
+}
+#[cfg(feature = "host-capture")]
+fn capture_one(stream: crate::config::Stream) -> Worker {
     let video = stream.video;
     let initial = crate::control::LiveVideo {
         video,
@@ -524,6 +618,79 @@ impl HostSession {
                 .send(&Signal::new(request.session, Body::Reject)?)
                 .await;
         }
+        if attempt == Attempt::Tailcat {
+            ensure!(
+                mailbox.protection().is_some(),
+                "secure Tailcat pairing required"
+            );
+            let mut transport = Endpoint::for_route(Attempt::Direct, None, true, false).await?;
+            transport.secure(mailbox.protection())?;
+            let endpoint = &*self.transport.insert(transport);
+            let (listener, address) = match crate::tailcat::HostListener::start().await {
+                Ok(ready) => ready,
+                Err(error) => {
+                    mailbox
+                        .send(&Signal::new(request.session, Body::Unavailable)?)
+                        .await?;
+                    return Err(error);
+                }
+            };
+            let description = endpoint.tailcat_description(address)?;
+            #[cfg(windows)]
+            let description = {
+                let mut description = description;
+                description.gpus = crate::gpu_windows::enumerate()
+                    .ok()
+                    .map(|gpus| gpus.into_iter().map(|g| g.preference).collect());
+                description
+            };
+            let offer = Signal::new(request.session, Body::Offer { description })?;
+            mailbox.send(&offer).await?;
+            let (remote, pending) = candidates::answer(mailbox, &offer).await?;
+            ensure!(
+                remote.tailcat.as_deref() == Some("") && pending.is_none(),
+                "expected Tailcat answer"
+            );
+            let hello = crate::negotiation::Hello::decode(&remote.hello)?;
+            ensure!(
+                video.codec == crate::config::VideoCodec::H264 || hello.minor >= 1,
+                "modern codecs require ordered chunk support"
+            );
+            let agreed = crate::tailcat::path::hello().negotiate(&hello, video.codec as u16)?;
+            let expected = crate::control::display_count(stream.display);
+            ensure!(
+                expected == 1
+                    || agreed
+                        .features
+                        .contains(&crate::negotiation::FEATURE_DISPLAYS),
+                "unsupported display group"
+            );
+            let raw = listener.accept().await?;
+            let policy = crate::tailcat::path::Policy::new(
+                &raw,
+                video.bitrate,
+                agreed.features.contains(&crate::tailcat::path::FEATURE),
+            );
+            let connection = &*self.active.insert(
+                endpoint
+                    .authenticate(raw, &remote, false, Instant::now())
+                    .await?,
+            );
+            let mut stream = stream;
+            stream.video.bitrate = stream.video.bitrate.min(crate::tailcat::VIDEO_CAP);
+            let video = stream.video;
+            let worker = start(stream);
+            ensure!(
+                worker.extra.len() + 1 == expected,
+                "host refused paired display capture"
+            );
+            let link = crate::link::monitor::Monitor::new(None, &agreed.features);
+            log::info!(target:crate::diagnostics::TARGET,"carrier=tailcat limit_bps={}",crate::tailcat::LIMITED_BPS);
+            return tokio::select! {
+                result=send_monitored(connection,video,agreed.max_datagram,worker,link,Some(policy))=>result,
+                _=maintain_tailcat(signaling)=>bail!("signaling stopped"),
+            };
+        }
         // TURN allocation belongs to the receiver alone.
         let mut transport =
             Endpoint::for_route(Attempt::Direct, None, loopback, attempt == Attempt::Direct)
@@ -560,6 +727,7 @@ impl HostSession {
         step("nostr_offer_publish", mailbox.send(&offer)).await?;
         let (description, pending) =
             step("nostr_answer_wait", candidates::answer(mailbox, &offer)).await?;
+        ensure!(description.tailcat.is_none(), "unexpected Tailcat answer");
         let remember = gathering.coordinate(endpoint, &local_candidates, &description);
         endpoint.prepare_remote(&description)?;
         let mut remote = crate::candidate_exchange::Remote::new(description.candidates.clone())?;
@@ -599,12 +767,24 @@ impl HostSession {
             remember(endpoint);
         }
         let path = endpoint.report_selection(attempt);
+        let expected = crate::control::display_count(stream.display);
+        ensure!(
+            expected == 1
+                || agreed
+                    .features
+                    .contains(&crate::negotiation::FEATURE_DISPLAYS),
+            "unsupported display group"
+        );
         let mut worker = start(stream);
+        ensure!(
+            worker.extra.len() + 1 == expected,
+            "host refused paired display capture"
+        );
         worker.host_probe = path.map(|p| p.predicted);
         tokio::select! {
             biased;
             _=failed.notified()=>Err(anyhow!("ICE connection failed").context(crate::diagnostics::MediaStage("ice_failed"))),
-            result=send_monitored(connection,video,datagram,worker,link)=>result.map_err(|e|if e.is::<crate::diagnostics::MediaStage>(){e}else{e.context(crate::diagnostics::MediaStage("media_send"))}),
+            result=send_monitored(connection,video,datagram,worker,link,None)=>result.map_err(|e|if e.is::<crate::diagnostics::MediaStage>(){e}else{e.context(crate::diagnostics::MediaStage("media_send"))}),
             _=&mut control=>Err(anyhow!("candidate driver stopped").context(crate::diagnostics::MediaStage("candidate_driver"))),
         }
     }
@@ -1761,7 +1941,15 @@ async fn send_worker(
     datagram: u16,
     worker: Worker,
 ) -> Result<()> {
-    send_monitored(connection, video, datagram, worker, Default::default()).await
+    send_monitored(
+        connection,
+        video,
+        datagram,
+        worker,
+        Default::default(),
+        None,
+    )
+    .await
 }
 
 #[cfg(any(all(windows, feature = "host-capture"), test))]
@@ -1771,6 +1959,7 @@ async fn send_monitored(
     datagram: u16,
     mut worker: Worker,
     mut link: crate::link::monitor::Monitor,
+    mut route_cap: Option<crate::tailcat::path::Policy>,
 ) -> Result<()> {
     #[cfg(windows)]
     let _timer = MediaTimer::start();
@@ -1790,9 +1979,7 @@ async fn send_monitored(
     if video.evohevc {
         controller.start_fixed_qp(0);
     }
-    worker
-        .bitrate
-        .store(controller.bitrate(), Ordering::Relaxed);
+    worker.set_rate(controller.bitrate());
     let mut pacer = Pacer::new(controller.wire_budget())?;
     let mut repair = Repair::default();
     repair.frame_period_us = 1_000_000 / u64::from(video.fps.max(1));
@@ -1835,31 +2022,45 @@ async fn send_monitored(
     let mut handoff_peak_us = None;
     let mut source_peak_us = None;
     let mut feedback = [0u8; 1100];
+    let capture_meters = worker.meters.clone();
     let payload_limit = usize::from(datagram) - crate::protocol::HEADER - crate::repair::OVERHEAD;
     loop {
         let now = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        #[cfg(all(feature = "host-capture", feature = "devices"))]
+        if pending.is_none() && worker.continuation.is_none() && worker.permissions.display {
+            let mode = worker.meters.requested_group.load(Ordering::Acquire);
+            resize_group(&mut worker, mode, video, controller.bitrate());
+        }
+        if let Some(policy) = &route_cap {
+            let cap = policy.cap();
+            if cap != video.bitrate {
+                video.bitrate = cap;
+                controller.set_cap(cap)?;
+                worker.set_rate(controller.bitrate());
+                pacer.set_bitrate(controller.wire_budget())?;
+                log::info!(target:crate::diagnostics::TARGET,"tailcat_video_cap_bps={cap}");
+            }
+        }
         let old = controller.bitrate();
         controller.tick(now);
         if old != controller.bitrate() {
-            worker
-                .bitrate
-                .store(controller.bitrate(), Ordering::Relaxed);
+            worker.set_rate(controller.bitrate());
             pacer.set_bitrate(controller.wire_budget())?;
         }
         let tick = controller.next_tick_us();
         tokio::select! {
             _=&mut clipboard=>unreachable!(),
-            _=worker.meters.cursor_changed.notified()=>{
+            _=capture_meters.cursor_changed.notified()=>{
                 if let Some((seq,report))=services.report(start.elapsed().as_micros() as u64,&worker,&controller,&repair){crate::services::send_status(connection,seq,&report).await.context(MediaStage("status_send"))?;}
             }
             Some(audio)=audio_rx.recv()=>{
                 let rate=crate::services::audio_wire_rate(&audio,datagram)?;
                 controller.audio_rate(rate,start.elapsed().as_micros() as u64);
-                worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);
+                worker.set_rate(controller.bitrate());
                 crate::services::send_audio(connection,&audio,datagram,audio_frame,&mut audio_seq,&mut pacer,start).await.context(MediaStage("audio_send"))?;
                 audio_frame=audio_frame.wrapping_add(1);
             }
-            next=worker.frames.recv(),if pending.is_none()=>{
+            next=worker.receive(),if pending.is_none()=>{
                 let encoded=match next.ok_or_else(||anyhow!("capture worker stopped")).context(MediaStage("capture_channel"))? {
                     Ok(frame)=>frame,
                     Err(error)=>{
@@ -1870,8 +2071,9 @@ async fn send_monitored(
                         return Err(error);
                     }
                 };
-                if let Some(configuration)=encoded.configuration {
-                    if configuration.video.bitrate!=video.bitrate{controller.set_cap(configuration.video.bitrate)?;worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);pacer.set_bitrate(controller.wire_budget())?;}
+                if let Some(mut configuration)=encoded.configuration {
+                    if let Some(policy)=&route_cap {configuration.video.bitrate=policy.cap();}
+                    if configuration.video.bitrate!=video.bitrate{controller.set_cap(configuration.video.bitrate)?;worker.set_rate(controller.bitrate());pacer.set_bitrate(controller.wire_budget())?;}
                     video=configuration.video;
                     repair.frame_period_us = 1_000_000 / u64::from(video.fps.max(1));
                 }
@@ -1889,7 +2091,7 @@ async fn send_monitored(
                 if changed && video.codec==crate::config::VideoCodec::Av1 && !keyframe {
                     key_requests.abandon(&mut repair,&mut outbox);
                     need_idr=true;
-                    worker.force.store(true,Ordering::Relaxed);
+                    worker.refresh_all();
                     log::warn!(target:crate::diagnostics::TARGET,"av1_startup=awaiting_key");
                 }
                 if need_idr&&!keyframe{continue;}else if keyframe{need_idr=false;}
@@ -1953,13 +2155,13 @@ async fn send_monitored(
                         (feedback_requests,budget_requests,capture_requests,send_requests)=(0,0,0,0);
                     }
                 }else{encoder_window=(queued_at_us,0,0,0);(feedback_requests,budget_requests,capture_requests,send_requests)=(0,0,0,0);}
-                let timestamp_us=encoded.timestamp_us.unwrap_or(queued_at_us);
+                let timestamp_us=crate::control::video_stamp(encoded.timestamp_us.unwrap_or(queued_at_us),encoded.output_index);
                 let base=bytes.len()+(parts-bytes.len().div_ceil(payload_limit))*96;
                 picture.begin(queued_at_us,chunk,keyframe);
                 let rows=controller.unit_rows(queued_at_us,parts,picture.key,repair.frame_period_us);
                 let repair_wire=crate::fec::wire_cost(parts as u16,rows,|part|{let i=usize::from(part);if ends.is_empty(){(bytes.len()-i*payload_limit).min(payload_limit)}else{ends[i]-if i==0{0}else{ends[i-1]}}});
                 let old=controller.bitrate();controller.protection_cost(bytes.len()+parts*(crate::protocol::HEADER+64),repair_wire,queued_at_us);
-                if old!=controller.bitrate(){worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);}
+                if old!=controller.bitrate(){worker.set_rate(controller.bitrate());}
                 if chunk.is_none_or(|(index,_,_)|index==0) && pacer.shape_idle(queued_at_us,controller.rtt_us(),controller.parity_rows()) {
                     trimmed_bursts+=1;
                 }
@@ -1974,11 +2176,11 @@ async fn send_monitored(
                         expiry_log_at=queued_at_us+1_000_000;
                     }
                     if picture.key && controller.key_rejected(queued_at_us,|rate|pacer.set_bitrate(rate)){
-                        worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);
+                        worker.set_rate(controller.bitrate());
                     }
                     if transport_budget.is_some() && remaining.is_none(){capture_requests+=1;}else{budget_requests+=1;}
                     key_requests.abandon(&mut repair,&mut outbox);
-                    need_idr=true;worker.force.store(true,Ordering::Release);continue;};
+                    need_idr=true;worker.refresh_all();continue;};
                 // Local budget rejection ends at admission, even if a later
                 // socket write fails or the sender misses its pacing wake.
                 if picture.key && picture.next.is_none(){
@@ -2042,7 +2244,7 @@ async fn send_monitored(
                         expiry_log_at=now+1_000_000;
                     }
                     send_requests+=1;pending=None;key_requests.abandon(&mut repair,&mut outbox);
-                    need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;
+                    need_idr=true;worker.refresh_all();continue;
                 };
                 let waited=gate.waited || gate.early_waited;
                 if let Some(at)=gate_timing.next_release(&mut gate,sending.header.part,now,sending.expires()) {
@@ -2074,7 +2276,7 @@ async fn send_monitored(
                         expiry_log_at=sent_at+1_000_000;
                     }
                     send_requests+=1;pending=None;key_requests.abandon(&mut repair,&mut outbox);
-                    need_idr=true;worker.force.store(true,Ordering::Relaxed);continue;}
+                    need_idr=true;worker.refresh_all();continue;}
                 sending.offset=end;sending.header.part+=1;
                 let sent_done=start.elapsed().as_micros() as u64;
                 let spread=picture.shaped && !picture.key && sending.header.budget_10ms>=2;
@@ -2099,8 +2301,11 @@ async fn send_monitored(
                 let length=received.inspect_err(|e|crate::diagnostics::transport_error("host_read",e))?;let (header,payload)=Header::decode(&feedback[..length]).context(MediaStage("feedback_header"))?;
                 ensure!(length<=usize::from(datagram),"oversized feedback");
                 if header.channel==Channel::Clipboard{let _=clip_tx.try_send((header.sequence,payload.to_vec()));continue;}
-                if header.channel==Channel::Control{services.apply(&worker,header.sequence,payload,&audio_tx).context(MediaStage("control_apply"))?;if let Some((seq,report))=services.report(start.elapsed().as_micros() as u64,&worker,&controller,&repair){crate::services::send_status(connection,seq,&report).await.context(MediaStage("status_send"))?;}continue;}
+                if header.channel==Channel::Control{services.apply(&worker,header.sequence,payload,&audio_tx).context(MediaStage("control_apply"))?;
+                if let (Some(policy),Some(requested))=(&mut route_cap,services.requested_rate.take()){policy.request(requested);}
+                if let Some((seq,report))=services.report(start.elapsed().as_micros() as u64,&worker,&controller,&repair){crate::services::send_status(connection,seq,&report).await.context(MediaStage("status_send"))?;}continue;}
                 ensure!(header.channel==Channel::Feedback,"unexpected session feedback channel");
+                if length==crate::protocol::HEADER+4 && route_cap.as_mut().is_some_and(|p|p.report(header.sequence,payload)){continue;}
                 if payload==[1] || (payload==[AV1_FULL_IDR] && video.codec==crate::config::VideoCodec::Av1){
                     let urgent=payload==[AV1_FULL_IDR] && !worker.meters.av1_full.swap(true,Ordering::Release);if urgent{
                         log::warn!(target:crate::diagnostics::TARGET,"av1_recovery=full_frame_requested");
@@ -2111,7 +2316,7 @@ async fn send_monitored(
                         if video.codec!=crate::config::VideoCodec::Av1 {
                             key_requests.abandon(&mut repair,&mut outbox);
                         }
-                        feedback_requests+=1;worker.force.store(true,Ordering::Release);
+                        feedback_requests+=1;worker.refresh_all();
                     }else{key_requests.coalesced+=1;}
                     continue;
                 }
@@ -2136,11 +2341,11 @@ async fn send_monitored(
                     if video.codec!=crate::config::VideoCodec::Av1 {
                         key_requests.abandon(&mut repair,&mut outbox);
                     }
-                    feedback_requests+=1;worker.force.store(true,Ordering::Release);
+                    feedback_requests+=1;worker.refresh_all();
                 }else if report.request_idr {
                     key_requests.coalesced+=1;
                 }
-                if old!=controller.bitrate(){worker.bitrate.store(controller.bitrate(),Ordering::Relaxed);pacer.set_bitrate(controller.wire_budget())?;wake=Instant::now();}
+                if old!=controller.bitrate(){worker.set_rate(controller.bitrate());pacer.set_bitrate(controller.wire_budget())?;wake=Instant::now();}
             }
         }
     }
@@ -3131,7 +3336,10 @@ async fn receive_monitored(
             let after_encode=crate::subframe::completed_split(&complete.bytes);
             let (complete,split)=match picture.push_codec(complete,now,av1){Ok(Some(value))=>value,Ok(None)=>continue,Err(_)=>{picture=Default::default();assembly.require_keyframe();want_idr=true;cadence.force(now);break;}};
             if let Some(panel)=&services.panel{if panel.split_picture.load(Ordering::Relaxed)!=split || panel.split_after_encode.load(Ordering::Relaxed)!=after_encode {log::info!(target:crate::diagnostics::TARGET,"video_split={split} after_encode={after_encode}");}panel.split_picture.store(split,Ordering::Relaxed);panel.split_after_encode.store(after_encode,Ordering::Relaxed);}
-            let header=complete.header;
+            let mut header=complete.header;
+            let (time,secondary)=crate::control::split_stamp(header.timestamp_us);
+            header.timestamp_us=time;
+            sink.select_display(secondary)?;
             if let Some((source_gap,arrival_gap))=timing.picture(header.generation,header.timestamp_us,now){
                 let event=if av1 {"av1_picture_gap"}else{"video_picture_gap"};
                 log::info!(target:crate::diagnostics::TARGET,"{event} frame={} source_interval_us={source_gap} assembled_interval_us={arrival_gap} final_unit_assembly_us={unit_us} split={split} codec={codec:?} final_unit={final_unit}",header.frame);

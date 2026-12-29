@@ -308,6 +308,7 @@ pub async fn send_audio(
 #[derive(Default)]
 #[cfg(any(feature = "host-capture", test))]
 pub struct Host {
+    pub(crate) requested_rate: Option<u32>,
     #[cfg(feature = "devices")]
     pads: Option<crate::devices::pads::Worker>,
     #[cfg(feature = "devices")]
@@ -316,6 +317,7 @@ pub struct Host {
     motor_seen: bool,
     last_pad: Option<u32>,
     input_enabled: bool,
+    absolute_drag: bool,
     pub(crate) load: crate::load::Latest,
     last: Option<u32>,
     cursor_feedback: crate::cursor::Feedback,
@@ -375,13 +377,17 @@ impl Host {
             return Ok(());
         }
         if bytes.len() == 24 {
-            worker
-                .configuration
-                .request(crate::control::LiveVideo::decode(bytes)?)?;
+            let request = crate::control::LiveVideo::decode(bytes)?;
+            for other in &worker.extra {
+                other.configuration.request(request)?;
+            }
+            worker.configuration.request(request)?;
+            self.requested_rate = Some(request.video.bitrate);
             self.last = Some(seq);
             return Ok(());
         }
         let s = State::decode(bytes)?.allowed(worker.permissions);
+        self.absolute_drag = s.input == crate::control::ABSOLUTE && s.buttons & 1 != 0;
         if self.input_enabled != (s.input != 0) {
             self.input_enabled = s.input != 0;
             self.last_pad = Some(seq);
@@ -398,7 +404,16 @@ impl Host {
                 .get_or_insert_with(|| crate::devices::InputWorker::spawn(worker.meters.clone()))
                 .send(s);
         }
-        worker.meters.desired.store(s.display, Ordering::Relaxed);
+        let primary = if crate::control::display_count(s.display) > 1 {
+            2
+        } else {
+            s.display
+        };
+        worker.meters.desired.store(primary, Ordering::Relaxed);
+        worker
+            .meters
+            .requested_group
+            .store(s.display, Ordering::Release);
         if self.audio_codec != s.codec {
             self.audio = None;
             self.audio_codec = s.codec;
@@ -452,12 +467,11 @@ impl Host {
         r: &Repair,
     ) -> Option<(u32, Stats)> {
         self.last?;
-        #[cfg(all(feature = "devices", windows))]
-        let bounds = *worker.meters.output.lock().unwrap();
+        let (source, multiple) = pointer_source(&worker.meters);
+        let bounds = *source.output.lock().unwrap();
         #[cfg(all(feature = "devices", windows))]
         let native = bounds.and_then(|bounds| {
-            worker
-                .meters
+            source
                 .driver_pointer
                 .lock()
                 .unwrap()
@@ -467,8 +481,12 @@ impl Host {
         #[cfg(not(all(feature = "devices", windows)))]
         let native: Option<(
             crate::cursor::Sample,
-            Option<std::sync::Arc<crate::cursor_image::Image>>,
+            Option<Arc<crate::cursor_image::Image>>,
         )> = None;
+        let driver_hidden = native.as_ref().is_some_and(|(s, _)| s.code == Some(0));
+        let native = visible_pointer(native, multiple, || {
+            self.cursor.read(now, crate::cursor::sample)
+        });
         let cursor = native
             .as_ref()
             .map(|(s, _)| *s)
@@ -476,7 +494,12 @@ impl Host {
         let composition = if native.is_some() {
             2
         } else {
-            worker.meters.cursor_composition.load(Ordering::Acquire)
+            drag_composition(
+                self.absolute_drag && multiple && driver_hidden,
+                cursor,
+                bounds,
+                source.cursor_composition.load(Ordering::Acquire),
+            )
         };
         #[cfg(windows)]
         let standard = native
@@ -569,6 +592,7 @@ impl Host {
                     .then_some(worker.permissions.input && self.input_enabled),
                 motors,
                 host_probe: worker.host_probe,
+                hidden_during_drag: false,
                 load,
                 capture_health: Some(worker.meters.capture_progress.snapshot()),
                 audio_codec: self
@@ -584,10 +608,7 @@ impl Host {
                     2 => Some(false),
                     _ => None,
                 },
-                cursor_position: crate::cursor::normalized(
-                    cursor.position,
-                    *worker.meters.output.lock().unwrap(),
-                ),
+                cursor_position: crate::cursor::normalized(cursor.position, bounds),
                 cursor: cursor.code,
                 cursor_shape: cursor.shape,
                 cursor_revision: self.custom.as_ref().map(|(revision, _, _)| *revision),
@@ -653,6 +674,11 @@ impl Receiver {
                 if self.last.is_none_or(|seq| newer(h.sequence, seq)) {
                     let mut report: Stats = serde_json::from_slice(payload)?;
                     report.host_probe = status_probe(h.frame);
+                    if report.cursor == Some(0) {
+                        let state = panel.state();
+                        report.hidden_during_drag =
+                            state.input == crate::control::ABSOLUTE && state.buttons & 1 != 0;
+                    }
                     if !self.motor_seen && report.motors.is_some_and(|levels| levels != [0; 4]) {
                         self.motor_seen = true;
                         log::info!(target:crate::diagnostics::TARGET,"controller_feedback=client_received");
@@ -707,6 +733,9 @@ impl Receiver {
                             .is_some_and(|p| p.task.live.load(Ordering::Relaxed)),
                         Ordering::Relaxed,
                     );
+                    if !report.permissions[2] && panel.multiple_displays.load(Ordering::Acquire) {
+                        panel.negotiate_displays(false);
+                    }
                     *panel.stats.lock().unwrap() = Some(report);
                 }
             }
@@ -753,6 +782,50 @@ mod tests {
         assert_eq!(r.repair_path(), Some((5000, 1000)));
         r.repair_path = Some((now - Duration::from_secs(3), 5000, 1000));
         assert_eq!(r.repair_path(), None);
+    }
+    #[test]
+    fn drag_context_expires_only_on_newer_feedback() {
+        use crate::control::{ABSOLUTE, RELATIVE};
+        let panel = Arc::new(Panel::default());
+        let mut receiver = Receiver {
+            panel: Some(panel.clone()),
+            ..Default::default()
+        };
+        let mut send = |sequence, cursor| {
+            let header = Header {
+                channel: Channel::Control,
+                keyframe: false,
+                sequence,
+                frame: 0,
+                part: 0,
+                parts: 1,
+                timestamp_us: 0,
+                generation: 0,
+                budget_10ms: 0,
+            };
+            let report = Stats {
+                cursor: Some(cursor),
+                ..Default::default()
+            };
+            receiver
+                .receive(header, &serde_json::to_vec(&report).unwrap())
+                .unwrap();
+            let guard = panel.stats.lock().unwrap();
+            let stats = guard.as_ref().unwrap();
+            (stats.cursor, stats.hidden_during_drag)
+        };
+        panel.change(|s| {
+            s.input = ABSOLUTE;
+            s.buttons = 1;
+        });
+        assert_eq!(send(2, 0), (Some(0), true));
+        panel.change(|s| s.buttons = 0);
+        assert_eq!(send(1, 1), (Some(0), true));
+        assert_eq!(send(3, 0), (Some(0), false));
+        panel.change(|s| s.buttons = 1);
+        assert_eq!(send(4, 15), (Some(15), false));
+        panel.change(|s| s.input = RELATIVE);
+        assert_eq!(send(5, 0), (Some(0), false));
     }
     #[test]
     fn asynchronous_cursor_reports_are_fresh_without_another_input_command() {
@@ -893,6 +966,24 @@ mod tests {
         }
     }
     #[test]
+    fn only_a_fresh_configuration_updates_the_requested_rate() -> Result<()> {
+        let mut host = Host::default();
+        let worker = Worker::spawn(|| -> Result<NoFrames> { anyhow::bail!("synthetic") });
+        let (tx, _) = tokio::sync::mpsc::channel(1);
+        let mut request = crate::control::LiveVideo {
+            video: Default::default(),
+            slice_rows: 0,
+        };
+        request.video.bitrate = 3_500_000;
+        host.apply(&worker, 8, &request.encode()?, &tx)?;
+        request.video.bitrate = 50_000_000;
+        host.apply(&worker, 7, &request.encode()?, &tx)?;
+        assert_eq!(host.requested_rate, Some(3_500_000));
+        host.apply(&worker, 9, &request.encode()?, &tx)?;
+        assert_eq!(host.requested_rate, Some(50_000_000));
+        Ok(())
+    }
+    #[test]
     fn controller_reports_require_permission_and_track_independent_sequences() {
         let mut host = Host {
             last: Some(10),
@@ -978,7 +1069,11 @@ mod tests {
         };
         let payload = crate::control::status_bytes(&report).unwrap();
         assert!(payload.len() <= 544);
+        panel.negotiate_displays(true);
+        panel.change(|s| s.display = 5);
         receiver.receive(h, &payload).unwrap();
+        assert_eq!(panel.state().display, 2);
+        assert!(!panel.multiple_displays.load(Ordering::Acquire));
         assert_eq!(
             panel.host_load.get(std::time::Instant::now()).unwrap().load,
             load
@@ -1002,4 +1097,136 @@ mod tests {
             )
             .is_err());
     }
+}
+
+// Snapshot the owner before locking its pointer channel. A removed output
+// must not keep supplying hidden/embedded status to a surviving window.
+#[cfg(any(feature = "host-capture", test))]
+fn pointer_source(root: &Arc<crate::media::Meters>) -> (Arc<crate::media::Meters>, bool) {
+    let peers = root.companions.lock().unwrap();
+    let index = usize::from(root.pointer_output.load(Ordering::Acquire));
+    let source = index
+        .checked_sub(1)
+        .and_then(|i| peers.get(i))
+        .unwrap_or(root);
+    (source.clone(), !peers.is_empty())
+}
+#[cfg(any(feature = "host-capture", test))]
+fn visible_pointer<T>(
+    native: Option<(crate::cursor::Sample, T)>,
+    multiple: bool,
+    system: impl FnOnce() -> crate::cursor::Sample,
+) -> Option<(crate::cursor::Sample, T)> {
+    // A monitor can report hidden during handoff while the global cursor is visible.
+    if multiple
+        && native.as_ref().is_some_and(|(s, _)| s.code == Some(0))
+        && system().code.is_some_and(|code| code != 0)
+    {
+        return None;
+    }
+    native
+}
+#[test]
+fn pointer_follows_the_selected_display_and_its_composition() {
+    use crate::{cursor::Sample, media::Meters};
+    let root = Arc::new(Meters::default());
+    let second = Arc::new(Meters::default());
+    let third = Arc::new(Meters::default());
+    second.set_cursor_composition(1);
+    third.set_cursor_composition(2);
+    root.companions
+        .lock()
+        .unwrap()
+        .extend([second.clone(), third.clone()]);
+    assert!(Arc::ptr_eq(&pointer_source(&root).0, &root));
+    for (index, expected) in [(1, &second), (2, &third)] {
+        root.pointer_output.store(index, Ordering::Release);
+        let (source, multi) = pointer_source(&root);
+        assert!(multi && Arc::ptr_eq(&source, expected));
+        assert_eq!(source.cursor_composition.load(Ordering::Acquire), index);
+    }
+    root.companions.lock().unwrap().clear();
+    let (source, multi) = pointer_source(&root);
+    assert!(!multi && Arc::ptr_eq(&source, &root));
+    let hidden = Some((Sample::new(false, None), 0));
+    let visible = Sample::new(true, Some(1));
+    assert_eq!(visible_pointer(hidden, true, || visible), None);
+    assert_eq!(visible_pointer(hidden, false, || panic!()), hidden);
+    assert_eq!(
+        visible_pointer(hidden, true, || Sample::new(false, None)),
+        hidden
+    );
+    assert_eq!(visible_pointer(hidden, true, Sample::default), hidden);
+    assert_eq!(
+        visible_pointer(Some((visible, 42)), true, || panic!()),
+        Some((visible, 42))
+    );
+}
+
+// A VDD can withdraw its cursor plane while Windows still shows the
+// pointer over that output during a window move. Prefer the host cursor
+// only for that drag, never on a handoff to an adjacent output.
+#[cfg(any(feature = "host-capture", test))]
+fn drag_composition(
+    drag_without_plane: bool,
+    cursor: crate::cursor::Sample,
+    bounds: Option<[i32; 4]>,
+    fallback: u8,
+) -> u8 {
+    if drag_without_plane
+        && cursor.code.is_some_and(|n| n != 0)
+        && crate::cursor::normalized(cursor.position, bounds).is_some()
+    {
+        1
+    } else {
+        fallback
+    }
+}
+#[test]
+fn dragged_window_only_suppresses_duplicate_on_owning_output() {
+    use crate::cursor::Sample;
+    let bounds = Some([-1920, 0, 0, 1080]);
+    let cursor = Sample {
+        position: Some((-1, 100)),
+        ..Sample::new(true, Some(1))
+    };
+    assert_eq!(drag_composition(true, cursor, bounds, 2), 1);
+    assert_eq!(drag_composition(false, cursor, bounds, 2), 2);
+    assert_eq!(drag_composition(true, cursor, None, 0), 0);
+    assert_eq!(
+        drag_composition(
+            true,
+            Sample {
+                position: Some((0, 100)),
+                ..cursor
+            },
+            bounds,
+            2
+        ),
+        2
+    );
+    assert_eq!(
+        drag_composition(
+            true,
+            Sample {
+                code: Some(0),
+                ..cursor
+            },
+            bounds,
+            2
+        ),
+        2
+    );
+    assert_eq!(
+        drag_composition(
+            true,
+            Sample {
+                position: None,
+                ..cursor
+            },
+            bounds,
+            2
+        ),
+        2
+    );
 }

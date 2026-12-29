@@ -40,7 +40,7 @@ smithay-clipboard = "=0.7.3"
 wayland-client = "=0.31.15"
 wayland-backend = { version = "0.3", features = ["client_system"] }
 wayland-cursor = "=0.31.14"
-wayland-protocols = { version = "=0.32.13", features = ["client", "unstable"] }
+wayland-protocols = { version = "=0.32.13", features = ["client", "unstable","staging"] }
 winit = { version = "=0.30.13", default-features = false, features = ["wayland", "rwh_06", "wayland-csd-adwaita"] }
 
 [dev-dependencies]

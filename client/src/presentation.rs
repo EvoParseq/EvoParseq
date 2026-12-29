@@ -1,8 +1,26 @@
 //! Canonical product copy/layout. Adapters never invent capability or metrics.
 pub const SESSION_METRICS: &str = "Decode N/A | Encode N/A | RTT N/A";
 pub const STATS: &str = "Network N/A\nVideo N/A\nAudio N/A";
+pub const ZERO_COPY_UNAVAILABLE:&str="Zero copy is unavailable for this decoder, video format or display. Turn off Zero copy in Settings and reconnect.";
+#[test]
+fn direct_failures_explain_how_to_reconnect() {
+    for stage in [
+        "video-zero-copy-unavailable",
+        "video-direct-manager",
+        "video-direct-attributes",
+        "video-direct-allocate",
+        "video-zero-copy-process",
+    ] {
+        assert_eq!(video_error(stage), ZERO_COPY_UNAVAILABLE);
+    }
+}
 pub fn video_error(stage: &str) -> String {
     match stage {
+        "video-zero-copy-unavailable"
+        | "video-direct-manager"
+        | "video-direct-attributes"
+        | "video-direct-allocate"
+        | "video-zero-copy-process" => ZERO_COPY_UNAVAILABLE.into(),
         "video-selected-gpu-unavailable-select-automatic-in-settings" => {
             "Selected decoder GPU is unavailable. Choose Automatic or another GPU in Settings."
                 .into()
@@ -44,6 +62,34 @@ pub fn input_mode(index: usize) -> Option<u8> {
     ]
     .get(index)
     .copied()
+}
+#[test]
+fn zero_copy_labels_are_shared_and_never_expose_backend_errors() {
+    let mut s = crate::video_output::Snapshot::default();
+    assert_eq!(s.zero_copy_label(), None);
+    for (raw, label) in [
+        ("Starting", "Starting"),
+        ("Active · NV12", "Active"),
+        ("Active · P010", "Active"),
+        ("Active", "Active"),
+        ("GPU rendering", "GPU rendering"),
+        ("Unavailable · normal GPU rendering", "GPU rendering"),
+        ("Fallback: private details", "GPU rendering"),
+    ] {
+        s.zero_copy_status = Some(raw.into());
+        assert_eq!(s.zero_copy_label(), Some(label));
+    }
+}
+impl crate::video_output::Snapshot {
+    /// Keep diagnostic detail local to the backend and use the same public vocabulary everywhere.
+    pub fn zero_copy_label(&self) -> Option<&'static str> {
+        match self.zero_copy_status.as_deref() {
+            Some("Active" | "Active · NV12" | "Active · P010") => Some("Active"),
+            Some("Starting") => Some("Starting"),
+            Some(_) => Some("GPU rendering"),
+            None => self.decoder.map(|_| "Off"),
+        }
+    }
 }
 pub fn local_metrics(snapshot: &crate::video_output::Snapshot) -> String {
     let t = &snapshot.local_timing;
@@ -241,7 +287,51 @@ fn stats_groups_at(
             .map(|v| format!("{:.2}", v.latest_ms))
     };
     let route = panel.route.lock().unwrap().clone();
-    let ice = *panel.ice.lock().unwrap();
+    let (method, detail) = if route == "Tailcat" {
+        let status = panel.tailcat.lock().unwrap();
+        match status.as_ref() {
+            Some(s)
+                if now.saturating_duration_since(s.updated) < std::time::Duration::from_secs(3) =>
+            {
+                (
+                    Some(s.method.to_owned()),
+                    metric(
+                        s.detail_label,
+                        Some(
+                            s.region_id
+                                .and_then(|id| {
+                                    panel
+                                        .tailcat_directory
+                                        .lock()
+                                        .unwrap()
+                                        .as_ref()?
+                                        .names
+                                        .get()?
+                                        .get(&id)
+                                        .cloned()
+                                })
+                                .unwrap_or_else(|| s.detail.clone()),
+                        ),
+                        "",
+                    ),
+                )
+            }
+            Some(_) => (
+                Some("Unknown".into()),
+                metric("Probe", Some("Stale".into()), ""),
+            ),
+            None => (
+                Some("Unknown".into()),
+                metric("Probe", Some("No result".into()), ""),
+            ),
+        }
+    } else {
+        let ice = *panel.ice.lock().unwrap();
+        (
+            ice.map(|p| p.method(host.and_then(|s| s.host_probe)).into()),
+            metric("ICE pair", ice.map(|p| p.pair()), ""),
+        )
+    };
     let gpu = host.and_then(|h| h.encoder).and_then(|luid| {
         panel
             .gpus
@@ -264,12 +354,8 @@ fn stats_groups_at(
             process: None,
             values: vec![
                 metric("Route", (!route.is_empty()).then_some(route), ""),
-                metric(
-                    "Method",
-                    ice.map(|p| p.method(host.and_then(|s| s.host_probe)).into()),
-                    "",
-                ),
-                metric("ICE pair", ice.map(|p| p.pair()), ""),
+                metric("Method", method, ""),
+                detail,
                 metric(
                     if applied.is_some_and(|v| v.video.evohevc) {
                         "Pacing target"
@@ -424,6 +510,11 @@ fn stats_groups_at(
                 metric(
                     "Decoder",
                     client.and_then(|c| c.decoder.map(str::to_owned)),
+                    "",
+                ),
+                metric(
+                    "Zero copy",
+                    client.and_then(|c| c.zero_copy_label().map(String::from)),
                     "",
                 ),
                 metric(
@@ -658,6 +749,42 @@ mod tests {
         assert_eq!(value("Received bitrate"), "N/A");
     }
     #[test]
+    fn route_card_uses_only_the_active_carrier_and_expires_old_evidence() {
+        let panel = evoparseq_core::control::Panel::default();
+        let now = std::time::Instant::now();
+        *panel.route.lock().unwrap() = "Tailcat".into();
+        let rows = |at| stats_groups_at(&panel, None, None, at).remove(0).values;
+        assert_eq!(rows(now)[1].value, "Unknown");
+        *panel.tailcat.lock().unwrap() = Some(evoparseq_core::control::TailcatStatus {
+            method: "DERP",
+            region_id: Some(1),
+            detail_label: "DERP region",
+            detail: "FRA".into(),
+            updated: now,
+        });
+        let v = rows(now);
+        assert_eq!(v[0].value, "Tailcat");
+        assert_eq!(v[1].value, "DERP");
+        assert_eq!(v[2].label, "DERP region");
+        assert_eq!(v[2].value, "FRA");
+        let directory = std::sync::Arc::new(evoparseq_core::control::RelayDirectory::default());
+        *panel.tailcat_directory.lock().unwrap() = Some(directory.clone());
+        directory
+            .names
+            .set([(1, "Frankfurt (FRA)".to_string())].into())
+            .unwrap();
+        assert_eq!(rows(now)[2].value, "Frankfurt (FRA)");
+        assert_eq!(
+            rows(now + std::time::Duration::from_secs(3))[1].value,
+            "Unknown"
+        );
+        *panel.route.lock().unwrap() = "Direct".into();
+        let v = rows(now);
+        assert_eq!(v[0].value, "Direct");
+        assert_eq!(v[1].value, "N/A");
+        assert_eq!(v[2].label, "ICE pair");
+    }
+    #[test]
     fn card_metrics_keep_unknowns_units_and_requested_vs_effective_status() {
         for (stage, label) in [
             ("video-output-set-ayuv", "4:4:4"),
@@ -775,6 +902,15 @@ mod tests {
             )
             .value,
             "No"
+        );
+        assert_eq!(
+            metric(stats_groups(&panel, None, Some(&client)), "Zero copy").value,
+            "Off"
+        );
+        client.zero_copy_status = Some("Active · NV12".into());
+        assert_eq!(
+            metric(stats_groups(&panel, None, Some(&client)), "Zero copy").value,
+            "Active"
         );
         client.decoder_initialized = true;
         host.pad_protocol = Some(true);

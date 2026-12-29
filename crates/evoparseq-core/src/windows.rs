@@ -20,6 +20,7 @@ use windows::{
             Direct3D10::ID3D10Multithread,
             Direct3D11::*,
             Dxgi::{Common::*, *},
+            Gdi::HMONITOR,
         },
         Media::MediaFoundation::*,
         System::{Com::*, Variant::*},
@@ -778,6 +779,72 @@ fn p010_tries_supported_usages_in_speed_order() {
     assert!(select_p010::<()>(|_| Ok(None)).unwrap().is_none());
     assert!(select_p010::<()>(|_| Err(anyhow::anyhow!("device lost"))).is_err());
 }
+enum InputPool {
+    Managed(IMFVideoSampleAllocatorEx),
+    // Synchronous NVENC unlocks and unmaps before the next capture.
+    PackedRgb(IMFSample),
+}
+
+impl InputPool {
+    fn rgb10(device: &ID3D11Device, video: Video) -> Result<Self> {
+        // SAFETY: MF is initialized by the caller. The surface buffer retains the
+        // texture on the encoder's D3D device for the lifetime of the sample.
+        unsafe {
+            let mut texture = None;
+            device.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: video.width,
+                    Height: video.height,
+                    Format: DXGI_FORMAT_R10G10B10A2_UNORM,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut texture),
+            )?;
+            let texture = texture.context("missing NVENC RGB10 target")?;
+            let sample = MFCreateSample()?;
+            sample.AddBuffer(&MFCreateDXGISurfaceBuffer(
+                &ID3D11Texture2D::IID,
+                &texture,
+                0,
+                false,
+            )?)?;
+            Ok(Self::PackedRgb(sample))
+        }
+    }
+
+    fn acquire(
+        &mut self,
+        retained: &mut Option<(IMFSample, ID3D11Texture2D)>,
+        idle: bool,
+    ) -> Result<IMFSample> {
+        let sample = match self {
+            InputPool::PackedRgb(sample) => {
+                // A submission remains pending until blocking NVENC completion
+                // and unmap. Never overwrite the texture while it is in flight.
+                ensure!(idle, "RGB10 encoder input still pending");
+                *retained = None;
+                // Keep the owning COM reference across capture/conversion errors.
+                // Clone only the interface handle, never the texture contents.
+                sample.clone()
+            }
+            InputPool::Managed(pool) => {
+                *retained = None;
+                unsafe { pool.AllocateSample()? }
+            }
+        };
+
+        Ok(sample)
+    }
+}
+
 enum Conversion {
     Processor {
         video_device: ID3D11VideoDevice,
@@ -875,15 +942,51 @@ pub(crate) fn topology_transition(error: &anyhow::Error) -> bool {
 fn recovery_ready(retained: bool, pending: usize, requested: bool) -> bool {
     retained && pending == 0 && requested
 }
-// An invalid duplication must be released before DuplicateOutput. Keep
-// the encoder only for a single startup retry on an unchanged SDR VDD.
+// An SDR virtual monitor can lose duplication more than once while the
+// desktop settles. Only retry after progress and never wait for the display.
+struct StartupRecovery {
+    opened: Instant,
+    last_frame: Option<u64>,
+    attempts: u8,
+    monitor: HMONITOR,
+}
+impl StartupRecovery {
+    fn new(enabled: bool, monitor: HMONITOR, opened: Instant) -> Self {
+        Self {
+            opened,
+            last_frame: None,
+            attempts: if enabled { 0 } else { 2 },
+            monitor,
+        }
+    }
+    fn take(&mut self, now: Instant, frames: u64, pending: usize) -> bool {
+        if self.attempts >= 2
+            || pending != 0
+            || self.last_frame == Some(frames)
+            || now.saturating_duration_since(self.opened) > Duration::from_secs(3)
+        {
+            return false;
+        }
+        self.attempts += 1;
+        self.last_frame = Some(frames);
+        true
+    }
+    fn unchanged(&self, desc: &DXGI_OUTPUT_DESC1, bounds: [i32; 4]) -> bool {
+        let rect = desc.DesktopCoordinates;
+        desc.AttachedToDesktop.as_bool()
+            && desc.Monitor == self.monitor
+            && desc.Rotation == DXGI_MODE_ROTATION_IDENTITY
+            && sdr_space(desc.ColorSpace)
+            && [rect.left, rect.top, rect.right, rect.bottom] == bounds
+    }
+}
+// Release the invalid interface before reopening it on the same D3D device.
 fn replace_startup_duplication<T>(
     slot: &mut Option<T>,
-    allowed: &mut bool,
-    frames: u64,
+    allowed: bool,
     reopen: impl FnOnce() -> Option<T>,
 ) -> bool {
-    if frames != 0 || !std::mem::take(allowed) {
+    if !allowed {
         return false;
     }
     *slot = None;
@@ -892,37 +995,74 @@ fn replace_startup_duplication<T>(
 }
 
 #[test]
-fn startup_duplication_retry_is_once_and_only_before_video() {
+fn startup_duplication_retries_require_progress_and_an_idle_encoder() {
+    let now = Instant::now();
+    let monitor = HMONITOR::default();
+    let mut state = StartupRecovery::new(true, monitor, now);
+    assert!(!StartupRecovery::new(false, monitor, now).take(now, 0, 0));
+    assert!(!state.take(now, 0, 1));
     let mut slot = Some(1);
-    let mut allowed = true;
-    assert!(!replace_startup_duplication(
-        &mut slot,
-        &mut allowed,
-        1,
-        || panic!()
-    ));
-    assert_eq!(slot, Some(1));
     assert!(replace_startup_duplication(
         &mut slot,
-        &mut allowed,
-        0,
+        state.take(now, 0, 0),
         || Some(2)
     ));
     assert!(!replace_startup_duplication(
         &mut slot,
-        &mut allowed,
-        0,
+        state.take(now, 0, 0),
         || panic!()
     ));
     assert_eq!(slot, Some(2));
-    allowed = true;
+    assert!(state.take(now + Duration::from_millis(800), 5, 0));
+    assert!(!state.take(now + Duration::from_secs(1), 7, 0));
+    let mut state = StartupRecovery::new(true, monitor, now);
+    assert!(!state.take(now + Duration::from_millis(3001), 8, 0));
     assert!(!replace_startup_duplication(
         &mut slot,
-        &mut allowed,
-        0,
+        state.take(now, 1, 0),
         || None
     ));
     assert!(slot.is_none());
+}
+
+#[test]
+fn startup_duplication_requires_the_original_active_sdr_output() {
+    let state = StartupRecovery::new(true, HMONITOR::default(), Instant::now());
+    let bounds = [-1920, 0, 0, 1080];
+    let desc = DXGI_OUTPUT_DESC1 {
+        AttachedToDesktop: true.into(),
+        DesktopCoordinates: RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        },
+        Rotation: DXGI_MODE_ROTATION_IDENTITY,
+        ColorSpace: DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709,
+        ..Default::default()
+    };
+    assert!(state.unchanged(&desc, bounds));
+    assert!(!state.unchanged(&desc, [0, 0, 1920, 1080]));
+    for changed in [
+        DXGI_OUTPUT_DESC1 {
+            AttachedToDesktop: false.into(),
+            ..desc
+        },
+        DXGI_OUTPUT_DESC1 {
+            Rotation: DXGI_MODE_ROTATION_ROTATE90,
+            ..desc
+        },
+        DXGI_OUTPUT_DESC1 {
+            Monitor: HMONITOR(usize::MAX as *mut _),
+            ..desc
+        },
+        DXGI_OUTPUT_DESC1 {
+            ColorSpace: DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+            ..desc
+        },
+    ] {
+        assert!(!state.unchanged(&changed, bounds));
+    }
 }
 /// All COM and GPU ownership stays on the creating thread; no unsafe Send impl.
 pub struct Capture {
@@ -937,11 +1077,11 @@ pub struct Capture {
     submitted: std::collections::VecDeque<Instant>,
     encoder: Backend,
     duplication: Option<IDXGIOutputDuplication>,
-    startup_duplication_retry: bool,
+    startup_recovery: StartupRecovery,
     output: IDXGIOutput1,
     capture_bounds: [i32; 4],
     conversion: Conversion,
-    allocator: IMFVideoSampleAllocatorEx,
+    allocator: InputPool,
     video: Video,
     frames: u64,
     refresh: std::cell::Cell<bool>,
@@ -1358,7 +1498,8 @@ impl Capture {
             );
             ensure!(
                 !video.full_chroma
-                    || (matches!(identity.vendor_id, 0x10de | 0x8086)
+                    || (((cfg!(feature = "nvenc") && identity.vendor_id == 0x10de)
+                        || (cfg!(feature = "native-encoders") && identity.vendor_id == 0x8086))
                         && video.codec == crate::config::VideoCodec::Hevc),
                 crate::config::EncoderIssue::Chroma
             );
@@ -1399,7 +1540,10 @@ impl Capture {
                 Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
             };
             let nvidia = cfg!(feature = "nvenc") && identity.vendor_id == 0x10de;
-            let enumerator = if video.is_10bit() {
+            let deep444 = video.full_chroma && video.is_10bit();
+            let enumerator = if deep444 {
+                None
+            } else if video.is_10bit() {
                 let (input, source, destination, issue) = if video.hdr {
                     (
                         DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -1510,7 +1654,12 @@ impl Capture {
                     processor,
                 }
             } else {
-                let path = if video.hdr {
+                let path = if deep444 {
+                    p010::Path::Deep444 {
+                        hdr: video.hdr,
+                        rgb: nvidia,
+                    }
+                } else if video.hdr {
                     p010::Path::Hdr
                 } else if video.full_chroma {
                     p010::Path::Ayuv
@@ -1523,46 +1672,53 @@ impl Capture {
                 log::info!(target:crate::diagnostics::TARGET,"capture_shader path={path:?} destination=encoder_planes");
                 Conversion::Shader(shader)
             };
-            let allocator: IMFVideoSampleAllocatorEx = {
-                let mut raw = std::ptr::null_mut();
-                MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut raw)?;
-                IMFVideoSampleAllocatorEx::from_raw(raw)
-            };
-            allocator.SetDirectXManager(&manager)?;
-            // A fixed two-sample pool is recycled only when the encoder releases
-            // its references. No overwrite of in-flight encoder textures.
-            let mut attributes = None;
-            MFCreateAttributes(&mut attributes, 1)?;
-            let attributes = attributes.context("allocator attributes missing")?;
-            attributes.SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET.0 as u32)?;
-            // oneVPL requires progressive NV12 allocation dimensions aligned to
-            // 16; the VP still writes the visible destination rectangle. Crop
-            // dimensions remain the requested stream size; no extra GPU copy.
-            let allocation_video =
-                if cfg!(feature = "native-encoders") && identity.vendor_id == 0x8086 {
-                    Video {
-                        width: video.width.div_ceil(16) * 16,
-                        height: video.height.div_ceil(16) * 16,
-                        ..video
-                    }
-                } else {
-                    video
+            let allocator = if deep444 && nvidia {
+                InputPool::rgb10(&device, video)?
+            } else {
+                let allocator: IMFVideoSampleAllocatorEx = {
+                    let mut raw = std::ptr::null_mut();
+                    MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut raw)?;
+                    IMFVideoSampleAllocatorEx::from_raw(raw)
                 };
-            allocator.InitializeSampleAllocatorEx(
-                2,
-                2,
-                &attributes,
-                &media_type(
-                    allocation_video,
-                    if video.is_10bit() {
-                        &MFVideoFormat_P010
-                    } else if video.full_chroma {
-                        &MFVideoFormat_AYUV
+                allocator.SetDirectXManager(&manager)?;
+                // A fixed two-sample pool is recycled only when the encoder releases
+                // its references. No overwrite of in-flight encoder textures.
+                let mut attributes = None;
+                MFCreateAttributes(&mut attributes, 1)?;
+                let attributes = attributes.context("allocator attributes missing")?;
+                attributes.SetUINT32(&MF_SA_D3D11_BINDFLAGS, D3D11_BIND_RENDER_TARGET.0 as u32)?;
+                // oneVPL requires progressive NV12 allocation dimensions aligned to
+                // 16; the VP still writes the visible destination rectangle. Crop
+                // dimensions remain the requested stream size; no extra GPU copy.
+                let allocation_video =
+                    if cfg!(feature = "native-encoders") && identity.vendor_id == 0x8086 {
+                        Video {
+                            width: video.width.div_ceil(16) * 16,
+                            height: video.height.div_ceil(16) * 16,
+                            ..video
+                        }
                     } else {
-                        &MFVideoFormat_NV12
-                    },
-                )?,
-            )?;
+                        video
+                    };
+                allocator.InitializeSampleAllocatorEx(
+                    2,
+                    2,
+                    &attributes,
+                    &media_type(
+                        allocation_video,
+                        if deep444 {
+                            &MFVideoFormat_Y410
+                        } else if video.is_10bit() {
+                            &MFVideoFormat_P010
+                        } else if video.full_chroma {
+                            &MFVideoFormat_AYUV
+                        } else {
+                            &MFVideoFormat_NV12
+                        },
+                    )?,
+                )?;
+                InputPool::Managed(allocator)
+            };
             let rows = if video.codec == crate::config::VideoCodec::H264 {
                 meters.slice_rows.load(std::sync::atomic::Ordering::Relaxed)
             } else {
@@ -1620,10 +1776,11 @@ impl Capture {
                 submitted: Default::default(),
                 encoder,
                 duplication,
-                startup_duplication_retry: session_vdd
-                    && !video.hdr
-                    && video.codec == crate::config::VideoCodec::Av1
-                    && identity.vendor_id == 0x1002,
+                startup_recovery: StartupRecovery::new(
+                    session_vdd && !video.hdr && !cursorless_attempted,
+                    output_desc.Monitor,
+                    Instant::now(),
+                ),
                 output,
                 capture_bounds: [rect.left, rect.top, rect.right, rect.bottom],
                 conversion,
@@ -1805,29 +1962,35 @@ impl Capture {
                                     return self.recover_idle();
                                 }
                                 Err(error) if error.code() == DXGI_ERROR_ACCESS_LOST => {
+                                    let lost = Instant::now();
+                                    let allowed = self.startup_recovery.take(
+                                        lost,
+                                        self.frames,
+                                        self.submitted.len(),
+                                    );
                                     if replace_startup_duplication(
                                         &mut self.duplication,
-                                        &mut self.startup_duplication_retry,
-                                        self.frames,
+                                        allowed,
                                         || {
                                             if self._desktop.capture_changed(true).ok()? {
                                                 return None;
                                             }
                                             let output: IDXGIOutput6 = self.output.cast().ok()?;
                                             let desc = output.GetDesc1().ok()?;
-                                            let rect = desc.DesktopCoordinates;
-                                            if !desc.AttachedToDesktop.as_bool()
-                                                || desc.Rotation != DXGI_MODE_ROTATION_IDENTITY
-                                                || !sdr_space(desc.ColorSpace)
-                                                || [rect.left, rect.top, rect.right, rect.bottom]
-                                                    != self.capture_bounds
+                                            if !self
+                                                .startup_recovery
+                                                .unchanged(&desc, self.capture_bounds)
                                             {
                                                 return None;
                                             }
                                             self.output.DuplicateOutput(&self._device).ok()
                                         },
                                     ) {
-                                        log::info!(target:crate::diagnostics::TARGET,"capture_recovery=duplication_only reason=startup_access_lost");
+                                        self.retained = None;
+                                        self.cursor_composition = Default::default();
+                                        self.meters.set_cursor_composition(0);
+                                        self.next_frame = Instant::now();
+                                        log::info!(target:crate::diagnostics::TARGET,"capture_recovery=duplication_only reason=startup_access_lost attempt={} frames={} elapsed_us={}",self.startup_recovery.attempts,self.frames,lost.elapsed().as_micros());
                                         return Ok(None);
                                     }
                                     return Err(capture_error(error, "acquire_frame", || {
@@ -1923,8 +2086,9 @@ impl Capture {
                             preparing.duration_since(captured).as_micros().max(1) as u32,
                             std::sync::atomic::Ordering::Relaxed,
                         );
-                        self.retained = None;
-                        let sample = self.allocator.AllocateSample()?;
+                        let sample = self
+                            .allocator
+                            .acquire(&mut self.retained, self.submitted.is_empty())?;
                         let buffer: IMFDXGIBuffer = sample.GetBufferByIndex(0)?.cast()?;
                         let mut raw = std::ptr::null_mut();
                         buffer.GetResource(&ID3D11Texture2D::IID, &mut raw)?;

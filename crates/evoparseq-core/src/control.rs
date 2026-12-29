@@ -149,12 +149,18 @@ fn sdr_depth_roundtrips_independently_of_hdr() {
             ..Default::default()
         };
         assert!(video.is_10bit());
-        assert!(Video {
+        let full = Video {
             full_chroma: true,
             ..video
+        };
+        assert_eq!(full.validate().is_ok(), codec == VideoCodec::Hevc);
+        if codec == VideoCodec::Hevc {
+            let live = LiveVideo {
+                video: full,
+                slice_rows: 0,
+            };
+            assert_eq!(LiveVideo::decode(&live.encode().unwrap()).unwrap(), live);
         }
-        .validate()
-        .is_err());
         assert!(Video {
             hdr: true,
             ten_bit: false,
@@ -280,7 +286,7 @@ impl State {
         ensure!(
             b.len() == 42
                 && matches!(b[0], 0 | ABSOLUTE | RELATIVE)
-                && matches!(b[1], 0 | 2 | 3)
+                && matches!(b[1], 0 | 2..=5)
                 && b[2] <= 3
                 && b[3] < 8,
             "invalid controls"
@@ -428,6 +434,9 @@ pub struct Stats {
     /// Transport metadata carried in the host status header only.
     #[serde(skip)]
     pub host_probe: Option<bool>,
+    /// Local context only. A hidden plane during an absolute drag is not a camera request.
+    #[serde(skip)]
+    pub hidden_during_drag: bool,
     #[serde(default, rename = "ch")]
     pub capture_health: Option<CaptureHealth>,
     #[serde(default)]
@@ -572,6 +581,23 @@ impl IcePath {
         )
     }
 }
+pub type RelayNodes = std::collections::HashMap<u64, Vec<String>>;
+/// A fresh allocation per authenticated connection isolates delayed UI lookups.
+#[derive(Default)]
+pub struct RelayDirectory {
+    pub nodes: std::sync::OnceLock<RelayNodes>,
+    pub retry_after: Mutex<Option<std::time::Instant>>,
+    pub names: std::sync::OnceLock<std::collections::HashMap<u64, String>>,
+}
+/// Local discovery evidence only. Never used to select a transport or bitrate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TailcatStatus {
+    pub region_id: Option<u64>,
+    pub method: &'static str,
+    pub detail_label: &'static str,
+    pub detail: String,
+    pub updated: std::time::Instant,
+}
 #[derive(Default)]
 pub struct Panel {
     pub pads: Mutex<crate::gamepad::Pads>,
@@ -593,6 +619,7 @@ pub struct Panel {
     pub video: Mutex<Option<LiveVideo>>,
     pub gpus: Mutex<Option<Vec<crate::connection_settings::GpuPreference>>>,
     pub absolute: std::sync::atomic::AtomicBool,
+    pub multiple_displays: std::sync::atomic::AtomicBool,
     pub(crate) inner: Mutex<(State, VecDeque<QueuedState>)>,
     wheel_remainder: Mutex<i32>,
     pub(crate) wake: tokio::sync::Notify,
@@ -600,6 +627,8 @@ pub struct Panel {
     pub cursor_image: Mutex<Option<(u32, crate::cursor_image::Image)>>,
     pub cursor_ack: std::sync::atomic::AtomicU32,
     pub route: Mutex<String>,
+    pub tailcat: Mutex<Option<TailcatStatus>>,
+    pub tailcat_directory: Mutex<Option<std::sync::Arc<RelayDirectory>>>,
     pub ice: Mutex<Option<IcePath>>,
     /// Local address of the authenticated media path, never serialized or logged.
     #[cfg(all(target_os = "linux", feature = "linux-client"))]
@@ -612,6 +641,21 @@ pub struct Panel {
     pub audio_rate: Mutex<crate::audio::ReceivedRate>,
 }
 impl Panel {
+    #[cfg(any(test, windows, all(target_os = "linux", feature = "linux-client")))]
+    pub(crate) fn negotiate_displays(&self, multi: bool) {
+        use std::sync::atomic::Ordering;
+        self.multiple_displays.store(multi, Ordering::Release);
+        if multi {
+            self.wake.notify_one();
+            return;
+        }
+        // Preserve input edges, including any queued during connection setup.
+        let mut guard = self.inner.lock().unwrap();
+        guard.0.display = initial_display(guard.0.display);
+        for pending in &mut guard.1 {
+            pending.state.display = initial_display(pending.state.display);
+        }
+    }
     pub fn configure(&self, value: LiveVideo) -> Result<()> {
         value.validate()?;
         *self.video.lock().unwrap() = Some(value);
@@ -682,6 +726,99 @@ impl Panel {
         g.1.pop_front().map_or(g.0, |snapshot| snapshot.state)
     }
 }
+// Signaling precedes feature negotiation. Start with a legacy-safe primary
+// and request the remaining windows over the live control channel.
+#[cfg(any(test, windows, all(target_os = "linux", feature = "linux-client")))]
+pub(crate) fn initial_display(mode: u8) -> u8 {
+    if display_count(mode) > 1 {
+        2
+    } else {
+        mode
+    }
+}
+#[test]
+fn legacy_display_negotiation_preserves_input_edges() {
+    for mode in [0, 2, 3, 4, 5] {
+        let p = Panel::default();
+        p.change(|s| {
+            s.display = mode;
+            s.buttons = 1;
+        });
+        p.change(|s| s.buttons = 0);
+        p.negotiate_displays(true);
+        assert_eq!(p.state().display, mode);
+        p.negotiate_displays(false);
+        assert!(!p
+            .multiple_displays
+            .load(std::sync::atomic::Ordering::Acquire));
+        let expected = if mode >= 4 { 2 } else { mode };
+        assert_eq!(p.state().display, expected);
+        let guard = p.inner.lock().unwrap();
+        assert_eq!(guard.1.len(), 2);
+        assert!(guard.1.iter().all(|q| q.state.display == expected));
+    }
+}
+pub fn display_count(mode: u8) -> usize {
+    match mode {
+        4 => 2,
+        5 => 3,
+        _ => 1,
+    }
+}
+// The upper two clock bits identify the decoded stream. Strip them before A/V timing.
+const MASK: u64 = (1 << 62) - 1;
+pub fn video_stamp(time: u64, index: usize) -> u64 {
+    (time & MASK) | ((index as u64) << 62)
+}
+pub fn split_stamp(stamp: u64) -> (u64, usize) {
+    (stamp & MASK, (stamp >> 62) as usize)
+}
+// Reserve zero for no pointer. Keep both endpoints exact within each monitor.
+fn interval(index: usize, count: usize) -> (u32, u32) {
+    let start = index * 65535 / count;
+    let end = (index + 1) * 65535 / count;
+    ((start + 1) as u32, (end - start - 1) as u32)
+}
+pub fn desktop_x(x: u16, index: usize, count: usize) -> u16 {
+    if x == 0 || index >= count || !(1..=3).contains(&count) {
+        return 0;
+    }
+    let (start, width) = interval(index, count);
+    (start + ((u32::from(x) - 1) * width + 32767) / 65534) as u16
+}
+pub fn split_x(x: u16, count: usize) -> (u16, usize) {
+    if x == 0 || !(1..=3).contains(&count) {
+        return (0, 0);
+    }
+    let index = (x as usize * count - 1) / 65535;
+    let (start, width) = interval(index, count);
+    (
+        (1 + ((u32::from(x) - start) * 65534 + width / 2) / width) as u16,
+        index,
+    )
+}
+#[test]
+fn three_axes_and_video_clocks() {
+    for (mode, count) in [(0, 1), (2, 1), (3, 1), (4, 2), (5, 3)] {
+        assert_eq!(display_count(mode), count);
+        for index in 0..count {
+            for stamp in [0, 1, 1_000_000, MASK] {
+                assert_eq!(split_stamp(video_stamp(stamp, index)), (stamp, index));
+            }
+            assert_eq!(desktop_x(0, index, count), 0);
+            for x in 1..=u16::MAX {
+                let (local, right) = split_x(desktop_x(x, index, count), count);
+                assert_eq!(right, index);
+                assert!(local.abs_diff(x) <= 2);
+                if x == 1 || x == 65535 {
+                    assert_eq!(local, x);
+                }
+            }
+        }
+    }
+    assert_eq!(split_x(0, 3), (0, 0));
+    assert_eq!(desktop_x(1, 3, 3), 0);
+}
 #[cfg(test)]
 mod tests {
     #[test]
@@ -713,7 +850,7 @@ mod tests {
                 let valid = match codec {
                     crate::config::VideoCodec::H264 => false,
                     crate::config::VideoCodec::Av1 => hdr && !full_chroma,
-                    crate::config::VideoCodec::Hevc => hdr != full_chroma,
+                    crate::config::VideoCodec::Hevc => hdr || full_chroma,
                 };
                 assert_eq!(value.encode().is_ok(), valid);
                 if valid {
@@ -869,6 +1006,7 @@ mod tests {
             pad_protocol: None,
             motors: None,
             host_probe: Some(false),
+            hidden_during_drag: true,
             load: None,
             capture_health: Some(CaptureHealth {
                 stage: CaptureStage::Captured,
@@ -904,6 +1042,11 @@ mod tests {
             permissions: [true; 3],
         };
         let bytes = serde_json::to_vec(&report).unwrap();
+        assert!(
+            !serde_json::from_slice::<Stats>(&bytes)
+                .unwrap()
+                .hidden_during_drag
+        );
         assert!(serde_json::from_slice::<Stats>(&bytes)
             .unwrap()
             .host_probe
@@ -1001,7 +1144,7 @@ mod tests {
         panel.configure(value).unwrap();
         assert!(panel.configure(invalid).is_err());
         assert_eq!(*panel.video.lock().unwrap(), Some(value));
-        for display in [0, 2, 3] {
+        for display in [0, 2, 3, 4, 5] {
             let state = State {
                 display,
                 ..Default::default()
@@ -1010,7 +1153,7 @@ mod tests {
         }
         assert!(State::decode(
             &State {
-                display: 4,
+                display: 6,
                 ..Default::default()
             }
             .encode()

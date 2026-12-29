@@ -1,4 +1,4 @@
-use super::{device::Context, parameters};
+use super::{device::Context, direct::Stage, parameters};
 use anyhow::{Context as _, Result, ensure};
 use ash::vk::{self, native as n};
 use lowlat_decode::h264::{Job, dpb::MAX_FRAMES, pps::Pps, sps::Sps};
@@ -59,6 +59,7 @@ const MAX_INPUT: u64 = crate::video_output::MAX_BYTES as u64;
 
 pub struct Session {
     resources: Option<Box<Resources>>,
+    pub(super) direct: Option<super::direct::Pool>,
     pub textures: Vec<wgpu::Texture>,
     pub planes: Vec<[wgpu::Texture; 3]>,
     pub sync: Option<Arc<super::sync::Sync>>,
@@ -90,6 +91,7 @@ struct Resources {
     images: Vec<Arc<Image>>,
     outputs: Vec<Arc<Image>>,
     surfaces: crate::video_profile::Surfaces,
+    direct_slot: Option<usize>,
     reference_initialized: [bool; MAX_FRAMES],
     jobs: Vec<Submission>,
     active: usize,
@@ -145,6 +147,7 @@ impl Resources {
                 layered: false,
                 distinct: false,
             },
+            direct_slot: None,
             reference_initialized: [false; MAX_FRAMES],
             jobs: Vec::new(),
             active: 0,
@@ -373,8 +376,33 @@ impl Session {
         ten_bit: bool,
         full_chroma: bool,
     ) -> Result<Self> {
+        open_session(
+            context.direct.is_some(),
+            &context.blocked,
+            full_chroma && ten_bit,
+            |direct| {
+                Self::allocate(
+                    context.clone(),
+                    sequence,
+                    size,
+                    ten_bit,
+                    full_chroma,
+                    direct,
+                )
+            },
+        )
+    }
+    fn allocate(
+        context: Arc<Context>,
+        sequence: Sequence<'_>,
+        size: (u32, u32),
+        ten_bit: bool,
+        full_chroma: bool,
+        direct: bool,
+    ) -> Result<Self> {
         let resources = Box::new(Resources::new(context)?);
         let mut result = Self {
+            direct: None,
             sync: resources.sync.clone(),
             resources: Some(resources),
             textures: Vec::new(),
@@ -392,10 +420,10 @@ impl Session {
             decode_wait: Default::default(),
         };
 
-        unsafe { result.initialize(sequence)? };
+        unsafe { result.initialize(sequence, direct)? };
         Ok(result)
     }
-    unsafe fn initialize(&mut self, sequence: Sequence<'_>) -> Result<()> {
+    unsafe fn initialize(&mut self, sequence: Sequence<'_>, direct: bool) -> Result<()> {
         let format = crate::video_format::Format {
             full_chroma: self.full_chroma,
             ten_bit: self.ten_bit,
@@ -506,6 +534,18 @@ impl Session {
         let min_bitstream_buffer_size_alignment = caps.min_bitstream_buffer_size_alignment;
         let std_header_version = caps.std_header_version;
         let flags = caps.flags;
+        if direct && crate::event_log::enabled() {
+            let combined = vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR
+                | vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR;
+            let info = dpb_report(decode_caps.flags, flags, pixel, || unsafe {
+                crate::video_profile::formats(&video, context.physical, &profile, combined)
+            });
+            crate::event_log::record(
+                "INFO",
+                "zero_copy_capabilities",
+                serde_json::json!({"codec":if av1{"AV1"}else if hevc{"HEVC"}else{"H264"},"ten_bit":self.ten_bit,"max_slots":max_dpb_slots,"max_references":max_active_reference_pictures,"dpb":info}),
+            );
+        }
         resources.surfaces = crate::video_profile::original_surfaces(
             flags,
             max_dpb_slots,
@@ -587,6 +627,28 @@ impl Session {
                 .video
                 .bind_video_session_memory(resources.session, &bindings)?
         };
+        if direct {
+            validate_export(decode_caps.flags, pixel, || unsafe {
+                crate::video_profile::formats(
+                    &video,
+                    context.physical,
+                    &profile,
+                    vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
+                )
+            })?;
+            let pool = super::direct::Pool::new(
+                context.direct.as_ref().context("missing display")?,
+                &context.instance,
+                context.physical,
+                profile,
+                pixel,
+                vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
+            )?;
+            resources.surfaces.distinct = true;
+            self.direct = Some(pool);
+            // Fence completion in the existing single-job path precedes external ownership.
+            self.sync = None;
+        }
         let profiles = [profile];
         unsafe {
             crate::video_profile::validate_formats(
@@ -619,32 +681,30 @@ impl Session {
                 resources.surfaces.reference_usage()
             };
             for _ in 0..count {
-                let mut list = vk::VideoProfileListInfoKHR::default().profiles(&profiles);
-                let mut info = vk::ImageCreateInfo::default()
-                    .push_next(&mut list)
-                    .flags(if sampled {
-                        vk::ImageCreateFlags::MUTABLE_FORMAT
-                    } else {
-                        vk::ImageCreateFlags::empty()
-                    })
-                    .image_type(vk::ImageType::TYPE_2D)
-                    .format(pixel)
-                    .extent(vk::Extent3D {
-                        width: extent.width,
-                        height: extent.height,
-                        depth: 1,
-                    })
-                    .mip_levels(1)
-                    .array_layers(layers)
-                    .samples(vk::SampleCountFlags::TYPE_1)
-                    .tiling(vk::ImageTiling::OPTIMAL)
-                    .usage(usage);
-                if graphics_family != context.decode_family {
-                    info = info
-                        .sharing_mode(vk::SharingMode::CONCURRENT)
-                        .queue_family_indices(&families);
+                let export = output && direct;
+                let modifier = if export {
+                    Some(
+                        self.direct
+                            .as_ref()
+                            .context("missing display pool")?
+                            .modifier,
+                    )
+                } else {
+                    None
+                };
+                let image = DecoderImage {
+                    sampled,
+                    pixel,
+                    extent,
+                    layers,
+                    usage,
+                    families,
+                    modifier,
                 }
-                let image = unsafe { raw.create_image(&info, None)? };
+                .create(&profiles, |descriptor| unsafe {
+                    raw.create_image(descriptor, None)
+                })
+                .context(Stage::Transient("image_create"))?;
                 let mut allocation = Image {
                     context: context.clone(),
                     image,
@@ -652,19 +712,18 @@ impl Session {
                     view: vk::ImageView::null(),
                 };
                 let requirement = unsafe { raw.get_image_memory_requirements(image) };
-                let memory = unsafe {
-                    raw.allocate_memory(
-                        &vk::MemoryAllocateInfo::default()
-                            .allocation_size(requirement.size)
-                            .memory_type_index(context.memory_type(
-                                requirement.memory_type_bits,
-                                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-                            )?),
-                        None,
-                    )?
-                };
+                let memory = allocate_image_memory(
+                    requirement,
+                    export.then_some(image),
+                    |bits, flags| context.memory_type(bits, flags),
+                    |descriptor| unsafe { raw.allocate_memory(descriptor, None) },
+                )
+                .context(Stage::Transient("memory_allocate"))?;
                 allocation.memory = memory;
-                unsafe { raw.bind_image_memory(image, memory, 0)? };
+                unsafe {
+                    raw.bind_image_memory(image, memory, 0)
+                        .context(Stage::Transient("image_bind"))?
+                };
                 let mut view_usage = vk::ImageViewUsageCreateInfo::default()
                     .usage(resources.surfaces.view_usage(output));
                 let view = unsafe {
@@ -685,7 +744,8 @@ impl Session {
                                     .layer_count(layers),
                             ),
                         None,
-                    )?
+                    )
+                    .context(Stage::Transient("view_create"))?
                 };
                 allocation.view = view;
                 let allocation = Arc::new(allocation);
@@ -695,6 +755,14 @@ impl Session {
                     &mut resources.images
                 };
                 images.extend((0..layers).map(|_| allocation.clone()));
+                if export {
+                    self.direct
+                        .as_mut()
+                        .unwrap()
+                        .register(&context.instance, raw, image, memory, self.size)
+                        .context(Stage::Transient("dma_buf_register"))?;
+                    continue;
+                }
                 if !sampled {
                     continue;
                 }
@@ -729,28 +797,32 @@ impl Session {
                 }
             }
         }
-        // Establish wgpu's RESOURCE state before the first native decode.
-        // Subsequent native operations restore SHADER_READ_ONLY_OPTIMAL.
-        let mut encoder = context.device.create_command_encoder(&Default::default());
-        encoder.transition_resources(
-            std::iter::empty(),
-            self.textures
-                .iter()
-                .take(
-                    if resources.surfaces.layered && !resources.surfaces.distinct {
-                        1
-                    } else {
-                        MAX_FRAMES
-                    },
-                )
-                .map(|texture| wgpu::TextureTransition {
-                    texture,
-                    selector: None,
-                    state: wgpu::TextureUses::RESOURCE,
-                }),
-        );
-        context.queue.submit([encoder.finish()]);
-        context.wait_graphics()?;
+        if let Some(pool) = &mut self.direct {
+            pool.ready()?;
+        } else {
+            // Establish wgpu's RESOURCE state before the first native decode.
+            // Subsequent native operations restore SHADER_READ_ONLY_OPTIMAL.
+            let mut encoder = context.device.create_command_encoder(&Default::default());
+            encoder.transition_resources(
+                std::iter::empty(),
+                self.textures
+                    .iter()
+                    .take(
+                        if resources.surfaces.layered && !resources.surfaces.distinct {
+                            1
+                        } else {
+                            MAX_FRAMES
+                        },
+                    )
+                    .map(|texture| wgpu::TextureTransition {
+                        texture,
+                        selector: None,
+                        state: wgpu::TextureUses::RESOURCE,
+                    }),
+            );
+            context.queue.submit([encoder.finish()]);
+            context.wait_graphics()?;
+        }
         resources.pool = unsafe {
             raw.create_command_pool(
                 &vk::CommandPoolCreateInfo::default()
@@ -900,7 +972,10 @@ impl Session {
             .context("No free Vulkan DPB slot")?;
         self.slot_ids[job.current.slot] = Some(free);
         let resources = self.resources.as_mut().context("Video session closed")?;
-        if self.sync.is_none() {
+        if let Some(pool) = &mut self.direct {
+            pool.select()?;
+            resources.direct_slot = Some(pool.slot);
+        } else if self.sync.is_none() {
             resources.wait()?;
             let started = std::time::Instant::now();
             let result = resources.context.wait_graphics();
@@ -1032,7 +1107,9 @@ impl Session {
             .slice_offsets(&offsets);
         let output = if resources.surfaces.distinct {
             vk::VideoPictureResourceInfoKHR::default()
-                .image_view_binding(resources.outputs[job.current.slot].view)
+                .image_view_binding(
+                    resources.outputs[resources.direct_slot.unwrap_or(job.current.slot)].view,
+                )
                 .coded_extent(target.coded_extent)
         } else {
             target
@@ -1127,7 +1204,10 @@ impl Session {
     }
     fn prepare_unit(&mut self, len: usize) -> Result<(&Resources, u64)> {
         let resources = self.resources.as_mut().context("Video session closed")?;
-        if self.sync.is_none() {
+        if let Some(pool) = &mut self.direct {
+            pool.select()?;
+            resources.direct_slot = Some(pool.slot);
+        } else if self.sync.is_none() {
             resources.wait()?;
             let started = std::time::Instant::now();
             let result = resources.context.wait_graphics();
@@ -1149,7 +1229,9 @@ impl Session {
         let bindings = p.bindings(
             r.surfaces.layered,
             |slot| r.images[slot].view,
-            r.surfaces.distinct.then(|| r.outputs[p.target.slot].view),
+            r.surfaces
+                .distinct
+                .then(|| r.outputs[r.direct_slot.unwrap_or(p.target.slot)].view),
             r.jobs[r.active].buffer,
             size,
         );
@@ -1261,7 +1343,9 @@ impl Session {
             .slice_segment_offsets(&offsets);
         let output = if resources.surfaces.distinct {
             vk::VideoPictureResourceInfoKHR::default()
-                .image_view_binding(resources.outputs[job.current.slot].view)
+                .image_view_binding(
+                    resources.outputs[resources.direct_slot.unwrap_or(job.current.slot)].view,
+                )
                 .coded_extent(target.coded_extent)
         } else {
             target
@@ -1365,23 +1449,16 @@ impl Session {
                 })
                 .collect();
             if resources.surfaces.distinct {
-                let slot = *used.last().context("Missing output slot")?;
+                let direct_slot = resources.direct_slot;
+                let slot = direct_slot.unwrap_or(*used.last().context("Missing output slot")?);
                 barriers.push(
-                    vk::ImageMemoryBarrier::default()
-                        .image(resources.outputs[slot].image)
-                        .subresource_range(range)
-                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .old_layout(
-                            if self.full_chroma && !resources.reference_initialized[slot] {
-                                vk::ImageLayout::UNDEFINED
-                            } else {
-                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                            },
-                        )
-                        .new_layout(vk::ImageLayout::VIDEO_DECODE_DST_KHR)
-                        .src_access_mask(vk::AccessFlags::MEMORY_READ)
-                        .dst_access_mask(vk::AccessFlags::MEMORY_WRITE),
+                    output_acquire(
+                        self.direct.as_ref().map(|p| p.initialized[slot]),
+                        context.decode_family,
+                        self.full_chroma && !resources.reference_initialized[slot],
+                    )
+                    .image(resources.outputs[slot].image)
+                    .subresource_range(range),
                 );
             }
             raw.cmd_pipeline_barrier(
@@ -1437,6 +1514,7 @@ impl Session {
                 resources.jobs[resources.active].command,
                 &Default::default(),
             );
+            let direct = self.direct.is_some();
             let barriers: Vec<_> = barriers
                 .iter()
                 // Distinct DPB layers stay in decode layout; only the output
@@ -1445,13 +1523,7 @@ impl Session {
                     !resources.surfaces.distinct
                         || barrier.new_layout == vk::ImageLayout::VIDEO_DECODE_DST_KHR
                 })
-                .map(|barrier| vk::ImageMemoryBarrier {
-                    old_layout: barrier.new_layout,
-                    new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                    src_access_mask: vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                    dst_access_mask: vk::AccessFlags::MEMORY_READ,
-                    ..*barrier
-                })
+                .map(|barrier| output_release(*barrier, direct.then_some(context.decode_family)))
                 .collect();
             raw.cmd_pipeline_barrier(
                 resources.jobs[resources.active].command,
@@ -1512,11 +1584,15 @@ impl Session {
             self.decode_wait.record(started.elapsed());
             result.context("Vulkan decode completion timeout")?;
         }
+        if let Some(pool) = &mut self.direct {
+            pool.initialized[pool.slot] = true;
+        }
         self.initialized = true;
         Ok(())
     }
 }
 
+#[derive(Clone, Copy)]
 enum Sequence<'a> {
     Av1(&'a super::av1::Picture),
     H264(&'a Sps),
@@ -1524,4 +1600,514 @@ enum Sequence<'a> {
         &'a lowlat_decode::hevc::sps::Sps,
         &'a super::hevc_parameters::Header,
     ),
+}
+
+fn output_acquire(
+    reused: Option<bool>,
+    family: u32,
+    first_chroma: bool,
+) -> vk::ImageMemoryBarrier<'static> {
+    let (src, dst, layout) = match reused {
+        Some(true) => (
+            vk::QUEUE_FAMILY_FOREIGN_EXT,
+            family,
+            vk::ImageLayout::GENERAL,
+        ),
+        _ => (
+            vk::QUEUE_FAMILY_IGNORED,
+            vk::QUEUE_FAMILY_IGNORED,
+            if reused.is_some() || first_chroma {
+                vk::ImageLayout::UNDEFINED
+            } else {
+                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+            },
+        ),
+    };
+    vk::ImageMemoryBarrier::default()
+        .src_queue_family_index(src)
+        .dst_queue_family_index(dst)
+        .old_layout(layout)
+        .new_layout(vk::ImageLayout::VIDEO_DECODE_DST_KHR)
+        .src_access_mask(vk::AccessFlags::MEMORY_READ)
+        .dst_access_mask(vk::AccessFlags::MEMORY_WRITE)
+}
+fn output_release(
+    barrier: vk::ImageMemoryBarrier<'_>,
+    family: Option<u32>,
+) -> vk::ImageMemoryBarrier<'_> {
+    let mut result = vk::ImageMemoryBarrier {
+        old_layout: barrier.new_layout,
+        new_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        src_access_mask: vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
+        dst_access_mask: vk::AccessFlags::MEMORY_READ,
+        ..barrier
+    };
+    if let Some(decode) = family {
+        result.new_layout = vk::ImageLayout::GENERAL;
+        result.src_queue_family_index = decode;
+        result.dst_queue_family_index = vk::QUEUE_FAMILY_FOREIGN_EXT;
+    }
+    result
+}
+#[test]
+fn exported_outputs_return_from_the_compositor_in_the_released_layout() {
+    for family in [0, 5] {
+        let first = output_acquire(Some(false), family, false);
+        assert!(first.old_layout == vk::ImageLayout::UNDEFINED);
+        assert_eq!(first.src_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        let release = output_release(first, Some(family));
+        assert!(release.old_layout == vk::ImageLayout::VIDEO_DECODE_DST_KHR);
+        assert!(release.new_layout == vk::ImageLayout::GENERAL);
+        assert_eq!(release.dst_queue_family_index, vk::QUEUE_FAMILY_FOREIGN_EXT);
+        let next = output_acquire(Some(true), family, false);
+        assert_eq!(next.src_queue_family_index, release.dst_queue_family_index);
+        assert_eq!(next.dst_queue_family_index, family);
+        assert_eq!(release.src_queue_family_index, family);
+        assert!(next.old_layout == release.new_layout);
+        for fresh in [true, false] {
+            let normal = output_acquire(None, family, fresh);
+            assert_eq!(normal.old_layout == vk::ImageLayout::UNDEFINED, fresh);
+            let back = output_release(normal, None);
+            assert!(back.new_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            assert_eq!(back.dst_queue_family_index, vk::QUEUE_FAMILY_IGNORED);
+        }
+    }
+}
+
+fn open_session<T>(
+    requested: bool,
+    blocked: &std::sync::atomic::AtomicBool,
+    unsupported: bool,
+    allocate: impl FnOnce(bool) -> Result<T>,
+) -> Result<T> {
+    use std::sync::atomic::Ordering;
+    if !requested {
+        return allocate(false);
+    }
+    ensure!(
+        !unsupported && !blocked.load(Ordering::Relaxed),
+        crate::presentation::ZERO_COPY_UNAVAILABLE
+    );
+    allocate(true).map_err(|error| {
+        if matches!(error.downcast_ref::<Stage>(), Some(Stage::Unsupported(_))) {
+            blocked.store(true, Ordering::Relaxed);
+        }
+        crate::event_log::record(
+            "INFO",
+            "zero_copy_unavailable",
+            super::direct::failure(&error),
+        );
+        anyhow::anyhow!(crate::presentation::ZERO_COPY_UNAVAILABLE)
+    })
+}
+#[test]
+fn required_direct_never_opens_the_conversion_path() {
+    let blocked = std::sync::atomic::AtomicBool::new(false);
+    assert!(!open_session(false, &blocked, false, Ok).unwrap());
+    assert!(open_session(true, &blocked, false, Ok).unwrap());
+    assert!(open_session::<()>(true, &blocked, true, |_| panic!()).is_err());
+    for stage in [
+        Stage::Transient("wayland_registry"),
+        Stage::Unsupported("no_common_modifier"),
+    ] {
+        let mut calls = Vec::new();
+        let result = open_session::<()>(true, &blocked, false, |d| {
+            calls.push(d);
+            anyhow::bail!(stage)
+        });
+        assert_eq!(calls, [true]);
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            crate::presentation::ZERO_COPY_UNAVAILABLE
+        );
+    }
+    assert!(open_session::<()>(true, &blocked, false, |_| panic!()).is_err());
+    assert!(!open_session(false, &blocked, true, Ok).unwrap());
+    assert!(
+        open_session::<()>(false, &blocked, false, |_| anyhow::bail!("renderer error")).is_err()
+    );
+}
+fn validate_export(
+    flags: vk::VideoDecodeCapabilityFlagsKHR,
+    pixel: vk::Format,
+    formats: impl FnOnce() -> Result<Vec<vk::VideoFormatPropertiesKHR<'static>>>,
+) -> Result<()> {
+    ensure!(
+        flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT),
+        Stage::Unsupported("distinct_unavailable")
+    );
+    ensure!(
+        formats()
+            .context(Stage::Transient("video_format_query"))?
+            .iter()
+            .any(|f| f.format == pixel
+                && f.image_type == vk::ImageType::TYPE_2D
+                && f.image_tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT
+                && f.image_usage_flags
+                    .contains(vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR)),
+        Stage::Unsupported("video_layout_unavailable")
+    );
+    Ok(())
+}
+// Keep the pNext data alive until the synchronous Vulkan call returns.
+fn with_export_image<T>(
+    info: vk::ImageCreateInfo<'_>,
+    modifier: u64,
+    create: impl FnOnce(&vk::ImageCreateInfo<'_>) -> T,
+) -> T {
+    let modifiers = [modifier];
+    let mut tiling =
+        vk::ImageDrmFormatModifierListCreateInfoEXT::default().drm_format_modifiers(&modifiers);
+    let mut external =
+        vk::ExternalMemoryImageCreateInfo::default().handle_types(super::direct::HANDLE);
+    create(
+        &info
+            .usage(vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR)
+            .flags(vk::ImageCreateFlags::empty())
+            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+            .push_next(&mut tiling)
+            .push_next(&mut external),
+    )
+}
+fn with_export_memory<T>(
+    alloc: vk::MemoryAllocateInfo<'_>,
+    image: vk::Image,
+    allocate: impl FnOnce(&vk::MemoryAllocateInfo<'_>) -> T,
+) -> T {
+    let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+    let mut handle = vk::ExportMemoryAllocateInfo::default().handle_types(super::direct::HANDLE);
+    allocate(&alloc.push_next(&mut dedicated).push_next(&mut handle))
+}
+#[test]
+fn export_requires_independent_matching_video_surfaces() {
+    let distinct = vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT;
+    let format = vk::Format::G8_B8R8_2PLANE_420_UNORM;
+    let supported = vk::VideoFormatPropertiesKHR::default()
+        .format(format)
+        .image_type(vk::ImageType::TYPE_2D)
+        .image_tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+        .image_usage_flags(vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR);
+    assert!(validate_export(Default::default(), format, || panic!()).is_err());
+    assert!(validate_export(distinct, format, || anyhow::bail!("driver error")).is_err());
+    for bad in [
+        supported.format(vk::Format::UNDEFINED),
+        supported.image_type(vk::ImageType::TYPE_3D),
+        supported.image_tiling(vk::ImageTiling::OPTIMAL),
+        supported.image_usage_flags(vk::ImageUsageFlags::SAMPLED),
+    ] {
+        assert!(validate_export(distinct, format, || Ok(vec![bad])).is_err());
+        validate_export(distinct, format, || Ok(vec![bad, supported])).unwrap();
+    }
+}
+#[test]
+fn dma_buf_allocation_preserves_image_parameters_and_memory_requirements() {
+    let base = vk::ImageCreateInfo::default()
+        .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
+        .usage(vk::ImageUsageFlags::SAMPLED)
+        .array_layers(1)
+        .mip_levels(1);
+    let result = with_export_image(base, 42, |d| {
+        assert_eq!(d.array_layers, 1);
+        assert!(d.usage == vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR);
+        assert!(d.flags.is_empty());
+        assert!(d.tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT);
+        assert!(!d.p_next.is_null());
+        vk::Result::ERROR_FORMAT_NOT_SUPPORTED
+    });
+    assert!(result == vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
+    let alloc = vk::MemoryAllocateInfo::default()
+        .allocation_size(4096)
+        .memory_type_index(3);
+    with_export_memory(alloc, vk::Image::null(), |d| {
+        assert!(!d.p_next.is_null());
+        assert_eq!(d.allocation_size, 4096);
+        assert_eq!(d.memory_type_index, 3);
+    });
+}
+
+struct DecoderImage {
+    sampled: bool,
+    pixel: vk::Format,
+    extent: vk::Extent2D,
+    layers: u32,
+    usage: vk::ImageUsageFlags,
+    families: [u32; 2],
+    modifier: Option<u64>,
+}
+
+impl DecoderImage {
+    fn create<T>(
+        self,
+        profiles: &[vk::VideoProfileInfoKHR<'_>],
+        create: impl FnOnce(&vk::ImageCreateInfo<'_>) -> T,
+    ) -> T {
+        let Self {
+            sampled,
+            pixel,
+            extent,
+            layers,
+            usage,
+            families,
+            modifier,
+        } = self;
+        let mut list = vk::VideoProfileListInfoKHR::default().profiles(profiles);
+        let mut info = vk::ImageCreateInfo::default()
+            .push_next(&mut list)
+            .flags(if sampled {
+                vk::ImageCreateFlags::MUTABLE_FORMAT
+            } else {
+                vk::ImageCreateFlags::empty()
+            })
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(pixel)
+            .extent(vk::Extent3D {
+                width: extent.width,
+                height: extent.height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(layers)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(usage);
+
+        if let Some(modifier) = modifier {
+            return with_export_image(info, modifier, create);
+        }
+        if families[0] != families[1] {
+            info = info
+                .sharing_mode(vk::SharingMode::CONCURRENT)
+                .queue_family_indices(&families);
+        }
+        create(&info)
+    }
+}
+
+#[test]
+fn separate_graphics_queues_share_only_internal_images() {
+    let profiles = [vk::VideoProfileInfoKHR::default()];
+    for pixel in [
+        vk::Format::G8_B8R8_2PLANE_420_UNORM,
+        vk::Format::G10X6_B10X6R10X6_2PLANE_420_UNORM_3PACK16,
+    ] {
+        for families in [[3, 3], [3, 7]] {
+            for (sampled, layers, modifier) in [
+                (false, 4, None),
+                (true, 1, None),
+                (true, 1, Some(0)),
+                (true, 1, Some(42)),
+            ] {
+                let usage = if sampled {
+                    vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR | vk::ImageUsageFlags::SAMPLED
+                } else {
+                    vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR
+                };
+                let extent = vk::Extent2D {
+                    width: 1920,
+                    height: 1088,
+                };
+                let spec = DecoderImage {
+                    sampled,
+                    pixel,
+                    extent,
+                    layers,
+                    usage,
+                    families,
+                    modifier,
+                };
+                let status = spec.create(&profiles, |desc| {
+                    assert!(desc.format == pixel);
+                    assert!(desc.image_type == vk::ImageType::TYPE_2D);
+                    assert_eq!(
+                        (desc.extent.width, desc.extent.height, desc.extent.depth),
+                        (1920, 1088, 1)
+                    );
+                    assert_eq!(desc.array_layers, layers);
+                    assert_eq!(desc.mip_levels, 1);
+                    assert!(desc.samples == vk::SampleCountFlags::TYPE_1);
+                    assert!(!desc.p_next.is_null());
+                    if modifier.is_some() {
+                        assert!(desc.usage == vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR);
+                        assert!(desc.flags.is_empty());
+                        assert!(desc.tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT);
+                        assert!(desc.sharing_mode == vk::SharingMode::EXCLUSIVE);
+                        assert_eq!(desc.queue_family_index_count, 0);
+                    } else {
+                        assert!(desc.usage == usage);
+                        assert_eq!(
+                            desc.flags.contains(vk::ImageCreateFlags::MUTABLE_FORMAT),
+                            sampled
+                        );
+                        assert!(desc.tiling == vk::ImageTiling::OPTIMAL);
+                        if families[0] != families[1] {
+                            assert!(desc.sharing_mode == vk::SharingMode::CONCURRENT);
+                            assert_eq!(desc.queue_family_index_count, 2);
+                            // SAFETY: the family indices remain borrowed during create.
+                            assert_eq!(
+                                unsafe {
+                                    std::slice::from_raw_parts(desc.p_queue_family_indices, 2)
+                                },
+                                families
+                            );
+                        } else {
+                            assert!(desc.sharing_mode == vk::SharingMode::EXCLUSIVE);
+                            assert_eq!(desc.queue_family_index_count, 0);
+                        }
+                    }
+                    vk::Result::ERROR_FORMAT_NOT_SUPPORTED
+                });
+                assert!(status == vk::Result::ERROR_FORMAT_NOT_SUPPORTED);
+            }
+        }
+    }
+}
+
+fn allocate_image_memory<T>(
+    requirement: vk::MemoryRequirements,
+    export: Option<vk::Image>,
+    memory_type: impl FnOnce(u32, vk::MemoryPropertyFlags) -> Result<u32>,
+    allocate: impl FnOnce(&vk::MemoryAllocateInfo<'_>) -> std::result::Result<T, vk::Result>,
+) -> Result<T> {
+    let alloc = vk::MemoryAllocateInfo::default()
+        .allocation_size(requirement.size)
+        .memory_type_index(memory_type(
+            requirement.memory_type_bits,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        )?);
+    Ok(match export {
+        Some(image) => with_export_memory(alloc, image, allocate),
+        None => allocate(&alloc),
+    }?)
+}
+
+#[test]
+fn decoder_memory_requires_local_storage_and_propagates_allocation_failure() {
+    let requirement = vk::MemoryRequirements {
+        size: 8192,
+        alignment: 256,
+        memory_type_bits: 0b1010,
+    };
+    for export in [None, Some(vk::Image::null())] {
+        let selected = allocate_image_memory(
+            requirement,
+            export,
+            |bits, flags| {
+                assert_eq!(bits, 0b1010);
+                assert!(flags == vk::MemoryPropertyFlags::DEVICE_LOCAL);
+                Ok(3)
+            },
+            |descriptor| {
+                assert_eq!(descriptor.memory_type_index, 3);
+                assert_eq!(descriptor.allocation_size, 8192);
+                assert_eq!(descriptor.p_next.is_null(), export.is_none());
+                Ok(7)
+            },
+        )
+        .unwrap();
+        assert_eq!(selected, 7);
+        let missing = allocate_image_memory::<()>(
+            requirement,
+            export,
+            |_, _| anyhow::bail!("no local memory"),
+            |_| panic!("allocation without memory type"),
+        );
+        assert_eq!(missing.unwrap_err().to_string(), "no local memory");
+        let rejected = allocate_image_memory::<()>(
+            requirement,
+            export,
+            |_, _| Ok(1),
+            |_| Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY),
+        );
+        assert!(
+            rejected.unwrap_err().downcast_ref::<vk::Result>()
+                == Some(&vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+        );
+    }
+}
+
+// A coincident image remains decoder-owned while it can be referenced.
+// A successful format query alone cannot release that ownership.
+fn dpb_report(
+    flags: vk::VideoDecodeCapabilityFlagsKHR,
+    caps: vk::VideoCapabilityFlagsKHR,
+    pixel: vk::Format,
+    query: impl FnOnce() -> Result<Vec<vk::VideoFormatPropertiesKHR<'static>>>,
+) -> serde_json::Value {
+    let coincide = flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE);
+    let distinct = flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT);
+    let result = coincide.then(query);
+    let formats = result.as_ref().and_then(|r| r.as_ref().ok());
+    let usage =
+        vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR | vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR;
+    let supports = |tiling| {
+        formats.map(|items| {
+            items.iter().any(|f| {
+                f.format == pixel
+                    && f.image_type == vk::ImageType::TYPE_2D
+                    && f.image_usage_flags.contains(usage)
+                    && f.image_tiling == tiling
+            })
+        })
+    };
+    serde_json::json!({"distinct":distinct,"coincide":coincide,
+        "separate_reference_images":caps.contains(vk::VideoCapabilityFlagsKHR::SEPARATE_REFERENCE_IMAGES),
+        "combined_optimal":supports(vk::ImageTiling::OPTIMAL),
+        "combined_drm":supports(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT),
+        "combined_query_failed":result.as_ref().is_some_and(|r|r.is_err()),
+        "combined_vk_result":result.and_then(|r|r.err()).and_then(|e|e.downcast_ref::<vk::Result>().map(|r|r.as_raw())),
+        "coincide_direct":false,"coincide_constraint":"reference_ownership"})
+}
+#[test]
+fn shared_reference_support_is_not_direct_presentation() {
+    let pixel = vk::Format::G8_B8R8_2PLANE_420_UNORM;
+    let same = vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE;
+    let distinct = vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT;
+    let usage =
+        vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR | vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR;
+    let image = vk::VideoFormatPropertiesKHR::default()
+        .format(pixel)
+        .image_type(vk::ImageType::TYPE_2D)
+        .image_usage_flags(usage);
+    let info = dpb_report(same, Default::default(), pixel, || {
+        Ok(vec![image.image_tiling(vk::ImageTiling::OPTIMAL)])
+    });
+    assert_eq!(info["coincide"], true);
+    assert_eq!(info["distinct"], false);
+    assert_eq!(info["combined_optimal"], true);
+    assert_eq!(info["combined_drm"], false);
+    let both = dpb_report(
+        same | distinct,
+        vk::VideoCapabilityFlagsKHR::SEPARATE_REFERENCE_IMAGES,
+        pixel,
+        || {
+            Ok(vec![
+                image.image_tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT),
+            ])
+        },
+    );
+    assert_eq!(both["combined_drm"], true);
+    assert_eq!(both["separate_reference_images"], true);
+    assert_eq!(both["coincide_direct"], false);
+    let missing = dpb_report(distinct, Default::default(), pixel, || panic!());
+    assert!(missing["combined_drm"].is_null());
+    let error = dpb_report(same, Default::default(), pixel, || {
+        Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED.into())
+    });
+    assert_eq!(error["combined_query_failed"], true);
+    assert!(error["combined_optimal"].is_null());
+    assert_eq!(
+        error["combined_vk_result"],
+        vk::Result::ERROR_FORMAT_NOT_SUPPORTED.as_raw()
+    );
+    for (flags, stage) in [
+        (same, "distinct_unavailable"),
+        (distinct, "video_layout_unavailable"),
+    ] {
+        let error = validate_export(flags, pixel, || Ok(vec![])).unwrap_err();
+        assert_eq!(super::direct::failure(&error)["stage"], stage);
+    }
+    let error = validate_export(distinct, pixel, || anyhow::bail!("private details")).unwrap_err();
+    let data = super::direct::failure(&error);
+    assert_eq!(data["stage"], "video_format_query");
+    assert!(!data.to_string().contains("private"));
 }

@@ -83,12 +83,18 @@ pub enum Page {
 }
 pub const NAVIGATION: [(Page, &str); 2] = [(Page::Hosts, "Hosts"), (Page::Settings, "Settings")];
 pub const INPUTS: [&str; 3] = ["Off", "HID absolute", "HID relative"];
-pub const DISPLAYS: [&str; 3] = ["Automatic", "Virtual stream size", "Physical"];
+pub const DISPLAYS: [&str; 5] = [
+    "Automatic",
+    "Virtual stream size",
+    "Physical",
+    "Two virtual displays",
+    "Three virtual displays",
+];
 pub fn display_mode(index: usize) -> Option<u8> {
-    [0, 2, 3].get(index).copied()
+    [0, 2, 3, 4, 5].get(index).copied()
 }
 pub fn display_label(mode: u8) -> &'static str {
-    [0, 2, 3]
+    [0, 2, 3, 4, 5]
         .iter()
         .position(|v| *v == mode)
         .map_or("Automatic", |i| DISPLAYS[i])
@@ -116,7 +122,7 @@ pub fn gpu_choices(
     (choices, selected)
 }
 pub const DECODER_GPU: &str = "Decoder GPU · applies on next connection";
-pub const ROUTES: [&str; 4] = network::Route::LABELS;
+pub const ROUTES: &[&str] = network::Route::LABELS;
 pub const RESOLUTIONS: [&str; 5] = [
     "1280 × 720",
     "1920 × 1080",
@@ -218,6 +224,11 @@ fn compute_adapter_labels_match_the_device() {
     assert_eq!(compute_adapter_index([(0x10de, true)]), None);
 }
 impl VideoDraft {
+    pub fn direct_surface_candidate(&self) -> bool {
+        !self.evohevc
+            && (!self.full_chroma || (cfg!(target_os = "linux") && !self.hdr && !self.ten_bit))
+    }
+
     pub fn bitrate_label(&self) -> &'static str {
         if self.evohevc {
             "Budget (Mbps)"
@@ -338,6 +349,7 @@ impl VideoDraft {
     }
 }
 pub struct Editor {
+    pub zero_copy: bool,
     pub decoder: Option<crate::connection_settings::GpuPreference>,
     pub local_gpus: Vec<crate::connection_settings::GpuPreference>,
     pub controls: crate::session_controls::Controls,
@@ -355,6 +367,7 @@ pub struct Editor {
 impl Editor {
     pub fn new(book: &Book) -> Self {
         Self {
+            zero_copy: book.zero_copy,
             decoder: book.decoder.clone(),
             local_gpus: Vec::new(),
             controls: book.controls,
@@ -397,6 +410,7 @@ impl Editor {
         protect: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
     ) -> Result<Book> {
         let mut next = book.clone();
+        next.zero_copy = self.zero_copy && self.video.direct_surface_candidate();
         next.decoder = self.decoder.clone();
         next.video = self.video.video()?;
         next.slice_rows = self.slice_rows;
@@ -485,6 +499,19 @@ pub fn overlay_size(expanded: bool) -> (f32, f32) {
     )
 }
 #[test]
+fn direct_surfaces_exclude_conversion_and_unsupported_profiles() {
+    let mut draft = VideoDraft::from_video(Default::default());
+    for codec in ["AV1", "H.264", EVOHEVC, "HEVC"] {
+        draft.select_codec(codec);
+        assert_eq!(draft.direct_surface_candidate(), codec != EVOHEVC);
+    }
+    // Both eligible bit depths are checked on actual surfaces in direct_output.
+    draft.full_chroma = true;
+    assert_eq!(draft.direct_surface_candidate(), cfg!(target_os = "linux"));
+    draft.ten_bit = true;
+    assert!(!draft.direct_surface_candidate());
+}
+#[test]
 fn compute_is_an_explicit_profile_and_never_changes_regular_hevc() {
     let mut draft = VideoDraft::from_video(Default::default());
     draft.select_resolution(RESOLUTIONS[4]).unwrap();
@@ -517,14 +544,77 @@ fn compute_is_an_explicit_profile_and_never_changes_regular_hevc() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    // Each bit represents a stored request, before the GUI normalizes conflicts.
+    // 1 = explicit 10-bit, 2 = HDR, 4 = full chroma, 8 = direct presentation.
+    // These are policy tests. Actual surface support is checked at stream start.
+    #[test]
+    fn desktop_video_switch_matrix() {
+        let book = Book::default();
+        for (codec, accepted, direct) in [
+            ("H.264", &[0u8][..], &[0u8][..]),
+            ("HEVC", &[0, 1, 2, 3, 4, 5, 6, 7][..], &[0, 1, 2, 3][..]),
+            ("AV1", &[0, 1, 2, 3][..], &[0, 1, 2, 3][..]),
+            (EVOHEVC, &[0][..], &[][..]),
+        ] {
+            for mask in 0u8..16 {
+                let mut edit = Editor::new(&book);
+                edit.video.select_codec(codec);
+                assert_eq!(edit.video.codec_label(), codec);
+                edit.video.width = "1920".into();
+                edit.video.height = "1080".into();
+                edit.video.ten_bit = mask & 1 != 0;
+                edit.video.hdr = mask & 2 != 0;
+                edit.video.full_chroma = mask & 4 != 0;
+                edit.zero_copy = mask & 8 != 0;
+                let saved = edit.settings(&book, |_| panic!("no credentials in fixture"));
+                let flags = mask & 7;
+                assert_eq!(
+                    saved.is_ok(),
+                    accepted.contains(&flags),
+                    "{codec} {mask:04b}"
+                );
+                if let Ok(saved) = saved {
+                    let restored = Editor::new(&saved);
+                    assert_eq!(restored.video.codec_label(), codec);
+                    assert_eq!(saved.video.is_10bit(), flags & 3 != 0);
+                    let video = restored.video.video().unwrap();
+                    let depth = if flags & 3 != 0 { 10 } else { 8 };
+                    let chroma = if flags & 4 != 0 { 3 } else { 1 };
+                    assert!(video.matches_samples(depth, chroma));
+                    assert!(!video.matches_samples(18 - depth, chroma));
+                    assert!(!video.matches_samples(depth, 4 - chroma));
+                    assert_eq!(restored.video.hdr, flags & 2 != 0);
+                    assert_eq!(restored.video.ten_bit, flags & 1 != 0);
+                    assert_eq!(restored.video.full_chroma, flags & 4 != 0);
+                    assert_eq!(
+                        restored.zero_copy,
+                        mask & 8 != 0
+                            && (direct.contains(&flags)
+                                || (cfg!(target_os = "linux") && codec == "HEVC" && flags == 4)),
+                        "{codec} {mask:04b}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn display_choices_keep_stable_ids_without_a_fixed_720p_mode() {
-        assert_eq!(DISPLAYS, ["Automatic", "Virtual stream size", "Physical"]);
-        for (index, mode) in [0, 2, 3].into_iter().enumerate() {
+        assert_eq!(
+            DISPLAYS,
+            [
+                "Automatic",
+                "Virtual stream size",
+                "Physical",
+                "Two virtual displays",
+                "Three virtual displays"
+            ]
+        );
+        for (index, mode) in [0, 2, 3, 4, 5].into_iter().enumerate() {
             assert_eq!(display_mode(index), Some(mode));
             assert_eq!(display_label(mode), DISPLAYS[index]);
         }
-        assert_eq!(display_mode(3), None);
+        assert_eq!(display_mode(5), None);
         assert_eq!(display_label(255), "Automatic");
         assert_eq!(INPUTS, ["Off", "HID absolute", "HID relative"]);
     }

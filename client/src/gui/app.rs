@@ -103,6 +103,7 @@ pub enum Message {
     Audio(bool),
     Display(String),
     Route(String),
+    Tailcat(bool),
     PortMapping(bool),
     #[cfg(target_os = "linux")]
     ScanSupport(network::ScanSupport),
@@ -137,6 +138,7 @@ pub enum Message {
     DefaultAudio(bool),
     Hdr(bool),
     TenBit(bool),
+    ZeroCopy(bool),
     FullChroma(bool),
     VideoCodec(String),
     DefaultCodec(String),
@@ -500,6 +502,11 @@ impl App {
             slice_rows: self.book.slice_rows,
         };
         settings.validate()?;
+        anyhow::ensure!(
+            !self.book.zero_copy
+                || desktop::VideoDraft::from_video(settings.video).direct_surface_candidate(),
+            crate::presentation::ZERO_COPY_UNAVAILABLE
+        );
         if settings.video.evohevc {
             anyhow::ensure!(
                 settings
@@ -525,13 +532,14 @@ impl App {
         }
         self.throughput = None;
         self.edit.error = None;
+        let zero_copy = self.book.zero_copy;
         let decoder = self.book.decoder.clone();
         let network = self.book.network.clone();
         let turn = self.turn.clone();
         Ok(Task::perform(
             async move {
                 let result = tokio::task::spawn_blocking(move || {
-                    platform::Session::start(settings, network, turn, decoder)
+                    platform::Session::start(settings, network, turn, decoder, zero_copy)
                 })
                 .await
                 .map_err(|e| e.to_string())
@@ -540,6 +548,10 @@ impl App {
             },
             Message::Started,
         ))
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn secondary(&self, id: window::Id) -> Option<&Arc<platform::Window>> {
+        self.active.as_ref()?.secondary(id)
     }
     fn tick(&mut self) -> Task<Message> {
         if self
@@ -590,6 +602,8 @@ impl App {
                 }
             }
             if let Some(result) = active.finished() {
+                #[cfg(target_os = "linux")]
+                let children = Task::batch(active.ids().map(window::close));
                 self.active = None;
                 #[cfg(target_os = "linux")]
                 {
@@ -608,7 +622,11 @@ impl App {
                     [self.overlay.take(), self.flyout.take()]
                         .into_iter()
                         .flatten()
-                        .map(window::close),
+                        .map(window::close)
+                        .chain([
+                            #[cfg(target_os = "linux")]
+                            children,
+                        ]),
                 );
             }
         }
@@ -618,18 +636,44 @@ impl App {
             }
             return Task::none();
         };
+        let regions = if self.stats {
+            super::regions::refresh(&_active.window.panel)
+        } else {
+            Task::none()
+        };
         #[cfg(target_os = "linux")]
-        return self.resize_overlay();
+        {
+            let session = self.active.as_mut().unwrap();
+            let mut opening = Vec::new();
+            let mut closing = Vec::new();
+            if let Err(e) = session.reconcile(
+                || {
+                    let (id, task) = window::open(stream_settings());
+                    opening.push(task.map(Message::Opened));
+                    id
+                },
+                |id| closing.push(window::close(id)),
+            ) {
+                self.error(e);
+            }
+            return Task::batch(
+                opening
+                    .into_iter()
+                    .chain(closing)
+                    .chain([self.resize_overlay(), regions]),
+            );
+        }
         #[cfg(windows)]
         {
             platform::track(&_active.window, self.overlay_handle, self.flyout_handle);
-            Task::none()
+            regions
         }
     }
     pub fn update(&mut self, message: Message) -> Task<Message> {
         if matches!(
             &message,
             Message::Route(_)
+                | Message::Tailcat(_)
                 | Message::PortMapping(_)
                 | Message::Turn(_)
                 | Message::KeyId(_)
@@ -648,6 +692,7 @@ impl App {
                 | Message::DefaultAudio(_)
                 | Message::Hdr(_)
                 | Message::TenBit(_)
+                | Message::ZeroCopy(_)
                 | Message::FullChroma(_)
                 | Message::VideoCodec(_)
                 | Message::DefaultCodec(_)
@@ -664,25 +709,10 @@ impl App {
                     active.window.set_controls(controls);
                 }
             }
-            Message::TenBit(on) => {
-                self.edit.video.ten_bit = on;
-                if on {
-                    self.edit.video.full_chroma = false;
-                }
-            }
-            Message::Hdr(on) => {
-                self.edit.video.hdr = on;
-                if on {
-                    self.edit.video.full_chroma = false;
-                }
-            }
-            Message::FullChroma(on) => {
-                self.edit.video.full_chroma = on;
-                if on {
-                    self.edit.video.hdr = false;
-                    self.edit.video.ten_bit = false;
-                }
-            }
+            Message::TenBit(on) => self.edit.video.ten_bit = on,
+            Message::Hdr(on) => self.edit.video.hdr = on,
+            Message::ZeroCopy(on) => self.edit.zero_copy = on,
+            Message::FullChroma(on) => self.edit.video.full_chroma = on,
             Message::VideoCodec(value) => self.edit.video.select_codec(&value),
             Message::DefaultCodec(value) => {
                 if let Some(i) = evoparseq_core::audio::Codec::LABELS
@@ -900,9 +930,9 @@ impl App {
             #[cfg(any(windows, test))]
             Message::Ignore => {}
             #[cfg(target_os = "linux")]
-            Message::Opened(id) if self.overlay == Some(id) => {
+            Message::Opened(id) if self.overlay == Some(id) || self.secondary(id).is_some() => {
                 if let Some(active) = &self.active {
-                    let stream = active.window.clone();
+                    let stream = self.secondary(id).unwrap_or(&active.window).clone();
                     return Task::batch([
                         window::run(id, move |w| stream.attach(w)).map(|_| Message::Tick),
                         window::size(id).map(move |size| Message::Resized(id, size)),
@@ -947,6 +977,14 @@ impl App {
             }
             #[cfg(target_os = "linux")]
             Message::Close(id) if self.overlay == Some(id) => self.disconnect(),
+            #[cfg(target_os = "linux")]
+            Message::Close(id) if self.secondary(id).is_some() => {
+                if let Some(active) = &self.active {
+                    if let Some(w) = active.secondary(id) {
+                        active.reduce(w.index);
+                    }
+                }
+            }
             Message::Close(id)
                 if id != self.main && self.overlay != Some(id) && self.flyout != Some(id) => {}
             Message::Close(id) => {
@@ -979,6 +1017,13 @@ impl App {
             Message::MoveWindow(id) => return window::drag(id),
             #[cfg(target_os = "linux")]
             Message::StreamScale(id, scale) => {
+                if let Some(child) = self.secondary(id) {
+                    if scale.is_finite() && scale > 0. {
+                        child.layout.lock().unwrap().scale = scale;
+                        child.wake.notify_one();
+                    }
+                    return Task::none();
+                }
                 if self.overlay == Some(id) && scale.is_finite() && scale > 0. {
                     self.layout.scale = scale;
                     return self.resize_overlay();
@@ -986,6 +1031,15 @@ impl App {
             }
             #[cfg(target_os = "linux")]
             Message::Resized(id, size) => {
+                if let Some(child) = self.secondary(id) {
+                    if size.width > 0. && size.height > 0. {
+                        child.layout.lock().unwrap().size = size;
+                        child.wake.notify_one();
+                        return window::scale_factor(id)
+                            .map(move |scale| Message::StreamScale(id, scale));
+                    }
+                    return Task::none();
+                }
                 if self.overlay == Some(id) && size.width > 0. && size.height > 0. {
                     self.layout.size = size;
                     return Task::batch([
@@ -1254,15 +1308,30 @@ impl App {
                         .as_ref()
                         .is_some_and(|s| s.permissions[2])
                     {
-                        if let Some(mode) = desktop::DISPLAYS.iter().position(|s| *s == label) {
+                        if let Some(mode) = desktop::DISPLAYS[..if p
+                            .multiple_displays
+                            .load(std::sync::atomic::Ordering::Acquire)
+                        {
+                            5
+                        } else {
+                            3
+                        }]
+                            .iter()
+                            .position(|s| *s == label)
+                        {
                             p.change(|s| s.display = desktop::display_mode(mode).unwrap())
                         }
                     }
                 }
             }
-            Message::Route(label) => {
+            Message::Tailcat(on) => {
                 if !self.busy() {
-                    if let Some(i) = desktop::ROUTES.iter().position(|s| *s == label) {
+                    self.edit.network.use_tailcat(on);
+                }
+            }
+            Message::Route(label) => {
+                if !self.busy() && !self.edit.network.route.tailcat() {
+                    if let Some(i) = desktop::ROUTES[..4].iter().position(|s| *s == label) {
                         self.edit.network.route = network::Route::from_index(i).unwrap()
                     }
                 }
@@ -1587,6 +1656,7 @@ mod tests {
             Message::DefaultInput("HID absolute".into()),
             Message::DefaultAudio(true),
             Message::VideoCodec("HEVC".into()),
+            Message::ZeroCopy(true),
             Message::FullChroma(true),
             Message::TenBit(true),
             Message::Hdr(true),
@@ -1599,6 +1669,7 @@ mod tests {
             let _ = app.update(event);
         }
         let saved = Book::load(&app.path).unwrap();
+        assert!(saved.zero_copy);
         assert_eq!(saved.decoder.as_ref(), Some(&local));
         assert_eq!(saved.hosts[0].encoder.as_ref(), Some(&gpu));
         assert_eq!(saved.defaults.display, 2);

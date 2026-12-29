@@ -12,6 +12,7 @@ mod platform;
 #[cfg(target_os = "linux")]
 #[path = "../../../linux/src/platform.rs"]
 pub(crate) mod platform;
+mod regions;
 mod style;
 #[cfg(windows)]
 pub mod video_window;

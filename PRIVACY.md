@@ -78,3 +78,20 @@ are public. For a privacy question about information you shared with the
 project, contact the [project maintainer](https://github.com/vampywiz17)
 through the contact information on the maintainer profile. You can also open
 an issue requesting a private response without posting personal information.
+
+### Optional Tailcat fallback
+
+Use Tailcat is off by default. When enabled the desktop client tries direct
+ICE first and then Tailcat, skipping Cloudflare TURN. Only a paired client
+can request a temporary UDP listener. Its capability is sent inside encrypted
+Nostr signaling. The isolated Windows host helper passes encrypted DTLS
+datagrams through anonymous pipes. The portable Windows client includes the
+official runtime and verifies its cached DLL before loading it on demand.
+Both peers contact Tailcat's default DERP infrastructure, which can observe
+network addresses, timing and traffic volume. No Tailcat keys are saved.
+Discovery samples contain no endpoint addresses in the application log.
+Two consecutive direct samples allow the configured stream ceiling.
+DERP, unknown or expired evidence limits outgoing DTLS datagrams to 10 Mbps
+combined (9.5 Mbps host, 0.5 Mbps client). A route change may temporarily
+exceed this limit between probes. Lower-layer encapsulation and Tailcat
+control traffic are outside this meter.

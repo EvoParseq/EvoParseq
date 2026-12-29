@@ -131,7 +131,8 @@ impl Cursor {
             return;
         };
         let panel = &s.window.panel;
-        let input = panel.state().input;
+        let state = panel.state();
+        let input = state.input;
         let (embedded, code, hint, rev) = panel
             .stats
             .lock()
@@ -139,7 +140,7 @@ impl Cursor {
             .as_ref()
             .map(|v| {
                 (
-                    v.cursor_embedded == Some(true),
+                    crate::session_controls::suppress_local_cursor(&state, v),
                     v.cursor,
                     v.cursor_shape,
                     v.cursor_revision,

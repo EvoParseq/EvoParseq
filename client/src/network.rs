@@ -19,16 +19,27 @@ pub enum Route {
     TurnUdp,
     TurnTcp,
     TurnTls,
+    #[serde(alias = "automatic-tailcat", alias = "tailcat-only")]
+    DirectThenTailcat,
 }
 impl Route {
-    pub const LABELS: [&'static str; 4] = [
+    pub const LABELS: &'static [&'static str] = &[
         "Automatic (direct preferred)",
         "TURN: UDP",
         "TURN: TCP",
         "TURN: TLS",
+        "Direct + Tailcat",
     ];
+    pub fn tailcat(self) -> bool {
+        self == Self::DirectThenTailcat
+    }
+    pub fn automatic(self) -> bool {
+        matches!(self, Self::Automatic | Self::DirectThenTailcat)
+    }
     pub fn explanation(self) -> &'static str {
-        if self == Self::Automatic {
+        if self.tailcat() {
+            "Direct first, then Tailcat. Cloudflare TURN is skipped. DERP and unknown paths are limited to 10 Mbps."
+        } else if self == Self::Automatic {
             "Direct preferred on LAN, VPN and Internet; optional Cloudflare TURN fallback."
         } else {
             "TURN-only mode: direct connections are skipped, including over a VPN."
@@ -40,6 +51,7 @@ impl Route {
             1 => Ok(Self::TurnUdp),
             2 => Ok(Self::TurnTcp),
             3 => Ok(Self::TurnTls),
+            4 => Ok(Self::DirectThenTailcat),
             _ => bail!("Select a valid connection route"),
         }
     }
@@ -49,6 +61,7 @@ impl Route {
             Self::TurnUdp => 1,
             Self::TurnTcp => 2,
             Self::TurnTls => 3,
+            Self::DirectThenTailcat => 4,
         }
     }
     pub fn mode(self) -> &'static str {
@@ -57,12 +70,15 @@ impl Route {
             Self::TurnUdp => "turn-udp",
             Self::TurnTcp => "turn-tcp",
             Self::TurnTls => "turn-tls",
+            Self::DirectThenTailcat => "direct-then-tailcat",
         }
     }
 }
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub previous_route: Option<Route>,
     pub route: Route,
     pub enabled: bool,
     pub port_mapping: bool,
@@ -81,6 +97,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            previous_route: None,
             route: Route::Automatic,
             enabled: false,
             port_mapping: false,
@@ -98,6 +115,9 @@ impl Default for Settings {
     }
 }
 impl Settings {
+    pub fn turn_active(&self) -> bool {
+        self.enabled && !self.route.tailcat()
+    }
     pub fn invalidates_cache(&self, old: &Self) -> bool {
         self.turn_key_id != old.turn_key_id
             || self.protected_api_token != old.protected_api_token
@@ -110,10 +130,10 @@ impl Settings {
             "Cloudflare settings exceed limits"
         );
         ensure!(
-            self.route == Route::Automatic || self.enabled,
+            self.route.automatic() || self.enabled,
             "TURN-only mode requires Cloudflare TURN to be enabled"
         );
-        if self.enabled {
+        if self.turn_active() {
             ensure!(
                 !self.turn_key_id.is_empty()
                     && self
@@ -139,6 +159,7 @@ impl Settings {
         protect: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
     ) -> Result<Self> {
         let mut next = Self {
+            previous_route: draft.route.tailcat().then_some(draft.normal),
             route: draft.route,
             enabled: draft.enabled,
             port_mapping: draft.port_mapping,
@@ -174,6 +195,7 @@ impl Settings {
     }
 }
 pub struct Draft {
+    normal: Route,
     pub route: Route,
     pub enabled: bool,
     pub port_mapping: bool,
@@ -190,8 +212,25 @@ pub struct Draft {
     pub forget: bool,
 }
 impl Draft {
+    pub fn use_tailcat(&mut self, active: bool) {
+        if active && !self.route.tailcat() {
+            self.normal = self.route;
+            self.route = Route::DirectThenTailcat;
+        }
+        if !active && self.route.tailcat() {
+            self.route = self.normal;
+        }
+    }
     pub fn new(settings: &Settings) -> Self {
         Self {
+            normal: if settings.route.tailcat() {
+                settings
+                    .previous_route
+                    .filter(|r| !r.tailcat())
+                    .unwrap_or_default()
+            } else {
+                settings.route
+            },
             route: settings.route,
             enabled: settings.enabled,
             port_mapping: settings.port_mapping,
@@ -332,7 +371,9 @@ fn carrier_url(attempt: Attempt) -> Result<&'static str> {
         Attempt::TurnUdp => Ok("turn:turn.cloudflare.com:3478?transport=udp"),
         Attempt::TurnTcp => Ok("turn:turn.cloudflare.com:3478?transport=tcp"),
         Attempt::TurnTls => Ok("turns:turn.cloudflare.com:443?transport=tcp"),
-        Attempt::Direct => bail!("Direct connections do not request TURN credentials"),
+        Attempt::Direct | Attempt::Tailcat => {
+            bail!("Direct connections do not request TURN credentials")
+        }
     }
 }
 fn parse(raw: &[u8], url: &str, expires: u64, now: u64) -> Result<(Turn, Vec<String>)> {
@@ -384,15 +425,15 @@ fn parse(raw: &[u8], url: &str, expires: u64, now: u64) -> Result<(Turn, Vec<Str
 }
 impl TurnProvider for Provider {
     fn port_mapping(&self) -> bool {
-        self.settings.route == Route::Automatic && self.settings.port_mapping
+        self.settings.route.automatic() && self.settings.port_mapping
     }
     fn available(&self) -> bool {
-        self.settings.enabled
+        self.settings.turn_active()
     }
     async fn credentials(&mut self, attempt: Attempt) -> Result<Turn> {
         self.settings.validate()?;
         ensure!(
-            self.settings.enabled,
+            self.settings.turn_active(),
             "Configure Cloudflare TURN in Settings / Network"
         );
         let url = carrier_url(attempt)?;
@@ -591,10 +632,32 @@ mod tests {
         server.abort();
     }
     #[test]
+    fn tailcat_suspends_turn_without_forgetting_settings() {
+        let mut d = Draft::new(&Settings::default());
+        d.route = Route::TurnTcp;
+        d.enabled = true;
+        d.use_tailcat(true);
+        assert!(d.route == Route::DirectThenTailcat);
+        let saved = Settings::default().updated(d, |_| unreachable!()).unwrap();
+        let data = serde_json::to_string(&saved).unwrap();
+        let saved: Settings = serde_json::from_str(&data).unwrap();
+        let mut d = Draft::new(&saved);
+        assert!(d.route.tailcat() && !saved.turn_active());
+        d.use_tailcat(false);
+        assert!(d.route == Route::TurnTcp && d.enabled);
+        let s = Settings {
+            enabled: true,
+            route: Route::DirectThenTailcat,
+            ..Settings::default()
+        };
+        assert!(!s.turn_active());
+        s.validate().unwrap();
+    }
+    #[test]
     fn modes_secrets_and_lifetime_are_validated_without_profiles() {
         let empty = Settings::default();
         empty.validate().unwrap();
-        for i in 0..4 {
+        for i in 0..Route::LABELS.len() {
             let route = Route::from_index(i).unwrap();
             assert_eq!(
                 route.explanation().contains("skipped"),
@@ -603,7 +666,18 @@ mod tests {
             assert_eq!(route.index(), i);
             assert!(!route.mode().is_empty());
         }
-        assert!(Route::from_index(4).is_err());
+        assert!(Route::from_index(Route::LABELS.len()).is_err());
+        assert!(Route::from_index(5).is_err());
+        let migrated: Settings = serde_json::from_str(r#"{"route":"tailcat-only"}"#).unwrap();
+        assert_eq!(migrated.route.mode(), "direct-then-tailcat");
+        assert!(!serde_json::to_string(&migrated)
+            .unwrap()
+            .contains("tailcat-only"));
+        let cfg: evoparseq_core::config::Settings = serde_json::from_value(
+            serde_json::json!({"identity":"unused","peer":"unused","route":"tailcat-only"}),
+        )
+        .unwrap();
+        assert!(cfg.mode().is_err());
         for route in [Route::TurnUdp, Route::TurnTcp, Route::TurnTls] {
             let mut next = empty.clone();
             next.route = route;

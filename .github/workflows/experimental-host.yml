@@ -73,6 +73,10 @@ jobs:
           '### NAT coordination' >> $env:GITHUB_STEP_SUMMARY
           'MODEL measures synthetic mapping and timing overlap, not Internet success. LOOPBACK measures real local ICE and DTLS.' >> $env:GITHUB_STEP_SUMMARY
           $metrics | ForEach-Object { "- $_" >> $env:GITHUB_STEP_SUMMARY }
+      - name: Build pinned Tailcat C ABI
+        shell: bash
+        run: |
+          bash scripts/build-tailcat.sh
       - name: Package and exercise Windows installer lifecycle
         shell: pwsh
         env:
@@ -82,6 +86,17 @@ jobs:
           git rev-parse HEAD | Set-Content host/SOURCE.txt -Encoding utf8
           if ($LASTEXITCODE -ne 0) { throw 'Host source revision lookup failed' }
           ./ci-tests/host-installer.ps1 -BuildNumber ([int]$env:INSTALLER_BUILD_NUMBER)
+      - name: Verify Windows compatibility for Tailcat
+        shell: pwsh
+        run: |
+          $mt = Get-ChildItem "${env:ProgramFiles(x86)}/Windows Kits/10/bin/*/x64/mt.exe" | Sort-Object FullName | Select-Object -Last 1
+          $out = Join-Path $env:RUNNER_TEMP 'desktop.manifest'
+          & $mt.FullName -nologo "-inputresource:host/target/x86_64-pc-windows-msvc/release/evoparseq-host.exe;#1" "-out:$out"
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot extract application manifest' }
+          [xml]$manifest = Get-Content -Raw -LiteralPath $out
+          if ($manifest.assembly.compatibility.application.supportedOS.Id -notcontains '{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}') {
+            throw 'Windows 10/11 compatibility declaration missing'
+          }
       - name: Prepare isolated native release package
         shell: pwsh
         run: ./scripts/package-next.ps1 -Component Host
@@ -91,6 +106,7 @@ jobs:
           path: |
             host/target/x86_64-pc-windows-msvc/release/evoparseq-host.exe
             host/target/x86_64-pc-windows-msvc/release/evoparseq-host-tray.exe
+            libtailcat.dll
             host/EvoParseqHost-win64.msi
             dist/next-release/*
             host/SOURCE.txt

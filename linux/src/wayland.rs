@@ -1,4 +1,6 @@
 //! Native Wayland video window. Iced owns the desktop and all controls.
+#[path = "wayland_hdr.rs"]
+pub(crate) mod hdr;
 use crate::gui::platform::Window;
 use anyhow::{Result, ensure};
 use evoparseq_core::control::{ABSOLUTE, RELATIVE};
@@ -89,7 +91,9 @@ impl Parent {
         })
     }
 }
+type OriginalGeometry = ((u32, u32), [i32; 4], i32);
 pub struct Native {
+    original: Option<OriginalGeometry>,
     pub connection: Connection,
     pub handles: Arc<Handles>,
     pub source: (u32, u32),
@@ -352,8 +356,11 @@ impl Native {
         });
         let shortcuts =
             crate::wayland_keys::Shortcuts::new(connection.clone(), state.target.clone()).ok();
-        crate::clipboard::attach(&state.window, &connection);
+        if state.window.index == 0 {
+            crate::clipboard::attach(&state.window, &connection);
+        }
         Ok(Self {
+            original: None,
             presentation,
             idle,
             inhibitor: None,
@@ -403,6 +410,58 @@ impl Native {
                 Some(manager.create_inhibitor(&self.state.target, &self.queue.handle(), ()));
         }
     }
+    pub(super) fn can_attach(&self) -> bool {
+        self.child.is_some() && self.viewport.is_some()
+    }
+    fn update_original(&mut self, source: (u32, u32)) -> Result<bool> {
+        let layout = self
+            .state
+            .layout
+            .ok_or_else(|| anyhow::anyhow!("missing video layout"))?;
+        let [l, t, r, b] = (crate::viewport::Viewport {
+            source,
+            client: layout.video_size(),
+        })
+        .rect()
+        .ok_or_else(|| anyhow::anyhow!("empty display"))?;
+        let geometry = (source, [l, t, r, b], layout.caption() as i32);
+        if self.original != Some(geometry) {
+            let viewport = self.viewport.as_ref().unwrap();
+            viewport.set_source(0., 0., source.0 as f64, source.1 as f64);
+            viewport.set_destination(r - l, b - t);
+            self.child.as_ref().unwrap().set_position(l, t + geometry.2);
+            self.state.target.commit();
+            self.original = Some(geometry);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    pub(super) fn attach_original(&mut self, buffer: &wl_buffer::WlBuffer) -> Result<()> {
+        self.update_original(self.source)?;
+        self.before_present(crate::event_log::enabled());
+        let surface = &self.handles.surface;
+        surface.attach(Some(buffer), 0, 0);
+        surface.damage(0, 0, i32::MAX, i32::MAX);
+        surface.commit();
+
+        Ok(())
+    }
+    pub(super) fn restore_rendering(&mut self) {
+        if self.original.is_some()
+            && let Some(layout) = self.state.layout
+        {
+            let vp = self.viewport.as_ref().unwrap();
+            vp.set_source(-1., -1., -1., -1.);
+            let (w, h) = layout.video_size();
+            vp.set_destination(w as i32, h as i32);
+            self.child
+                .as_ref()
+                .unwrap()
+                .set_position(0, layout.caption() as i32);
+            self.state.target.commit();
+            self.original = None;
+        }
+    }
     pub fn buffer_size(&self) -> (u32, u32) {
         if self.viewport.is_some()
             && let Some(l) = self.state.layout
@@ -414,22 +473,32 @@ impl Native {
     }
     pub fn dispatch(&mut self) -> Result<()> {
         self.state.source = self.source;
-        if let Some(child) = &self.child {
+        if self.child.is_some() {
             let l = *self.state.window.layout.lock().unwrap();
             self.state.layout = Some(l);
             let size = l.video_size();
-            if self.state.size != size {
+            // Resize the attached buffer even if a static desktop sends no new frame.
+            if let Some((source, ..)) = self.original
+                && (self.state.size != size || self.fullscreen != l.fullscreen)
+                && self.update_original(source)?
+            {
+                self.handles.surface.commit();
+            }
+            if self.state.size != size && self.original.is_none() {
                 if let Some(viewport) = &self.viewport {
                     viewport.set_destination(size.0 as i32, size.1 as i32);
                     self.handles.surface.commit();
                 }
-                self.state.size = size;
             }
-            if self.fullscreen != l.fullscreen {
+            self.state.size = size;
+            if self.fullscreen != l.fullscreen
+                && self.original.is_none()
+                && let Some(child) = &self.child
+            {
                 child.set_position(0, l.caption() as i32);
                 self.state.target.commit();
-                self.fullscreen = l.fullscreen;
             }
+            self.fullscreen = l.fullscreen;
         }
         self.queue.dispatch_pending(&mut self.state)?;
         self.state
@@ -462,6 +531,7 @@ impl Native {
         }
         let want = self.state.focused && window.panel.state().input == RELATIVE;
         let confine = self.state.focused
+            && window.count() == 1
             && window.controls().capture.mouse()
             && window.panel.state().input == ABSOLUTE;
         if !confine && let Some(bound) = self.state.confinement.take() {
@@ -812,12 +882,80 @@ fn absolute(
         drag,
     )
 }
+// During an implicit Wayland grab, motion remains relative to the original
+// surface. Continue in virtual desktop coordinates past the viewport edges.
+fn desktop_point(
+    view: crate::viewport::Viewport,
+    x: f64,
+    y: f64,
+    index: usize,
+    count: usize,
+    drag: bool,
+) -> Option<(u16, u16)> {
+    if index >= count {
+        return None;
+    }
+    let (index, x) = if drag && count > 1 {
+        let [l, _, r, _] = view.rect()?;
+        let width = f64::from((r - l).max(1));
+        let offset = ((x - f64::from(l)) / width)
+            .floor()
+            .clamp(-(index as f64), (count - index - 1) as f64);
+        (
+            (index as isize + offset as isize) as usize,
+            x - offset * width,
+        )
+    } else {
+        (index, x)
+    };
+    let (x, y) = absolute(view.source, view.client, x, y, drag)?;
+    Some((evoparseq_core::control::desktop_x(x, index, count), y))
+}
+#[test]
+fn desktop_grab_continues_across_adjacent_outputs() {
+    let point = |i, x, d| {
+        desktop_point(
+            crate::viewport::Viewport {
+                source: (100, 100),
+                client: (100, 100),
+            },
+            x,
+            50.,
+            i,
+            3,
+            d,
+        )
+    };
+    assert_eq!(point(0, 100., true), point(1, 0., false));
+    assert_eq!(point(2, -1., true), point(1, 99., false));
+    assert_eq!(point(2, 500., true).unwrap().0, u16::MAX);
+    assert_eq!(point(0, -100., true).unwrap().0, 1);
+    assert_eq!(point(1, 100., false), None);
+    assert_eq!(point(3, 10., false), None);
+}
 // Re-evaluate the last surface position for clicks after a focus or mode reset.
 // A drag may finish at the boundary, but a new press in a bar stays local.
 fn pointer_target(s: &State, input: u8, buttons: u8) -> (bool, Option<(u16, u16)>) {
     let Some((x, y)) = s.position else {
         return (true, None);
     };
+    let count = s.window.count();
+    if input == ABSOLUTE && count > 1 && buttons != 0 {
+        return (
+            false,
+            desktop_point(
+                crate::viewport::Viewport {
+                    source: s.source,
+                    client: s.size,
+                },
+                x,
+                y - s.layout.map_or(0., |l| l.caption() as f64),
+                s.window.index,
+                count,
+                true,
+            ),
+        );
+    }
     if s.layout
         .is_some_and(|l| l.local(iced::Point::new(x as f32, y as f32)))
     {
@@ -827,7 +965,17 @@ fn pointer_target(s: &State, input: u8, buttons: u8) -> (bool, Option<(u16, u16)
         return (false, None);
     }
     let y = y - s.layout.map_or(0., |l| l.caption() as f64);
-    match absolute(s.source, s.size, x, y, false) {
+    match desktop_point(
+        crate::viewport::Viewport {
+            source: s.source,
+            client: s.size,
+        },
+        x,
+        y,
+        s.window.index,
+        count,
+        false,
+    ) {
         Some(point) => (false, Some(point)),
         None if buttons != 0 => (true, absolute(s.source, s.size, x, y, true)),
         None => (true, None),
@@ -870,7 +1018,19 @@ events!(wl_pointer, WlPointer, |s, pointer, event, _q| {
         s.position = Some((*surface_x, *surface_y));
     }
     let current = panel.state();
-    let (local, point) = pointer_target(s, current.input, current.buttons);
+    // A second button pressed on local chrome is not part of a remote drag.
+    let new_press = matches!(
+        &event,
+        wl_pointer::Event::Button {
+            state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+            ..
+        }
+    );
+    let (local, point) = pointer_target(
+        s,
+        current.input,
+        if new_press { 0 } else { current.buttons },
+    );
     s.local = local;
     let release = matches!(
         &event,
@@ -916,6 +1076,13 @@ events!(wl_pointer, WlPointer, |s, pointer, event, _q| {
                     }
                     v.buttons |= bit;
                 } else {
+                    if let Some((x, y)) = point
+                        && v.input == ABSOLUTE
+                        && v.buttons & bit != 0
+                    {
+                        v.x = x;
+                        v.y = y;
+                    }
                     v.buttons &= !bit
                 }
             });
@@ -1003,6 +1170,9 @@ fn isolated_linux_wayland_session() {
         video.dispatch().unwrap();
         assert_eq!(video.size, (1280, 720));
         assert!(video.viewport.is_some());
+        assert!(video.can_attach());
+        assert!(video.update_original((1920, 1080)).unwrap());
+        assert!(!video.update_original((1920, 1080)).unwrap());
         for (width, height, scale) in [(976., 576., 1.5), (1200., 700., 2.), (1280., 755., 1.)] {
             {
                 let mut l = session.layout.lock().unwrap();
@@ -1022,6 +1192,10 @@ fn isolated_linux_wayland_session() {
         session.layout.lock().unwrap().fullscreen = true;
         video.dispatch().unwrap();
         assert_eq!(video.size, (1280, 755));
+        assert_eq!(video.original.unwrap().2, 0);
+        assert!(!video.update_original((1920, 1080)).unwrap());
+        video.restore_rendering();
+        assert!(video.original.is_none());
         video.queue.roundtrip(&mut video.state).unwrap();
         video.state.focused = true;
         session.shown.store(true, Ordering::Release);
@@ -1089,6 +1263,23 @@ fn isolated_linux_wayland_session() {
         let cursor = &video.state.cursor;
         cursor.update(&video.state, &q);
         cursor.update(&video.state, &q);
+        session.panel.change(|s| {
+            s.input = ABSOLUTE;
+            s.buttons = 1;
+            s.display = 2;
+        });
+        *session.panel.stats.lock().unwrap() = Some(evoparseq_core::control::Stats {
+            cursor: Some(0),
+            cursor_embedded: Some(false),
+            hidden_during_drag: true,
+            display: 2,
+            ..Default::default()
+        });
+        cursor.update(&video.state, &q);
+        assert_eq!(cursor.applied.get(), Some(pointer::Shape::Hidden));
+        session.panel.change(|s| s.buttons = 0);
+        cursor.update(&video.state, &q);
+        assert_eq!(cursor.applied.get(), Some(pointer::Shape::Standard(32512)));
         session.panel.change(|s| s.input = RELATIVE);
         cursor.update(&video.state, &q);
         assert_eq!(cursor.applied.get(), Some(pointer::Shape::Hidden));
@@ -1167,7 +1358,8 @@ fn isolated_linux_wayland_session() {
     let (device, queue) = runtime
         .block_on(adapter.request_device(&Default::default()))
         .unwrap();
-    let config = super::configure_surface(&surface, &adapter, &device, (640, 360), false).unwrap();
+    let config =
+        super::configure_surface(&surface, &adapter, &device, (640, 360), false, false).unwrap();
     assert_eq!(config.present_mode, wgpu::PresentMode::Fifo);
     assert_eq!(config.desired_maximum_frame_latency, 1);
     // Inject presentation errors, then acquire and present on the real recovered surface.

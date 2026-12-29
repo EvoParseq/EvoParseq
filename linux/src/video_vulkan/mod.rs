@@ -1,6 +1,7 @@
 mod av1;
 mod commands;
 mod device;
+mod direct;
 mod hevc_parameters;
 mod output;
 mod parameters;
@@ -9,7 +10,7 @@ mod surface_usage;
 mod sync;
 
 use anyhow::{Context as _, Result, ensure};
-pub use device::{Context, adapters, create, create_for};
+pub use device::{Context, adapters, create, create_for, create_for_output};
 use lowlat_decode::h264::{Read, Stream};
 use std::sync::Arc;
 
@@ -18,6 +19,7 @@ pub struct Decoder {
     stream: Option<Stream>,
     av1: Option<Box<av1::Stream>>,
     hdr: bool,
+    expected: Option<evoparseq_core::config::Video>,
     requested: (u32, u32),
     hevc: Option<Box<(lowlat_decode::hevc::Stream, hevc_parameters::Headers)>>,
     codec: crate::video_stream::Codec,
@@ -164,6 +166,7 @@ impl Decoder {
             stream: None,
             av1: None,
             hdr: false,
+            expected: None,
             requested: (0, 0),
             hevc: None,
             codec: crate::video_stream::Codec::H264,
@@ -197,11 +200,12 @@ impl Decoder {
     pub fn for_stream(
         context: Arc<Context>,
         format: wgpu::TextureFormat,
-        hdr: bool,
+        video: evoparseq_core::config::Video,
         requested: (u32, u32),
     ) -> Self {
         let mut decoder = Self::new(context, format);
-        decoder.hdr = hdr;
+        decoder.hdr = video.hdr;
+        decoder.expected = Some(video);
         decoder.requested = requested;
         decoder
     }
@@ -221,7 +225,10 @@ impl Decoder {
     }
 
     pub fn frame_size(&self) -> Option<(u32, u32)> {
-        self.frame.as_ref().map(|frame| frame.size)
+        self.frame
+            .as_ref()
+            .map(|frame| frame.size)
+            .or_else(|| self.presentation.map(|key| key.0))
     }
     pub fn wait_for_slot(&mut self) -> Result<()> {
         if let Some(session) = &mut self.session {
@@ -308,7 +315,11 @@ impl Decoder {
                 let Some(p) = stream.read(bytes)? else {
                     return Ok(false);
                 };
-                ensure!(!self.hdr || p.ten_bit(), "HDR requires 10-bit AV1");
+                ensure!(
+                    self.expected
+                        .is_none_or(|v| v.matches_samples(if p.ten_bit() { 10 } else { 8 }, 1)),
+                    "AV1 stream format differs from request"
+                );
                 if p.changed
                     && let Some(old) = &mut self.session
                 {
@@ -376,8 +387,11 @@ impl Decoder {
                 let job = stream.job().context("HEVC picture unavailable")?;
                 hevc_parameters::validate(&job.sps)?;
                 ensure!(
-                    !self.hdr || job.sps.bit_depth_luma_minus8 == 2,
-                    "HDR requires 10-bit HEVC"
+                    self.expected.is_none_or(|v| v.matches_samples(
+                        8 + u32::from(job.sps.bit_depth_luma_minus8),
+                        u32::from(job.sps.chroma_format_idc)
+                    )),
+                    "HEVC stream format differs from request"
                 );
                 if self.session.is_none() {
                     let (_, header) = headers.active(&job.sps)?;
@@ -405,6 +419,11 @@ impl Decoder {
         };
         let session = self.session.as_ref().unwrap();
         let key = (visible, crop, full_range, rotation);
+        if session.direct.is_some() {
+            check_direct_layout(rotation, full_range, crop)?;
+            self.presentation = Some(key);
+            return Ok(output.is_some());
+        }
         if self.presentation != Some(key) {
             self.frames.clear();
             let count = if session.full_chroma {
@@ -496,11 +515,24 @@ impl Decoder {
         );
         report.display_rgb_bit_depth = self.output_depth;
         report.adapter = Some(self.context.adapter_name.clone());
-        report.presentation_mode = Some(if self.hdr {
+        report.presentation_mode = Some(if self.context.direct.is_some() {
+            if self.hdr {
+                "Wayland DMA-BUF / BT.2020 PQ"
+            } else {
+                "Wayland DMA-BUF"
+            }
+        } else if self.hdr {
             "Vulkan HDR10 / BT.2020 PQ / FIFO requested, maximum frame latency 1 requested"
         } else {
             "Vulkan / FIFO requested, maximum frame latency 1 requested"
         });
+        let pool = self.session.as_ref().and_then(|s| s.direct.as_ref());
+        describe_output(
+            report,
+            self.context.direct.is_some(),
+            pool.and_then(|_| self.frame_size()),
+            pool.is_some_and(|p| p.presented),
+        );
         if let Some(frame) = &self.frame {
             report.width = Some(frame.size.0);
             report.height = Some(frame.size.1);
@@ -518,6 +550,17 @@ impl Decoder {
     /// original planes directly into the swapchain, including color conversion.
     pub fn present(&mut self, surface: &wgpu::Surface<'_>, size: (u32, u32)) -> Result<bool> {
         self.present_with(surface, size, || {})
+    }
+    pub(crate) fn present_direct(
+        &mut self,
+        attach: impl FnOnce(&wayland_client::protocol::wl_buffer::WlBuffer) -> Result<()>,
+    ) -> Result<Option<bool>> {
+        let Some(pool) = self.session.as_mut().and_then(|s| s.direct.as_mut()) else {
+            return Ok(None);
+        };
+        let shown = pool.present(&mut self.present_call, attach)?;
+        self.presented += u64::from(shown);
+        Ok(Some(shown))
     }
     pub(crate) fn present_with(
         &mut self,
@@ -628,5 +671,69 @@ fn startup_and_rebuild_do_not_report_an_assumed_decoder_format() {
         assert!(report.native_decoder_surface.is_none() && report.renderer.is_none());
         assert!(report.decoded_bit_depth.is_none() && report.decoded_chroma.is_none());
         assert!(!report.decoder_initialized && !report.gpu_surface_output);
+    }
+}
+
+fn describe_output(
+    report: &mut crate::video_output::Snapshot,
+    requested: bool,
+    active_size: Option<(u32, u32)>,
+    presented: bool,
+) {
+    if let Some(size) = active_size {
+        report.width = Some(size.0);
+        report.height = Some(size.1);
+        report.renderer = Some("Vulkan Video / Wayland DMA-BUF");
+        report.presentation_mode = Some("Original decoder surface");
+        report.zero_copy_status = Some(if presented { "Active" } else { "Starting" }.into());
+    } else if requested {
+        report.zero_copy_status = Some("Starting".into());
+    }
+}
+#[test]
+fn direct_diagnostics_follow_the_selected_output() {
+    let mut report = crate::video_output::Snapshot::default();
+    describe_output(&mut report, false, None, false);
+    assert!(report.zero_copy_status.is_none());
+    describe_output(&mut report, true, None, true);
+    assert_eq!(report.zero_copy_status.as_deref(), Some("Starting"));
+    for (presented, label) in [(false, "Starting"), (true, "Active")] {
+        describe_output(&mut report, true, Some((1920, 1080)), presented);
+        assert_eq!(report.zero_copy_status.as_deref(), Some(label));
+        assert_eq!((report.width, report.height), (Some(1920), Some(1080)));
+        assert_eq!(report.presentation_mode, Some("Original decoder surface"));
+    }
+}
+
+fn check_direct_layout(rotation: u8, full_range: bool, crop: [u32; 4]) -> Result<()> {
+    if rotation != 0 || full_range || crop[0] != 0 || crop[2] != 0 {
+        crate::event_log::record(
+            "INFO",
+            "zero_copy_unavailable",
+            serde_json::json!({"stage":"unsupported_layout","rotation":rotation,"full_range":full_range,"crop":crop}),
+        );
+        anyhow::bail!(crate::presentation::ZERO_COPY_UNAVAILABLE);
+    }
+    Ok(())
+}
+#[test]
+fn direct_layout_accepts_trailing_padding_but_requires_conversion_for_offsets() {
+    for (rotation, range, crop, ok) in [
+        (0, false, [0, 0, 0, 0], true),
+        (0, false, [0, 0, 0, 8], true),
+        (0, false, [0, 4, 0, 8], true),
+        (1, false, [0; 4], false),
+        (0, true, [0; 4], false),
+        (0, false, [1, 0, 0, 0], false),
+        (0, false, [0, 0, 1, 0], false),
+    ] {
+        let result = check_direct_layout(rotation, range, crop);
+        assert_eq!(result.is_ok(), ok);
+        if !ok {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                crate::presentation::ZERO_COPY_UNAVAILABLE
+            );
+        }
     }
 }

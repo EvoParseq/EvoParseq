@@ -17,20 +17,63 @@ use std::{
 #[path = "wayland.rs"]
 pub(crate) mod wayland;
 
-fn sink(
+fn target<'a>(
+    primary: &'a Window,
+    index: usize,
+    child: &'a Option<Arc<Window>>,
+) -> Option<&'a Window> {
+    if index == 0 {
+        Some(primary)
+    } else {
+        child
+            .as_deref()
+            .filter(|w| !w.closing.load(Ordering::Acquire))
+    }
+}
+pub(crate) fn sink(
     window: &Window,
+    codec: evoparseq_core::config::VideoCodec,
+) -> impl session::VideoSink + '_ {
+    crate::encoded::Displays {
+        outputs: std::array::from_fn(|i| output_sink(window, i, codec)),
+        index: 0,
+    }
+}
+fn initial_request(window: &Window, now: Instant) -> bool {
+    if !window.initial_key.load(Ordering::Acquire) {
+        return false;
+    }
+    let mut next = window.next_key.lock().unwrap();
+    if next.is_some_and(|at| now < at) {
+        return false;
+    }
+    *next = Some(now + Duration::from_secs(1));
+    true
+}
+fn output_sink(
+    window: &Window,
+    index: usize,
     codec: evoparseq_core::config::VideoCodec,
 ) -> impl session::VideoSink + '_ {
     Video::new(
         codec,
         window.panel.clone(),
         move |bytes: &[u8], info: PacketInfo, at| {
+            let child = window.child(index);
+            let Some(window) = target(window, index, &child) else {
+                // Retired or not attached. Returning false would force recovery
+                // of every live output. The new surface requests its own IDR.
+                return true;
+            };
             let mut queue = window.frames.lock().unwrap();
             let mut buffer = queue.take_buffer();
             buffer.extend_from_slice(bytes);
             let accepted =
                 queue.submit_native_codec(buffer, info.idr, info.parameters, 0, info.codec);
             if accepted {
+                if index != 0 && info.idr {
+                    window.initial_key.store(false, Ordering::Release);
+                }
                 queue.set_last_packet(0, info.picture);
                 queue.schedule_last(at);
             }
@@ -39,6 +82,13 @@ fn sink(
             accepted
         },
         move || {
+            let child = window.child(index);
+            let Some(window) = target(window, index, &child) else {
+                return false;
+            };
+            if index != 0 && initial_request(window, Instant::now()) {
+                return true;
+            }
             window
                 .frames
                 .lock()
@@ -47,6 +97,10 @@ fn sink(
                 .is_some()
         },
         move || {
+            let child = window.child(index);
+            let Some(window) = target(window, index, &child) else {
+                return;
+            };
             window
                 .frames
                 .lock()
@@ -123,7 +177,19 @@ fn render_details(stage: &'static str, error: &anyhow::Error) -> serde_json::Val
         .downcast_ref::<video_vulkan::RejectedPicture>()
         .map(|r| r.0);
     let vk = error.downcast_ref::<ash::vk::Result>().map(|r| r.as_raw());
-    serde_json::json!({"stage":stage,"surface":surface,"picture_status":status,"vk_result":vk})
+    let category = if error.is::<crate::video_profile::SurfaceFormat>() {
+        "surface_format"
+    } else {
+        match stage {
+            "decoder_preflight" => "decoder_setup",
+            "hdr_surface" | "hdr_swapchain" | "hdr_wayland_description" => "hdr_output",
+            "wayland_surface" | "wayland_swapchain" | "wayland_window" | "present"
+            | "present_retry" => "presentation",
+            _ if status.is_some() => "picture_status",
+            _ => "video",
+        }
+    };
+    serde_json::json!({"stage":stage,"category":category,"surface":surface,"picture_status":status,"vk_result":vk})
 }
 
 #[test]
@@ -133,6 +199,22 @@ fn render_diagnostics_keep_codes_without_driver_text() {
         &anyhow::Error::new(video_vulkan::RejectedPicture(-3)).context("private"),
     );
     assert_eq!(data["picture_status"], -3);
+    assert_eq!(data["category"], "picture_status");
+    for (stage, category) in [
+        ("decoder_preflight", "decoder_setup"),
+        ("hdr_surface", "hdr_output"),
+        ("hdr_swapchain", "hdr_output"),
+        ("hdr_wayland_description", "hdr_output"),
+        ("present", "presentation"),
+    ] {
+        let data = render_details(stage, &anyhow::anyhow!("private"));
+        assert_eq!(data["category"], category);
+        assert_eq!(data["stage"], stage);
+    }
+    assert_eq!(
+        render_details("submit", &crate::video_profile::SurfaceFormat.into())["category"],
+        "surface_format"
+    );
     assert!(!data.to_string().contains("private"));
     assert_eq!(
         render_details("present", &wgpu::SurfaceError::Lost.into())["surface"],
@@ -321,8 +403,10 @@ impl PlaybackStats {
         status: bool,
         timeline: bool,
         timeouts: u64,
+        zero_copy: (bool, &str),
     ) -> serde_json::Value {
         serde_json::json!({
+        "zero_copy_requested":zero_copy.0,"zero_copy_status":zero_copy.1,
         "catch_up_activations":catch_ups,
         "picture_status_supported":status,
         "timeline_sync":timeline,
@@ -432,7 +516,9 @@ fn completed_job_failure_at_any_slot_boundary_stops_presentation() {
             stats.display.local_timing.decoder_slot_wait.count,
             u64::from(step == 2 || step == 3)
         );
-        let sample = stats.vulkan_sample(2, true, false, 3);
+        let sample = stats.vulkan_sample(2, true, false, 3, (true, "GPU rendering"));
+        assert_eq!(sample["zero_copy_status"], "GPU rendering");
+        assert_eq!(sample["zero_copy_requested"], true);
         assert_eq!(sample["acquire_timeouts"], 3);
         assert_eq!(sample["catch_up_activations"], 2);
         assert_eq!(sample["picture_status_supported"], true);
@@ -476,6 +562,7 @@ fn configure_surface(
     device: &wgpu::Device,
     size: (u32, u32),
     hdr: bool,
+    direct: bool,
 ) -> Result<wgpu::SurfaceConfiguration> {
     let mut config = surface
         .get_default_config(adapter, size.0, size.1)
@@ -484,7 +571,9 @@ fn configure_surface(
     // pending present when two network arrivals straddle a refresh.
     config.present_mode = wgpu::PresentMode::Fifo;
     config.desired_maximum_frame_latency = 1;
-    surface.configure(device, &config);
+    if !direct {
+        surface.configure(device, &config);
+    }
     Ok(config)
 }
 
@@ -621,6 +710,22 @@ fn fatal_surface_error_and_timeout_cannot_trigger_retry() {
         |err, _, _| Err(err),
     );
     assert!(result.unwrap_err().is::<wgpu::SurfaceError>());
+    let mut attempts = 0;
+    let failure = stats.present_once(
+        &window,
+        (),
+        &mut (),
+        |_, _| {
+            attempts += 1;
+            anyhow::bail!(crate::presentation::ZERO_COPY_UNAVAILABLE)
+        },
+        |err, _, _| Err(err),
+    );
+    assert_eq!(
+        failure.unwrap_err().to_string(),
+        crate::presentation::ZERO_COPY_UNAVAILABLE
+    );
+    assert_eq!(attempts, 1);
     for shown in [false, true] {
         stats
             .present_once(
@@ -716,48 +821,121 @@ pub fn run(
     turn: network::Service,
     gpu: Option<GpuPreference>,
 ) -> Result<()> {
+    crate::decoder_diagnostics::request(&settings, &network);
+    let mut receiver = None;
+    let result = render(window.clone(), settings.video, gpu, || {
+        let audio = crate::sound::start(&window.panel)?;
+        let controllers = crate::controller::start(window.clone());
+        receiver = Some(
+            std::thread::Builder::new()
+                .name("evoparseq-session".into())
+                .spawn({
+                    let window = window.clone();
+                    move || {
+                        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            receive(&window, settings, network, turn)
+                        }));
+                        window.request_stop();
+                        result.map_err(|_| anyhow::anyhow!("Session worker failed"))?
+                    }
+                })?,
+        );
+        Ok((audio, controllers))
+    });
+    window.request_stop();
+    if let Some(worker) = receiver {
+        let outcome = worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("Session worker failed"))?;
+        outcome.and(result)
+    } else {
+        result
+    }
+}
+
+pub(crate) fn render<T>(
+    window: Arc<Window>,
+    video: evoparseq_core::config::Video,
+    gpu: Option<GpuPreference>,
+    start: impl FnOnce() -> Result<T>,
+) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    crate::decoder_diagnostics::request(&settings, &network);
+    // The primary must reject a missing adapter before waiting on UI attachment.
+    // Secondary windows may be cancelled before opening, without starting Vulkan.
+    let attached = (window.index != 0).then(|| window.take_parent());
+    if window.closing.load(Ordering::Acquire) {
+        return Ok(());
+    }
     let instance = platform::instance();
-    let video = settings.video;
     let requested = (video.width, video.height);
-    let context = video_vulkan::create_for(
-        &instance,
-        gpu.as_ref(),
-        video.codec == evoparseq_core::config::VideoCodec::Av1,
-        video.is_10bit(),
-    )?;
-    let parent = match window.take_parent() {
-        Ok(p) => p,
+    let zero_copy = window.zero_copy;
+    let unsupported = video.full_chroma && video.is_10bit();
+    let mut context =
+        video_vulkan::create_for_output(&instance, gpu.as_ref(), video, zero_copy && !unsupported)
+            .inspect_err(|e| render_error("decoder_preflight", e))?;
+    let parent = match attached.unwrap_or_else(|| window.take_parent()) {
+        Ok(parent) => parent,
         Err(_) if window.closing.load(Ordering::Acquire) => return Ok(()),
-        Err(e) => return Err(e),
+        Err(error) => return Err(error),
     };
-    let mut native = wayland::Native::new(window.clone(), requested, Some(parent))?;
-    let mut surface = video_surface(&instance, &native, video.hdr)?;
+    let mut native = wayland::Native::new(window.clone(), requested, Some(parent))
+        .inspect_err(|e| render_error("wayland_window", e))?;
+    if zero_copy {
+        let export = context.export_enabled;
+        let unique = Arc::get_mut(&mut context);
+        let stages = direct_blockers(unsupported, export, native.can_attach(), unique.is_some());
+        if let Some(stage) = stages.first() {
+            crate::event_log::record(
+                "INFO",
+                "zero_copy_unavailable",
+                serde_json::json!({"stage":stage,"blockers":stages}),
+            );
+            anyhow::bail!(crate::presentation::ZERO_COPY_UNAVAILABLE);
+        } else if let Some(ctx) = unique {
+            ctx.direct = Some(native.connection.clone());
+        }
+    }
+    let _direct_hdr = if zero_copy && video.hdr {
+        Some(wayland::hdr::configure(&native).inspect_err(|e|render_error("hdr_wayland_description",e)).context("HDR Zero copy requires Wayland PQ, BT.2020 and limited-range YUV support. Disable Zero copy or HDR in Settings.")?)
+    } else {
+        None
+    };
+    let mut surface =
+        video_surface(&instance, &native, video.hdr && !zero_copy).inspect_err(|e| {
+            render_error(
+                if video.hdr && !zero_copy {
+                    "hdr_surface"
+                } else {
+                    "wayland_surface"
+                },
+                e,
+            )
+        })?;
     let mut config = configure_surface(
         &surface,
         &context.adapter,
         &context.device,
         native.buffer_size(),
         video.hdr,
-    )?;
-    let mut decoder = Decoder::for_stream(context.clone(), config.format, video.hdr, requested);
-    let _audio = crate::sound::start(&window.panel)?;
-    let _controllers = crate::controller::start(window.clone());
-    let receiver = std::thread::Builder::new()
-        .name("evoparseq-session".into())
-        .spawn({
-            let window = window.clone();
-            move || {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    receive(&window, settings, network, turn)
-                }));
-                window.request_stop();
-                result.map_err(|_| anyhow::anyhow!("Session worker failed"))?
-            }
-        })?;
+        zero_copy,
+    )
+    .inspect_err(|e| {
+        render_error(
+            if video.hdr && !zero_copy {
+                "hdr_swapchain"
+            } else {
+                "wayland_swapchain"
+            },
+            e,
+        )
+    })?;
+    let mut decoder = Decoder::for_stream(context.clone(), config.format, video, requested);
+    if window.index != 0 {
+        window.initial_key.store(true, Ordering::Release);
+    }
+    let _services = start()?;
     let pump = async {
         let socket = register_display(&native)?;
         let mut generation = 0;
@@ -770,7 +948,9 @@ pub fn run(
             let extent = native.buffer_size();
             if (config.width, config.height) != extent {
                 (config.width, config.height) = extent;
-                surface.configure(&context.device, &config);
+                if !zero_copy {
+                    surface.configure(&context.device, &config);
+                }
             }
             let now = Instant::now();
             if now >= sample {
@@ -782,15 +962,22 @@ pub fn run(
                 let mut snapshot = queue_snapshot(&window, decoder.decoded, now);
                 decoder.snapshot(&mut snapshot);
                 let catch_ups = snapshot.adaptive_display_catch_up_activations;
+                if zero_copy && snapshot.zero_copy_status.is_none() {
+                    snapshot.zero_copy_status = Some("Starting".into());
+                }
+                let presentation = crate::event_log::enabled()
+                    .then(|| snapshot.zero_copy_label().unwrap_or("Off"));
                 stats.publish(&window, now, snapshot);
-                if crate::event_log::enabled() {
+                if let Some(presentation) = presentation {
                     let mut data = session_sample(&window, extent, native.size, native.source);
+                    data["display_index"] = serde_json::json!(window.index);
                     data["wayland"] = native.sample();
                     data["vulkan"] = stats.vulkan_sample(
                         catch_ups,
                         context.decode_status,
                         context.timeline_sync,
                         decoder.acquire_timeouts,
+                        (zero_copy, presentation),
                     );
                     crate::event_log::record("INFO", "linux_session_sample", data);
                 }
@@ -826,6 +1013,13 @@ pub fn run(
                         surface,
                         &mut native,
                         |surface, native| {
+                            if let Some(shown) =
+                                decoder.present_direct(|b| native.attach_original(b))?
+                            {
+                                return Ok(shown);
+                            }
+                            ensure!(!zero_copy, crate::presentation::ZERO_COPY_UNAVAILABLE);
+                            native.restore_rendering();
                             decoder.present_with(surface, extent, || {
                                 native.before_present(crate::event_log::enabled())
                             })
@@ -854,12 +1048,7 @@ pub fn run(
         }
         Ok(())
     };
-    let result: Result<()> = runtime.block_on(pump);
-    window.request_stop();
-    let outcome = receiver
-        .join()
-        .map_err(|_| anyhow::anyhow!("Session worker failed"))?;
-    result.and(outcome)
+    runtime.block_on(pump)
 }
 
 #[test]
@@ -967,8 +1156,14 @@ fn incompatible_video_settings_are_refused_before_starting_a_worker() {
         settings.video.hdr = hdr;
         settings.video.evohevc = evohevc;
         assert!(
-            platform::Session::start(settings, Default::default(), Default::default(), None)
-                .is_err()
+            platform::Session::start(
+                settings,
+                Default::default(),
+                Default::default(),
+                None,
+                false
+            )
+            .is_err()
         );
     }
     assert!(platform::open_release_url("https://example.invalid/fixture").is_err());
@@ -992,6 +1187,7 @@ fn isolated_linux_missing_adapter_fails_before_network() {
         Default::default(),
         Default::default(),
         Some(missing),
+        false,
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -1101,4 +1297,41 @@ fn restart_before_or_during_submission_never_presents_or_acknowledges_the_old_id
     .unwrap_err();
     assert_eq!(error.to_string(), "decoder failure");
     assert!(window.frames.lock().unwrap().report.waiting_for_idr);
+}
+
+fn direct_blockers(
+    unsupported: bool,
+    export: bool,
+    attach: bool,
+    unique: bool,
+) -> Vec<&'static str> {
+    [
+        (unsupported, "unsupported_stream_format"),
+        // Export is deliberately not requested on unsupported formats. Disabled does not imply driver support is missing.
+        (!export, "external_memory_export_disabled"),
+        (!attach, "wayland_surface"),
+        (!unique, "shared_context"),
+    ]
+    .into_iter()
+    .filter_map(|(blocked, stage)| blocked.then_some(stage))
+    .collect()
+}
+#[test]
+fn report_all_direct_output_blockers() {
+    assert!(direct_blockers(false, true, true, true).is_empty());
+    assert_eq!(
+        direct_blockers(false, false, false, false),
+        [
+            "external_memory_export_disabled",
+            "wayland_surface",
+            "shared_context"
+        ]
+    );
+    assert_eq!(
+        direct_blockers(true, false, true, true),
+        [
+            "unsupported_stream_format",
+            "external_memory_export_disabled"
+        ]
+    );
 }

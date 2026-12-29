@@ -217,7 +217,8 @@ fn resize_edges<'a>(id: iced::window::Id, body: Element<'a, Message>) -> Element
 }
 #[cfg(target_os = "linux")]
 fn stream<'a>(app: &'a App, p: Palette, id: iced::window::Id) -> Element<'a, Message> {
-    let layout = app.layout;
+    let secondary = app.secondary(id);
+    let layout = secondary.map_or(app.layout, |w| *w.layout.lock().unwrap());
     let mut base = column![].width(Length::Fill).height(Length::Fill);
     if !layout.fullscreen {
         let drag = mouse_area(
@@ -245,8 +246,9 @@ fn stream<'a>(app: &'a App, p: Palette, id: iced::window::Id) -> Element<'a, Mes
     if let Some(frame) = app
         .active
         .as_ref()
-        .filter(|s| !s.window.ready())
-        .and_then(|s| s.window.loading.frame(std::time::Instant::now()))
+        .map(|s| secondary.unwrap_or(&s.window))
+        .filter(|w| !w.ready())
+        .and_then(|w| w.loading.frame(std::time::Instant::now()))
     {
         use crate::stream_loading::{FONT_SIZE, TEXT_OFFSET};
         let tile = iced::widget::canvas(super::icons::Startup(frame))
@@ -305,6 +307,10 @@ fn stream<'a>(app: &'a App, p: Palette, id: iced::window::Id) -> Element<'a, Mes
 }
 pub fn view(app: &App, id: iced::window::Id) -> Element<'_, Message> {
     let p = Palette::new(app.book.appearance);
+    #[cfg(target_os = "linux")]
+    if app.secondary(id).is_some() {
+        return stream(app, p, id);
+    }
     if app.overlay == Some(id) {
         #[cfg(target_os = "linux")]
         return stream(app, p, id);
@@ -927,12 +933,15 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
         p,
     );
     let route = desktop::ROUTES[draft.route.index()];
-    let route_control: Element<'_, Message> = if enabled {
-        pick_list(desktop::ROUTES, Some(route), |s| Message::Route(s.into()))
-            .padding(10)
-            .style(|theme, status| Palette::for_theme(theme).pick(status))
-            .menu_style(|theme| Palette::for_theme(theme).menu())
-            .into()
+    let turn_editable = enabled && !draft.route.tailcat();
+    let route_control: Element<'_, Message> = if turn_editable {
+        pick_list(&desktop::ROUTES[..4], Some(route), |s| {
+            Message::Route(s.into())
+        })
+        .padding(10)
+        .style(|theme, status| Palette::for_theme(theme).pick(status))
+        .menu_style(|theme| Palette::for_theme(theme).menu())
+        .into()
     } else {
         container(text(route).size(15).color(p.muted))
             .padding(10)
@@ -941,6 +950,9 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
     };
     let network = column![
         title("Network", 21),
+        toggler(draft.route.tailcat())
+            .label("Use Tailcat")
+            .on_toggle_maybe(enabled.then_some(Message::Tailcat)),
         subtitle(draft.route.explanation(), p),
         row![
             text("Connection route").size(14),
@@ -950,20 +962,17 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
         .align_y(Alignment::Center),
         toggler(draft.port_mapping)
             .label(crate::network::MAP_LABEL)
-            .on_toggle_maybe(
-                (enabled && draft.route == crate::network::Route::Automatic)
-                    .then_some(Message::PortMapping)
-            ),
+            .on_toggle_maybe((enabled && draft.route.automatic()).then_some(Message::PortMapping)),
         subtitle(crate::network::MAP_HELP, p),
-        toggler(draft.enabled)
+        toggler(draft.enabled && !draft.route.tailcat())
             .label(crate::network::ENABLE_LABEL)
-            .on_toggle_maybe(enabled.then_some(Message::Turn)),
+            .on_toggle_maybe(turn_editable.then_some(Message::Turn)),
         field(
             crate::network::KEY_LABEL,
             &draft.key_id,
             "TURN Key ID",
             Message::KeyId,
-            enabled
+            turn_editable
         ),
         column![
             text(crate::network::TOKEN_LABEL).size(13),
@@ -971,7 +980,9 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                 .secure(true)
                 .style(|theme, status| Palette::for_theme(theme).input(status))
                 .padding(12)
-                .on_input_maybe(enabled.then_some(|s| Message::Token(zeroize::Zeroizing::new(s))))
+                .on_input_maybe(
+                    turn_editable.then_some(|s| Message::Token(zeroize::Zeroizing::new(s)))
+                )
         ]
         .spacing(8),
         row![
@@ -980,15 +991,15 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                 &draft.ttl,
                 "3600",
                 Message::Ttl,
-                enabled
+                turn_editable
             ),
             column![
                 toggler(draft.cache)
                     .label(crate::network::CACHE_LABEL)
-                    .on_toggle_maybe(enabled.then_some(Message::Cache)),
+                    .on_toggle_maybe(turn_editable.then_some(Message::Cache)),
                 toggler(draft.forget)
                     .label(crate::network::FORGET_LABEL)
-                    .on_toggle_maybe(enabled.then_some(Message::Forget))
+                    .on_toggle_maybe(turn_editable.then_some(Message::Forget))
             ]
             .spacing(15)
         ]
@@ -1083,6 +1094,12 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                     enabled,
                     p
                 ),
+                toggler(app.edit.zero_copy && app.edit.video.direct_surface_candidate())
+                    .label("Require Zero copy · original decoder surfaces")
+                    .on_toggle_maybe(
+                        (enabled && app.edit.video.direct_surface_candidate())
+                            .then_some(Message::ZeroCopy)
+                    ),
                 toggler(app.edit.video.full_chroma)
                     .label("4:4:4 · full chroma")
                     .on_toggle_maybe(
@@ -1353,9 +1370,18 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
                 text("Not permitted by host").size(13).color(p.muted).into()
             };
             let display_control: Element<'_, Message> = if permissions[2] {
-                pick_list(desktop::DISPLAYS, Some(display), |s| {
-                    Message::Display(s.into())
-                })
+                pick_list(
+                    &desktop::DISPLAYS[..if panel
+                        .multiple_displays
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        5
+                    } else {
+                        3
+                    }],
+                    Some(display),
+                    |s| Message::Display(s.into()),
+                )
                 .padding(10)
                 .style(|theme, status| Palette::for_theme(theme).pick(status))
                 .menu_style(|theme| Palette::for_theme(theme).menu())
