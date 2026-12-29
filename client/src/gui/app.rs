@@ -103,6 +103,7 @@ pub enum Message {
     Audio(bool),
     Display(String),
     Route(String),
+    Tailcat(bool),
     PortMapping(bool),
     #[cfg(target_os = "linux")]
     ScanSupport(network::ScanSupport),
@@ -635,6 +636,11 @@ impl App {
             }
             return Task::none();
         };
+        let regions = if self.stats {
+            super::regions::refresh(&_active.window.panel)
+        } else {
+            Task::none()
+        };
         #[cfg(target_os = "linux")]
         {
             let session = self.active.as_mut().unwrap();
@@ -654,19 +660,20 @@ impl App {
                 opening
                     .into_iter()
                     .chain(closing)
-                    .chain([self.resize_overlay()]),
+                    .chain([self.resize_overlay(), regions]),
             );
         }
         #[cfg(windows)]
         {
             platform::track(&_active.window, self.overlay_handle, self.flyout_handle);
-            Task::none()
+            regions
         }
     }
     pub fn update(&mut self, message: Message) -> Task<Message> {
         if matches!(
             &message,
             Message::Route(_)
+                | Message::Tailcat(_)
                 | Message::PortMapping(_)
                 | Message::Turn(_)
                 | Message::KeyId(_)
@@ -1317,9 +1324,14 @@ impl App {
                     }
                 }
             }
-            Message::Route(label) => {
+            Message::Tailcat(on) => {
                 if !self.busy() {
-                    if let Some(i) = desktop::ROUTES.iter().position(|s| *s == label) {
+                    self.edit.network.use_tailcat(on);
+                }
+            }
+            Message::Route(label) => {
+                if !self.busy() && !self.edit.network.route.tailcat() {
+                    if let Some(i) = desktop::ROUTES[..4].iter().position(|s| *s == label) {
                         self.edit.network.route = network::Route::from_index(i).unwrap()
                     }
                 }

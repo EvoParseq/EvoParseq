@@ -417,7 +417,8 @@ async fn authenticated_feedback_reaches_source_and_invalid_feedback_stops_sessio
     ] {
         assert_eq!(route(route_id(attempt)).unwrap(), attempt);
     }
-    assert!(route(4).is_err());
+    assert_eq!(route(4).unwrap(), Attempt::Tailcat);
+    assert!(route(5).is_err());
 }
 
 #[tokio::test]

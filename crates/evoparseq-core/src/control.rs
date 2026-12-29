@@ -581,6 +581,23 @@ impl IcePath {
         )
     }
 }
+pub type RelayNodes = std::collections::HashMap<u64, Vec<String>>;
+/// A fresh allocation per authenticated connection isolates delayed UI lookups.
+#[derive(Default)]
+pub struct RelayDirectory {
+    pub nodes: std::sync::OnceLock<RelayNodes>,
+    pub retry_after: Mutex<Option<std::time::Instant>>,
+    pub names: std::sync::OnceLock<std::collections::HashMap<u64, String>>,
+}
+/// Local discovery evidence only. Never used to select a transport or bitrate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TailcatStatus {
+    pub region_id: Option<u64>,
+    pub method: &'static str,
+    pub detail_label: &'static str,
+    pub detail: String,
+    pub updated: std::time::Instant,
+}
 #[derive(Default)]
 pub struct Panel {
     pub pads: Mutex<crate::gamepad::Pads>,
@@ -610,6 +627,8 @@ pub struct Panel {
     pub cursor_image: Mutex<Option<(u32, crate::cursor_image::Image)>>,
     pub cursor_ack: std::sync::atomic::AtomicU32,
     pub route: Mutex<String>,
+    pub tailcat: Mutex<Option<TailcatStatus>>,
+    pub tailcat_directory: Mutex<Option<std::sync::Arc<RelayDirectory>>>,
     pub ice: Mutex<Option<IcePath>>,
     /// Local address of the authenticated media path, never serialized or logged.
     #[cfg(all(target_os = "linux", feature = "linux-client"))]

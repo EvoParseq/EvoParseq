@@ -4,6 +4,9 @@ use anyhow::{bail, ensure, Result};
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match &args[..] {
+        [command] if command == "--tailcat-udp-worker" => {
+            return evoparseq_core::run_tailcat_worker()
+        }
         #[cfg(feature = "nvenc")]
         [command, output] if command == "evohevc-stream" || command == "evohevc-live-sample" => {
             let live = command == "evohevc-live-sample";

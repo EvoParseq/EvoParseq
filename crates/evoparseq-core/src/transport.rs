@@ -221,10 +221,9 @@ impl Gathering {
                 if !snapshot.candidates.is_empty() {
                     return endpoint.describe(snapshot.candidates).await;
                 }
-                ensure!(
-                    !snapshot.complete,
-                    "ICE gathering completed without local candidates"
-                );
+                if snapshot.complete {
+                    return Err(anyhow::Error::new(NoCandidates));
+                }
                 self.changed().await?;
             }
         })
@@ -232,6 +231,14 @@ impl Gathering {
         .map_err(|_| Unreachable)?
     }
 }
+#[derive(Debug)]
+pub(crate) struct NoCandidates;
+impl std::fmt::Display for NoCandidates {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ICE gathering completed without local candidates")
+    }
+}
+impl std::error::Error for NoCandidates {}
 #[derive(Debug)]
 pub struct Unreachable;
 impl std::fmt::Display for Unreachable {
@@ -330,6 +337,7 @@ impl Endpoint {
         loopback: bool,
         measure_mapping: bool,
     ) -> Result<Self> {
+        ensure!(attempt != Attempt::Tailcat, "Tailcat is not an ICE route");
         let mut urls = Vec::new();
         let candidate_types = if attempt == Attempt::Direct {
             if !loopback {
@@ -422,6 +430,7 @@ impl Endpoint {
     async fn describe(&self, candidates: Vec<String>) -> Result<Description> {
         let (ufrag, password) = self.agent.get_local_user_credentials().await;
         let description = Description {
+            tailcat: None,
             gpus: None,
             ufrag,
             password,
@@ -559,6 +568,30 @@ impl Endpoint {
             self.agent.get_selected_candidate_pair().is_some(),
             "ICE completed without selected-pair evidence"
         );
+        self.authenticate(raw, remote, client, began).await
+    }
+    #[cfg(any(windows, all(target_os = "linux", feature = "linux-client")))]
+    pub(crate) fn tailcat_description(&self, address: String) -> Result<Description> {
+        ensure!(self.peer_p384.is_some(), "Tailcat requires secure pairing");
+        let d = Description {
+            tailcat: Some(address),
+            ufrag: String::new(),
+            password: String::new(),
+            candidates: vec![],
+            gpus: None,
+            fingerprint: Sha256::digest(self.certificate.certificate[0].as_ref()).to_vec(),
+            hello: crate::tailcat::path::hello().encode()?,
+        };
+        d.validate()?;
+        Ok(d)
+    }
+    pub(crate) async fn authenticate(
+        &self,
+        raw: Arc<dyn webrtc_util::Conn + Send + Sync>,
+        remote: &Description,
+        client: bool,
+        began: std::time::Instant,
+    ) -> Result<DTLSConn> {
         let fingerprint = remote.fingerprint.clone();
         let peer_p384 = self.peer_p384.clone();
         let verify = Arc::new(

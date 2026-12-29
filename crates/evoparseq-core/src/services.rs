@@ -308,6 +308,7 @@ pub async fn send_audio(
 #[derive(Default)]
 #[cfg(any(feature = "host-capture", test))]
 pub struct Host {
+    pub(crate) requested_rate: Option<u32>,
     #[cfg(feature = "devices")]
     pads: Option<crate::devices::pads::Worker>,
     #[cfg(feature = "devices")]
@@ -376,14 +377,12 @@ impl Host {
             return Ok(());
         }
         if bytes.len() == 24 {
+            let request = crate::control::LiveVideo::decode(bytes)?;
             for other in &worker.extra {
-                other
-                    .configuration
-                    .request(crate::control::LiveVideo::decode(bytes)?)?;
+                other.configuration.request(request)?;
             }
-            worker
-                .configuration
-                .request(crate::control::LiveVideo::decode(bytes)?)?;
+            worker.configuration.request(request)?;
+            self.requested_rate = Some(request.video.bitrate);
             self.last = Some(seq);
             return Ok(());
         }
@@ -965,6 +964,24 @@ mod tests {
         fn set_bitrate(&mut self, _: u32) -> Result<()> {
             Ok(())
         }
+    }
+    #[test]
+    fn only_a_fresh_configuration_updates_the_requested_rate() -> Result<()> {
+        let mut host = Host::default();
+        let worker = Worker::spawn(|| -> Result<NoFrames> { anyhow::bail!("synthetic") });
+        let (tx, _) = tokio::sync::mpsc::channel(1);
+        let mut request = crate::control::LiveVideo {
+            video: Default::default(),
+            slice_rows: 0,
+        };
+        request.video.bitrate = 3_500_000;
+        host.apply(&worker, 8, &request.encode()?, &tx)?;
+        request.video.bitrate = 50_000_000;
+        host.apply(&worker, 7, &request.encode()?, &tx)?;
+        assert_eq!(host.requested_rate, Some(3_500_000));
+        host.apply(&worker, 9, &request.encode()?, &tx)?;
+        assert_eq!(host.requested_rate, Some(50_000_000));
+        Ok(())
     }
     #[test]
     fn controller_reports_require_permission_and_track_independent_sequences() {

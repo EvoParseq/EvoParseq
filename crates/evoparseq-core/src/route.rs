@@ -1,9 +1,12 @@
 //! Initial-route policy for the new host only. Does not touch client transports.
 use anyhow::{ensure, Result};
+pub(crate) const TAILCAT_ID: u8 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Automatic,
+    /// Explicit desktop override. Bypasses Cloudflare even with saved TURN credentials.
+    DirectThenTailcat,
     DirectOnly,
     RelayOnly,
     TurnUdpOnly,
@@ -16,6 +19,7 @@ pub enum Attempt {
     TurnUdp,
     TurnTcp,
     TurnTls,
+    Tailcat,
 }
 /// A remote peer-reflexive candidate can conceal the receiver's relay type.
 /// Its requested carrier alone is not proof of the active route.
@@ -44,20 +48,29 @@ pub struct Plan {
 impl Plan {
     pub fn new(mode: Mode, turn_available: bool) -> Result<Self> {
         ensure!(
-            matches!(mode, Mode::Automatic | Mode::DirectOnly) || turn_available,
+            matches!(
+                mode,
+                Mode::Automatic | Mode::DirectThenTailcat | Mode::DirectOnly
+            ) || turn_available,
             "TURN credentials are required"
         );
         let mut attempts = Vec::with_capacity(4);
-        if matches!(mode, Mode::Automatic | Mode::DirectOnly) {
+        if matches!(
+            mode,
+            Mode::Automatic | Mode::DirectThenTailcat | Mode::DirectOnly
+        ) {
             attempts.push(Attempt::Direct);
         }
-        if mode != Mode::DirectOnly && turn_available {
+        if !matches!(mode, Mode::DirectOnly | Mode::DirectThenTailcat) && turn_available {
             match mode {
                 Mode::TurnUdpOnly => attempts.push(Attempt::TurnUdp),
                 Mode::TurnTcpOnly => attempts.push(Attempt::TurnTcp),
                 Mode::TurnTlsOnly => attempts.push(Attempt::TurnTls),
                 _ => attempts.extend([Attempt::TurnUdp, Attempt::TurnTcp, Attempt::TurnTls]),
             }
+        }
+        if mode == Mode::DirectThenTailcat {
+            attempts.push(Attempt::Tailcat);
         }
         Ok(Self {
             attempts,
@@ -92,6 +105,26 @@ impl Plan {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn tailcat_is_opt_in_last_and_only_for_unreachable_routes() {
+        for turn in [false, true] {
+            let plain = Plan::new(Mode::Automatic, turn).unwrap();
+            assert!(!plain.allows(Attempt::Tailcat));
+            let mut plan = Plan::new(Mode::DirectThenTailcat, turn).unwrap();
+            assert_eq!(plan.attempts, [Attempt::Direct, Attempt::Tailcat]);
+            plan.failed(Failure::Unreachable);
+            assert_eq!(plan.current(), Some(Attempt::Tailcat));
+            assert_eq!(plan.failed(Failure::Unreachable), None);
+            for why in [Failure::Authentication, Failure::Protocol, Failure::Closed] {
+                assert_eq!(
+                    Plan::new(Mode::DirectThenTailcat, turn)
+                        .unwrap()
+                        .failed(why),
+                    None
+                );
+            }
+        }
+    }
     #[test]
     fn host_does_not_infer_direct_from_a_requested_relay_or_missing_pair() {
         for requested in [

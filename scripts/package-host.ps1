@@ -11,6 +11,7 @@ $bin = Join-Path $root 'host/target/x86_64-pc-windows-msvc/release'
 $work = Join-Path $env:RUNNER_TEMP ('evo-msi-'+[Guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($work) | Out-Null
 $payload = @(
+  @{Id='TailcatDll';Component='Host';Name='TAILCAT.DLL|libtailcat.dll';Path=(Join-Path $root 'libtailcat.dll')},
   @{Id='HostExe';Component='Host';Name='HOST.EXE|evoparseq-host.exe';Path=(Join-Path $bin 'evoparseq-host.exe')},
   @{Id='TrayExe';Component='Tray';Name='HOSTTRAY.EXE|evoparseq-host-tray.exe';Path=(Join-Path $bin 'evoparseq-host-tray.exe')},
   @{Id='Readme';Component='Documentation';Name='README.md';Path=(Join-Path $root 'host/README.md')},
