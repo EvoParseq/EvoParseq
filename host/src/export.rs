@@ -154,7 +154,7 @@ fn listener(name: &str) -> Result<Handle> {
             PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_TYPE_BYTE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
-            0,
+            1, // The reader waits for a one-byte acknowledgment before writing.
             65536,
             0,
             &acl.attributes(),
@@ -220,7 +220,10 @@ impl Receiver {
         ensure!(client == pid, "Unexpected log reader");
         let mut written = 0;
         check(unsafe { WriteFile(pipe.0, [1u8].as_ptr(), 1, &mut written, null_mut()) })?;
-        ensure!(written == 1, "Log reader handshake failed");
+        ensure!(
+            written == 1,
+            "Log reader could not accept the confirmation byte"
+        );
         Ok(Self { pipe, deadline })
     }
 }

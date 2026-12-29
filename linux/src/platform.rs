@@ -80,14 +80,14 @@ pub fn check_updates() -> Result<updates::Outcome> {
     })
 }
 pub async fn log_destination(name: &str) -> Result<Option<std::path::PathBuf>> {
-    use ashpd::desktop::{ResponseError, file_chooser::SelectedFiles};
+    use ashpd::desktop::file_chooser::SelectedFiles;
     let request = SelectedFiles::save_file()
         .title(crate::log_export::LABEL)
         .current_name(name)
         .send()
         .await?;
     let selection = match request.response() {
-        Err(ashpd::Error::Response(ResponseError::Cancelled)) => return Ok(None),
+        Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => return Ok(None),
         result => result?,
     };
     let [uri] = selection.uris() else {
