@@ -36,10 +36,27 @@ func TestRebindAndClose(t *testing.T) {
     expect(dst.String())
     b.Clear()
     expect("released")
-    var derp Binding
-    derp.TCP(conn)
+    listener, err := net.Listen("tcp4", "127.0.0.1:0")
+    if err != nil { t.Fatal(err) }
+    defer listener.Close()
+    stream, err := net.Dial("tcp4", listener.Addr().String())
+    if err != nil { t.Fatal(err) }
+    defer stream.Close()
+    b.TCP(stream)
     expect(netip.AddrPort{}.String())
-    derp.Clear()
+    b.Clear()
+    expect("released")
+    Sockets(&b, []*net.UDPConn{conn})
+    b.Peer(dst)
+    expect(dst.String())
+    b.Clear()
     expect("released")
     if conn.RemoteAddr() != nil { t.Fatal("socket was connected") }
+}
+
+func TestOptionalFailureIsIsolated(t *testing.T) {
+    optional(func() { panic("fixture") })
+    called := false
+    optional(func() { called = true })
+    if !called { t.Fatal("next operation skipped") }
 }

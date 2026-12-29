@@ -38,7 +38,10 @@ unsafe extern "C" fn attach(raw: usize, hi: u64, lo: u64, port: u16, scope: u32)
 fn destination(hi: u64, lo: u64, port: u16, scope: u32) -> std::net::SocketAddr {
     use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
     let ip = Ipv6Addr::from((u128::from(hi) << 64) | u128::from(lo));
-    SocketAddr::V6(SocketAddrV6::new(ip, port, 0, scope)).to_canonical()
+    match ip.to_ipv4_mapped() {
+        Some(v4) => SocketAddr::from((v4, port)),
+        None => SocketAddr::V6(SocketAddrV6::new(ip, port, 0, scope)),
+    }
 }
 
 unsafe extern "C" fn release(flow: *mut Flow) {

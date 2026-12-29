@@ -59,4 +59,5 @@ edit("derp/derphttp/derphttp_client.go", [
     ("c.netConn = tcpConn", "c.netConn = tcpConn\n\tc.evo.TCP(tcpConn)", 1),
     ("c.netConn.Close()", "c.evo.Clear()\n\t\tc.netConn.Close()", 2),
 ])
+subprocess.run(["gofmt", "-w", str(pkg), "cmd/libtailcat/bridge_windows.go"], check=True)
 subprocess.run(["go", "mod", "edit", "-replace=tailscale.com=./evo-tailscale"], check=True)

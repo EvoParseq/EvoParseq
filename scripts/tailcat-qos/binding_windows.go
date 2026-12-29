@@ -32,6 +32,7 @@ func (b *Binding) Peer(peer netip.AddrPort) {
 func Sockets[T any](b *Binding, sockets []T) {
     b.mu.Lock()
     defer b.mu.Unlock()
+    b.tcp = false
     b.sockets = nil
     for _, c := range sockets {
         if s, ok := any(c).(syscall.Conn); ok {
@@ -45,6 +46,7 @@ func (b *Binding) TCP(c net.Conn) {
     b.mu.Lock()
     defer b.mu.Unlock()
     b.tcp = true
+    b.peer = netip.AddrPort{}
     b.sockets = nil
     if t, ok := c.(interface{ NetConn() net.Conn }); ok {
         c = t.NetConn()
@@ -73,6 +75,13 @@ func (b *Binding) schedule() {
     go b.apply()
 }
 
+// A failed optional socket operation must not strand the route worker.
+// Isolate each operation so a failing socket cannot skip other releases.
+func optional(operation func()) {
+    defer func() { _ = recover() }()
+    operation()
+}
+
 func (b *Binding) apply() {
     b.mu.Lock()
     for {
@@ -80,14 +89,15 @@ func (b *Binding) apply() {
         b.dirty = false
         b.mu.Unlock()
         for _, closeFlow := range old {
-            closeFlow()
+            optional(closeFlow)
         }
         var acquired []func()
         if Attach != nil && (tcp || peer.IsValid()) {
             for _, socket := range sockets {
+                optional(func() {
                 raw, err := socket.SyscallConn()
                 if err != nil {
-                    continue
+                    return
                 }
                 // Control pins the actual socket only for this call. A
                 // concurrent close can reject Control without failing I/O.
@@ -95,6 +105,7 @@ func (b *Binding) apply() {
                     if release := Attach(fd, peer); release != nil {
                         acquired = append(acquired, release)
                     }
+                })
                 })
             }
         }

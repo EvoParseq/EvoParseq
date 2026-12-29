@@ -13,21 +13,50 @@ pub(crate) fn observe() {
 }
 
 pub(super) fn install(agent: &Agent) {
-    let mut active = Arc::new(OnceLock::new());
-    agent.on_selected_candidate_pair_change(Box::new(move |local, remote| {
-        // A new selection retires the previous marking. A slow system call
-        // from an old selection can never overwrite the new one.
-        let slot = Arc::new(OnceLock::new());
-        drop(std::mem::replace(&mut active, slot.clone()));
-        let local = local.clone();
+    agent.on_selected_candidate_pair_change(handler());
+}
+
+struct Selection {
+    local: std::sync::Weak<dyn Candidate + Send + Sync>,
+    peer: SocketAddr,
+    flow: Arc<OnceLock<Flow>>,
+}
+
+fn handler() -> webrtc_ice::agent::OnSelectedCandidatePairChangeHdlrFn {
+    let mut active: Option<Selection> = None;
+    Box::new(move |local, remote| {
         let peer = remote.addr();
+        let candidate = Arc::downgrade(local);
+        if active.as_ref().is_some_and(|previous| {
+            previous.local.ptr_eq(&candidate)
+                && previous.peer == peer
+                && previous.flow.get().is_some()
+        }) {
+            return Box::pin(async {});
+        }
+        // A registration is specific to its socket and destination. Keeping
+        // a stale one cannot prioritize the new pair, even if marking fails.
+        let slot = Arc::new(OnceLock::new());
+        active = Some(Selection {
+            local: candidate,
+            peer,
+            flow: slot.clone(),
+        });
+        let local = local.clone();
         Box::pin(async move {
             match mark(local, peer).await {
-                Ok(flow) => { let _ = slot.set(flow); }
-                Err(reason) => log::info!(target:crate::diagnostics::TARGET,"qwave applied=false reason={reason}"),
+                // Flow::report already sent the Windows result to observe().
+                Ok(Some(flow)) if flow.status.applied => {
+                    let _ = slot.set(flow);
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => log::info!(target:crate::diagnostics::TARGET,"qwave owner=turn_stream"),
+                Err(reason) => {
+                    log::info!(target:crate::diagnostics::TARGET,"qwave applied=false reason={reason}")
+                }
             }
         })
-    }));
+    })
 }
 
 async fn mark(
@@ -35,8 +64,10 @@ async fn mark(
     peer: SocketAddr,
 ) -> Result<Option<Flow>, &'static str> {
     let (conn, destination, route) = if local.candidate_type() == CandidateType::Relay {
-        if local.relay_protocol() != "udp" {
-            return Ok(None);
+        match local.relay_protocol().as_str() {
+            "tcp" | "tls" => return Ok(None),
+            "udp" => {}
+            _ => return Err("unknown_relay_transport"),
         }
         let (conn, server) = local
             .qos_relay()
@@ -102,6 +133,14 @@ mod tests {
         assert!(flow.status.applied || flow.status.error.is_some());
         assert!(socket.peer_addr().is_err());
         drop(flow);
+        observe();
+        let mut selected = handler();
+        let local: Arc<dyn Candidate + Send + Sync> = Arc::new(make(true));
+        let missing: Arc<dyn Candidate + Send + Sync> = Arc::new(make(false));
+        selected(&local, &missing).await;
+        selected(&local, &missing).await;
+        selected(&missing, &local).await;
+        assert!(socket.peer_addr().is_err());
         assert_eq!(socket.send_to(b"q", addr).await.unwrap(), 1);
     }
 }
