@@ -79,6 +79,26 @@ pub fn check_updates() -> Result<updates::Outcome> {
         Ok(bytes)
     })
 }
+pub async fn log_destination(name: &str) -> Result<Option<std::path::PathBuf>> {
+    use ashpd::desktop::{ResponseError, file_chooser::SelectedFiles};
+    let request = SelectedFiles::save_file()
+        .title(crate::log_export::LABEL)
+        .current_name(name)
+        .send()
+        .await?;
+    let selection = match request.response() {
+        Err(ashpd::Error::Response(ResponseError::Cancelled)) => return Ok(None),
+        result => result?,
+    };
+    let [uri] = selection.uris() else {
+        anyhow::bail!("Choose one local file")
+    };
+    let dest = reqwest::Url::parse(uri.as_str())?
+        .to_file_path()
+        .map_err(|_| anyhow::anyhow!("Choose a local file"))?;
+    Ok(Some(dest))
+}
+
 pub fn open_release_url(url: &str) -> Result<()> {
     ensure!(updates::allowed_url(url), "Untrusted update link");
     let url = url.to_owned();

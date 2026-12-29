@@ -10,6 +10,7 @@ fn main() {
         return;
     }
     let result = match &args[..] {
+        [cmd, pid, nonce] if cmd == "export-logs" => evoparseq_host::send_logs(pid, nonce),
         [] => evoparseq_host::run_tray(None),
         [event] => evoparseq_host::run_tray(Some(event)),
         _ => Err(anyhow::anyhow!("Invalid tray arguments")),

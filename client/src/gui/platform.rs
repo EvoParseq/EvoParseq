@@ -879,6 +879,12 @@ impl Drop for Session {
     }
 }
 /// Open only a validated project release/changelog URL; never an executable.
+pub async fn log_destination(name: &str) -> anyhow::Result<Option<std::path::PathBuf>> {
+    let folder =
+        crate::log_export::known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Downloads)?;
+    Ok(Some(folder.join(name)))
+}
+
 pub fn open_release_url(url: &str) -> anyhow::Result<()> {
     anyhow::ensure!(
         evoparseq_core::updates::allowed_url(url),

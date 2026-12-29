@@ -46,7 +46,7 @@ pub enum Role {
     Broker,
 }
 impl Role {
-    fn filename(&self) -> &'static str {
+    pub(super) fn filename(&self) -> &'static str {
         match self {
             Self::Media => "host-connection.jsonl",
             Self::Broker => "host-service.jsonl",

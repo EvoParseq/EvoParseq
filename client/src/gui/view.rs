@@ -1178,6 +1178,8 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                     "Connection and performance metadata. No media content or credentials.",
                     p
                 ),
+                action(if app.exporting {"Saving…"} else {crate::log_export::LABEL}, (!app.exporting).then_some(Message::DownloadLogs),p,false),
+                subtitle(if app.export_status.is_empty() {"Includes current and previous logs."} else {app.export_status.as_str()},p),
                 text(app.log_path.display().to_string())
                     .size(12)
                     .color(p.muted),

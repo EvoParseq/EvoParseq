@@ -1,5 +1,4 @@
-//! Ordinary-user tray and pairing form. Every privileged operation goes through
-//! the authenticated local controller; this process never opens the host identity.
+//! Ordinary-user tray and pairing form. Log export uses a separate UAC helper.
 use super::{
     controller::{Reply, Request},
     platform::{check, wide, Handle},
@@ -43,6 +42,7 @@ const DOWNLOAD_UPDATE: usize = 110;
 const CHANGELOG: usize = 111;
 const VDD: usize = 112;
 const PORT_MAPPING: usize = 114;
+const EXPORT: usize = 116;
 const DIAGNOSTICS: usize = 113;
 const VDD_URL: &str =
     "https://github.com/RamazanKara/Rubylight/tree/v8.1.6/rust/drivers/rubylight-vdisplay";
@@ -290,6 +290,17 @@ impl State {
     }
     fn action(&mut self, action: usize) -> Result<()> {
         match action {
+            EXPORT => {
+                let folder = super::export::download(self.hwnd)?;
+                unsafe {
+                    MessageBoxW(
+                        self.hwnd,
+                        wide(format!("Logs saved to {}", folder.display())).as_ptr(),
+                        wide("EvoParseq Host").as_ptr(),
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                }
+            }
             VDD => open_release(self.hwnd, VDD_URL)?,
             CHECK_UPDATE => self.begin_update(false),
             DOWNLOAD_UPDATE | CHANGELOG => {
@@ -788,9 +799,19 @@ unsafe fn form(context: &Context, class: &[u16]) -> Result<HWND> {
         BS_3STATE as u32,
         20,
         259,
-        440,
+        305,
         30,
         DIAGNOSTICS,
+    );
+    child(
+        "BUTTON",
+        crate::log_export::LABEL,
+        BS_PUSHBUTTON as u32,
+        330,
+        259,
+        205,
+        30,
+        EXPORT,
     );
     child(
         "BUTTON",
