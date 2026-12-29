@@ -285,7 +285,14 @@ pub(crate) async fn observe(
             direct,
         );
         if last_log.as_ref() != Some(&key) || sequence.is_multiple_of(10) {
-            log::info!(target:crate::diagnostics::TARGET,"tailcat_probe_route={} direct_budget={direct} method={} region={} probe_ms={ms} discovery_rtt_us={:?} interval_ms={} timeout_ms={limit} reason={} misses={} last_confirmed={}",probe.path,status.method,probe.rtt_us,interval.as_millis(),probe.region.as_deref().unwrap_or("-"),probe.reason,history.failures,history.last.map_or("none",|v|v.0));
+            let region = probe.region.as_deref().unwrap_or("-");
+            let rtt = probe
+                .rtt_us
+                .map_or_else(|| "unknown".to_owned(), |us| us.to_string());
+            let interval_ms = interval.as_millis();
+            log::info!(target:crate::diagnostics::TARGET,
+                "tailcat_probe_route={} direct_budget={direct} method={} region={region} probe_ms={ms} discovery_rtt_us={rtt} interval_ms={interval_ms} timeout_ms={limit} reason={} misses={} last_confirmed={}",
+                probe.path, status.method, probe.reason, history.failures, history.last.map_or("none", |v| v.0));
             last_log = Some(key);
         }
         if let Some(p) = panel {
