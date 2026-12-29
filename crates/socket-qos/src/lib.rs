@@ -189,6 +189,30 @@ mod windows {
         addr
     }
 
+    impl Api {
+        fn priority(&self, handle: Handle, id: u32) -> Result<Priority, u32> {
+            const QOS_QUERY_PACKET_PRIORITY: i32 = 1;
+            let mut priority = Priority::default();
+            let mut size = std::mem::size_of_val(&priority) as u32;
+            // SAFETY: issued synchronously for a live flow on this handle.
+            unsafe {
+                if (self.query)(
+                    handle,
+                    id,
+                    QOS_QUERY_PACKET_PRIORITY,
+                    &mut size,
+                    &mut priority,
+                    0,
+                    std::ptr::null_mut(),
+                ) == 0
+                {
+                    return Err(GetLastError());
+                }
+            }
+            Ok(priority)
+        }
+    }
+
     pub(super) fn create(
         socket: &impl AsRawSocket,
         peer: Option<std::net::SocketAddr>,
@@ -227,22 +251,12 @@ mod windows {
                 return flow;
             }
             flow.status.applied = true;
-            let mut priority = Priority::default();
-            let mut size = std::mem::size_of::<Priority>() as u32;
-            if (api.query)(
-                handle,
-                id,
-                1,
-                &mut size,
-                &mut priority,
-                0,
-                std::ptr::null_mut(),
-            ) != 0
-            {
-                flow.status.configured_dscp = Some(priority.dscp);
-                flow.status.configured_l2 = Some(priority.l2);
-            } else {
-                flow.status.error = Some(GetLastError());
+            match api.priority(handle, id) {
+                Ok(priority) => {
+                    flow.status.configured_dscp = Some(priority.dscp);
+                    flow.status.configured_l2 = Some(priority.l2);
+                }
+                Err(error) => flow.status.error = Some(error),
             }
         }
         flow

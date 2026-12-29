@@ -16,8 +16,8 @@ root = Path("evo-tailscale")
 shutil.copytree(module["Dir"], root, copy_function=shutil.copyfile)
 pkg = root / "evowave"
 pkg.mkdir()
-for file in ("binding_windows.go", "binding_windows_test.go"):
-    shutil.copyfile(here / file, pkg / file)
+shutil.copyfile(here / "binding_windows.go", pkg / "binding_windows.go")
+shutil.copyfile(here.parents[1] / "ci-tests/binding_windows_test.go", pkg / "binding_windows_test.go")
 shutil.copyfile(here / "bridge_windows.go", "cmd/libtailcat/bridge_windows.go")
 
 
@@ -59,5 +59,4 @@ edit("derp/derphttp/derphttp_client.go", [
     ("c.netConn = tcpConn", "c.netConn = tcpConn\n\tc.evo.TCP(tcpConn)", 1),
     ("c.netConn.Close()", "c.evo.Clear()\n\t\tc.netConn.Close()", 2),
 ])
-subprocess.run(["gofmt", "-w", str(pkg), "cmd/libtailcat/bridge_windows.go"], check=True)
 subprocess.run(["go", "mod", "edit", "-replace=tailscale.com=./evo-tailscale"], check=True)

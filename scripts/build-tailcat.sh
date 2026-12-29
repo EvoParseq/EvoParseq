@@ -16,8 +16,29 @@ case "$RUNNER_OS" in
 esac
 export CGO_ENABLED=1 CC=gcc GOTOOLCHAIN=go1.27.4
 if [[ "$RUNNER_OS" == Windows ]]; then
-  python "$GITHUB_WORKSPACE/scripts/tailcat-qos/prepare.py"
-  go test -mod=readonly tailscale.com/evowave
+  prepare="$GITHUB_WORKSPACE/scripts/tailcat-qos/prepare.py"
+  if [[ "${EVO_TAILCAT_COVERAGE:-}" == 1 ]]; then
+    python -m coverage run "$prepare"
+    go test -mod=readonly -coverprofile=binding.out tailscale.com/evowave
+    # Map the staged module path back to the byte-identical tracked source.
+    sed 's|^tailscale.com/evowave/|scripts/tailcat-qos/|' binding.out > "$GITHUB_WORKSPACE/coverage/binding.out"
+    grep -q '^scripts/tailcat-qos/binding_windows.go:' "$GITHUB_WORKSPACE/coverage/binding.out"
+    (
+      cd "$GITHUB_WORKSPACE"
+      python -m coverage xml --data-file="$src/.coverage" -o coverage/tailcat.xml
+      # The scanner runs on Linux, outside the Windows checkout.
+      python - <<'PY'
+import xml.etree.ElementTree as ET
+report = ET.parse("coverage/tailcat.xml")
+assert report.find(".//class[@filename='scripts/tailcat-qos/prepare.py']") is not None
+report.find("sources/source").text = "."
+report.write("coverage/tailcat.xml", encoding="utf-8", xml_declaration=True)
+PY
+    )
+  else
+    python "$prepare"
+    go test -mod=readonly tailscale.com/evowave
+  fi
 fi
 go build -mod=readonly -trimpath -tags "$(tr -d '\r\n' <build-tags.txt)" -buildmode=c-shared -o "$name" ./cmd/libtailcat
 # Flatpak debugedit cannot parse Go's DWARF line tables. Strip only
