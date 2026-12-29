@@ -685,7 +685,7 @@ impl HostSession {
                 "host refused paired display capture"
             );
             let link = crate::link::monitor::Monitor::new(None, &agreed.features);
-            log::info!(target:crate::diagnostics::TARGET,"carrier=tailcat limit_bps=5000000");
+            log::info!(target:crate::diagnostics::TARGET,"carrier=tailcat limit_bps={}",crate::tailcat::LIMITED_BPS);
             return tokio::select! {
                 result=send_monitored(connection,video,agreed.max_datagram,worker,link,Some(policy))=>result,
                 _=maintain_tailcat(signaling)=>bail!("signaling stopped"),

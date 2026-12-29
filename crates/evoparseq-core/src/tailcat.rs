@@ -30,8 +30,9 @@ const UDP: i32 = 2;
 const PORT: u16 = 4433;
 const MTU: usize = 1232;
 const TIMEOUT: i32 = 3;
+pub(super) const LIMITED_BPS: u32 = 10_000_000;
 #[cfg(any(feature = "host-capture", test))]
-pub(super) const VIDEO_CAP: u32 = 3_500_000;
+pub(super) const VIDEO_CAP: u32 = LIMITED_BPS * 7 / 10;
 
 #[cfg_attr(test, derive(Clone, Copy))]
 struct Api {
@@ -454,10 +455,11 @@ struct Write {
 }
 fn allowance(host: bool) -> usize {
     // Reserve 500 kbps for input, feedback and client control traffic.
+    const CLIENT_BYTES: usize = 500_000 / 8;
     if host {
-        562_500
+        LIMITED_BPS as usize / 8 - CLIENT_BYTES
     } else {
-        62_500
+        CLIENT_BYTES
     }
 }
 pub(super) struct Socket {
@@ -618,28 +620,32 @@ pub(crate) mod tests {
     use webrtc_util::Conn;
     #[test]
     fn encrypted_bytes_stay_below_cap_across_second_boundaries() {
-        assert_eq!(allowance(true) + allowance(false), 625_000);
-        let mut budget = Budget::new(625_000);
-        assert!(budget.admit(99, 625_000));
+        assert_eq!(VIDEO_CAP, 7_000_000);
+        assert_eq!(allowance(false), 62_500);
+        assert_eq!(allowance(true) + allowance(false), 1_250_000);
+        let mut budget = Budget::new(1_250_000);
+        assert!(budget.admit(99, 1_250_000));
         assert!(!budget.admit(100, 1));
         assert!(!budget.admit(199, 1));
-        assert!(budget.admit(200, 625_000));
+        assert!(budget.admit(200, 1_250_000));
         assert!(budget.admit(10000, 500_000));
-        assert!(!budget.admit(10000, 125_001));
+        assert!(!budget.admit(10000, 750_001));
         let mut recent = VecDeque::new();
         let mut sum = 0;
         for ms in 101010..105500 {
             while recent.front().is_some_and(|&(sent, _)| sent + 1000 <= ms) {
                 sum -= recent.pop_front().unwrap().1;
             }
-            let bytes = 900 + ms as usize % 300;
-            if budget.admit(ms / 10, bytes) {
-                recent.push_back((ms, bytes));
-                sum += bytes;
+            let bytes = 1_000 + ms as usize % 200;
+            for _ in 0..2 {
+                if budget.admit(ms / 10, bytes) {
+                    recent.push_back((ms, bytes));
+                    sum += bytes;
+                }
+                assert!(sum <= 1_250_000);
             }
-            assert!(sum <= 625_000);
         }
-        assert!(sum > 600_000);
+        assert!(sum > 1_200_000);
     }
     // Two in-process datagram endpoints behind the same ABI as the Go library.
     // Exercises actual pinned DTLS without network access or production secrets.

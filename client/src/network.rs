@@ -38,7 +38,7 @@ impl Route {
     }
     pub fn explanation(self) -> &'static str {
         if self.tailcat() {
-            "Direct first, then Tailcat. Cloudflare TURN is skipped. DERP and unknown paths are limited to 5 Mbps."
+            "Direct first, then Tailcat. Cloudflare TURN is skipped. DERP and unknown paths are limited to 10 Mbps."
         } else if self == Self::Automatic {
             "Direct preferred on LAN, VPN and Internet; optional Cloudflare TURN fallback."
         } else {

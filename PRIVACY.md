@@ -91,7 +91,7 @@ Both peers contact Tailcat's default DERP infrastructure, which can observe
 network addresses, timing and traffic volume. No Tailcat keys are saved.
 Discovery samples contain no endpoint addresses in the application log.
 Two consecutive direct samples allow the configured stream ceiling.
-DERP, unknown or expired evidence limits outgoing DTLS datagrams to 5 Mbps
-combined (4.5 Mbps host, 0.5 Mbps client). A route change may temporarily
+DERP, unknown or expired evidence limits outgoing DTLS datagrams to 10 Mbps
+combined (9.5 Mbps host, 0.5 Mbps client). A route change may temporarily
 exceed this limit between probes. Lower-layer encapsulation and Tailcat
 control traffic are outside this meter.
