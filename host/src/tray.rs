@@ -96,6 +96,7 @@ struct State {
     adapter: Adapter,
     updates: updates::State,
     update_job: Option<std::thread::JoinHandle<Result<Outcome>>>,
+    export_job: Option<std::thread::JoinHandle<Result<std::path::PathBuf>>>,
     update_status: HWND,
 }
 impl State {
@@ -114,6 +115,7 @@ impl State {
             adapter,
             updates: Default::default(),
             update_job: None,
+            export_job: None,
             update_status: null_mut(),
         }
     }
@@ -190,7 +192,49 @@ impl State {
             SetWindowTextW(self.update_status, wide(text).as_ptr());
         }
     }
+    fn begin_export(&mut self, job: fn() -> Result<std::path::PathBuf>) -> Result<()> {
+        if self.export_job.is_none() {
+            self.export_job = Some(
+                std::thread::Builder::new()
+                    .name("log-export".into())
+                    .spawn(job)?,
+            );
+            unsafe {
+                EnableWindow(GetDlgItem(self.hwnd, EXPORT as i32), 0);
+            }
+        }
+        Ok(())
+    }
+    fn finish_export(&mut self) -> Option<Result<std::path::PathBuf>> {
+        if !self.export_job.as_ref()?.is_finished() {
+            return None;
+        }
+        let result = self
+            .export_job
+            .take()?
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("Log export stopped")));
+        unsafe {
+            EnableWindow(GetDlgItem(self.hwnd, EXPORT as i32), 1);
+        }
+        Some(result)
+    }
     fn refresh(&mut self) {
+        if let Some(result) = self.finish_export() {
+            unsafe {
+                match result {
+                    Ok(folder) => {
+                        MessageBoxW(
+                            self.hwnd,
+                            wide(format!("Logs saved to {}", folder.display())).as_ptr(),
+                            wide("EvoParseq Host").as_ptr(),
+                            MB_OK | MB_ICONINFORMATION,
+                        );
+                    }
+                    Err(error) => show_error(self.hwnd, &error),
+                }
+            }
+        }
         if self
             .update_job
             .as_ref()
@@ -290,17 +334,7 @@ impl State {
     }
     fn action(&mut self, action: usize) -> Result<()> {
         match action {
-            EXPORT => {
-                let folder = super::export::download(self.hwnd)?;
-                unsafe {
-                    MessageBoxW(
-                        self.hwnd,
-                        wide(format!("Logs saved to {}", folder.display())).as_ptr(),
-                        wide("EvoParseq Host").as_ptr(),
-                        MB_OK | MB_ICONINFORMATION,
-                    );
-                }
-            }
+            EXPORT => self.begin_export(super::export::download)?,
             VDD => open_release(self.hwnd, VDD_URL)?,
             CHECK_UPDATE => self.begin_update(false),
             DOWNLOAD_UPDATE | CHANGELOG => {
@@ -1116,6 +1150,18 @@ mod tests {
         let mut state = context.state.borrow_mut();
         state.refresh();
         assert!(state.last.as_ref().unwrap().desired);
+        state.begin_export(|| Ok("fixture".into())).unwrap();
+        state.action(EXPORT).unwrap();
+        let limit = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(result) = state.finish_export() {
+                assert_eq!(result.unwrap(), std::path::PathBuf::from("fixture"));
+                break;
+            }
+            assert!(Instant::now() < limit);
+            std::thread::yield_now();
+        }
+        assert!(state.export_job.is_none());
         state.adapter.call = unavailable;
         state.action(SETTINGS).unwrap();
         assert!(state.last.is_none());

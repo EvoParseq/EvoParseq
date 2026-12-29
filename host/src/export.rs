@@ -162,14 +162,14 @@ fn listener(name: &str) -> Result<Handle> {
     })
 }
 
-fn launch(hwnd: HWND, nonce: &str) -> Result<Handle> {
+fn launch(nonce: &str) -> Result<Handle> {
     let exe = wide(platform::installed_executable()?.with_file_name("evoparseq-host-tray.exe"));
     let args = wide(format!("export-logs {} {nonce}", std::process::id()));
     let verb = wide("runas");
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
-        hwnd,
+        hwnd: null_mut(),
         lpVerb: verb.as_ptr(),
         lpFile: exe.as_ptr(),
         lpParameters: args.as_ptr(),
@@ -181,13 +181,28 @@ fn launch(hwnd: HWND, nonce: &str) -> Result<Handle> {
     Handle::new(info.hProcess)
 }
 
+const STALL: Duration = Duration::from_secs(10);
+fn reader_status(process: &Handle, timeout: u32) -> Result<bool> {
+    match unsafe { WaitForSingleObject(process.0, timeout) } {
+        WAIT_TIMEOUT => Ok(false),
+        WAIT_OBJECT_0 => {
+            let mut code = 0;
+            check(unsafe { GetExitCodeProcess(process.0, &mut code) })?;
+            ensure!(code==0,"Could not read the protected host logs. Check the installation and log permissions.");
+            Ok(true)
+        }
+        _ => anyhow::bail!("Cannot check the elevated log reader"),
+    }
+}
+
 struct Receiver {
     pipe: Handle,
     deadline: Instant,
 }
 impl Receiver {
-    fn new(pipe: Handle, pid: u32) -> Result<Self> {
-        let deadline = Instant::now() + Duration::from_secs(10);
+    fn new(pipe: Handle, process: &Handle) -> Result<Self> {
+        let pid = unsafe { GetProcessId(process.0) };
+        let deadline = Instant::now() + STALL;
         let mut client = 0;
         loop {
             unsafe {
@@ -196,7 +211,10 @@ impl Receiver {
                     break;
                 }
             }
-            ensure!(Instant::now() < deadline, "Log reader did not connect");
+            ensure!(
+                !reader_status(process, 0)? && Instant::now() < deadline,
+                "Log reader did not connect"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
         ensure!(client == pid, "Unexpected log reader");
@@ -221,6 +239,7 @@ impl Read for Receiver {
             } != 0
             {
                 if n > 0 {
+                    self.deadline = Instant::now() + STALL;
                     return Ok(n as usize);
                 }
             } else {
@@ -267,11 +286,33 @@ fn save(downloads: &Path, logs: [Vec<u8>; 2]) -> Result<PathBuf> {
     Ok(folder)
 }
 
-pub fn download(hwnd: HWND) -> Result<PathBuf> {
+pub fn download() -> Result<PathBuf> {
+    download_using(launch)
+}
+
+fn download_using(start: impl FnOnce(&str) -> Result<Handle>) -> Result<PathBuf> {
+    use windows_sys::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+    };
+    ensure!(
+        unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) } >= 0,
+        "Cannot initialize Windows Shell"
+    );
+    struct Apartment;
+    impl Drop for Apartment {
+        fn drop(&mut self) {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+    let _apartment = Apartment;
     let nonce = evoparseq_core::signaling::session_id()?;
     let pipe = listener(&endpoint(&nonce)?)?;
-    let process = launch(hwnd, &nonce)?;
-    let logs = receive(Receiver::new(pipe, unsafe { GetProcessId(process.0) })?)?;
+    let process = start(&nonce)?;
+    let result = receive(Receiver::new(pipe, &process)?);
+    ensure!(reader_status(&process, 2000)?, "Log reader did not finish");
+    let logs = result?;
     save(&platform::known_folder(&FOLDERID_Downloads)?, logs)
 }
 
@@ -303,7 +344,15 @@ mod tests {
             let target = connect(&name, pid).unwrap();
             transmit(&root, target).unwrap();
         });
-        let result = receive(Receiver::new(pipe, pid).unwrap()).unwrap();
+        let process = Handle::new(unsafe {
+            OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid)
+        })
+        .unwrap();
+        assert!(!reader_status(&process, 0).unwrap());
+        let mut reader = Receiver::new(pipe, &process).unwrap();
+        let before = reader.deadline;
+        let result = receive(&mut reader).unwrap();
+        assert!(reader.deadline >= before);
         sender.join().unwrap();
         assert_eq!(result[0], [b"0\n".as_slice(), &data].concat());
         assert_eq!(result[1], b"service\n");
@@ -319,6 +368,25 @@ mod tests {
         assert!(transmit(&source, io::sink()).is_err());
         drop(guard);
         std::fs::remove_dir_all(downloads).unwrap();
+    }
+    #[test]
+    fn approval_denial_and_early_reader_exit_are_reported() {
+        let error = download_using(|nonce| {
+            assert!(endpoint(nonce).is_ok());
+            anyhow::bail!("denied")
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), "denied");
+        use std::os::windows::io::IntoRawHandle;
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--invalid-test-option")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        assert!(!child.wait().unwrap().success());
+        let process = Handle::new(child.into_raw_handle()).unwrap();
+        assert!(reader_status(&process, 0).is_err());
     }
     #[test]
     fn rejects_bad_endpoints_untrusted_directories_and_broken_transfers() {

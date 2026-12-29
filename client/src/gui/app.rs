@@ -13,14 +13,17 @@ use iced::{window, Subscription, Task, Theme};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use zeroize::Zeroizing;
 async fn export_client_logs(source: PathBuf) -> String {
-    match export_snapshot(source).await {
+    match export_snapshot(source, platform::log_destination).await {
         Ok(Some(path)) => format!("Logs saved to {}", path.display()),
         Ok(None) => "Download cancelled.".into(),
         Err(e) => format!("Could not download logs. {e}"),
     }
 }
 
-async fn export_snapshot(source: PathBuf) -> Result<Option<PathBuf>> {
+async fn export_snapshot(
+    source: PathBuf,
+    destination: impl AsyncFnOnce(&str) -> Result<Option<PathBuf>>,
+) -> Result<Option<PathBuf>> {
     let bytes = tokio::task::spawn_blocking(move || crate::log_export::snapshot(&source)).await??;
     anyhow::ensure!(
         !bytes.is_empty(),
@@ -32,7 +35,7 @@ async fn export_snapshot(source: PathBuf) -> Result<Option<PathBuf>> {
             .duration_since(std::time::UNIX_EPOCH)?
             .as_millis()
     );
-    let Some(path) = platform::log_destination(&name).await? else {
+    let Some(path) = destination(&name).await? else {
         return Ok(None);
     };
     let dest = path.clone();
@@ -1599,6 +1602,27 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let app = App::fixture(dir.clone(), Book::default(), window::Id::unique());
         (app, dir)
+    }
+    #[tokio::test(flavor = "current_thread")]
+    async fn export_saves_only_after_destination_selection() {
+        let (app, dir) = fixture();
+        let log = app.log_path.clone();
+        let status = export_client_logs(log.clone()).await;
+        assert!(status.contains("No diagnostic records"));
+        std::fs::write(&log, b"1\n").unwrap();
+        assert!(export_snapshot(log.clone(), async |_| Ok(None))
+            .await
+            .unwrap()
+            .is_none());
+        let dest = export_snapshot(log, async |name: &str| {
+            assert!(name.starts_with("EvoParseq-client-") && name.ends_with(".jsonl"));
+            Ok(Some(dir.join(name)))
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(std::fs::read(dest).unwrap(), b"1\n");
+        std::fs::remove_dir_all(dir).unwrap();
     }
     #[test]
     fn log_export_is_single_flight_and_independent_of_logging() {
