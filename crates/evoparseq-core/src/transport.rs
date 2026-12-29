@@ -32,7 +32,7 @@ mod nat_window;
 mod turn_tests;
 #[cfg(windows)]
 #[path = "windows_qos.rs"]
-mod windows_qos;
+pub(crate) mod windows_qos;
 
 fn ice_pair_note(
     pair: &CandidatePairStats,
@@ -380,11 +380,7 @@ impl Endpoint {
             && !loopback
             && candidate_types.contains(&CandidateType::ServerReflexive);
         #[cfg(windows)]
-        webrtc_ice::socket_qos::observe(|transport, status| {
-            log::info!(target: crate::diagnostics::TARGET,
-                "qwave route={transport} applied={} dscp={:?} l2={:?} error={:?}",
-                status.applied,status.configured_dscp,status.configured_l2,status.error);
-        });
+        windows_qos::observe();
         let agent = Agent::new(AgentConfig {
             #[cfg(windows)]
             turn_tcp_qos: !loopback,

@@ -266,10 +266,10 @@ mod windows {
         let v6 = destination("[fe80::a%4]:5001".parse().unwrap());
         unsafe {
             assert_eq!(v4.Ipv4.sin_family, AF_INET);
-            assert_eq!(v4.Ipv4.sin_port.to_be(), 3478);
+            assert_eq!(v4.Ipv4.sin_port.to_ne_bytes(), [0x0d, 0x96]);
             assert_eq!(v4.Ipv4.sin_addr.S_un.S_addr.to_ne_bytes(), [192, 0, 2, 7]);
             assert_eq!(v6.Ipv6.sin6_family, AF_INET6);
-            assert_eq!(v6.Ipv6.sin6_port.to_be(), 5001);
+            assert_eq!(v6.Ipv6.sin6_port.to_ne_bytes(), [0x13, 0x89]);
             assert_eq!(v6.Ipv6.Anonymous.sin6_scope_id, 4);
             assert_eq!(
                 v6.Ipv6.sin6_addr.u.Byte,
@@ -285,6 +285,7 @@ mod windows {
         let addr = peer.local_addr().unwrap();
         let flow = Flow::udp(&socket, addr, "fixture");
         assert!(flow.status.requested);
+        assert!(flow.status.applied || flow.status.error.is_some());
         assert!(socket.peer_addr().is_err());
         drop(flow);
         assert_eq!(socket.send_to(b"x", addr).unwrap(), 1);

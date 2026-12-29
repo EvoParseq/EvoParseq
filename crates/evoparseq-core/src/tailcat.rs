@@ -5,6 +5,9 @@
 pub(crate) mod child;
 #[path = "tailcat_path.rs"]
 pub(crate) mod path;
+#[cfg(windows)]
+#[path = "tailcat_qos.rs"]
+mod qos;
 use anyhow::{ensure, Context, Result};
 #[cfg(all(windows, feature = "host-capture", not(test)))]
 pub(super) use child::Pending as HostListener;
@@ -142,6 +145,8 @@ fn load_library() -> Result<Api> {
         let lib = std::mem::ManuallyDrop::new(libloading::Library::new(file)?);
         let version: unsafe extern "C" fn() -> u32 = *lib.get(b"tc_abi_version")?;
         ensure!(version() == 1, "unsupported Tailcat ABI");
+        #[cfg(windows)]
+        qos::register(&lib);
         Ok(Api {
             token: *lib.get(b"tc_token_new")?,
             close: *lib.get(b"tc_close")?,
