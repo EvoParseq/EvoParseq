@@ -209,8 +209,24 @@ mod windows {
                     return Err(GetLastError());
                 }
             }
-            Ok(priority)
+            priority.checked(size)
         }
+    }
+
+    impl Priority {
+        fn checked(self, bytes: u32) -> Result<Self, u32> {
+            if bytes as usize != std::mem::size_of::<Self>() {
+                return Err(windows_sys::Win32::Foundation::ERROR_INVALID_DATA);
+            }
+            Ok(self)
+        }
+    }
+
+    #[test]
+    fn incomplete_priority_is_unknown() {
+        let size = std::mem::size_of::<Priority>() as u32;
+        assert!(Priority::default().checked(size - 1).is_err());
+        assert!(Priority::default().checked(size).is_ok());
     }
 
     pub(super) fn create(

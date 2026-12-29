@@ -18,6 +18,7 @@ export CGO_ENABLED=1 CC=gcc GOTOOLCHAIN=go1.27.4
 if [[ "$RUNNER_OS" == Windows ]]; then
   prepare="$GITHUB_WORKSPACE/scripts/tailcat-qos/prepare.py"
   if [[ "${EVO_TAILCAT_COVERAGE:-}" == 1 ]]; then
+    mkdir -p "$GITHUB_WORKSPACE/coverage"
     python -m coverage run "$prepare"
     go test -mod=readonly -coverprofile=binding.out tailscale.com/evowave
     # Map the staged module path back to the byte-identical tracked source.
@@ -29,8 +30,15 @@ if [[ "$RUNNER_OS" == Windows ]]; then
       # The scanner runs on Linux, outside the Windows checkout.
       python - <<'PY'
 import xml.etree.ElementTree as ET
+from pathlib import Path
 report = ET.parse("coverage/tailcat.xml")
-assert report.find(".//class[@filename='scripts/tailcat-qos/prepare.py']") is not None
+script = Path("scripts/tailcat-qos/prepare.py")
+for entry in report.iter("class"):
+    if Path(entry.attrib["filename"]).resolve() == script.resolve():
+        entry.set("filename", script.as_posix())
+        break
+else:
+    raise RuntimeError("Missing Tailcat packaging coverage")
 report.find("sources/source").text = "."
 report.write("coverage/tailcat.xml", encoding="utf-8", xml_declaration=True)
 PY
