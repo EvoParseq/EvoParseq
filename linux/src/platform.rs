@@ -79,16 +79,50 @@ pub fn check_updates() -> Result<updates::Outcome> {
         Ok(bytes)
     })
 }
-pub async fn log_destination(name: &str) -> Result<Option<std::path::PathBuf>> {
+pub async fn log_destination(name: &str) -> Result<Option<PathBuf>> {
+    choose_log_file(name, Duration::from_secs(120)).await
+}
+
+async fn choose_log_file(name: &str, limit: Duration) -> Result<Option<PathBuf>> {
+    let result = tokio::time::timeout(limit, request_log_file(name)).await;
+    let stage = match &result {
+        Err(_) => "timeout",
+        Ok(Err(_)) => "failed",
+        Ok(Ok(None)) => "cancelled",
+        Ok(Ok(Some(_))) => "selected",
+    };
+    export_event(stage);
+    result.context("The desktop file chooser timed out. Please try again.")?
+}
+
+fn export_event(stage: &'static str) {
+    crate::event_log::record(
+        "INFO",
+        "linux_log_export",
+        serde_json::json!({"stage":stage}),
+    );
+}
+
+async fn request_log_file(name: &str) -> Result<Option<PathBuf>> {
     use ashpd::desktop::file_chooser::SelectedFiles;
+    // ashpd caches the default bus across runtimes. The Secret portal can
+    // initialize it on a temporary runtime which has already shut down here.
+    export_event("connecting");
+    let connection = tokio::time::timeout(Duration::from_secs(5), zbus::Connection::session())
+        .await
+        .context("Desktop session bus timed out")?
+        .context("Desktop session bus unavailable")?;
+    export_event("requesting_dialog");
     let request = SelectedFiles::save_file()
+        .connection(Some(connection))
         .title(crate::log_export::LABEL)
         .current_name(name)
         .send()
-        .await?;
+        .await
+        .context("Could not open the desktop file chooser")?;
     let selection = match request.response() {
         Err(ashpd::Error::Response(ashpd::desktop::ResponseError::Cancelled)) => return Ok(None),
-        result => result?,
+        result => result.context("The desktop file chooser failed")?,
     };
     let [uri] = selection.uris() else {
         anyhow::bail!("Choose one local file")
@@ -98,6 +132,10 @@ pub async fn log_destination(name: &str) -> Result<Option<std::path::PathBuf>> {
         .map_err(|_| anyhow::anyhow!("Choose a local file"))?;
     Ok(Some(dest))
 }
+
+#[cfg(test)]
+#[path = "log_portal_tests.rs"]
+mod log_portal_tests;
 
 pub fn open_release_url(url: &str) -> Result<()> {
     ensure!(updates::allowed_url(url), "Untrusted update link");
