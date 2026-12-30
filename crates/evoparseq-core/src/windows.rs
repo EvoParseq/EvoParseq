@@ -1944,9 +1944,6 @@ impl Capture {
                                     texture
                                 }
                                 Ok(None) => {
-                                    if repeat {
-                                        return self.recover_idle(true);
-                                    }
                                     self.meters.capture_progress.timeout();
                                     self.gap.observe(Instant::now(), "wgc", false);
                                     return self.recover_idle(repeat);
@@ -1985,9 +1982,6 @@ impl Capture {
                             };
                             match duplication.AcquireNextFrame(timeout, &mut info, &mut resource) {
                                 Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
-                                    if repeat {
-                                        return self.recover_idle(true);
-                                    }
                                     self.meters.capture_progress.timeout();
                                     self.gap.dxgi_timeout(captured, Instant::now());
                                     return self.recover_idle(repeat);
