@@ -1831,8 +1831,8 @@ impl Capture {
             );
         }
     }
-    // Keep an original NV12 allocator lease solely for explicit decoder recovery.
-    // Static desktop timeouts never schedule additional encoding.
+    // Reuse the retained encoder input only for an explicit decoder refresh or
+    // an opted-in fixed tick. No desktop conversion or texture copy on repeats.
     fn recover_idle(&mut self, repeat: bool) -> Result<Option<Vec<u8>>> {
         if !recovery_ready(
             self.retained.is_some(),

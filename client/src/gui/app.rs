@@ -1812,7 +1812,30 @@ mod tests {
             evoparseq_core::audio::Codec::Pcm
         );
         let _ = app.update(Message::LiveResolution("1280 × 720".into()));
+        let _ = app.update(Message::FixedFps(true));
+        assert!(!window
+            .panel
+            .fixed_fps
+            .load(std::sync::atomic::Ordering::Acquire));
+        window
+            .panel
+            .stats
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .fixed_fps = Some(false);
+        let _ = app.update(Message::FixedFps(true));
         let _ = app.update(Message::LiveFps("120".into()));
+        assert!(window
+            .panel
+            .fixed_fps
+            .load(std::sync::atomic::Ordering::Acquire));
+        let _ = app.update(Message::FixedFps(false));
+        assert!(!window
+            .panel
+            .fixed_fps
+            .load(std::sync::atomic::Ordering::Acquire));
         let _ = app.update(Message::LiveBitrate("10".into()));
         let _ = app.update(Message::LiveSliceRows("1".into()));
         let live = window.panel.video.lock().unwrap().unwrap();

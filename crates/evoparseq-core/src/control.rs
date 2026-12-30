@@ -427,7 +427,7 @@ pub struct CaptureHealth {
 }
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct Stats {
-    #[serde(default, rename = "fx", skip_serializing_if = "Option::is_none")]
+    #[serde(skip)]
     pub fixed_fps: Option<bool>,
     #[serde(default, rename = "p1", skip_serializing_if = "Option::is_none")]
     pub pad_protocol: Option<bool>,
@@ -529,7 +529,6 @@ pub(crate) fn status_bytes(report: &Stats) -> Result<Vec<u8>> {
     }
     // A future optional field must not make every status update fail.
     let minimal = Stats {
-        fixed_fps: report.fixed_fps,
         input: report.input,
         display: report.display,
         audio: report.audio,
