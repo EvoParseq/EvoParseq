@@ -1821,6 +1821,37 @@ mod tests {
             window.panel.state().codec,
             evoparseq_core::audio::Codec::Pcm
         );
+        let _ = app.update(Message::Capture(crate::session_controls::Capture::Keyboard));
+        assert_eq!(
+            window.controls().capture,
+            crate::session_controls::Capture::Keyboard
+        );
+        window
+            .panel
+            .stats
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .permissions[0] = false;
+        window
+            .panel
+            .permission_changed
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _ = app.update(Message::Tick);
+        let _ = app.update(Message::Capture(crate::session_controls::Capture::Mouse));
+        assert_eq!(
+            window.controls().capture,
+            crate::session_controls::Capture::Keyboard
+        );
+        window
+            .panel
+            .stats
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .permissions[0] = true;
         let _ = app.update(Message::LiveResolution("1280 × 720".into()));
         let _ = app.update(Message::LiveFps("120".into()));
         let _ = app.update(Message::LiveBitrate("10".into()));

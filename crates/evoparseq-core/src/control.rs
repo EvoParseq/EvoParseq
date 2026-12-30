@@ -600,8 +600,6 @@ pub struct TailcatStatus {
 }
 #[derive(Default)]
 pub struct Panel {
-    input_denied: std::sync::atomic::AtomicBool,
-    pub permission_changed: std::sync::atomic::AtomicBool,
     pub pads: Mutex<crate::gamepad::Pads>,
     pub pads_changed: tokio::sync::Notify,
     pub pad_status: Mutex<Option<crate::gamepad::Status>>,
@@ -620,6 +618,8 @@ pub struct Panel {
     pub playout: Mutex<crate::audio::Playout>,
     pub video: Mutex<Option<LiveVideo>>,
     pub gpus: Mutex<Option<Vec<crate::connection_settings::GpuPreference>>>,
+    input_denied: std::sync::atomic::AtomicBool,
+    pub permission_changed: std::sync::atomic::AtomicBool,
     pub absolute: std::sync::atomic::AtomicBool,
     pub multiple_displays: std::sync::atomic::AtomicBool,
     pub(crate) inner: Mutex<(State, VecDeque<QueuedState>)>,

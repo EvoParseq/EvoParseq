@@ -509,7 +509,11 @@ impl Native {
         self.set_idle_inhibit(self.state.focused && self.state.window.ready());
         let window = &self.state.window;
         if let Some(shortcuts) = self.shortcuts.as_mut() {
-            shortcuts.update(self.state.focused && window.controls().capture.keyboard());
+            shortcuts.update(
+                self.state.focused
+                    && window.panel.state().input != 0
+                    && window.controls().capture.keyboard(),
+            );
         }
         let fullscreen = window.fullscreen_requested.load(Ordering::Acquire);
         if fullscreen != self.fullscreen

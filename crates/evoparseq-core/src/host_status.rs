@@ -74,7 +74,9 @@ mod tests {
     use super::*;
     #[test]
     fn signaling_and_media_lifecycle_remain_distinct() {
-        let status = HostStatus::default();
+        let (_tx, policy) = tokio::sync::watch::channel(true);
+        let status = HostStatus::default().with_spectator(policy);
+        assert!(*status.spectator.as_ref().unwrap().borrow());
         assert_eq!(status.snapshot().label(), "Nostr disconnected");
         for (signal, active, label) in [
             (Signaling::Connecting, false, "Connecting to Nostr…"),
