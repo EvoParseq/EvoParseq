@@ -2328,7 +2328,7 @@ async fn send_monitored(
                 let observation=crate::link::Observation{local:link.sample(now),remote};
                 controller.feedback_on(report,now,Some(header.sequence),observation).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=feedback_window"))?;repair.level(controller.parity_rows(),now);
                 outbox.set_clustered(controller.clustered_repairs(now));
-                outbox.short_wifi=!report.nacks().is_empty() && controller.short_wifi(now,link.wifi(now));
+                outbox.wifi_report_at=(!report.nacks().is_empty() && controller.short_wifi(now,link.wifi(now))).then_some(now);
                 outbox.acknowledge(report.ack);
                 repair.observe_delivery(report.ack);
                 let admitted=key_requests.on_report(now,report,need_idr || pending.as_ref().is_some_and(|s|s.header.keyframe),&controller);
@@ -2651,7 +2651,9 @@ impl FlightNacks {
             Some((rtt @ 2001..=12_000, jitter @ 0..=3000))
                 if self.wifi && missing.len() <= usize::from(crate::reassembly::CLOSING_PARTS) =>
             {
-                (rtt + 2 * jitter).min(10_000)
+                // Never truncate the in-flight window. The due timer above
+                // still wins, even on a jitter spike.
+                rtt + 2 * jitter
             }
             Some((rtt @ 1..=2000, jitter @ 0..=1000)) => (rtt + 2 * jitter + 500).min(3000),
             // After partial progress on a measured short link, do not
@@ -2749,6 +2751,9 @@ fn wifi_repeated_ack_does_not_slide_the_selective_retry() {
     }
     n.sent(&[7], 1000);
     assert!(!n.fold(&[8], 2000, Some(10600), path));
+    n.sent(&[7], 1000);
+    assert!(n.fold(&[7], 12_000, Some(16_000), || Some((11_000, 2000))));
+    assert!(!n.fold(&[7], 16_000, Some(16_000), || Some((11_000, 2000))));
     n.sent(&[7], 1000);
     n.wifi = false;
     assert!(!n.fold(&[7], 2000, Some(10600), path));
@@ -3388,7 +3393,7 @@ async fn receive_monitored(
             }
             if timing.delayed_picture && link.wifi(now) {
                 if let Some(panel)=&services.panel {
-                    if let Ok(mut clock)=panel.playout.try_lock() { clock.expedite(header.timestamp_us); }
+                    if let Ok(mut clock)=panel.playout.try_lock() { clock.expedite(header.timestamp_us,std::time::Instant::now()); }
                 }
             }
             if generation.is_some_and(|previous|previous!=header.generation){sink.configuration_changed();}

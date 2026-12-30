@@ -702,7 +702,7 @@ pub struct Outbox {
     surplus: usize,
     surplus_until: u64,
     clustered: bool,
-    pub(crate) short_wifi: bool,
+    pub(crate) wifi_report_at: Option<u64>,
     completion_credit: usize,
     pub(crate) completion_used: u64,
     pub(crate) closing_plans: u64,
@@ -725,7 +725,7 @@ impl Default for Outbox {
             surplus: 0,
             surplus_until: 0,
             clustered: false,
-            short_wifi: false,
+            wifi_report_at: None,
             completion_credit: 0,
             completion_used: 0,
             closing_plans: 0,
@@ -749,7 +749,7 @@ impl Outbox {
     // surplus. Only a genuine cluster can earn extra completion credit.
     fn can_finish(&self, request: &Request<'_>) -> bool {
         self.clustered
-            || (self.short_wifi
+            || (self.wifi_report_at == Some(request.now)
                 && (1..=3).contains(&request.missing.len())
                 && (1..=25_000).contains(&request.rtt))
     }
@@ -1508,7 +1508,7 @@ mod tests {
     #[test]
     fn wifi_surplus_only_closes_small_explicit_lists() {
         let q = Outbox {
-            short_wifi: true,
+            wifi_report_at: Some(50_000),
             ..Default::default()
         };
         for (n, rtt, ok) in [
@@ -1526,6 +1526,7 @@ mod tests {
             };
             assert_eq!(q.can_finish(&r), ok);
             assert!(!Outbox::default().can_finish(&r));
+            assert!(!q.can_finish(&Request { now: 50_001, ..r }));
         }
     }
 

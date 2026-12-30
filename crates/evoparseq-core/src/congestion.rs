@@ -1541,8 +1541,18 @@ mod tests {
     #[test]
     fn wifi_parity_requires_fresh_evidence_and_short_flight() {
         let mut c = Controller::new(50_000_000, 0).unwrap();
-        c.path
-            .observe(observed(Medium::Wifi, true, false, 0), 10, None);
+        c.path.observe(
+            Observation {
+                remote: Some(Signal {
+                    medium: Medium::Wifi,
+                    scan: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            10,
+            None,
+        );
         assert!(!c.early_parity(10, false));
         c.min_rtt = Some(6000);
         c.rtt = 6000;
