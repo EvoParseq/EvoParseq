@@ -842,6 +842,7 @@ struct KeyRequests {
     // At most one suppressed explicit request, identified by outage and
     // ACK frontier. No stored media, extra timer or unsolicited IDR.
     scan_request: Option<(u64, u32)>,
+    wifi_retry_at: Option<u64>,
     burst_guard: u64,
     coalesced: u64,
 }
@@ -977,6 +978,40 @@ impl KeyRequests {
     }
 
     #[cfg(any(all(windows, feature = "host-capture"), test))]
+    fn supersedes_repairs(&self, codec: crate::config::VideoCodec, short_wifi: bool) -> bool {
+        // Keep the existing AV1 chain outside short Wi-Fi paths. A
+        // continuation is never a new random access point.
+        codec != crate::config::VideoCodec::Av1 || (short_wifi && self.next_chunk.is_none())
+    }
+
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    fn retry_after_burst(&mut self, now: u64, report: Feedback, recovering: bool) -> bool {
+        // One explicit request after delivery advances beyond a completed IDR.
+        // Never interrupt a partial response or amplify a continuing loss burst.
+        if recovering
+            || self.next_chunk.is_some()
+            || !report.request_idr
+            || !report.nacks().is_empty()
+            || self.burst_guard <= 150_000
+            || !self
+                .last_complete
+                .is_some_and(|sent| (150_000..self.burst_guard).contains(&now.saturating_sub(sent)))
+            || self
+                .wifi_retry_at
+                .is_some_and(|last| now.saturating_sub(last) < 1_000_000)
+            || !self
+                .sent_key
+                .zip(report.ack.newest)
+                .is_some_and(|(key, newest)| crate::protocol::newer(newest, key))
+        {
+            return false;
+        }
+        self.wifi_retry_at = Some(now);
+        log::info!(target:crate::diagnostics::TARGET,"video_recovery_action=wifi_progress previous_guard_us={}",self.burst_guard);
+        self.admit(now, None, true)
+    }
+
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
     fn on_report(
         &mut self,
         now: u64,
@@ -988,6 +1023,12 @@ impl KeyRequests {
             return false;
         }
         let gap = controller.scan_interruption(now);
+        if gap.is_none()
+            && controller.wifi_progress(now)
+            && self.retry_after_burst(now, report, recovering)
+        {
+            return true;
+        }
         let resumed = controller.restored_delivery(now);
         let Some(gap) = gap else {
             self.scan_request = None;
@@ -1091,6 +1132,75 @@ impl KeyRequests {
         true
     }
 }
+#[test]
+fn repeated_wifi_recovery_has_a_bounded_acceleration_budget() {
+    use crate::config::VideoCodec;
+    let mut keys = KeyRequests::default();
+    for codec in VideoCodec::ALL {
+        assert!(keys.supersedes_repairs(codec, true));
+        assert_eq!(
+            keys.supersedes_repairs(codec, false),
+            codec != VideoCodec::Av1
+        );
+    }
+    keys.next_chunk = Some(1);
+    assert!(!keys.supersedes_repairs(VideoCodec::Av1, true));
+    keys.next_chunk = None;
+    keys.completed(0, 0);
+    let mut accelerated = 0;
+    for i in 1..=18u32 {
+        let sent = u64::from(i) * 500_000;
+        keys.completed(sent, i * 2);
+        let mut report = Feedback {
+            request_idr: true,
+            ..Default::default()
+        };
+        report.ack.observe(i * 2 + 1);
+        accelerated += u32::from(keys.retry_after_burst(sent + 150_000, report, false));
+        assert!(!keys.retry_after_burst(sent + 151_000, report, false));
+    }
+    assert_eq!(accelerated, 9);
+}
+
+#[test]
+fn wifi_progress_requires_a_newer_ack_and_bounds_repeated_idrs() {
+    let mut keys = KeyRequests::default();
+    keys.completed(0, 1);
+    keys.completed(100_000, u32::MAX);
+    let mut report = Feedback {
+        request_idr: true,
+        ..Default::default()
+    };
+    report.ack.observe(u32::MAX);
+    assert!(!keys.retry_after_burst(250_000, report, false));
+    report.ack.observe(0);
+    assert!(!keys.retry_after_burst(249_999, report, false));
+    assert!(!keys.retry_after_burst(250_000, report, true));
+    keys.next_chunk = Some(1);
+    assert!(!keys.retry_after_burst(250_000, report, false));
+    keys.next_chunk = None;
+    assert!(!keys.retry_after_burst(
+        250_000,
+        Feedback {
+            missing_count: 1,
+            ..report
+        },
+        false
+    ));
+    assert!(!keys.retry_after_burst(
+        250_000,
+        Feedback {
+            request_idr: false,
+            ..report
+        },
+        false
+    ));
+    assert!(keys.retry_after_burst(250_000, report, false));
+    keys.completed(270_000, 1);
+    report.ack.observe(2);
+    assert!(!keys.retry_after_burst(420_000, report, false));
+}
+
 #[test]
 fn negotiated_scan_ack_can_replace_a_lost_key_without_overriding_an_inflight_key() {
     use crate::link::{Medium, Observation, Signal};
@@ -2121,10 +2231,11 @@ async fn send_monitored(
                         }
                         handoff_peak_us=None;source_peak_us=None;
                         encoder_window=(queued_at_us,0,0,0);
-                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={idr_coalesced} redundant_retries={redundant_retries} stale_repairs={stale_repairs} primary_priority={primary_priority} retries_total={retries_total} retry_wire_bytes={retry_wire_bytes} repeat_plans={repeat_plans} gate_late_peak_us={gate_late_peak_us} limited_plans={limited_plans} inferred_deferred={inferred_deferred} early_lead_us={early_lead_us} burst_credit_bytes={burst_credit_bytes} closing_plans={closing_plans} completion_credit_bytes={completion_credit_bytes} retired_units={retired_units} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} early_splits={early_splits} early_wakes={early_wakes} early_misses={early_misses} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us} send_wake_peak_us={send_wake_peak_us} capture_hints={capture_hints} spacing_peak_us={spacing_peak_us} fec_rows_saved={fec_saved_rows} late_parity={late_parity} idr_guard_us={idr_guard_us} relay_refreshes={relay_refreshes}",
+                        log::info!(target:crate::diagnostics::TARGET,"video_repair_window idr_coalesced={idr_coalesced} redundant_retries={redundant_retries} redundant_parity={redundant_parity} stale_repairs={stale_repairs} primary_priority={primary_priority} retries_total={retries_total} retry_wire_bytes={retry_wire_bytes} repeat_plans={repeat_plans} gate_late_peak_us={gate_late_peak_us} limited_plans={limited_plans} inferred_deferred={inferred_deferred} early_lead_us={early_lead_us} burst_credit_bytes={burst_credit_bytes} closing_plans={closing_plans} completion_credit_bytes={completion_credit_bytes} retired_units={retired_units} idle_bursts_trimmed={trimmed_bursts} gated_pictures={gated_pictures} early_splits={early_splits} early_wakes={early_wakes} early_misses={early_misses} unit_wire_peak_us={peak_wire_us} unit_send_peak_us={peak_send_us} send_wake_peak_us={send_wake_peak_us} capture_hints={capture_hints} spacing_peak_us={spacing_peak_us} fec_rows_saved={fec_saved_rows} late_parity={late_parity} idr_guard_us={idr_guard_us} relay_refreshes={relay_refreshes}",
                             relay_refreshes=crate::diagnostics::active_relay_refreshes(),
                             idr_coalesced=key_requests.coalesced,
                             redundant_retries=outbox.acknowledged,
+                            redundant_parity=std::mem::take(&mut outbox.redundant_parity),
                             stale_repairs=outbox.stale,
                             primary_priority=outbox.yielded,
                             retries_total=repair.retries,
@@ -2215,7 +2326,8 @@ async fn send_monitored(
                 // mid-unit must not duplicate or omit an existing parity row.
                 repair.early_q=rows==2 && picture.shaped && !picture.key
                     && controller.early_parity(queued_at_us, link.wifi(queued_at_us));
-                repair.striped=link.striped_fec && rows>0 && !picture.key && ends.is_empty() && parts>=12
+                repair.striped=link.striped_fec && rows>0 && ends.is_empty() && parts>=12
+                    && (!picture.key || controller.protect_wifi_key(queued_at_us,link.wifi(queued_at_us),rows))
                     && controller.stripe_budget(queued_at_us,repair.frame_period_us,payload_limit,parts as u16);
                 pending=Some(Sending{queued_at_us,bytes,ends,retry_bits:Vec::new(),parity_rows:rows,header:Header{channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:encoded.generation,budget_10ms},offset:0});
                 wake=Instant::now();frame=frame.wrapping_add(1);
@@ -2319,7 +2431,7 @@ async fn send_monitored(
                     let now=start.elapsed().as_micros() as u64;
                     let admitted=key_requests.request(now,Default::default(),controller.rtt_us(),need_idr || pending.as_ref().is_some_and(|s|s.header.keyframe),urgent);
                     if admitted{
-                        if video.codec!=crate::config::VideoCodec::Av1 {
+                        if key_requests.supersedes_repairs(video.codec,controller.short_wifi(now,link.wifi(now))) {
                             key_requests.abandon(&mut repair,&mut outbox);
                         }
                         feedback_requests+=1;worker.refresh_all();
@@ -2330,8 +2442,10 @@ async fn send_monitored(
                 let observation=crate::link::Observation{local:link.sample(now),remote};
                 controller.feedback_on(report,now,Some(header.sequence),observation).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=feedback_window"))?;repair.level(controller.parity_rows(),now);
                 outbox.set_clustered(controller.clustered_repairs(now));
-                outbox.wifi_report_at=(!report.nacks().is_empty() && controller.short_wifi(now,link.wifi(now))).then_some(now);
+                let short_wifi=controller.short_wifi(now,link.wifi(now));
+                outbox.wifi_report_at=(!report.nacks().is_empty() && short_wifi).then_some(now);
                 outbox.acknowledge(report.ack);
+                if short_wifi && !outbox.is_empty(){outbox.prune_parity(report.ack);}
                 repair.observe_delivery(report.ack);
                 let admitted=key_requests.on_report(now,report,need_idr || pending.as_ref().is_some_and(|s|s.header.keyframe),&controller);
                 if !report.request_idr && !admitted {
@@ -2345,7 +2459,7 @@ async fn send_monitored(
                     }
                 }
                 if admitted{
-                    if video.codec!=crate::config::VideoCodec::Av1 {
+                    if key_requests.supersedes_repairs(video.codec,short_wifi) {
                         key_requests.abandon(&mut repair,&mut outbox);
                     }
                     feedback_requests+=1;worker.refresh_all();

@@ -179,6 +179,20 @@ impl Evidence {
     // At 50 Mbps the ACK bitmap can roll over before a selective repair
     // returns. Bound the exception by fresh original bytes and delay, not
     // by the interface label alone. Never ignore the loss entirely.
+    fn reordered_wifi(&self, sample: Option<u64>, base: Option<u64>) -> bool {
+        // Only a small, mostly late (rather than missing) cluster in an
+        // exercised window. A full flight or persistent queue wins outside.
+        let aged = self.holes.saturating_add(self.expired_nacks);
+        (1..=12).contains(&aged)
+            && self.reports >= 24
+            && self.unseen == 0
+            && self.late_without_retry >= aged.div_ceil(2)
+            && self.clean_bytes >= aged * 64_000
+            && sample.zip(base).is_some_and(|(r, b)| {
+                b > 0 && (1..=12_000).contains(&r) && r <= b.saturating_add(2_000)
+            })
+    }
+
     fn radio_burst(&self, sample: Option<u64>, base: Option<u64>) -> bool {
         let aged = self.holes.saturating_add(self.expired_nacks);
         self.reports >= 24
@@ -462,11 +476,20 @@ impl Controller {
             // with little reported benefit, probe with P alone after two
             // clean frame intervals. A new cluster or recovery restores Q.
             let period = period_us.clamp(4_000, 25_000);
+            let quiet = if parts <= 4
+                && self.path.wifi(now, Medium::Unknown)
+                && !self.path.recent_scan(now)
+                && self.repair_rtt() <= period / 2
+            {
+                period
+            } else {
+                2 * period
+            };
             if self.path.fec_sample.low_yield(now)
-                && now.saturating_sub(at) >= 2 * period
+                && now.saturating_sub(at) >= quiet
                 && self
                     .last_fresh_hole
-                    .is_none_or(|t| now.saturating_sub(t) >= 2 * period)
+                    .is_none_or(|t| now.saturating_sub(t) >= quiet)
                 && self.repair_rtt() < period
             {
                 return 1;
@@ -523,6 +546,24 @@ impl Controller {
     pub(crate) fn early_parity(&self, now: u64, local_wifi: bool) -> bool {
         (self.clustered_repairs(now) || self.path.recent_scan(now))
             && self.short_wifi(now, local_wifi)
+    }
+
+    // Never trade key protection latency for interleaving on a clean
+    // path. The sender also checks negotiation, geometry and stripe_budget.
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub(crate) fn protect_wifi_key(&self, now: u64, local_wifi: bool, rows: u8) -> bool {
+        rows == 2 && self.short_wifi(now, local_wifi) && self.clustered_repairs(now)
+    }
+
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub(crate) fn wifi_progress(&self, now: u64) -> bool {
+        self.fresh_delivery(now)
+            && self.short_wifi(now, false)
+            && self.queue_since.is_none()
+            && self.variation <= 2_000
+            && self
+                .min_rtt
+                .is_some_and(|base| self.rtt <= base.saturating_add(3000))
     }
 
     // Parity for the first lane becomes available later than for ten
@@ -620,8 +661,19 @@ impl Controller {
                 .last_loss_cut
                 .is_some_and(|last| (400_000..=4_000_000).contains(&now.saturating_sub(last)))
         {
+            let wifi_clear = !self.pressure
+                && self.path.wifi(now, Medium::Unknown)
+                && self
+                    .last_cluster
+                    .is_some_and(|t| (400_000..=1_500_000).contains(&now.saturating_sub(t)))
+                && self.evidence.expired_nacks == 0
+                && self.evidence.holes == 0
+                && self.evidence.nacked == 0
+                && self.evidence.unseen == 0
+                && self.evidence.reports >= 16
+                && self.evidence.clean_bytes >= u64::from(self.rate) / 80;
             let resumed = clean
-                && self.recovery.restored(now).is_some()
+                && (self.recovery.restored(now).is_some() || wifi_clear)
                 && self.queue_since.is_none()
                 && self.variation <= 2_000
                 && self
@@ -1021,7 +1073,10 @@ impl Controller {
                         && self
                             .last_cluster
                             .is_some_and(|t| now.saturating_sub(t) <= 300_000)
-                        && self.evidence.radio_burst(sample, self.min_rtt))
+                        && (self.evidence.radio_burst(sample, self.min_rtt)
+                            || (!saturated
+                                && self.variation <= 2000
+                                && self.evidence.reordered_wifi(sample, self.min_rtt))))
                     || (condition == Condition::ScanOverlap
                         && !saturated
                         && self.evidence.scan_burst(sample, self.min_rtt)));
@@ -2431,6 +2486,12 @@ mod link_tests {
         assert_eq!(c.unit_rows(540_000, 32, false, 16_666), 2);
         c.path.observe(sample, 540_000, c.min_rtt);
         assert_eq!(c.unit_rows(540_000, 32, false, 16_666), 1);
+        c.last_cluster = Some(520_000);
+        assert_eq!(c.unit_rows(540_000, 4, false, 16_666), 1);
+        assert_eq!(c.unit_rows(540_000, 4, true, 16_666), 2);
+        assert_eq!(c.unit_rows(540_000, 5, false, 16_666), 2);
+        assert_eq!(c.unit_rows(540_000, 4, false, 12_000), 2);
+        c.last_cluster = Some(500_000);
         assert_eq!(c.unit_rows(540_000, 32, true, 16_666), 2);
         assert_eq!(c.unit_rows(540_000, 32, false, 6000), 2);
         c.last_cluster = Some(545_000);
@@ -2605,6 +2666,69 @@ mod link_tests {
         assert_eq!(c.growth(500_000, Some(54_000)), 500_000);
         assert_eq!(c.growth(1_500_000, Some(54_000)), 800_000);
         assert_eq!(c.growth(5_000_000, Some(54_000)), 500_000);
+    }
+
+    #[test]
+    fn wifi_rebound_needs_recent_losses_and_clean_delivery() {
+        for medium in [Medium::Wifi, Medium::Wired, Medium::Unknown] {
+            let mut c = Controller::new(50_000_000, 0).unwrap();
+            let now = 650_000;
+            c.rate = 30_000_000;
+            c.min_rtt = Some(5500);
+            c.rtt = 6200;
+            c.variation = 1200;
+            c.recovery_ceiling = 45_000_000;
+            c.last_loss_cut = Some(100_000);
+            c.last_cluster = Some(140_000);
+            c.ramp_bytes = 500_000;
+            c.path
+                .observe(observed(medium, false, false, 0), now, c.min_rtt);
+            assert!(!c.wifi_progress(now));
+            c.recovery.sample(now, 6100, c.min_rtt);
+            assert_eq!(c.wifi_progress(now), medium == Medium::Wifi);
+            c.queue_since = Some(now);
+            assert!(!c.wifi_progress(now));
+            c.queue_since = None;
+            assert_eq!(c.growth(now, Some(6000)), 6_000_000);
+            c.evidence.reports = 24;
+            c.evidence.clean_bytes = 500_000;
+            assert_eq!(
+                c.growth(now, Some(6000)),
+                if medium == Medium::Wifi {
+                    10_000_000
+                } else {
+                    6_000_000
+                }
+            );
+            c.evidence.unseen = 1;
+            assert_eq!(c.growth(now, Some(6000)), 6_000_000);
+            c.parity_rows = 2;
+            assert!(!c.protect_wifi_key(now, false, 2));
+            c.last_cluster = Some(now);
+            assert!(!c.protect_wifi_key(now, false, 1));
+            assert_eq!(c.protect_wifi_key(now, false, 2), medium == Medium::Wifi);
+            assert!(c.protect_wifi_key(now, true, 2));
+            assert!(!c.protect_wifi_key(now + 100_000, true, 2));
+        }
+    }
+
+    #[test]
+    fn bounded_reordering_needs_direct_late_evidence() {
+        let mut e = Evidence {
+            holes: 6,
+            reports: 32,
+            clean_bytes: 500_000,
+            late_without_retry: 3,
+            ..Default::default()
+        };
+        assert!(e.reordered_wifi(Some(7200), Some(5300)));
+        assert!(!e.reordered_wifi(Some(7400), Some(5300)));
+        assert!(!e.reordered_wifi(None, Some(5300)));
+        e.unseen = 1;
+        assert!(!e.reordered_wifi(Some(7200), Some(5300)));
+        e.unseen = 0;
+        e.late_without_retry = 2;
+        assert!(!e.reordered_wifi(Some(7200), Some(5300)));
     }
 
     #[test]

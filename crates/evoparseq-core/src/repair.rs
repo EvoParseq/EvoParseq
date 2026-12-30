@@ -686,6 +686,23 @@ enum RetryOrigin {
     Repeat,
 }
 impl Queued {
+    // The parity sequence identifies its first original. Never retire a
+    // whole lane just because the ACK bitmap covers that one packet.
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    fn lane_delivered(&self, ack: Ack) -> bool {
+        if !ack.contains(self.sequence) {
+            return false;
+        }
+        let Ok((h, payload)) = Header::decode(self.bytes()) else {
+            return false;
+        };
+        let Ok((lane, _)) = crate::fec::Stripe::parse(payload, h.part, h.parts, true) else {
+            return false;
+        };
+        (1..lane.count)
+            .all(|i| ack.contains(self.sequence.wrapping_add(u32::from(i * lane.stride))))
+    }
+
     pub fn update_budget(&mut self, now: u64) {
         self.data[7] = crate::deadline::budget(now, self.expires).unwrap_or(0);
     }
@@ -715,6 +732,8 @@ pub struct Outbox {
     pub stale: u64,
     pub yielded: u64,
     pub late_parity: u64,
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub(crate) redundant_parity: u64,
 }
 impl Default for Outbox {
     fn default() -> Self {
@@ -738,6 +757,8 @@ impl Default for Outbox {
             stale: 0,
             yielded: 0,
             late_parity: 0,
+            #[cfg(any(all(windows, feature = "host-capture"), test))]
+            redundant_parity: 0,
         }
     }
 }
@@ -938,6 +959,14 @@ impl Outbox {
             .retry_credit
             .saturating_add(wire / 4)
             .min(MAX_DATAGRAM + 64);
+    }
+
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub(crate) fn prune_parity(&mut self, ack: Ack) {
+        let before = self.queue.len();
+        self.queue
+            .retain(|p| p.kind != Kind::Parity || !p.lane_delivered(ack));
+        self.redundant_parity += (before - self.queue.len()) as u64;
     }
 
     pub fn acknowledge(&mut self, ack: Ack) {
@@ -1169,6 +1198,45 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn only_fully_acknowledged_lanes_are_pruned_across_wrap() {
+        for striped in [false, true] {
+            let r = Repair {
+                striped,
+                rows: 2,
+                until: 100_000,
+                ..Default::default()
+            };
+            let mut s = sending(1, 40);
+            let mut q = Outbox::default();
+            let mut packet = Vec::new();
+            s.header.part = if striped { 37 } else { 10 };
+            s.header.sequence = 4;
+            for row in 0..2 {
+                assert!(r
+                    .scheduled_parity(&s, 3, 100, row, false, &mut packet)
+                    .unwrap());
+                assert!(q.push(&packet, s.expires(), Kind::Parity).unwrap());
+            }
+            let mut ack = Ack::default();
+            let stride = if striped { 4 } else { 1 };
+            for i in 0..10 {
+                if i != 3 {
+                    ack.observe(4u32.wrapping_sub(i * stride));
+                }
+            }
+            q.prune_parity(ack);
+            assert_eq!(q.queue.len(), 2);
+            ack.observe(4u32.wrapping_sub(3 * stride));
+            q.acknowledge(ack);
+            assert_eq!(q.queue.len(), 2);
+            q.prune_parity(ack);
+            assert!(q.is_empty());
+            assert_eq!(q.redundant_parity, 2);
+            assert_eq!(q.acknowledged, 0);
+        }
+    }
+
     #[test]
     fn four_outbox_entries_are_enough_for_dual_stripe_tail() {
         let r = Repair {
