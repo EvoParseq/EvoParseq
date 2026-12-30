@@ -511,7 +511,7 @@ impl Native {
         if let Some(shortcuts) = self.shortcuts.as_mut() {
             shortcuts.update(
                 self.state.focused
-                    && window.panel.state().input != 0
+                    && !window.panel.input_denied()
                     && window.controls().capture.keyboard(),
             );
         }

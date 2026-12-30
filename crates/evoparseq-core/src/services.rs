@@ -763,9 +763,7 @@ impl Receiver {
                     if !report.permissions[2] && panel.multiple_displays.load(Ordering::Acquire) {
                         panel.negotiate_displays(false);
                     }
-                    let allowed = report.permissions[0];
-                    *panel.stats.lock().unwrap() = Some(report);
-                    panel.input_permission(allowed);
+                    panel.publish_report(report);
                 }
             }
             Channel::Audio => {

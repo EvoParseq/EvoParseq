@@ -604,13 +604,10 @@ impl App {
             active
                 .load
                 .sample(std::time::Instant::now(), &active.window.panel.client_load);
-            if active
-                .window
-                .panel
-                .permission_changed
-                .swap(false, std::sync::atomic::Ordering::AcqRel)
-            {
-                active.window.refresh_capture();
+            if active.window.panel.take_capture_revocation() {
+                let mut controls = active.window.controls();
+                controls.capture = crate::session_controls::Capture::None;
+                active.window.set_controls(controls);
             }
             self.live_video
                 .reconcile(&mut self.live_slice_rows, &active.window.panel);
@@ -1826,32 +1823,30 @@ mod tests {
             window.controls().capture,
             crate::session_controls::Capture::Keyboard
         );
-        window
-            .panel
-            .stats
-            .lock()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .permissions[0] = false;
-        window
-            .panel
-            .permission_changed
-            .store(true, std::sync::atomic::Ordering::Release);
+        let mut report = window.panel.stats.lock().unwrap().clone().unwrap();
+        report.permissions[0] = false;
+        window.panel.publish_report(report.clone());
         let _ = app.update(Message::Tick);
+        assert!(window.panel.input_denied());
+        assert_eq!(
+            window.controls().capture,
+            crate::session_controls::Capture::None
+        );
         let _ = app.update(Message::Capture(crate::session_controls::Capture::Mouse));
         assert_eq!(
             window.controls().capture,
-            crate::session_controls::Capture::Keyboard
+            crate::session_controls::Capture::None
         );
-        window
-            .panel
-            .stats
-            .lock()
-            .unwrap()
-            .as_mut()
-            .unwrap()
-            .permissions[0] = true;
+        report.permissions[0] = true;
+        window.panel.publish_report(report);
+        let _ = app.update(Message::Tick);
+        assert!(!window.panel.input_denied());
+        assert_eq!(window.panel.state().input, 0);
+        let _ = app.update(Message::Capture(crate::session_controls::Capture::Mouse));
+        assert_eq!(
+            window.controls().capture,
+            crate::session_controls::Capture::Mouse
+        );
         let _ = app.update(Message::LiveResolution("1280 × 720".into()));
         let _ = app.update(Message::LiveFps("120".into()));
         let _ = app.update(Message::LiveBitrate("10".into()));
