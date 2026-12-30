@@ -268,12 +268,15 @@ impl State {
         self
     }
     pub fn encode(self) -> [u8; 42] {
+        self.encode_cadence(false)
+    }
+    pub fn encode_cadence(self, fixed: bool) -> [u8; 42] {
         let state = self.wire_state();
         let mut b = [0; 42];
         b[..4].copy_from_slice(&[
             state.input,
             state.display,
-            u8::from(state.audio) | ((state.codec as u8) << 1),
+            u8::from(state.audio) | ((state.codec as u8) << 1) | (u8::from(fixed) << 7),
             state.buttons,
         ]);
         b[4..36].copy_from_slice(&state.keys);
@@ -287,7 +290,7 @@ impl State {
             b.len() == 42
                 && matches!(b[0], 0 | ABSOLUTE | RELATIVE)
                 && matches!(b[1], 0 | 2..=5)
-                && b[2] <= 3
+                && b[2] & 0x7f <= 3
                 && b[3] < 8,
             "invalid controls"
         );
@@ -303,7 +306,7 @@ impl State {
             input: b[0],
             display: b[1],
             audio: b[2] & 1 != 0,
-            codec: crate::audio::Codec::from_id(b[2] >> 1)?,
+            codec: crate::audio::Codec::from_id((b[2] & 0x7f) >> 1)?,
             buttons: b[3],
             keys: b[4..36].try_into()?,
             x,
@@ -424,6 +427,8 @@ pub struct CaptureHealth {
 }
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct Stats {
+    #[serde(default, rename = "fx", skip_serializing_if = "Option::is_none")]
+    pub fixed_fps: Option<bool>,
     #[serde(default, rename = "p1", skip_serializing_if = "Option::is_none")]
     pub pad_protocol: Option<bool>,
     /// Each u16 contains two 8-bit motor amplitudes.
@@ -524,6 +529,7 @@ pub(crate) fn status_bytes(report: &Stats) -> Result<Vec<u8>> {
     }
     // A future optional field must not make every status update fail.
     let minimal = Stats {
+        fixed_fps: report.fixed_fps,
         input: report.input,
         display: report.display,
         audio: report.audio,
@@ -600,6 +606,7 @@ pub struct TailcatStatus {
 }
 #[derive(Default)]
 pub struct Panel {
+    pub fixed_fps: std::sync::atomic::AtomicBool,
     pub pads: Mutex<crate::gamepad::Pads>,
     pub pads_changed: tokio::sync::Notify,
     pub pad_status: Mutex<Option<crate::gamepad::Status>>,
@@ -654,6 +661,20 @@ impl Panel {
         guard.0.display = initial_display(guard.0.display);
         for pending in &mut guard.1 {
             pending.state.display = initial_display(pending.state.display);
+        }
+    }
+    pub fn set_fixed_fps(&self, enabled: bool) {
+        if self
+            .stats
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|s| s.fixed_fps)
+            .is_some()
+        {
+            self.fixed_fps
+                .store(enabled, std::sync::atomic::Ordering::Release);
+            self.wake.notify_one();
         }
     }
     pub fn configure(&self, value: LiveVideo) -> Result<()> {
@@ -1003,6 +1024,7 @@ mod tests {
             slice_rows: 270,
         };
         let report = Stats {
+            fixed_fps: Some(true),
             pad_protocol: None,
             motors: None,
             host_probe: Some(false),

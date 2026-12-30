@@ -1429,6 +1429,19 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
                                     !waiting,
                                     p
                                 ),
+                                device(
+                                    "Fix FPS",
+                                    toggler(
+                                        panel.fixed_fps.load(std::sync::atomic::Ordering::Acquire)
+                                    )
+                                    .on_toggle_maybe(
+                                        stats
+                                            .as_ref()
+                                            .and_then(|s| s.fixed_fps)
+                                            .map(|_| Message::FixedFps)
+                                    )
+                                    .into()
+                                ),
                                 subtitle(mode_label, p),
                                 device("Keyboard and mouse", input_control),
                                 device("Host audio", audio.into()),

@@ -161,6 +161,7 @@ pub enum Message {
     Encoder(desktop::GpuChoice),
     Decoder(desktop::GpuChoice),
     LiveResolution(String),
+    FixedFps(bool),
     LiveFps(String),
     LiveBitrate(String),
     SliceRows(String),
@@ -843,6 +844,11 @@ impl App {
                     .and_then(|_| self.apply_video())
                 {
                     self.error(error);
+                }
+            }
+            Message::FixedFps(enabled) => {
+                if let Some(panel) = self.panel() {
+                    panel.set_fixed_fps(enabled);
                 }
             }
             Message::LiveFps(value) => {

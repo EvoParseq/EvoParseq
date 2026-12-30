@@ -193,7 +193,8 @@ pub async fn controls(conn: &DTLSConn, panel: Option<Arc<Panel>>) -> Result<()> 
         };
         pending.set(panel.next());
         pad_first = true;
-        send(conn, Channel::Control, seq, &state.encode()).await?;
+        let bytes = state.encode_cadence(panel.fixed_fps.load(Ordering::Acquire));
+        send(conn, Channel::Control, seq, &bytes).await?;
         seq = seq.wrapping_add(1);
         let revision = panel.cursor_ack.load(Ordering::Acquire);
         if revision != 0 {
@@ -387,6 +388,11 @@ impl Host {
             return Ok(());
         }
         let s = State::decode(bytes)?.allowed(worker.permissions);
+        let fixed = bytes[2] & 0x80 != 0;
+        if worker.meters.fixed_fps.load(Ordering::Acquire) != fixed {
+            worker.set_fixed_fps(fixed);
+            log::info!(target:crate::diagnostics::TARGET,"fixed_fps={fixed}");
+        }
         self.absolute_drag = s.input == crate::control::ABSOLUTE && s.buttons & 1 != 0;
         if self.input_enabled != (s.input != 0) {
             self.input_enabled = s.input != 0;
@@ -588,6 +594,7 @@ impl Host {
         Some((
             seq,
             Stats {
+                fixed_fps: Some(worker.meters.fixed_fps.load(Ordering::Acquire)),
                 pad_protocol: cfg!(feature = "devices")
                     .then_some(worker.permissions.input && self.input_enabled),
                 motors,
@@ -964,6 +971,30 @@ mod tests {
         fn set_bitrate(&mut self, _: u32) -> Result<()> {
             Ok(())
         }
+    }
+    #[test]
+    fn fixed_cadence_is_negotiated_and_survives_reordering() -> Result<()> {
+        let panel = Panel::default();
+        panel.set_fixed_fps(true);
+        assert!(!panel.fixed_fps.load(Ordering::Acquire));
+        *panel.stats.lock().unwrap() = Some(Stats {
+            fixed_fps: Some(false),
+            ..Default::default()
+        });
+        panel.set_fixed_fps(true);
+        assert!(panel.fixed_fps.load(Ordering::Acquire));
+        let mut host = Host::default();
+        let worker = Worker::spawn(|| -> Result<NoFrames> { anyhow::bail!("synthetic") });
+        let (tx, _) = tokio::sync::mpsc::channel(1);
+        let state = State::default();
+        let bytes = state.encode_cadence(true);
+        assert_eq!(State::decode(&bytes)?, state);
+        host.apply(&worker, 2, &bytes, &tx)?;
+        host.apply(&worker, 1, &state.encode(), &tx)?;
+        assert!(worker.meters.fixed_fps.load(Ordering::Acquire));
+        host.apply(&worker, 3, &state.encode(), &tx)?;
+        assert!(!worker.meters.fixed_fps.load(Ordering::Acquire));
+        Ok(())
     }
     #[test]
     fn only_a_fresh_configuration_updates_the_requested_rate() -> Result<()> {

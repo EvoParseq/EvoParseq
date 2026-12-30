@@ -99,6 +99,7 @@ pub struct Meters {
     pub(crate) driver_pointer: std::sync::Mutex<Option<crate::vdd::Pointer>>,
     #[cfg(any(all(windows, feature = "host-capture"), test))]
     pub(crate) capture_spacing_us: AtomicU32,
+    pub fixed_fps: AtomicBool,
     pub av1_full: AtomicBool,
     #[cfg(all(windows, feature = "native-encoders"))]
     pub(crate) amf_hevc_full: AtomicBool,
@@ -274,8 +275,14 @@ impl Worker {
         self.continuation = None;
         *self.meters.companions.lock().unwrap() =
             self.extra.iter().map(|w| w.meters.clone()).collect();
+        self.set_fixed_fps(self.meters.fixed_fps.load(Ordering::Acquire));
         self.set_rate(rate);
         self.refresh_all();
+    }
+    pub(crate) fn set_fixed_fps(&self, fixed: bool) {
+        for w in std::iter::once(self).chain(&self.extra) {
+            w.meters.fixed_fps.store(fixed, Ordering::Release);
+        }
     }
     pub(crate) fn set_rate(&self, rate: u32) {
         let each = (rate / (1 + self.extra.len() as u32)).max(1);

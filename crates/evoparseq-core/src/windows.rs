@@ -1833,18 +1833,19 @@ impl Capture {
     }
     // Keep an original NV12 allocator lease solely for explicit decoder recovery.
     // Static desktop timeouts never schedule additional encoding.
-    fn recover_idle(&mut self) -> Result<Option<Vec<u8>>> {
+    fn recover_idle(&mut self, repeat: bool) -> Result<Option<Vec<u8>>> {
         if !recovery_ready(
             self.retained.is_some(),
             self.submitted.len(),
-            self.refresh.get(),
+            self.refresh.get() || repeat,
         ) {
             return Ok(None);
         }
-        if self
-            ._desktop
-            .capture_changed(true)
-            .context(DesktopUnavailable)?
+        if (!repeat || self.refresh.get())
+            && self
+                ._desktop
+                .capture_changed(true)
+                .context(DesktopUnavailable)?
         {
             return Err(DesktopChanged.into());
         }
@@ -1911,7 +1912,13 @@ impl Capture {
                         // Apply a one-shot sender hint before acquiring the desktop.
                         // Never hold a texture or defer an explicit recovery for it.
                         let extra = self.meters.take_spacing();
-                        if !self.refresh.get() {
+                        let fixed = self
+                            .meters
+                            .fixed_fps
+                            .load(std::sync::atomic::Ordering::Acquire);
+                        let repeat =
+                            recovery_ready(self.retained.is_some(), self.submitted.len(), fixed);
+                        if !fixed && !self.refresh.get() {
                             self.next_frame += Duration::from_micros(u64::from(extra));
                         }
                         let sleep = capture_sleep(self.next_frame, now);
@@ -1930,16 +1937,19 @@ impl Capture {
                         let mut cursorless_frame = None;
                         let captured = Instant::now();
                         let desktop = if let Some(source) = &self.cursorless {
-                            match source.next() {
+                            match source.next(repeat) {
                                 Ok(Some((frame, texture))) => {
                                     cursorless_frame = Some(frame);
                                     self.meters.set_cursor_composition(2);
                                     texture
                                 }
                                 Ok(None) => {
+                                    if repeat {
+                                        return self.recover_idle(true);
+                                    }
                                     self.meters.capture_progress.timeout();
                                     self.gap.observe(Instant::now(), "wgc", false);
-                                    return self.recover_idle();
+                                    return self.recover_idle(repeat);
                                 }
                                 Err(_) => {
                                     self.cursorless = None;
@@ -1962,21 +1972,25 @@ impl Capture {
                             let mut resource = None;
                             // An explicit recovery can reuse the retained allocator
                             // surface immediately if the desktop is unchanged.
-                            let timeout = if self.video.evohevc
-                                && recovery_ready(
-                                    self.retained.is_some(),
-                                    self.submitted.len(),
-                                    self.refresh.get(),
-                                ) {
+                            let timeout = if repeat
+                                || self.video.evohevc
+                                    && recovery_ready(
+                                        self.retained.is_some(),
+                                        self.submitted.len(),
+                                        self.refresh.get(),
+                                    ) {
                                 0
                             } else {
                                 100
                             };
                             match duplication.AcquireNextFrame(timeout, &mut info, &mut resource) {
                                 Err(error) if error.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                                    if repeat {
+                                        return self.recover_idle(true);
+                                    }
                                     self.meters.capture_progress.timeout();
                                     self.gap.dxgi_timeout(captured, Instant::now());
-                                    return self.recover_idle();
+                                    return self.recover_idle(repeat);
                                 }
                                 Err(error) if error.code() == DXGI_ERROR_ACCESS_LOST => {
                                     let lost = Instant::now();
@@ -2068,9 +2082,11 @@ impl Capture {
                                 self.submitted.len(),
                             ) {
                                 self.gap.pointer_only = self.gap.pointer_only.saturating_add(1);
-                                self.next_frame = Instant::now();
+                                if !fixed {
+                                    self.next_frame = Instant::now();
+                                }
                                 acquired.finish()?;
-                                return self.recover_idle();
+                                return self.recover_idle(repeat);
                             }
                             resource
                                 .context("desktop texture missing")?
@@ -2120,7 +2136,10 @@ impl Capture {
                         // No more commands use the duplication surface after conversion.
                         drop(desktop);
                         acquired.finish()?;
-                        let captured_at = if let Some(frame) = &cursorless_frame {
+                        // A newly acquired source can predate the last repeated submission.
+                        let captured_at = if fixed {
+                            crate::clock::now_100ns()?
+                        } else if let Some(frame) = &cursorless_frame {
                             u64::try_from(frame.0.SystemRelativeTime()?.Duration)?
                         } else if info.LastPresentTime > 0 {
                             crate::clock::from_ticks(info.LastPresentTime)?
