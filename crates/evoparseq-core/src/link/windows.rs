@@ -166,27 +166,31 @@ impl Wlan {
     fn probe(&self, rows: &[MIB_IF_ROW2]) -> Option<bool> {
         self.set?;
         self.scan?;
-        let mut result = None;
-        for row in rows
+        let mut connected = rows
             .iter()
             .filter(|r| r.Type == IF_TYPE_IEEE80211 && r.OperStatus == IfOperStatusUp)
-        {
-            let mut handle = null_mut();
-            let mut version = 0;
-            // SAFETY: short-lived read-only client, no callback or shared state.
-            let status = unsafe { (self.open)(2, null(), &mut version, &mut handle) };
-            if status != 0 {
-                return (status == ERROR_ACCESS_DENIED).then_some(false);
-            }
-            let state = self.background(handle, &row.InterfaceGuid);
-            unsafe {
-                (self.close)(handle, null());
-            }
-            match state {
-                Ok(_) => return Some(true),
+            .peekable();
+        connected.peek()?;
+        let mut handle = null_mut();
+        let mut version = 0;
+        // SAFETY: one read-only WLAN session for the entire snapshot.
+        let status = unsafe { (self.open)(2, null(), &mut version, &mut handle) };
+        if status != 0 {
+            return (status == ERROR_ACCESS_DENIED).then_some(false);
+        }
+        let mut result = None;
+        for row in connected {
+            match self.background(handle, &row.InterfaceGuid) {
+                Ok(_) => {
+                    result = Some(true);
+                    break;
+                }
                 Err(ERROR_ACCESS_DENIED) => result = Some(false),
                 Err(_) => {}
             }
+        }
+        unsafe {
+            (self.close)(handle, null());
         }
         result
     }
@@ -348,6 +352,10 @@ impl Listener {
             return;
         }
         self.scan_refresh = Some(now + Duration::from_secs(30));
+        // Disconnect clears the old per-connection request in Windows.
+        if reconnected {
+            self.scan_requested = false;
+        }
         let before = self.background();
         match before {
             Ok(false) => {
@@ -357,7 +365,7 @@ impl Listener {
             }
             Ok(true) => {
                 let status = self.set_bool(wlan_intf_opcode_background_scan_enabled, false);
-                self.scan_requested |= status == 0;
+                self.scan_requested = status == 0;
                 let after = self.background();
                 log::info!(target:crate::diagnostics::TARGET,"wifi_bgscan request=pause status={status} enabled={after:?} reconnected={reconnected}");
                 if status != 0 {
@@ -413,9 +421,18 @@ impl Listener {
 impl Drop for Listener {
     fn drop(&mut self) {
         if self.scan_requested {
-            let status = self.set_bool(wlan_intf_opcode_background_scan_enabled, true);
-            let after = self.background();
-            log::info!(target:crate::diagnostics::TARGET,"wifi_bgscan request=release status={status} enabled={after:?}");
+            // A query reports the aggregate state. Release only this handle's
+            // request, leaving any other client's pause in force.
+            match self.background() {
+                Ok(false) => {
+                    let status = self.set_bool(wlan_intf_opcode_background_scan_enabled, true);
+                    let after = self.background();
+                    log::info!(target:crate::diagnostics::TARGET,"wifi_bgscan request=release status={status} enabled={after:?}");
+                }
+                state => {
+                    log::info!(target:crate::diagnostics::TARGET,"wifi_bgscan release_skipped enabled={state:?}")
+                }
+            }
         }
         // Release only our own successful request. Other WLAN clients may
         // still hold media mode on this interface.
@@ -826,6 +843,27 @@ mod tests {
         drop(start());
         assert_eq!(WRITES.load(Ordering::Relaxed), 4);
         assert!(SCANNING.load(Ordering::Relaxed));
+        STATUS.store(0, Ordering::Relaxed);
+        let reset = start();
+        SCANNING.store(true, Ordering::Relaxed);
+        drop(reset);
+        assert_eq!(WRITES.load(Ordering::Relaxed), 5);
+        let mut roamed = start();
+        roamed
+            .listener
+            .as_ref()
+            .unwrap()
+            .events
+            .connected
+            .store(true, Ordering::Relaxed);
+        roamed.update(guid, at(2), Some(&API));
+        drop(roamed);
+        assert_eq!(WRITES.load(Ordering::Relaxed), 6);
+        assert!(!SCANNING.load(Ordering::Relaxed));
+        READ_ERROR.store(ERROR_ACCESS_DENIED, Ordering::Relaxed);
+        let closed = CLOSED.load(Ordering::Relaxed);
+        assert_eq!(API.probe(&[row, row]), Some(false));
+        assert_eq!(CLOSED.load(Ordering::Relaxed), closed + 1);
     }
 
     #[test]
