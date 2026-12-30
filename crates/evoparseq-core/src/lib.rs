@@ -54,6 +54,8 @@ pub mod identity;
 mod link;
 #[cfg(all(target_os = "linux", feature = "linux-client"))]
 pub use link::wifi_interface;
+#[cfg(windows)]
+pub use link::wifi_scan_support;
 pub mod load;
 #[cfg(windows)]
 pub mod load_windows;

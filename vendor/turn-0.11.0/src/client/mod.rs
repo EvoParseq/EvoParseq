@@ -629,6 +629,13 @@ pub struct Client {
 }
 
 impl Client {
+    /// Reuse the server resolved for this allocation, including round-robin DNS.
+    #[cfg(windows)]
+    pub async fn qos_transport(&self) -> Option<(Arc<dyn Conn + Send + Sync>, SocketAddr)> {
+        let client = self.client_internal.lock().await;
+        Some((client.conn.clone(), client.turn_serv_addr.parse().ok()?))
+    }
+
     /// Select RFC 8489 section 6.2.2 reliable transactions for a supplied
     /// TCP/TLS Conn, before listen() or any requests. UDP remains the default.
     /// The recommended transaction timeout (Ti) is 39.5 seconds.

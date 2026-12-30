@@ -194,7 +194,7 @@ impl TurnStream {
             }
             let tcp = TcpStream::connect(addresses.as_slice()).await?;
             tcp.set_nodelay(true)?;
-            let marking = evoparseq_socket_qos::Flow::new(&tcp, qos, "WebRTC");
+            let marking = evoparseq_socket_qos::Flow::new(&tcp, qos, if tls { "TURN/TLS" } else { "TURN/TCP" });
             let local = tcp.local_addr()?;
             let remote = tcp.peer_addr()?;
             let stream: Stream = if tls {

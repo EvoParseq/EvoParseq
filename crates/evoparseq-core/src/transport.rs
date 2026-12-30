@@ -30,6 +30,9 @@ mod nat_window;
 #[cfg(test)]
 #[path = "turn_tests.rs"]
 mod turn_tests;
+#[cfg(windows)]
+#[path = "windows_qos.rs"]
+pub(crate) mod windows_qos;
 
 fn ice_pair_note(
     pair: &CandidatePairStats,
@@ -83,6 +86,11 @@ impl Turn {
 }
 /// Credentials belong to the allocating receiver, never to the capture host.
 pub trait TurnProvider {
+    /// Local receiver preference only. Never advertised to a peer.
+    #[cfg(windows)]
+    fn pause_bgscan(&self) -> bool {
+        false
+    }
     fn port_mapping(&self) -> bool {
         false
     }
@@ -376,7 +384,11 @@ impl Endpoint {
         let direct = measure_mapping
             && !loopback
             && candidate_types.contains(&CandidateType::ServerReflexive);
+        #[cfg(windows)]
+        windows_qos::observe();
         let agent = Agent::new(AgentConfig {
+            #[cfg(windows)]
+            turn_tcp_qos: !loopback,
             ip_filter: Arc::new(direct.then(|| {
                 Box::new(usable_direct_ip) as webrtc_ice::agent::agent_config::IpFilterFn
             })),
@@ -393,6 +405,10 @@ impl Endpoint {
             ..Default::default()
         })
         .await?;
+        #[cfg(windows)]
+        if !loopback {
+            windows_qos::install(&agent);
+        }
         let certificate = Certificate::generate_self_signed(vec!["evoparseq.invalid".into()])?;
         Ok(Self {
             gateway: None,

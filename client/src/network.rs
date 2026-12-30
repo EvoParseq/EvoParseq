@@ -82,7 +82,7 @@ pub struct Settings {
     pub route: Route,
     pub enabled: bool,
     pub port_mapping: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     pub pause_bgscan: bool,
     // Older builds only asked about Wi-Fi. Require a fresh opt-in for location.
     #[cfg(target_os = "linux")]
@@ -101,7 +101,7 @@ impl Default for Settings {
             route: Route::Automatic,
             enabled: false,
             port_mapping: false,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(windows, target_os = "linux"))]
             pause_bgscan: false,
             #[cfg(target_os = "linux")]
             pause_location: false,
@@ -163,7 +163,7 @@ impl Settings {
             route: draft.route,
             enabled: draft.enabled,
             port_mapping: draft.port_mapping,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(windows, target_os = "linux"))]
             pause_bgscan: draft.pause_bgscan,
             #[cfg(target_os = "linux")]
             pause_location: draft.pause_bgscan && draft.location_consent,
@@ -199,7 +199,7 @@ pub struct Draft {
     pub route: Route,
     pub enabled: bool,
     pub port_mapping: bool,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     pub pause_bgscan: bool,
     #[cfg(target_os = "linux")]
     pub location_consent: bool,
@@ -234,7 +234,7 @@ impl Draft {
             route: settings.route,
             enabled: settings.enabled,
             port_mapping: settings.port_mapping,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(windows, target_os = "linux"))]
             pause_bgscan: settings.wifi_guard_enabled(),
             #[cfg(target_os = "linux")]
             location_consent: settings.wifi_guard_enabled(),
@@ -253,19 +253,26 @@ pub const TOKEN_LABEL: &str = "TURN key API token";
 pub const TOKEN_HELP: &str = "The secret for this TURN key. Leave blank to keep your saved token.";
 pub const TTL_LABEL: &str = "Credential lifetime (seconds, 120–86400)";
 pub const MAP_LABEL: &str = "Allow temporary UDP port mapping (PCP / NAT-PMP)";
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux"))]
 impl Settings {
     pub fn wifi_guard_enabled(&self) -> bool {
-        self.pause_bgscan && self.pause_location
+        #[cfg(windows)]
+        {
+            self.pause_bgscan
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.pause_bgscan && self.pause_location
+        }
     }
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux"))]
 pub const BGSCAN_LABEL: &str = "Reduce background scans while streaming over Wi-Fi";
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux"))]
 pub const CLEAR_WIFI_GUARD: &str = "Clear saved Wi-Fi preference";
-#[cfg(target_os = "linux")]
-pub const BGSCAN_HELP: &str = "Uses available controls only. Roaming may be delayed. Pausing location affects all your apps. Other scans can still run.";
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux"))]
+pub const BGSCAN_HELP: &str = "Uses available controls only. Roaming may be delayed. If available, pausing location affects all your apps. Other scans can still run.";
+#[cfg(any(windows, target_os = "linux"))]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum ScanSupport {
     #[default]
@@ -278,7 +285,7 @@ pub enum ScanSupport {
     Denied,
     Unavailable,
 }
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux"))]
 impl ScanSupport {
     pub fn with_location(self, supported: bool) -> Self {
         if !supported {
@@ -424,6 +431,10 @@ fn parse(raw: &[u8], url: &str, expires: u64, now: u64) -> Result<(Turn, Vec<Str
     bail!("Cloudflare did not return the selected TURN carrier")
 }
 impl TurnProvider for Provider {
+    #[cfg(windows)]
+    fn pause_bgscan(&self) -> bool {
+        self.settings.wifi_guard_enabled()
+    }
     fn port_mapping(&self) -> bool {
         self.settings.route.automatic() && self.settings.port_mapping
     }
@@ -515,6 +526,20 @@ mod tests {
         assert!(!service.provider(next).port_mapping());
     }
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn windows_scan_pause_is_local_and_opt_in() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        let mut draft = Draft::new(&old);
+        assert!(!draft.pause_bgscan);
+        draft.pause_bgscan = true;
+        let next = old.updated(draft, |_| unreachable!()).unwrap();
+        let saved: Settings = serde_json::from_slice(&serde_json::to_vec(&next).unwrap()).unwrap();
+        assert!(Draft::new(&saved).pause_bgscan);
+        assert!(!saved.invalidates_cache(&old));
+        assert!(Service::default().provider(saved).pause_bgscan());
+        assert!(!Service::default().provider(old).pause_bgscan());
+    }
     #[cfg(target_os = "linux")]
     #[test]
     fn scan_pause_is_an_independent_local_opt_in() {

@@ -1006,19 +1006,25 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
         .spacing(18),
     ]
     .spacing(18);
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
+    let confirmed = {
+        #[cfg(windows)]
+        {
+            true
+        }
+        #[cfg(target_os = "linux")]
+        {
+            draft.location_consent && (!app.scan_support.reconnect() || draft.wifi_reconnect)
+        }
+    };
+    #[cfg(any(windows, target_os = "linux"))]
     let network = network
         .push(
-            toggler(
-                app.scan_support.available()
-                    && draft.pause_bgscan
-                    && draft.location_consent
-                    && (!app.scan_support.reconnect() || draft.wifi_reconnect),
-            )
-            .label(crate::network::BGSCAN_LABEL)
-            .on_toggle_maybe(
-                (enabled && app.scan_support.available()).then_some(Message::PauseBgscan),
-            ),
+            toggler(app.scan_support.available() && draft.pause_bgscan && confirmed)
+                .label(crate::network::BGSCAN_LABEL)
+                .on_toggle_maybe(
+                    (enabled && app.scan_support.available()).then_some(Message::PauseBgscan),
+                ),
         )
         .push(
             column![
@@ -1028,11 +1034,8 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
             ]
             .spacing(4),
         );
-    #[cfg(target_os = "linux")]
-    let network = if draft.pause_bgscan
-        && (!app.scan_support.available()
-            || (app.scan_support.reconnect() && !draft.wifi_reconnect))
-    {
+    #[cfg(any(windows, target_os = "linux"))]
+    let network = if draft.pause_bgscan && (!app.scan_support.available() || !confirmed) {
         network.push(action(
             crate::network::CLEAR_WIFI_GUARD,
             enabled.then_some(Message::PauseBgscan(false)),

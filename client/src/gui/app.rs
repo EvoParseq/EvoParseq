@@ -44,7 +44,7 @@ async fn export_snapshot(
 }
 
 pub struct App {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     pub scan_support: network::ScanSupport,
     pub updates: evoparseq_core::updates::State,
     pub book: Book,
@@ -140,9 +140,9 @@ pub enum Message {
     Route(String),
     Tailcat(bool),
     PortMapping(bool),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     ScanSupport(network::ScanSupport),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     PauseBgscan(bool),
     Turn(bool),
     KeyId(String),
@@ -276,7 +276,7 @@ pub fn run() -> Result<()> {
             ..Default::default()
         });
         let app = App {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(windows, target_os = "linux"))]
             scan_support: Default::default(),
             updates: Default::default(),
             edit: Editor::new(&book),
@@ -377,7 +377,7 @@ impl App {
     #[cfg(any(test, all(windows, feature = "ui-preview")))]
     pub(super) fn fixture(directory: PathBuf, book: Book, main: window::Id) -> Self {
         Self {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(windows, target_os = "linux"))]
             scan_support: Default::default(),
             updates: Default::default(),
             edit: Editor::new(&book),
@@ -1130,10 +1130,21 @@ impl App {
                 }
                 self.edit.page = page;
                 self.edit.error = None;
-                #[cfg(target_os = "linux")]
+                #[cfg(any(windows, target_os = "linux"))]
                 if page == Page::Settings {
                     self.scan_support = network::ScanSupport::Checking;
-                    return Task::perform(crate::bgscan::probe(), Message::ScanSupport);
+                    #[cfg(target_os = "linux")]
+                    let probe = crate::bgscan::probe();
+                    #[cfg(windows)]
+                    let probe = async {
+                        use network::ScanSupport;
+                        match tokio::task::spawn_blocking(evoparseq_core::wifi_scan_support).await {
+                            Ok(Some(true)) => ScanSupport::Compatible,
+                            Ok(Some(false)) => ScanSupport::Denied,
+                            _ => ScanSupport::Unavailable,
+                        }
+                    };
+                    return Task::perform(probe, Message::ScanSupport);
                 }
             }
             Message::Select(index) => self.edit.selected = Some(index),
@@ -1388,14 +1399,17 @@ impl App {
                     }
                 }
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(any(windows, target_os = "linux"))]
             Message::ScanSupport(support) => self.scan_support = support,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(windows, target_os = "linux"))]
             Message::PauseBgscan(value) => {
                 if !self.busy() && (!value || self.scan_support.available()) {
                     self.edit.network.pause_bgscan = value;
-                    self.edit.network.location_consent = value;
-                    self.edit.network.wifi_reconnect = value && self.scan_support.reconnect();
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.edit.network.location_consent = value;
+                        self.edit.network.wifi_reconnect = value && self.scan_support.reconnect();
+                    }
                     self.edit.settings_saved = false;
                 }
             }
@@ -1873,7 +1887,7 @@ mod tests {
         );
         assert!(app.edit.network.enabled);
         assert!(app.edit.network.port_mapping);
-        #[cfg(target_os = "linux")]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             use network::ScanSupport;
             let _ = app.update(Message::PauseBgscan(true));
@@ -1881,26 +1895,31 @@ mod tests {
             let _ = app.update(Message::ScanSupport(ScanSupport::Compatible));
             let _ = app.update(Message::PauseBgscan(true));
             assert!(app.edit.network.pause_bgscan);
+            #[cfg(target_os = "linux")]
             assert!(app.edit.network.location_consent);
             let _ = app.update(Message::ScanSupport(ScanSupport::Denied));
             let _ = app.update(Message::PauseBgscan(false));
-            let _ = app.update(Message::ScanSupport(ScanSupport::Managed));
-            let _ = app.update(Message::PauseBgscan(true));
-            assert!(app.edit.network.wifi_reconnect);
-            let _ = app.update(Message::PauseBgscan(false));
-            assert!(!app.edit.network.wifi_reconnect);
             assert!(!app.edit.network.pause_bgscan);
-            assert!(!app.edit.network.location_consent);
-            for support in [
-                ScanSupport::LocationOnly,
-                ScanSupport::DirectAndLocation,
-                ScanSupport::ManagedAndLocation,
-            ] {
-                let _ = app.update(Message::ScanSupport(support));
+            #[cfg(target_os = "linux")]
+            {
+                let _ = app.update(Message::ScanSupport(ScanSupport::Managed));
                 let _ = app.update(Message::PauseBgscan(true));
-                assert!(app.edit.network.pause_bgscan && app.edit.network.location_consent);
-                assert_eq!(app.edit.network.wifi_reconnect, support.reconnect());
+                assert!(app.edit.network.wifi_reconnect);
                 let _ = app.update(Message::PauseBgscan(false));
+                assert!(!app.edit.network.wifi_reconnect);
+                assert!(!app.edit.network.pause_bgscan);
+                assert!(!app.edit.network.location_consent);
+                for support in [
+                    ScanSupport::LocationOnly,
+                    ScanSupport::DirectAndLocation,
+                    ScanSupport::ManagedAndLocation,
+                ] {
+                    let _ = app.update(Message::ScanSupport(support));
+                    let _ = app.update(Message::PauseBgscan(true));
+                    assert!(app.edit.network.pause_bgscan && app.edit.network.location_consent);
+                    assert_eq!(app.edit.network.wifi_reconnect, support.reconnect());
+                    let _ = app.update(Message::PauseBgscan(false));
+                }
             }
         }
         assert!(!app.edit.network.cache);

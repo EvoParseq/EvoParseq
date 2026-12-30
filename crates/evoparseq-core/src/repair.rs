@@ -72,6 +72,7 @@ pub struct Repair {
     // Frozen at admission for the only active unit. History retransmits
     // original fragments only, never parity.
     pub(crate) striped: bool,
+    pub(crate) early_q: bool,
     history: VecDeque<Sending>,
     until: u64,
     rows: u8,
@@ -252,11 +253,12 @@ impl Repair {
     // Keep P immediate. In pairs of full groups, put the first Q just
     // after the next group's P, leaving room for its own Q and the tail.
     // No original changes order, and no wait crosses a slice boundary.
-    fn q_end(sent: u16, parts: u16) -> Option<u16> {
+    fn q_end(&self, sent: u16, parts: u16) -> Option<u16> {
         const SHORT: u16 = 3;
         const CROSS: u16 = GROUP + 1;
-        let paired =
-            |end: u16| end % (GROUP * 2) == GROUP && parts.saturating_sub(end) > GROUP + SHORT;
+        let paired = |end: u16| {
+            !self.early_q && end % (GROUP * 2) == GROUP && parts.saturating_sub(end) > GROUP + SHORT
+        };
         if sent.is_multiple_of(GROUP) || sent == parts {
             return (parts.saturating_sub(sent) <= SHORT).then_some(sent);
         }
@@ -294,7 +296,7 @@ impl Repair {
         }
         let mut end = sent;
         if row == 1 && spread && !s.header.keyframe {
-            let Some(group_end) = Self::q_end(sent, s.header.parts) else {
+            let Some(group_end) = self.q_end(sent, s.header.parts) else {
                 return Ok(false);
             };
             end = group_end;
@@ -451,8 +453,9 @@ impl Repair {
         let s = self.history.get_mut(pos).or(current).unwrap();
         let seq = s.sequence(i);
         let data = s.part(i, limit);
-        let closing =
-            completed && queue.as_ref().is_some_and(|q| q.clustered) && s.closing(&request);
+        let closing = completed
+            && queue.as_ref().is_some_and(|q| q.can_finish(&request))
+            && s.closing(&request);
         if queue.as_mut().is_some_and(|q| {
             !q.admit_repair(
                 (crate::protocol::HEADER + data.len()) as u16,
@@ -620,7 +623,7 @@ impl Repair {
                 // would not. Respect a full measured flight including jitter.
                 let closing = pos < self.history.len()
                     && (1..=25_000).contains(&rtt)
-                    && queue.is_some_and(|q| q.clustered)
+                    && queue.is_some_and(|q| q.can_finish(request))
                     && s.closing(request);
                 let wire = crate::protocol::HEADER + 64 + s.part(i, limit).len();
                 let interval = if closing && queue.is_some_and(|q| q.closing_funds(now) >= wire) {
@@ -683,6 +686,23 @@ enum RetryOrigin {
     Repeat,
 }
 impl Queued {
+    // The parity sequence identifies its first original. Never retire a
+    // whole lane just because the ACK bitmap covers that one packet.
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    fn lane_delivered(&self, ack: Ack) -> bool {
+        if !ack.contains(self.sequence) {
+            return false;
+        }
+        let Ok((h, payload)) = Header::decode(self.bytes()) else {
+            return false;
+        };
+        let Ok((lane, _)) = crate::fec::Stripe::parse(payload, h.part, h.parts, true) else {
+            return false;
+        };
+        (1..lane.count)
+            .all(|i| ack.contains(self.sequence.wrapping_add(u32::from(i * lane.stride))))
+    }
+
     pub fn update_budget(&mut self, now: u64) {
         self.data[7] = crate::deadline::budget(now, self.expires).unwrap_or(0);
     }
@@ -699,6 +719,7 @@ pub struct Outbox {
     surplus: usize,
     surplus_until: u64,
     clustered: bool,
+    pub(crate) wifi_report_at: Option<u64>,
     completion_credit: usize,
     pub(crate) completion_used: u64,
     pub(crate) closing_plans: u64,
@@ -711,6 +732,8 @@ pub struct Outbox {
     pub stale: u64,
     pub yielded: u64,
     pub late_parity: u64,
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub(crate) redundant_parity: u64,
 }
 impl Default for Outbox {
     fn default() -> Self {
@@ -721,6 +744,7 @@ impl Default for Outbox {
             surplus: 0,
             surplus_until: 0,
             clustered: false,
+            wifi_report_at: None,
             completion_credit: 0,
             completion_used: 0,
             closing_plans: 0,
@@ -733,12 +757,23 @@ impl Default for Outbox {
             stale: 0,
             yielded: 0,
             late_parity: 0,
+            #[cfg(any(all(windows, feature = "host-capture"), test))]
+            redundant_parity: 0,
         }
     }
 }
 impl Outbox {
     const BURST: usize = 4 * (MAX_DATAGRAM + 64);
     const EXTRA: usize = Self::BURST / 2;
+
+    // Allow confirmed small Wi-Fi repairs to use otherwise expiring
+    // surplus. Only a genuine cluster can earn extra completion credit.
+    fn can_finish(&self, request: &Request<'_>) -> bool {
+        self.clustered
+            || (self.wifi_report_at == Some(request.now)
+                && (1..=3).contains(&request.missing.len())
+                && (1..=25_000).contains(&request.rtt))
+    }
 
     fn closing_funds(&self, now: u64) -> usize {
         self.allowance
@@ -924,6 +959,14 @@ impl Outbox {
             .retry_credit
             .saturating_add(wire / 4)
             .min(MAX_DATAGRAM + 64);
+    }
+
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub(crate) fn prune_parity(&mut self, ack: Ack) {
+        let before = self.queue.len();
+        self.queue
+            .retain(|p| p.kind != Kind::Parity || !p.lane_delivered(ack));
+        self.redundant_parity += (before - self.queue.len()) as u64;
     }
 
     pub fn acknowledge(&mut self, ack: Ack) {
@@ -1156,6 +1199,45 @@ mod tests {
         }
     }
     #[test]
+    fn only_fully_acknowledged_lanes_are_pruned_across_wrap() {
+        for striped in [false, true] {
+            let r = Repair {
+                striped,
+                rows: 2,
+                until: 100_000,
+                ..Default::default()
+            };
+            let mut s = sending(1, 40);
+            let mut q = Outbox::default();
+            let mut packet = Vec::new();
+            s.header.part = if striped { 37 } else { 10 };
+            s.header.sequence = 4;
+            for row in 0..2 {
+                assert!(r
+                    .scheduled_parity(&s, 3, 100, row, false, &mut packet)
+                    .unwrap());
+                assert!(q.push(&packet, s.expires(), Kind::Parity).unwrap());
+            }
+            let mut ack = Ack::default();
+            let stride = if striped { 4 } else { 1 };
+            for i in 0..10 {
+                if i != 3 {
+                    ack.observe(4u32.wrapping_sub(i * stride));
+                }
+            }
+            q.prune_parity(ack);
+            assert_eq!(q.queue.len(), 2);
+            ack.observe(4u32.wrapping_sub(3 * stride));
+            q.acknowledge(ack);
+            assert_eq!(q.queue.len(), 2);
+            q.prune_parity(ack);
+            assert!(q.is_empty());
+            assert_eq!(q.redundant_parity, 2);
+            assert_eq!(q.acknowledged, 0);
+        }
+    }
+
+    #[test]
     fn four_outbox_entries_are_enough_for_dual_stripe_tail() {
         let r = Repair {
             striped: true,
@@ -1198,7 +1280,8 @@ mod tests {
                 .enumerate()
                 .for_each(|(i, b)| *b = i as u8);
             let mut bytes = vec![];
-            let mut collect = |spread, key| {
+            let mut collect = |spread, key, early| {
+                repair.early_q = early;
                 let mut packets = vec![];
                 s.header.keyframe = key;
                 for part in 1..=parts {
@@ -1216,7 +1299,7 @@ mod tests {
                             assert_eq!(index, usize::from(row));
                             let gap = if !spread || key || row == 0 || parts - end <= 3 {
                                 0
-                            } else if (end / 10) % 2 == 1 && parts - end >= 14 {
+                            } else if !early && (end / 10) % 2 == 1 && parts - end >= 14 {
                                 11
                             } else {
                                 3
@@ -1232,8 +1315,9 @@ mod tests {
                 packets
             };
             for key in [false, true] {
-                let baseline = collect(false, key);
-                assert_eq!(collect(true, key), baseline);
+                let baseline = collect(false, key, false);
+                assert_eq!(collect(true, key, false), baseline);
+                assert_eq!(collect(true, key, true), baseline);
                 assert_eq!(
                     baseline.iter().map(|b| b.len() + 64).sum::<usize>(),
                     crate::fec::wire_cost(parts, 2, |_| 3)
@@ -1487,6 +1571,31 @@ mod tests {
         assert!(!plan(&mut r, &mut q, 50_120));
         assert_eq!((r.policy.repeat_limited, r.policy.closing_limited), (1, 1));
         assert_eq!(q.allowance, 0);
+    }
+
+    #[test]
+    fn wifi_surplus_only_closes_small_explicit_lists() {
+        let q = Outbox {
+            wifi_report_at: Some(50_000),
+            ..Default::default()
+        };
+        for (n, rtt, ok) in [
+            (0, 7000, false),
+            (1, 7000, true),
+            (3, 25000, true),
+            (4, 7000, false),
+            (1, 25001, false),
+        ] {
+            let r = Request {
+                ack: Ack::default(),
+                missing: &[1, 2, 3, 4][..n],
+                now: 50000,
+                rtt,
+            };
+            assert_eq!(q.can_finish(&r), ok);
+            assert!(!Outbox::default().can_finish(&r));
+            assert!(!q.can_finish(&Request { now: 50_001, ..r }));
+        }
     }
 
     #[test]

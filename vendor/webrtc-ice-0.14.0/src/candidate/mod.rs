@@ -101,6 +101,10 @@ pub trait Candidate: fmt::Display {
     fn equal(&self, other: &dyn Candidate) -> bool;
     fn set_ip(&self, ip: &IpAddr) -> Result<()>;
     fn get_conn(&self) -> Option<&Arc<dyn util::Conn + Send + Sync>>;
+    #[cfg(windows)]
+    fn qos_relay(&self) -> Option<Arc<turn::client::Client>> {
+        None
+    }
     fn get_closed_ch(&self) -> Arc<Mutex<Option<broadcast::Sender<()>>>>;
 }
 

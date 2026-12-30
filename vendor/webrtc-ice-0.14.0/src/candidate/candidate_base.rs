@@ -333,6 +333,11 @@ impl Candidate for CandidateBase {
         self.conn.as_ref()
     }
 
+    #[cfg(windows)]
+    fn qos_relay(&self) -> Option<Arc<turn::client::Client>> {
+        self.relay_client.clone()
+    }
+
     fn get_closed_ch(&self) -> Arc<Mutex<Option<broadcast::Sender<()>>>> {
         self.closed_ch.clone()
     }

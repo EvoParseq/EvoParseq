@@ -190,6 +190,11 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Release scanner regression tests failed' }
           python -m coverage xml --rcfile=ci-tests/release-scanner.coveragerc -o coverage/python.xml
           if ($LASTEXITCODE -ne 0) { throw 'Python execution coverage export failed' }
+      - name: Measure Windows Tailcat packaging and socket lifecycle
+        shell: bash
+        env:
+          EVO_TAILCAT_COVERAGE: '1'
+        run: bash scripts/build-tailcat.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: sonar-measured-coverage
@@ -417,7 +422,8 @@ jobs:
             -Dsonar.qualitygate.timeout=600
             -Dsonar.coverageReportPaths=coverage/powershell.xml
             -Dsonar.rust.lcov.reportPaths=coverage/client.info,coverage/rust.info,coverage/host-interop.info,coverage/experimental-host.info,coverage/host-cli.info,coverage/dtls.info,coverage/linux.info,coverage/lowlat-Windows.info,coverage/lowlat-Linux.info
-            -Dsonar.python.coverage.reportPaths=coverage/python.xml
+            -Dsonar.python.coverage.reportPaths=coverage/python.xml,coverage/tailcat.xml
+            -Dsonar.go.coverage.reportPaths=coverage/binding.out
             -Dsonar.tests=ci-tests,linux/tests
             -Dsonar.exclusions=ci-tests/**,linux/tests/**,coverage/**
         env:
