@@ -50,6 +50,8 @@ impl Reading {
 // a feedback send at scan start. Sampling stays on existing ACK traffic.
 #[derive(Default)]
 pub(crate) struct Monitor {
+    #[cfg(windows)]
+    pause_bgscan: bool,
     ip: Option<IpAddr>,
     pub negotiated: bool,
     pub striped_fec: bool,
@@ -75,6 +77,12 @@ impl Monitor {
             striped_fec: negotiated && features.contains(&crate::negotiation::FEATURE_STRIPED_FEC),
             ..Self::default()
         }
+    }
+
+    #[cfg(windows)]
+    pub fn with_scan_pause(mut self, enabled: bool) -> Self {
+        self.pause_bgscan = enabled;
+        self
     }
 
     pub fn scan_wake(&self) -> Option<&tokio::sync::Notify> {
@@ -190,9 +198,13 @@ impl Monitor {
             }
         }
         let adapter = self.adapter.take().unwrap_or_default();
+        #[cfg(windows)]
+        let pause = self.pause_bgscan;
         self.next = now.saturating_add(20_000);
         self.task = Some(tokio::task::spawn_blocking(move || {
             let mut adapter = adapter;
+            #[cfg(windows)]
+            adapter.set_scan_pause(pause);
             let reading = adapter.read(ip).unwrap_or_else(|| {
                 adapter = os::Adapter::default();
                 Reading::default()

@@ -346,6 +346,8 @@ async fn receive_attempts(
             #[cfg(all(target_os="linux",feature="linux-client"))]
             if let (Some(panel),Some(ip))=(sink.panel(),media_ip){let _=panel.media_ip.set(ip);}
             let link=crate::link::monitor::Monitor::new(media_ip,&agreed.features);
+            #[cfg(windows)]
+            let link=link.with_scan_pause(provider.pause_bgscan());
             tokio::select! { biased; result=step("video_receive",receive_monitored(active.as_ref().unwrap(),sink,datagram,settings.video.codec,link))=>result,_=&mut control=>bail!("candidate driver stopped") }
         }=>result};
         if let Some(connection) = active {

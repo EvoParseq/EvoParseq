@@ -1,5 +1,5 @@
-//! Request media streaming on the selected Wi-Fi interface only. No scan
-//! control, location access, BSSID, network name or profile lookup.
+//! Request media streaming on the selected Wi-Fi interface only. Optional local
+//! background scan pause without location access, BSSID, network name or profile lookup.
 use super::{
     monitor::{unique, Reading},
     Medium,
@@ -21,11 +21,12 @@ use windows_sys::{
         Foundation::{ERROR_ACCESS_DENIED, ERROR_INVALID_HANDLE, ERROR_NOT_SUPPORTED, HANDLE},
         NetworkManagement::{
             IpHelper::*,
+            Ndis::IfOperStatusUp,
             WiFi::{
-                wlan_intf_opcode_media_streaming_mode, wlan_notification_acm_connection_complete,
-                wlan_notification_acm_scan_complete, wlan_notification_acm_scan_fail,
-                L2_NOTIFICATION_DATA, WLAN_INTF_OPCODE, WLAN_NOTIFICATION_CALLBACK,
-                WLAN_NOTIFICATION_SOURCE_ACM,
+                wlan_intf_opcode_background_scan_enabled, wlan_intf_opcode_media_streaming_mode,
+                wlan_notification_acm_connection_complete, wlan_notification_acm_scan_complete,
+                wlan_notification_acm_scan_fail, L2_NOTIFICATION_DATA, WLAN_INTF_OPCODE,
+                WLAN_NOTIFICATION_CALLBACK, WLAN_NOTIFICATION_SOURCE_ACM,
             },
         },
         Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_INET},
@@ -76,7 +77,18 @@ type SetInterface = unsafe extern "system" fn(
 
 // WLAN AutoConfig is optional on Windows Server. Resolve only the documented
 // wlanapi.h entry points, from System32, and keep them alive during callbacks.
+type QueryInterface = unsafe extern "system" fn(
+    HANDLE,
+    *const GUID,
+    WLAN_INTF_OPCODE,
+    *const c_void,
+    *mut u32,
+    *mut *mut c_void,
+    *mut i32,
+) -> u32;
+type Free = unsafe extern "system" fn(*mut c_void);
 struct Wlan {
+    scan: Option<(QueryInterface, Free)>,
     set: Option<SetInterface>,
     open: unsafe extern "system" fn(u32, *const c_void, *mut u32, *mut HANDLE) -> u32,
     close: unsafe extern "system" fn(HANDLE, *const c_void) -> u32,
@@ -97,6 +109,11 @@ impl Wlan {
             let library = Library::load_with_flags("wlanapi.dll", 0x800).ok()?;
             Some((
                 Self {
+                    scan: library
+                        .get::<QueryInterface>(b"WlanQueryInterface\0")
+                        .ok()
+                        .zip(library.get::<Free>(b"WlanFreeMemory\0").ok())
+                        .map(|(query, free)| (*query, *free)),
                     set: library
                         .get::<SetInterface>(b"WlanSetInterface\0")
                         .ok()
@@ -110,6 +127,88 @@ impl Wlan {
         })
         .as_ref()
         .map(|(api, _)| api)
+    }
+}
+
+impl Wlan {
+    fn background(&self, handle: HANDLE, id: &GUID) -> Result<bool, u32> {
+        let (query, free) = self.scan.ok_or(ERROR_NOT_SUPPORTED)?;
+        let mut size = 0;
+        let mut data = null_mut();
+        // SAFETY: the BOOL returned on success belongs to WLAN, including
+        // when its size is unexpected. Never retain the allocation.
+        unsafe {
+            let code = query(
+                handle,
+                id,
+                wlan_intf_opcode_background_scan_enabled,
+                null(),
+                &mut size,
+                &mut data,
+                null_mut(),
+            );
+            if code != 0 {
+                return Err(code);
+            }
+            if data.is_null() {
+                return Err(ERROR_NOT_SUPPORTED);
+            }
+            let result = if size == 4 {
+                Ok(data.cast::<i32>().read_unaligned() != 0)
+            } else {
+                Err(ERROR_NOT_SUPPORTED)
+            };
+            free(data);
+            result
+        }
+    }
+
+    fn probe(&self, rows: &[MIB_IF_ROW2]) -> Option<bool> {
+        self.set?;
+        self.scan?;
+        let mut result = None;
+        for row in rows
+            .iter()
+            .filter(|r| r.Type == IF_TYPE_IEEE80211 && r.OperStatus == IfOperStatusUp)
+        {
+            let mut handle = null_mut();
+            let mut version = 0;
+            // SAFETY: short-lived read-only client, no callback or shared state.
+            let status = unsafe { (self.open)(2, null(), &mut version, &mut handle) };
+            if status != 0 {
+                return (status == ERROR_ACCESS_DENIED).then_some(false);
+            }
+            let state = self.background(handle, &row.InterfaceGuid);
+            unsafe {
+                (self.close)(handle, null());
+            }
+            match state {
+                Ok(_) => return Some(true),
+                Err(ERROR_ACCESS_DENIED) => result = Some(false),
+                Err(_) => {}
+            }
+        }
+        result
+    }
+}
+
+/// Read-only Settings probe. Some(false) denotes access denied. The actual
+/// stream rechecks its selected adapter independently of this snapshot.
+pub fn wifi_scan_support() -> Option<bool> {
+    let api = Wlan::get()?;
+    let mut table = null_mut();
+    // SAFETY: GetIfTable2 owns the variable-sized rows until FreeMibTable.
+    unsafe {
+        if GetIfTable2(&mut table) != 0 || table.is_null() {
+            return None;
+        }
+        let rows = std::slice::from_raw_parts(
+            addr_of!((*table).Table).cast::<MIB_IF_ROW2>(),
+            (*table).NumEntries as usize,
+        );
+        let support = api.probe(rows);
+        FreeMibTable(table.cast());
+        support
     }
 }
 
@@ -173,6 +272,8 @@ struct Listener {
     events: Arc<Events>,
     registered: bool,
     requested: bool,
+    scan_requested: bool,
+    scan_refresh: Option<Instant>,
     last_result: Option<u32>,
     next_refresh: Instant,
 }
@@ -206,6 +307,8 @@ impl Listener {
                 events,
                 registered,
                 requested: false,
+                scan_requested: false,
+                scan_refresh: None,
                 last_result: None,
                 next_refresh: Instant::now(),
             })
@@ -213,6 +316,10 @@ impl Listener {
     }
 
     fn set_media(&self, enabled: bool) -> u32 {
+        self.set_bool(wlan_intf_opcode_media_streaming_mode, enabled)
+    }
+
+    fn set_bool(&self, opcode: WLAN_INTF_OPCODE, enabled: bool) -> u32 {
         let Some(set) = self.api.set else {
             return ERROR_NOT_SUPPORTED;
         };
@@ -223,11 +330,44 @@ impl Listener {
             set(
                 self.handle as HANDLE,
                 &self.events.guid,
-                wlan_intf_opcode_media_streaming_mode,
+                opcode,
                 size_of_val(&value) as u32,
                 (&raw const value).cast(),
                 null(),
             )
+        }
+    }
+
+    fn background(&self) -> Result<bool, u32> {
+        self.api
+            .background(self.handle as HANDLE, &self.events.guid)
+    }
+
+    fn pause_scans(&mut self, now: Instant, reconnected: bool) {
+        if !reconnected && self.scan_refresh.is_some_and(|due| now < due) {
+            return;
+        }
+        self.scan_refresh = Some(now + Duration::from_secs(30));
+        let before = self.background();
+        match before {
+            Ok(false) => {
+                if !self.scan_requested {
+                    log::info!(target:crate::diagnostics::TARGET,"wifi_bgscan already_disabled=true");
+                }
+            }
+            Ok(true) => {
+                let status = self.set_bool(wlan_intf_opcode_background_scan_enabled, false);
+                self.scan_requested |= status == 0;
+                let after = self.background();
+                log::info!(target:crate::diagnostics::TARGET,"wifi_bgscan request=pause status={status} enabled={after:?} reconnected={reconnected}");
+                if status != 0 {
+                    self.scan_refresh = Some(now + Duration::from_secs(300));
+                }
+            }
+            Err(status) => {
+                self.scan_refresh = Some(now + Duration::from_secs(300));
+                log::info!(target:crate::diagnostics::TARGET,"wifi_bgscan request=query status={status}");
+            }
         }
     }
 
@@ -241,9 +381,12 @@ impl Listener {
     // Called only by the existing blocking sampler. Windows clears media mode
     // on disconnect. Reassert periodically for silent roams (no MSM/location
     // permission), or on the next sample after an ACM connection notification.
-    fn refresh(&mut self, now: Instant) -> bool {
+    fn refresh(&mut self, now: Instant, pause: bool) -> bool {
         self.report_scans();
         let reconnected = self.events.connected.swap(false, Ordering::Relaxed);
+        if pause {
+            self.pause_scans(now, reconnected);
+        }
         if self.last_result.is_some() && !reconnected && now < self.next_refresh {
             return true;
         }
@@ -269,6 +412,11 @@ impl Listener {
 }
 impl Drop for Listener {
     fn drop(&mut self) {
+        if self.scan_requested {
+            let status = self.set_bool(wlan_intf_opcode_background_scan_enabled, true);
+            let after = self.background();
+            log::info!(target:crate::diagnostics::TARGET,"wifi_bgscan request=release status={status} enabled={after:?}");
+        }
         // Release only our own successful request. Other WLAN clients may
         // still hold media mode on this interface.
         if self.requested {
@@ -288,10 +436,14 @@ impl Drop for Listener {
 
 #[derive(Default)]
 pub(super) struct Adapter {
+    pause: bool,
     listener: Option<Listener>,
     retry: Option<(GUID, Instant)>,
 }
 impl Adapter {
+    pub(super) fn set_scan_pause(&mut self, enabled: bool) {
+        self.pause = enabled;
+    }
     fn update(&mut self, guid: GUID, now: Instant, api: Option<&'static Wlan>) {
         if self
             .listener
@@ -309,7 +461,11 @@ impl Adapter {
         if self.listener.is_none() {
             self.listener = api.and_then(|api| Listener::register(guid, api));
         }
-        if self.listener.as_mut().is_some_and(|l| l.refresh(now)) {
+        if self
+            .listener
+            .as_mut()
+            .is_some_and(|l| l.refresh(now, self.pause))
+        {
             self.retry = None;
         } else {
             self.listener = None;
@@ -441,6 +597,7 @@ mod tests {
             u32::from(!(*ctx.cast::<Events>()).seen.load(Ordering::Relaxed))
         }
         static API: Wlan = Wlan {
+            scan: None,
             set: None,
             open,
             register,
@@ -451,6 +608,7 @@ mod tests {
         let weak = Arc::downgrade(&listener.events);
         assert!(listener.events.seen.load(Ordering::Relaxed));
         let adapter = Adapter {
+            pause: false,
             listener: Some(listener),
             retry: None,
         };
@@ -469,7 +627,35 @@ mod tests {
 
     #[test]
     fn media_is_scoped_to_the_selected_handle_and_rearmed_off_the_ack_path() {
+        static SCANNING: AtomicBool = AtomicBool::new(true);
+        static WRITES: AtomicU32 = AtomicU32::new(0);
+        static READS: AtomicU32 = AtomicU32::new(0);
+        static READ_ERROR: AtomicU32 = AtomicU32::new(0);
         static STATUS: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "system" fn query(
+            _: HANDLE,
+            _: *const GUID,
+            op: WLAN_INTF_OPCODE,
+            _: *const c_void,
+            len: *mut u32,
+            data: *mut *mut c_void,
+            _: *mut i32,
+        ) -> u32 {
+            if op != wlan_intf_opcode_background_scan_enabled {
+                return ERROR_NOT_SUPPORTED;
+            }
+            let status = READ_ERROR.load(Ordering::Relaxed);
+            if status != 0 {
+                return status;
+            }
+            READS.fetch_add(1, Ordering::Relaxed);
+            *len = 4;
+            *data = Box::into_raw(Box::new(i32::from(SCANNING.load(Ordering::Relaxed)))).cast();
+            0
+        }
+        unsafe extern "system" fn free(data: *mut c_void) {
+            drop(Box::from_raw(data.cast::<i32>()));
+        }
         static ENABLED: AtomicU32 = AtomicU32::new(0);
         static RELEASED: AtomicU32 = AtomicU32::new(0);
         static CLOSED: AtomicU32 = AtomicU32::new(0);
@@ -508,12 +694,21 @@ mod tests {
             if h.is_null()
                 || guid.is_null()
                 || (*guid).data1 == 0
-                || op != wlan_intf_opcode_media_streaming_mode
+                || (op != wlan_intf_opcode_media_streaming_mode
+                    && op != wlan_intf_opcode_background_scan_enabled)
                 || len != 4
                 || value.is_null()
                 || !reserved.is_null()
             {
                 return ERROR_NOT_SUPPORTED;
+            }
+            if op == wlan_intf_opcode_background_scan_enabled {
+                WRITES.fetch_add(1, Ordering::Relaxed);
+                let status = STATUS.load(Ordering::Relaxed);
+                if status == 0 {
+                    SCANNING.store(*value.cast::<i32>() != 0, Ordering::Relaxed);
+                }
+                return status;
             }
             if *value.cast::<i32>() == 1 {
                 ENABLED.fetch_add(1, Ordering::Relaxed);
@@ -523,6 +718,7 @@ mod tests {
             STATUS.load(Ordering::Relaxed)
         }
         static API: Wlan = Wlan {
+            scan: Some((query, free)),
             open,
             register,
             close,
@@ -574,6 +770,62 @@ mod tests {
         drop(adapter);
         assert_eq!(RELEASED.load(Ordering::Relaxed), 2);
         assert_eq!(CLOSED.load(Ordering::Relaxed), 4);
+        assert_eq!(READS.load(Ordering::Relaxed), 0);
+        assert_eq!(WRITES.load(Ordering::Relaxed), 0);
+
+        let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
+        row.InterfaceGuid = guid;
+        row.OperStatus = IfOperStatusUp;
+        row.Type = IF_TYPE_ETHERNET_CSMACD;
+        assert_eq!(API.probe(std::slice::from_ref(&row)), None);
+        row.Type = IF_TYPE_IEEE80211;
+        for (error, expected) in [
+            (ERROR_ACCESS_DENIED, Some(false)),
+            (ERROR_NOT_SUPPORTED, None),
+            (0, Some(true)),
+        ] {
+            READ_ERROR.store(error, Ordering::Relaxed);
+            assert_eq!(API.probe(std::slice::from_ref(&row)), expected);
+        }
+        assert_eq!(WRITES.load(Ordering::Relaxed), 0);
+        let start = || {
+            let mut adapter = Adapter::default();
+            adapter.set_scan_pause(true);
+            adapter.update(guid, now, Some(&API));
+            adapter
+        };
+        let mut guarded = start();
+        assert!(!SCANNING.load(Ordering::Relaxed));
+        assert_eq!(READS.load(Ordering::Relaxed), 3);
+        guarded.update(guid, at(1), Some(&API));
+        guarded.update(guid, at(31), Some(&API));
+        assert_eq!(WRITES.load(Ordering::Relaxed), 1);
+        SCANNING.store(true, Ordering::Relaxed);
+        guarded
+            .listener
+            .as_ref()
+            .unwrap()
+            .events
+            .connected
+            .store(true, Ordering::Relaxed);
+        guarded.update(guid, at(32), Some(&API));
+        assert!(!SCANNING.load(Ordering::Relaxed));
+        drop(guarded);
+        assert!(SCANNING.load(Ordering::Relaxed));
+        assert_eq!(WRITES.load(Ordering::Relaxed), 3);
+
+        SCANNING.store(false, Ordering::Relaxed);
+        drop(start());
+        assert!(!SCANNING.load(Ordering::Relaxed));
+        SCANNING.store(true, Ordering::Relaxed);
+        READ_ERROR.store(ERROR_ACCESS_DENIED, Ordering::Relaxed);
+        drop(start());
+        assert_eq!(WRITES.load(Ordering::Relaxed), 3);
+        READ_ERROR.store(0, Ordering::Relaxed);
+        STATUS.store(ERROR_ACCESS_DENIED, Ordering::Relaxed);
+        drop(start());
+        assert_eq!(WRITES.load(Ordering::Relaxed), 4);
+        assert!(SCANNING.load(Ordering::Relaxed));
     }
 
     #[test]

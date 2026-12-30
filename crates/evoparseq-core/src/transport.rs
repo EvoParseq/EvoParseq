@@ -86,6 +86,11 @@ impl Turn {
 }
 /// Credentials belong to the allocating receiver, never to the capture host.
 pub trait TurnProvider {
+    /// Local receiver preference only. Never advertised to a peer.
+    #[cfg(windows)]
+    fn pause_bgscan(&self) -> bool {
+        false
+    }
     fn port_mapping(&self) -> bool {
         false
     }

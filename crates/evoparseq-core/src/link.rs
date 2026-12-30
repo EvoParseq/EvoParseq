@@ -10,6 +10,8 @@ pub(crate) mod monitor;
 mod netlink;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub use windows::wifi_scan_support;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
