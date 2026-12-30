@@ -426,7 +426,7 @@ pub async fn serve_monitored(
     tokio::pin!(stop);
     let mut inbox =
         tokio::select! {result=&mut stop=>return result,result=mailbox(settings)=>result?};
-    inbox.observe(status);
+    inbox.observe(status.clone());
     serve_sessions(
         Video::MAXIMUM,
         inbox,
@@ -437,6 +437,7 @@ pub async fn serve_monitored(
             }
             let mut worker = capture(stream);
             worker.permissions = settings.permissions;
+            worker.spectator = status.spectator.clone();
             worker
         },
         stop,
@@ -2099,7 +2100,12 @@ async fn send_monitored(
     let mut services = crate::services::Host::default();
     #[cfg(windows)]
     let _load_guard = crate::load_windows::start(&services.load);
-    let (clip_tx, clip_rx) = crate::clipboard::queue();
+    let authorized = worker.permissions.input;
+    let mut spectator = worker.spectator.take();
+    if let Some(policy) = &mut spectator {
+        worker.permissions.input = authorized && !*policy.borrow_and_update();
+    }
+    let (mut clip_tx, clip_rx) = crate::clipboard::queue();
     let clipboard =
         crate::clipboard::run(connection, None, clip_rx, true, worker.permissions.input);
     tokio::pin!(clipboard);
@@ -2162,6 +2168,19 @@ async fn send_monitored(
         let tick = controller.next_tick_us();
         tokio::select! {
             _=&mut clipboard=>unreachable!(),
+            restricted = crate::services::spectator_change(&mut spectator) => {
+                let allowed = authorized && !restricted;
+                if worker.permissions.input != allowed {
+                    services.set_permission(&mut worker, allowed);
+                    // Cancel the old clipboard lease and discard fragments on either transition.
+                    let (tx, rx) = crate::clipboard::queue();
+                    clip_tx = tx;
+                    clipboard.set(crate::clipboard::run(connection, None, rx, true, allowed));
+                    if let Some((seq,report))=services.report(start.elapsed().as_micros() as u64,&worker,&controller,&repair){
+                        crate::services::send_status(connection,seq,&report).await.context(MediaStage("status_send"))?;
+                    }
+                }
+            }
             _=capture_meters.cursor_changed.notified()=>{
                 if let Some((seq,report))=services.report(start.elapsed().as_micros() as u64,&worker,&controller,&repair){crate::services::send_status(connection,seq,&report).await.context(MediaStage("status_send"))?;}
             }

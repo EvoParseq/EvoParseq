@@ -25,6 +25,9 @@ pub struct Profile {
     pub root: PathBuf,
 }
 impl Profile {
+    pub fn spectator(&self) -> PathBuf {
+        self.root.join("spectator.enabled")
+    }
     pub fn mapping_permission(&self) -> PathBuf {
         self.root.join("port-mapping.enabled")
     }

@@ -1403,20 +1403,46 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
                             column![
                                 title("Session controls", 18),
                                 column![
-                                    text("Capture input").size(13),
-                                    pick_list(
-                                        crate::session_controls::Capture::ALL,
-                                        app.active.as_ref().map(|s| s.window.controls().capture),
-                                        Message::Capture
-                                    )
-                                    .padding(12)
-                                    .width(Length::Fill)
-                                    .style(|theme, status| Palette::for_theme(theme).pick(status))
-                                    .menu_style(|theme| Palette::for_theme(theme).menu())
+                                    text("Capture input").size(13).color(if permissions[0] {
+                                        p.fg
+                                    } else {
+                                        p.muted
+                                    }),
+                                    if permissions[0] {
+                                        Element::<Message>::from(
+                                            pick_list(
+                                                crate::session_controls::Capture::ALL,
+                                                app.active
+                                                    .as_ref()
+                                                    .map(|s| s.window.controls().capture),
+                                                Message::Capture,
+                                            )
+                                            .padding(12)
+                                            .width(Length::Fill)
+                                            .style(|theme, status| {
+                                                Palette::for_theme(theme).pick(status)
+                                            })
+                                            .menu_style(|theme| Palette::for_theme(theme).menu()),
+                                        )
+                                    } else {
+                                        container(text("Off").size(14).color(p.muted))
+                                            .padding(12)
+                                            .width(Length::Fill)
+                                            .into()
+                                    }
                                 ]
                                 .spacing(8)
                                 .width(Length::Fill),
-                                subtitle(crate::session_controls::RELEASE_HINT, p),
+                                subtitle(
+                                    if permissions[0] {
+                                        crate::session_controls::RELEASE_HINT
+                                    } else if stats.is_some() {
+                                        "Spectator mode · Input disabled by host"
+                                    } else {
+                                        "Waiting for host permissions"
+                                    },
+                                    p
+                                ),
                                 video_settings(
                                     confirmed.as_ref().unwrap_or(&app.live_video),
                                     app.live_slice_rows,

@@ -335,7 +335,34 @@ pub struct Host {
     audio_codec: crate::audio::Codec,
 }
 #[cfg(any(feature = "host-capture", test))]
+pub(crate) async fn spectator_change(
+    policy: &mut Option<tokio::sync::watch::Receiver<bool>>,
+) -> bool {
+    let Some(rx) = policy else {
+        return std::future::pending().await;
+    };
+    if rx.changed().await.is_err() {
+        *policy = None;
+        return true;
+    }
+    *rx.borrow_and_update()
+}
+#[cfg(any(feature = "host-capture", test))]
 impl Host {
+    pub(crate) fn set_permission(&mut self, worker: &mut Worker, allowed: bool) {
+        worker.permissions.input = allowed;
+        self.cursor_feedback.invalidate();
+        self.absolute_drag = false;
+        self.input_enabled = false;
+        #[cfg(feature = "devices")]
+        {
+            if let Some(input) = &self.input {
+                input.send(State::default());
+            }
+            self.pads = None;
+            self.motors = [0; 4];
+        }
+    }
     pub fn apply(
         &mut self,
         worker: &Worker,
@@ -736,6 +763,7 @@ impl Receiver {
                     if !report.permissions[2] && panel.multiple_displays.load(Ordering::Acquire) {
                         panel.negotiate_displays(false);
                     }
+                    panel.input_permission(report.permissions[0]);
                     *panel.stats.lock().unwrap() = Some(report);
                 }
             }
@@ -805,6 +833,7 @@ mod tests {
             };
             let report = Stats {
                 cursor: Some(cursor),
+                permissions: [true, false, false],
                 ..Default::default()
             };
             receiver
@@ -1006,6 +1035,54 @@ mod tests {
         host.apply(&worker, 21, &State::default().encode(), &tx)
             .unwrap();
         assert!(!host.input_enabled);
+    }
+    #[test]
+    fn spectator_revocation_blocks_all_controls_even_for_legacy_clients() {
+        let mut host = Host {
+            input_enabled: true,
+            absolute_drag: true,
+            ..Default::default()
+        };
+        let mut worker = Worker::spawn(|| -> Result<NoFrames> { anyhow::bail!("synthetic") });
+        let (tx, _) = tokio::sync::mpsc::channel(1);
+        host.set_permission(&mut worker, false);
+        assert!(!host.absolute_drag && !host.input_enabled);
+        let state = State {
+            input: crate::control::RELATIVE,
+            buttons: 1,
+            ..Default::default()
+        };
+        host.apply(&worker, 1, &state.encode(), &tx).unwrap();
+        host.apply(&worker, 2, &crate::gamepad::encode([None; 4]), &tx)
+            .unwrap();
+        assert!(!host.input_enabled && host.last_pad.is_none());
+        let c = Controller::new(1_000_000, 0).unwrap();
+        assert!(
+            !host
+                .report(1, &worker, &c, &Repair::default())
+                .unwrap()
+                .1
+                .permissions[0]
+        );
+        host.set_permission(&mut worker, true);
+        assert!(
+            host.report(2, &worker, &c, &Repair::default())
+                .unwrap()
+                .1
+                .permissions[0]
+        );
+    }
+    #[tokio::test]
+    async fn policy_closure_fails_closed() {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let mut policy = Some(rx);
+        tx.send(true).unwrap();
+        assert!(spectator_change(&mut policy).await);
+        tx.send(false).unwrap();
+        assert!(!spectator_change(&mut policy).await);
+        drop(tx);
+        assert!(spectator_change(&mut policy).await);
+        assert!(policy.is_none());
     }
     #[test]
     fn denied_controls_do_not_open_devices_or_override_newer_state() {

@@ -18,6 +18,7 @@ pub struct Snapshot {
 pub struct HostStatus {
     signaling: AtomicU8,
     active: AtomicBool,
+    pub(crate) spectator: Option<tokio::sync::watch::Receiver<bool>>,
     mapping_permission: Option<std::path::PathBuf>,
 }
 impl HostStatus {
@@ -26,6 +27,10 @@ impl HostStatus {
             mapping_permission: Some(path),
             ..Self::default()
         }
+    }
+    pub fn with_spectator(mut self, policy: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.spectator = Some(policy);
+        self
     }
     pub fn allows_mapping(&self) -> bool {
         self.mapping_permission

@@ -604,6 +604,14 @@ impl App {
             active
                 .load
                 .sample(std::time::Instant::now(), &active.window.panel.client_load);
+            if active
+                .window
+                .panel
+                .permission_changed
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                active.window.refresh_capture();
+            }
             self.live_video
                 .reconcile(&mut self.live_slice_rows, &active.window.panel);
             if let Some(report) = active.window.video_report.lock().unwrap().as_ref() {
@@ -742,7 +750,15 @@ impl App {
             Message::DefaultCapture(value) => self.edit.controls.capture = value,
             Message::DefaultOverlayHidden(value) => self.edit.controls.overlay_hidden = value,
             Message::Capture(value) => {
-                if let Some(active) = &self.active {
+                if let Some(active) = self.active.as_ref().filter(|a| {
+                    a.window
+                        .panel
+                        .stats
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|s| s.permissions[0])
+                }) {
                     let mut controls = active.window.controls();
                     controls.capture = value;
                     active.window.set_controls(controls);

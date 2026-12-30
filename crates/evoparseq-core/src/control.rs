@@ -600,6 +600,8 @@ pub struct TailcatStatus {
 }
 #[derive(Default)]
 pub struct Panel {
+    input_denied: std::sync::atomic::AtomicBool,
+    pub permission_changed: std::sync::atomic::AtomicBool,
     pub pads: Mutex<crate::gamepad::Pads>,
     pub pads_changed: tokio::sync::Notify,
     pub pad_status: Mutex<Option<crate::gamepad::Status>>,
@@ -642,6 +644,20 @@ pub struct Panel {
 }
 impl Panel {
     #[cfg(any(test, windows, all(target_os = "linux", feature = "linux-client")))]
+    pub(crate) fn input_permission(&self, allowed: bool) {
+        use std::sync::atomic::Ordering;
+        let denied = !allowed;
+        if self.input_denied.swap(denied, Ordering::AcqRel) == denied {
+            return;
+        }
+        if !allowed {
+            self.release();
+            self.change(|s| s.input = 0);
+            *self.pads.lock().unwrap() = [None; 4];
+        }
+        self.permission_changed.store(true, Ordering::Release);
+    }
+    #[cfg(any(test, windows, all(target_os = "linux", feature = "linux-client")))]
     pub(crate) fn negotiate_displays(&self, multi: bool) {
         use std::sync::atomic::Ordering;
         self.multiple_displays.store(multi, Ordering::Release);
@@ -670,6 +686,13 @@ impl Panel {
         let (state, q) = &mut *guard;
         let old = *state;
         apply(state);
+        if self.input_denied.load(std::sync::atomic::Ordering::Acquire) {
+            *state = state.allowed(Permissions {
+                input: false,
+                audio: true,
+                display: true,
+            });
+        }
         if state.input != old.input {
             state.desktop_pointer = None;
         }
@@ -735,6 +758,41 @@ pub(crate) fn initial_display(mode: u8) -> u8 {
     } else {
         mode
     }
+}
+#[test]
+fn spectator_drops_pending_edges_and_preserves_non_input_controls() {
+    let panel = Panel::default();
+    panel.change(|s| {
+        s.input = RELATIVE;
+        s.buttons = 1;
+        s.key(17, true);
+        s.audio = true;
+        s.display = 2;
+    });
+    panel.input_permission(false);
+    panel.change(|s| {
+        s.input = ABSOLUTE;
+        s.buttons = 1;
+        s.key(17, true);
+    });
+    panel.wheel(120);
+    let s = panel.state();
+    assert_eq!(
+        (s.input, s.buttons, s.wheel, s.pressed(17)),
+        (0, 0, 0, false)
+    );
+    assert!(s.audio && s.display == 2);
+    assert!(panel
+        .inner
+        .lock()
+        .unwrap()
+        .1
+        .iter()
+        .all(|s| s.state.input == 0));
+    panel.input_permission(true);
+    assert_eq!(panel.state().input, 0);
+    panel.change(|s| s.input = ABSOLUTE);
+    assert_eq!(panel.state().input, ABSOLUTE);
 }
 #[test]
 fn legacy_display_negotiation_preserves_input_edges() {
