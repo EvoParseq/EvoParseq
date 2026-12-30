@@ -2209,6 +2209,10 @@ async fn send_monitored(
                     gate_timing.tune_early(&mut gate);
                 }
                 repair.begin_picture(keyframe);
+                // Freeze the Q schedule for the entire unit. A scan edge
+                // mid-unit must not duplicate or omit an existing parity row.
+                repair.early_q=rows==2 && picture.shaped && !picture.key
+                    && controller.early_parity(queued_at_us, link.wifi(queued_at_us));
                 repair.striped=link.striped_fec && rows>0 && !picture.key && ends.is_empty() && parts>=12
                     && controller.stripe_budget(queued_at_us,repair.frame_period_us,payload_limit,parts as u16);
                 pending=Some(Sending{queued_at_us,bytes,ends,retry_bits:Vec::new(),parity_rows:rows,header:Header{channel:Channel::Video,keyframe,sequence,frame,part:0,parts:parts as u16,timestamp_us,generation:encoded.generation,budget_10ms},offset:0});
@@ -2324,6 +2328,7 @@ async fn send_monitored(
                 let observation=crate::link::Observation{local:link.sample(now),remote};
                 controller.feedback_on(report,now,Some(header.sequence),observation).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=feedback_window"))?;repair.level(controller.parity_rows(),now);
                 outbox.set_clustered(controller.clustered_repairs(now));
+                outbox.short_wifi=!report.nacks().is_empty() && controller.short_wifi(now,link.wifi(now));
                 outbox.acknowledge(report.ack);
                 repair.observe_delivery(report.ack);
                 let admitted=key_requests.on_report(now,report,need_idr || pending.as_ref().is_some_and(|s|s.header.keyframe),&controller);
@@ -2534,6 +2539,7 @@ struct ReceiveTiming {
     gap_logs: u8,
     source_long: u64,
     assembly_only_long: u64,
+    delayed_picture: bool,
     gap: u64,
     handling: u64,
     report_at: u64,
@@ -2608,6 +2614,7 @@ impl ScanRetry {
 // same or shrinking short NACK list during its measured flight, or slide the original timer.
 #[derive(Default)]
 struct FlightNacks {
+    wifi: bool,
     last: Option<([u32; 8], usize, u64)>,
 }
 impl FlightNacks {
@@ -2639,6 +2646,13 @@ impl FlightNacks {
             return false;
         }
         let flight = match path() {
+            // Keep the original repeat timer for a short blocking list.
+            // An intervening ordinary ACK must not keep restarting it.
+            Some((rtt @ 2001..=12_000, jitter @ 0..=3000))
+                if self.wifi && missing.len() <= usize::from(crate::reassembly::CLOSING_PARTS) =>
+            {
+                (rtt + 2 * jitter).min(10_000)
+            }
             Some((rtt @ 1..=2000, jitter @ 0..=1000)) => (rtt + 2 * jitter + 500).min(3000),
             // After partial progress on a measured short link, do not
             // slide the repeat timer with each intervening ordinary ACK.
@@ -2721,6 +2735,25 @@ fn shared_feedback_protects_key_slices_and_tiles_until_joined() {
     }
 }
 #[test]
+fn wifi_repeated_ack_does_not_slide_the_selective_retry() {
+    let mut n = FlightNacks {
+        wifi: true,
+        ..Default::default()
+    };
+    let path = || Some((7000, 1300));
+    for ids in [&[9][..], &[9, 10, 11][..]] {
+        n.sent(ids, 1000);
+        assert!(n.fold(ids, 3500, Some(10600), path));
+        assert!(n.fold(ids, 10599, Some(10600), path));
+        assert!(!n.fold(ids, 10600, Some(10600), path));
+    }
+    n.sent(&[7], 1000);
+    assert!(!n.fold(&[8], 2000, Some(10600), path));
+    n.sent(&[7], 1000);
+    n.wifi = false;
+    assert!(!n.fold(&[7], 2000, Some(10600), path));
+}
+#[test]
 fn draining_a_burst_keeps_the_first_repeat_deadline() {
     let mut n = FlightNacks::default();
     let path = || Some((4500, 500));
@@ -2790,6 +2823,7 @@ impl ReceiveTiming {
     // Compare intervals within each clock domain. The sender's timestamp
     // and the local clock have independent origins.
     fn picture(&mut self, generation: u32, source: u64, now: u64) -> Option<(u64, u64)> {
+        self.delayed_picture = false;
         let (g, ts, at) = self.last_picture.replace((generation, source, now))?;
         let gap = now.saturating_sub(at);
         if g != generation || gap < 25_000 {
@@ -2802,6 +2836,7 @@ impl ReceiveTiming {
             self.source_long += 1;
         } else {
             self.assembly_only_long += 1;
+            self.delayed_picture = gap >= 50_000 && interval > 0;
         }
         if self.gap_logs >= 4 {
             return None;
@@ -3075,6 +3110,11 @@ fn read_gaps_exclude_idle_between_frames_and_track_handler_separately() {
     assert_eq!(t.picture(2, 4, 230000), None);
     assert_eq!(t.picture(2, 25004, 260000), None);
     assert_eq!((t.source_long, t.assembly_only_long), (1, 5));
+    assert!(!t.delayed_picture);
+    assert_eq!(t.picture(2, 41004, 320000), None);
+    assert!(t.delayed_picture);
+    assert_eq!(t.picture(2, 57004, 336000), None);
+    assert!(!t.delayed_picture);
     let mut ack = Ack::default();
     for seq in [u32::MAX, 1, 0] {
         assert!(t.observe_packet(&mut ack, seq));
@@ -3213,6 +3253,7 @@ async fn receive_monitored(
             }
             let request=want_idr && assembly.needs_keyframe() && (last_request==0 || now>=timing.retry_at(last_request,newest_at));
             let eligible=FlightNacks::eligible(&assembly,&picture,request,ack);
+            flight_nacks.wifi=link.wifi(now);
             if !eligible {
                 flight_nacks.last=None;
             } else if flight_nacks.fold(&missing[..usize::from(missing_count)],now,repair_due,||services.repair_path()){
@@ -3314,6 +3355,7 @@ async fn receive_monitored(
                 } else {cadence.force(now);}
             }
         }
+        assembly.wifi=link.wifi(now);
         assembly.scan_watch=timing.scan.window.covers(now);
         assembly.scan_stall=timing.scan.impaired(now);
         assembly.key_continuation=(assembly.scan_watch || assembly.scan_stall) && picture.pending_key();
@@ -3343,6 +3385,11 @@ async fn receive_monitored(
             if let Some((source_gap,arrival_gap))=timing.picture(header.generation,header.timestamp_us,now){
                 let event=if av1 {"av1_picture_gap"}else{"video_picture_gap"};
                 log::info!(target:crate::diagnostics::TARGET,"{event} frame={} source_interval_us={source_gap} assembled_interval_us={arrival_gap} final_unit_assembly_us={unit_us} split={split} codec={codec:?} final_unit={final_unit}",header.frame);
+            }
+            if timing.delayed_picture && link.wifi(now) {
+                if let Some(panel)=&services.panel {
+                    if let Ok(mut clock)=panel.playout.try_lock() { clock.expedite(header.timestamp_us); }
+                }
             }
             if generation.is_some_and(|previous|previous!=header.generation){sink.configuration_changed();}
             generation=Some(header.generation);

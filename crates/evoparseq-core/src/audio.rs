@@ -10,16 +10,23 @@ pub const MAX_ENCODED: usize = 8192;
 /// it does not measure speaker/DAC or display scanout latency.
 #[derive(Default)]
 pub struct Playout {
+    // One recovered picture, keyed to its media timestamp. No clock shift.
+    catch_up: Option<u64>,
     anchor: Option<(u64, std::time::Instant, std::time::Instant)>,
     aligned: Option<(i64, std::time::Instant)>,
 }
 impl Playout {
     pub fn clear(&mut self) {
+        self.catch_up = None;
         self.anchor = None;
         self.aligned = None;
     }
     pub fn observe(&mut self, host_us: u64, play_at: std::time::Instant, now: std::time::Instant) {
         self.anchor = Some((host_us, play_at, now));
+    }
+    #[cfg(any(test, windows, all(target_os = "linux", feature = "linux-client")))]
+    pub(crate) fn expedite(&mut self, host_us: u64) {
+        self.catch_up = Some(host_us);
     }
     /// Signed video scheduling offset from the observed audio-render queue,
     /// not physical speaker/display latency or measured scanout synchronization.
@@ -35,7 +42,12 @@ impl Playout {
         });
         // Keep the measured offset above intact. A transient audio backlog
         // must not hold a picture for more than one 60 Hz interval.
-        at.map(|target| target.min(now + std::time::Duration::from_millis(16)))
+        let cap = if self.catch_up.take() == Some(host_us) {
+            8
+        } else {
+            16
+        };
+        at.map(|target| target.min(now + std::time::Duration::from_millis(cap)))
     }
     pub fn alignment_ms(&self, now: std::time::Instant) -> Option<f64> {
         let (us, at) = self.aligned?;
@@ -432,6 +444,27 @@ mod tests {
 mod measurement_tests {
     use super::*;
     use std::time::{Duration, Instant};
+    #[test]
+    fn late_picture_keeps_audio_anchor_and_cannot_expedite_its_successor() {
+        let now = Instant::now();
+        let mut clock = Playout::default();
+        clock.observe(1000, now + Duration::from_millis(24), now);
+        clock.expedite(1000);
+        assert_eq!(clock.align(1000, now), Some(now + Duration::from_millis(8)));
+        assert_eq!(clock.alignment_ms(now), Some(24.));
+        assert_eq!(
+            clock.align(1001, now),
+            Some(now + Duration::from_millis(16))
+        );
+        clock.expedite(1002);
+        assert_eq!(
+            clock.align(1003, now),
+            Some(now + Duration::from_millis(16))
+        );
+        clock.expedite(1004);
+        clock.clear();
+        assert_eq!(clock.align(1004, now), None);
+    }
     #[test]
     fn long_audio_backlog_caps_only_the_video_schedule() {
         let now = Instant::now();

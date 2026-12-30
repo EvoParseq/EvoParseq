@@ -512,6 +512,19 @@ impl Controller {
                 .is_some_and(|at| now.saturating_sub(at) < 100_000)
             && self.repair_rtt() <= 25_000
     }
+    // Sampled link evidence only. A missing medium never implies Wi-Fi.
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub(crate) fn short_wifi(&self, now: u64, local_wifi: bool) -> bool {
+        (local_wifi || self.path.wifi(now, Medium::Unknown))
+            && (1..=25_000).contains(&self.repair_rtt())
+    }
+
+    #[cfg(any(all(windows, feature = "host-capture"), test))]
+    pub(crate) fn early_parity(&self, now: u64, local_wifi: bool) -> bool {
+        (self.clustered_repairs(now) || self.path.recent_scan(now))
+            && self.short_wifi(now, local_wifi)
+    }
+
     // Parity for the first lane becomes available later than for ten
     // adjacent packets. Bound that span by half a frame and six ms.
     // No timer or pacing credit is added. Neither Wi-Fi nor a single
@@ -1525,6 +1538,27 @@ mod tests {
         c.feedback(report(1), 200000).unwrap();
         assert_eq!(c.rate, 36_000_000);
     }
+    #[test]
+    fn wifi_parity_requires_fresh_evidence_and_short_flight() {
+        let mut c = Controller::new(50_000_000, 0).unwrap();
+        c.path
+            .observe(observed(Medium::Wifi, true, false, 0), 10, None);
+        assert!(!c.early_parity(10, false));
+        c.min_rtt = Some(6000);
+        c.rtt = 6000;
+        c.variation = 1500;
+        assert!(c.early_parity(11, false));
+        assert!(!c.early_parity(500_010, false));
+        assert!(c.short_wifi(500_010, false));
+        assert!(!c.short_wifi(2_500_010, false));
+        c.last_cluster = Some(3_000_000);
+        c.parity_rows = 2;
+        assert!(!c.early_parity(3_000_001, false));
+        assert!(c.early_parity(3_000_001, true));
+        c.rtt = 25_001;
+        assert!(!c.early_parity(3_000_002, true));
+    }
+
     #[test]
     fn repair_extension_requires_recent_cluster_and_short_measured_flight() {
         let mut c = Controller::new(50_000_000, 0).unwrap();

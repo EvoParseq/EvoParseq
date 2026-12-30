@@ -202,6 +202,10 @@ impl Monitor {
         signal
     }
 
+    pub(crate) fn wifi(&self, now: u64) -> bool {
+        self.ip.is_some() && self.previous.medium == super::Medium::Wifi && self.recent(now)
+    }
+
     fn recent(&self, now: u64) -> bool {
         self.sampled_at
             .and_then(|last| now.checked_sub(last))
@@ -404,6 +408,19 @@ mod tests {
         assert!(!link.pending_start(2_000_001, Some(2_000_001)));
         assert!(link.report(2_000_001).is_none());
         assert!(link.report(2_032_000).unwrap().scan);
+    }
+
+    #[test]
+    fn wifi_policy_requires_a_recent_identified_route() {
+        let mut m = Monitor::default();
+        m.previous.medium = super::super::Medium::Wifi;
+        m.sampled_at = Some(10);
+        assert!(!m.wifi(10));
+        m.ip = Some("192.0.2.1".parse().unwrap());
+        assert!(m.wifi(10));
+        assert!(!m.wifi(1_500_011));
+        m.previous.medium = super::super::Medium::Wired;
+        assert!(!m.wifi(10));
     }
 
     #[tokio::test]

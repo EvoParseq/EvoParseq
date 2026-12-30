@@ -246,6 +246,7 @@ pub(crate) struct FecTiming {
     pub recovery_peak_us: u64,
 }
 pub struct Window {
+    pub(crate) wifi: bool,
     // A scan can interrupt between units without causing an intra-unit
     // read stall. Only a proven whole-unit gap uses the watch alone.
     pub(crate) scan_watch: bool,
@@ -268,6 +269,7 @@ impl Window {
         Assembly::new(deadline)?;
         Ok(Self {
             scan_watch: false,
+            wifi: false,
             scan_stall: false,
             key_continuation: false,
             striped_fec: false,
@@ -550,11 +552,14 @@ impl Window {
                     parity: VecDeque::new(),
                 },
             );
+            // A scan notification alone is not loss. A contiguous successor
+            // proves the missing suffix and permits the existing short grace.
+            let fast_tail = self.scan_stall || (self.wifi && self.scan_watch);
             if i > 0 {
-                self.slots[i - 1].observe_successor(h, now, self.scan_stall);
+                self.slots[i - 1].observe_successor(h, now, fast_tail);
             }
             if let Some(next) = self.slots.get(i + 1).map(|s| s.header) {
-                self.slots[i].observe_successor(next, now, self.scan_stall);
+                self.slots[i].observe_successor(next, now, fast_tail);
             }
             i
         };
@@ -796,6 +801,20 @@ impl Window {
             // so it need not wait for the full first repair round trip.
             Some((rtt @ 1501..=6000, jitter @ 0..=1000)) => {
                 Some((rtt.div_ceil(2) + jitter).max(2000))
+            }
+            // Page two carries new holes. Advance it only if a full
+            // measured flight can still finish inside the existing budget.
+            Some((rtt @ 1501..=12_000, jitter @ 0..=3_000)) if self.wifi => {
+                let interval = (rtt.div_ceil(2) + jitter).max(2_000);
+                let finish = last_nack.saturating_add(interval + rtt + 2 * jitter + 3_000);
+                self.slots
+                    .front()
+                    .filter(|s| {
+                        Some(s.header.frame) == self.next
+                            && !s.header.keyframe
+                            && finish < s.deadline
+                    })
+                    .map(|_| interval)
             }
             _ => None,
         };
@@ -1544,6 +1563,17 @@ mod tests {
         assert_eq!(w.poll_repair(2100, None, &mut last).1, 8);
         let deadline = w.next_deadline_us();
         assert_eq!(w.repair_wake(last, || Some((6001, 500))), Some(last + 7001));
+        w.wifi = true;
+        assert_eq!(
+            w.repair_wake(last, || Some((7000, 1500))),
+            Some(last + 5000)
+        );
+        assert_eq!(w.repair_wake(90_000, || Some((7000, 1500))), Some(100_000));
+        assert_eq!(
+            w.repair_wake(last, || Some((7000, 3001))),
+            Some(last + 10_000)
+        );
+        w.wifi = false;
         assert_eq!(
             w.repair_wake(last, || Some((3800, 1001))),
             Some(last + 5802)
@@ -1715,6 +1745,22 @@ mod tests {
             assert_eq!(w.missing(2_100).0[0], 4);
             w.note_nack(&[4]);
             assert_eq!(w.next_repair_us(2_100), Some(12_100));
+        }
+    }
+
+    #[test]
+    fn scan_grace_requires_wifi_and_a_confirmed_tail() {
+        for (wifi, scan, grace) in [(true, true, 1000), (true, false, 2000), (false, true, 2000)] {
+            let mut w = Window::new(100_000).unwrap();
+            w.wifi = wifi;
+            w.scan_watch = scan;
+            w.push(h(1, 0, true), b"a", 0).unwrap();
+            w.push(h(1, 1, true), b"b", 200).unwrap();
+            assert_eq!(w.next_repair_us(0), None);
+            w.push(h(2, 0, false), b"d", 5000).unwrap();
+            assert_eq!(w.next_repair_us(0), Some(5000 + grace));
+            assert_eq!(w.missing(4999 + grace).1, 0);
+            assert_eq!(w.missing(5000 + grace).1, 1);
         }
     }
 
