@@ -472,6 +472,9 @@ mod driver_tests {
                 unsafe { &mut *header.cast::<vk::VideoDecodeCapabilitiesKHR<'_>>() }.flags =
                     if driver.failure == 3 {
                         vk::VideoDecodeCapabilityFlagsKHR::empty()
+                    } else if matches!(driver.failure, 11..=13) {
+                        vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE
+                            | vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT
                     } else if driver.distinct {
                         vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT
                     } else {
@@ -513,7 +516,13 @@ mod driver_tests {
                 None
             },
         );
-        if driver.failure == 4 {
+        let combined = usage.contains(
+            vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
+        );
+        if driver.failure == 13 && combined {
+            return vk::Result::ERROR_DEVICE_LOST;
+        }
+        if driver.failure == 4 || (driver.failure == 11 && combined) {
             return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
         }
         // A successful count query is not proof that enumeration will succeed.
@@ -542,11 +551,13 @@ mod driver_tests {
                     })
                     .image_type(vk::ImageType::TYPE_2D)
                     .image_tiling(vk::ImageTiling::OPTIMAL)
-                    .image_create_flags(if driver.failure == 7 {
-                        vk::ImageCreateFlags::empty()
-                    } else {
-                        vk::ImageCreateFlags::MUTABLE_FORMAT
-                    });
+                    .image_create_flags(
+                        if driver.failure == 7 || (driver.failure == 12 && combined) {
+                            vk::ImageCreateFlags::empty()
+                        } else {
+                            vk::ImageCreateFlags::MUTABLE_FORMAT
+                        },
+                    );
             }
         }
         vk::Result::SUCCESS
@@ -577,6 +588,9 @@ mod driver_tests {
     }
 
     fn query(driver: &mut Driver, codec: Codec) -> anyhow::Result<()> {
+        query_output(driver, codec, false)
+    }
+    fn query_output(driver: &mut Driver, codec: Codec, direct: bool) -> anyhow::Result<()> {
         let entry = unsafe {
             ash::Entry::from_static_fn(ash::StaticFn {
                 get_instance_proc_addr: load,
@@ -590,8 +604,42 @@ mod driver_tests {
             vk::PhysicalDevice::from_raw(driver as *mut Driver as u64),
             codec,
             format,
-            false,
+            direct,
         )
+    }
+
+    #[test]
+    fn exact_profiles_retry_only_incompatible_combined_outputs() {
+        for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
+            for failure in [11, 12] {
+                let mut driver = Driver {
+                    failure,
+                    ..Default::default()
+                };
+                query(&mut driver, codec).unwrap();
+                assert!(driver.usages.contains(
+                    &(vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR | vk::ImageUsageFlags::SAMPLED)
+                ));
+                assert!(
+                    driver
+                        .usages
+                        .contains(&vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR)
+                );
+            }
+            let mut lost = Driver {
+                failure: 13,
+                ..Default::default()
+            };
+            assert!(query(&mut lost, codec).is_err());
+            assert_eq!(lost.usages.len(), 1);
+            let mut export = Driver {
+                failure: 7,
+                distinct: true,
+                ..Default::default()
+            };
+            query_output(&mut export, codec, true).unwrap();
+            assert!(export.usages.is_empty());
+        }
     }
 
     #[test]

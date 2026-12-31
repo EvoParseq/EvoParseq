@@ -58,13 +58,13 @@ pub(super) struct Stamp {
 }
 
 impl Stamp {
-    pub fn new(ctx: &super::Context) -> Self {
-        let pool = if ctx.timestamp_bits != 0 && crate::event_log::enabled() {
+    pub fn new(raw: &ash::Device, enabled: bool) -> Self {
+        let pool = if enabled {
             let info = vk::QueryPoolCreateInfo::default()
                 .query_type(vk::QueryType::TIMESTAMP)
                 .query_count(2);
             // Diagnostics must not prevent playback on unsupported drivers.
-            unsafe { ctx.raw.create_query_pool(&info, None) }.unwrap_or_default()
+            unsafe { raw.create_query_pool(&info, None) }.unwrap_or_default()
         } else {
             vk::QueryPool::null()
         };
@@ -90,17 +90,22 @@ impl Stamp {
             }
         }
     }
-    pub unsafe fn completed(&self, ctx: &super::Context, timings: &mut Timings) {
+    pub unsafe fn completed(
+        &self,
+        raw: &ash::Device,
+        bits: u32,
+        period: f32,
+        timings: &mut Timings,
+    ) {
         if !self.sampled {
             return;
         }
         let mut data = [0u64; 2];
         let value = unsafe {
-            ctx.raw
-                .get_query_pool_results(self.pool, 0, &mut data, vk::QueryResultFlags::TYPE_64)
+            raw.get_query_pool_results(self.pool, 0, &mut data, vk::QueryResultFlags::TYPE_64)
         }
         .ok()
-        .and_then(|_| elapsed_ns(ctx.timestamp_bits, ctx.timestamp_period, data));
+        .and_then(|_| elapsed_ns(bits, period, data));
         timings.observe(value);
     }
 }
@@ -132,4 +137,116 @@ fn timestamps_respect_valid_bits_and_never_report_missing_as_zero() {
     assert_eq!(report["gpu_decode_window"]["peak_ms"], 4.);
     assert_eq!(report["bitstream_upload"]["latest_ms"], 0.5);
     assert!(report["queue_submit_cpu"].is_null());
+}
+
+#[cfg(test)]
+mod fixture {
+    use super::*;
+    use ash::vk::Handle;
+    use std::{
+        ffi::c_void,
+        sync::atomic::{AtomicU32, Ordering},
+    };
+
+    static CALLS: AtomicU32 = AtomicU32::new(0);
+    unsafe extern "system" fn create(
+        _: vk::Device,
+        info: *const vk::QueryPoolCreateInfo<'_>,
+        _: *const vk::AllocationCallbacks<'_>,
+        out: *mut vk::QueryPool,
+    ) -> vk::Result {
+        let info = unsafe { &*info };
+        if info.query_count != 2 || info.query_type != vk::QueryType::TIMESTAMP {
+            return vk::Result::ERROR_INITIALIZATION_FAILED;
+        }
+        unsafe { out.write(vk::QueryPool::from_raw(1)) };
+        vk::Result::SUCCESS
+    }
+    unsafe extern "system" fn reset(
+        _: vk::CommandBuffer,
+        _: vk::QueryPool,
+        first: u32,
+        count: u32,
+    ) {
+        if first == 0 && count == 2 {
+            CALLS.fetch_or(1, Ordering::Relaxed);
+        }
+    }
+    unsafe extern "system" fn stamp(
+        _: vk::CommandBuffer,
+        stage: vk::PipelineStageFlags,
+        _: vk::QueryPool,
+        index: u32,
+    ) {
+        if index == 0 && stage == vk::PipelineStageFlags::TOP_OF_PIPE {
+            CALLS.fetch_or(2, Ordering::Relaxed);
+        }
+        if index == 1 && stage == vk::PipelineStageFlags::BOTTOM_OF_PIPE {
+            CALLS.fetch_or(4, Ordering::Relaxed);
+        }
+    }
+    unsafe extern "system" fn results(
+        _: vk::Device,
+        _: vk::QueryPool,
+        first: u32,
+        count: u32,
+        size: usize,
+        data: *mut c_void,
+        stride: u64,
+        flags: vk::QueryResultFlags,
+    ) -> vk::Result {
+        if first != 0
+            || count != 2
+            || size != 16
+            || stride != 8
+            || flags != vk::QueryResultFlags::TYPE_64
+        {
+            return vk::Result::NOT_READY;
+        }
+        unsafe { data.cast::<[u64; 2]>().write([3, 1_000_003]) };
+        CALLS.fetch_or(8, Ordering::Relaxed);
+        vk::Result::SUCCESS
+    }
+
+    #[test]
+    fn nonblocking_timestamp_dispatch_only_for_sampled_jobs() {
+        // All calls use the fake dispatch table. No Vulkan loader or GPU required.
+        let raw = unsafe {
+            ash::Device::load_with(
+                |name| match name.to_bytes() {
+                    b"vkCreateQueryPool" => {
+                        create as vk::PFN_vkCreateQueryPool as *const () as *const c_void
+                    }
+                    b"vkCmdResetQueryPool" => {
+                        reset as vk::PFN_vkCmdResetQueryPool as *const () as *const c_void
+                    }
+                    b"vkCmdWriteTimestamp" => {
+                        stamp as vk::PFN_vkCmdWriteTimestamp as *const () as *const c_void
+                    }
+                    b"vkGetQueryPoolResults" => {
+                        results as vk::PFN_vkGetQueryPoolResults as *const () as *const c_void
+                    }
+                    _ => std::ptr::null(),
+                },
+                vk::Device::null(),
+            )
+        };
+        let cmd = vk::CommandBuffer::null();
+        let mut timings = Timings::default();
+        for (enabled, sample) in [(false, true), (true, false), (true, true)] {
+            CALLS.store(0, Ordering::Relaxed);
+            let mut query = Stamp::new(&raw, enabled);
+            unsafe {
+                query.begin(&raw, cmd, sample);
+                query.end(&raw, cmd);
+                query.completed(&raw, 64, 1., &mut timings);
+            }
+            assert_eq!(
+                CALLS.load(Ordering::Relaxed),
+                if enabled && sample { 15 } else { 0 }
+            );
+        }
+        assert_eq!(timings.gpu.count, 1);
+        assert_eq!(timings.gpu.latest_ms, 1.);
+    }
 }

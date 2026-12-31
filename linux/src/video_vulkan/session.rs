@@ -203,7 +203,12 @@ impl Resources {
                 }
             }
             unsafe {
-                job.stamp.completed(&self.context, &mut self.timings);
+                job.stamp.completed(
+                    &self.context.raw,
+                    self.context.timestamp_bits,
+                    self.context.timestamp_period,
+                    &mut self.timings,
+                );
             }
             // Observed submit-to-fence time includes polling delay; it is not GPU execution time.
             self.residence.record(job.started.elapsed());
@@ -852,7 +857,10 @@ impl Session {
         };
         for _ in 0..if self.sync.is_some() { 2 } else { 1 } {
             resources.jobs.push(Submission {
-                stamp: Stamp::new(&context),
+                stamp: Stamp::new(
+                    raw,
+                    context.timestamp_bits != 0 && crate::event_log::enabled(),
+                ),
                 mapping: None,
                 buffer: vk::Buffer::null(),
                 buffer_memory: vk::DeviceMemory::null(),
@@ -1433,38 +1441,15 @@ impl Session {
             let mut storage = [vk::ImageMemoryBarrier::default(); MAX_FRAMES + 2];
             let count = used.len() + usize::from(resources.surfaces.distinct);
             let barriers = &mut storage[..count];
-            for (dst, barrier) in barriers.iter_mut().zip(used.iter().map(|slot| {
-                vk::ImageMemoryBarrier::default()
-                    .image(resources.images[*slot].image)
-                    .subresource_range(range.base_array_layer(if resources.surfaces.layered {
-                        *slot as u32
-                    } else {
-                        0
-                    }))
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .old_layout(if resources.surfaces.distinct {
-                        if resources.reference_initialized[*slot] {
-                            vk::ImageLayout::VIDEO_DECODE_DPB_KHR
-                        } else {
-                            vk::ImageLayout::UNDEFINED
-                        }
-                    } else if self.full_chroma && !resources.reference_initialized[*slot] {
-                        vk::ImageLayout::UNDEFINED
-                    } else {
-                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                    })
-                    .new_layout(vk::ImageLayout::VIDEO_DECODE_DPB_KHR)
-                    .src_access_mask(
-                        if resources.surfaces.distinct && !resources.reference_initialized[*slot] {
-                            vk::AccessFlags::empty()
-                        } else {
-                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE
-                        },
-                    )
-                    .dst_access_mask(vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE)
-            })) {
-                *dst = barrier;
+            for (dst, &slot) in barriers.iter_mut().zip(used) {
+                *dst = reference_barrier(
+                    resources.surfaces,
+                    slot,
+                    resources.reference_initialized[slot],
+                    self.full_chroma,
+                    range,
+                )
+                .image(resources.images[slot].image);
             }
             if resources.surfaces.distinct {
                 let direct_slot = resources.direct_slot;
@@ -1629,6 +1614,66 @@ enum Sequence<'a> {
         &'a lowlat_decode::hevc::sps::Sps,
         &'a super::hevc_parameters::Header,
     ),
+}
+
+fn reference_barrier(
+    layout: crate::video_profile::Surfaces,
+    slot: usize,
+    initialized: bool,
+    full_chroma: bool,
+    range: vk::ImageSubresourceRange,
+) -> vk::ImageMemoryBarrier<'static> {
+    let access = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
+    let old = if layout.distinct && initialized {
+        vk::ImageLayout::VIDEO_DECODE_DPB_KHR
+    } else if (layout.distinct || full_chroma) && !initialized {
+        vk::ImageLayout::UNDEFINED
+    } else {
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+    };
+    vk::ImageMemoryBarrier::default()
+        .subresource_range(range.base_array_layer(if layout.layered { slot as u32 } else { 0 }))
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .old_layout(old)
+        .new_layout(vk::ImageLayout::VIDEO_DECODE_DPB_KHR)
+        .src_access_mask(if layout.distinct && !initialized {
+            vk::AccessFlags::empty()
+        } else {
+            access
+        })
+        .dst_access_mask(access)
+}
+
+#[test]
+fn reference_layout_tracks_first_use_and_retained_layers() {
+    for distinct in [false, true] {
+        for layered in [false, true] {
+            for full in [false, true] {
+                for initialized in [false, true] {
+                    let b = reference_barrier(
+                        crate::video_profile::Surfaces { distinct, layered },
+                        3,
+                        initialized,
+                        full,
+                        Default::default(),
+                    );
+                    assert_eq!(
+                        b.subresource_range.base_array_layer,
+                        if layered { 3 } else { 0 }
+                    );
+                    assert_eq!(b.src_access_mask.is_empty(), distinct && !initialized);
+                    assert!(b.new_layout == vk::ImageLayout::VIDEO_DECODE_DPB_KHR);
+                    let expected = match (distinct, initialized, full) {
+                        (true, true, _) => vk::ImageLayout::VIDEO_DECODE_DPB_KHR,
+                        (true, false, _) | (false, false, true) => vk::ImageLayout::UNDEFINED,
+                        _ => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    };
+                    assert!(b.old_layout == expected);
+                }
+            }
+        }
+    }
 }
 
 fn output_acquire(
