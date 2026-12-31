@@ -29,7 +29,7 @@ jobs:
       # Use the reviewed ZIP/MSI scanner for manual native releases only.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/evoparsec-next' && '9a23bc23468dbe829bffd6b8edc595735ba0a728' || github.event.repository.default_branch }}
+          ref: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/evoparsec-next' && 'ff7bf348298be72430a1793df1896f2e1c6f8b99' || github.event.repository.default_branch }}
           persist-credentials: false
       - name: Validate scanner without network or secrets
         run: python3 -m unittest discover -s ci-tests -p test_release_security_scan.py

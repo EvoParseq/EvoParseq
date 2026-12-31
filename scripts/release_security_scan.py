@@ -186,10 +186,37 @@ def accepted_trapmine_finding(row):
             and stats.get(category, 0) == 1)
 
 
+PA4_BUNDLE = "EvoParseq-Linux-v1.0.0-pre-alpha.4-x86_64.flatpak"
+PA4_CONTAINER = "86cd08cdc996930a19dc38cfcc19dcadc459c543c9ddcf31231c9ea985d023a9"
+PA4_ELF = "9c88a8f81ed9b3399e2ad47d7a728e427861aaa1f2c7863deef8c8e10351a544"
+PA4_LABEL = "Trojan:Script/Wacatac.B!ml"
+
+
+def accepted_linux_finding(row):
+    """One reviewed artifact in one release. Preserve the original verdict."""
+    if (row.get("source") != {"repo": "EvoParseq/EvoParseq", "release_id": 505648521,
+                              "tag": "v1.0.0-pre-alpha.4", "bundle_sha256": PA4_CONTAINER}
+            or row.get("name") != PA4_BUNDLE + " / files/bin/evoparseq-linux"
+            or row.get("sha256") != PA4_ELF or row.get("status") != "completed"):
+        return False
+    stats = row.get("stats", {})
+    results = row.get("results", {})
+    ms = results.get("Microsoft", {})
+    return (stats.get("malicious") == 1 and stats.get("suspicious") == 0
+            and stats.get("undetected", 0) >= 64
+            and all(stats.get(k) == 0 for k in ("timeout", "confirmed-timeout", "failure"))
+            and ms.get("engine_name") == "Microsoft" and ms.get("category") == "malicious"
+            and ms.get("result") == PA4_LABEL
+            and all(r.get("category") in ("undetected", "harmless", "type-unsupported")
+                    for engine, r in results.items() if engine != "Microsoft")
+            and sum(r.get("category") == "undetected" for r in results.values()) == stats["undetected"])
+
+
 def needs_attention(row):
     stats = row.get("stats", {})
     flagged = stats.get("malicious", 0) > 0 or stats.get("suspicious", 0) > 0
-    return (row["status"] != "completed" or (flagged and not accepted_trapmine_finding(row))
+    return (row["status"] != "completed" or (flagged and not accepted_trapmine_finding(row)
+                                              and not accepted_linux_finding(row))
             or stats.get("undetected", 0) + stats.get("harmless", 0) == 0)
 
 
@@ -209,6 +236,8 @@ def markdown(report):
             status = "ATTENTION" if needs_attention(row) else "Completed"
             if accepted_trapmine_finding(row):
                 status = "Accepted exception (Trapmine)"
+            elif accepted_linux_finding(row):
+                status = "Accepted exception (Microsoft)"
         link = f"[{row['sha256']}]({row['report_url']})" if row.get("sha256") else "Not submitted"
         lines.append(f"| {row['name']} | {link} | {status} | {stats.get('malicious', '-')} | "
                      f"{stats.get('suspicious', '-')} | {stats.get('undetected', '-')} / {stats.get('harmless', '-')} | "
@@ -220,6 +249,10 @@ def markdown(report):
         lines += ["", "Owner-approved exception: only Trapmine's suspicious.low.ml.score on a Windows EXE,",
                   "with no other malicious/suspicious findings. The detection counts are unchanged.",
                   "This is an accepted release-policy exception, not a confirmed false positive or a clean scan."]
+    if any(accepted_linux_finding(row) for row in report["files"]):
+        lines += ["", f"Microsoft flagged the embedded Linux executable as `{PA4_LABEL}`.",
+                  "The owner accepted this single finding for the pre-alpha.4 hashes above.",
+                  "A false positive is suspected but unconfirmed. The detection remains in the report."]
     return "\n".join(lines) + "\n"
 
 
@@ -271,7 +304,10 @@ def scan_release(repo, release_id, scanner, directory, publish=False):
                 name = asset["name"] + " / files/bin/evoparseq-linux"
                 try:
                     payload = flatpak_payload(path, work)
-                    report["files"].append(scan_file(scanner, payload, name, cache))
+                    row = scan_file(scanner, payload, name, cache)
+                    row["source"] = {"repo": repo, "release_id": release_id, "tag": tag,
+                                     "bundle_sha256": report["files"][-1]["sha256"]}
+                    report["files"].append(row)
                 except (ScanError, OSError) as error:
                     report["files"].append({"name": name, "status": "error", "error": safe_error(error)})
         except (ScanError, OSError) as error:
@@ -283,6 +319,9 @@ def scan_release(repo, release_id, scanner, directory, publish=False):
     if latest["draft"] != release["draft"]:
         raise ScanError("Release publication state changed during analysis")
     for row in report["files"]:
+        if accepted_linux_finding(row):
+            row["accepted_exception"] = {"engine": "Microsoft", "result": PA4_LABEL,
+                                         "reason": "Owner-approved pre-alpha.4 ELF only, false positive unconfirmed"}
         if accepted_trapmine_finding(row):
             row["accepted_exception"] = {"engine": "Trapmine", "result": "suspicious.low.ml.score",
                                          "reason": "Owner-approved sole-finding Windows EXE exception; not confirmed false positive"}
