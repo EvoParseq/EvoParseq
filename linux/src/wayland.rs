@@ -141,12 +141,12 @@ impl Outcome {
         }
     }
     fn report(&self) -> serde_json::Value {
-        serde_json::json!({"calls":self.calls,"timed":self.timed,"discarded":self.discarded,"visible_gaps":self.gaps,"slow_8ms":self.slow,"slow_gaps":self.slow_gaps,"slow_discarded":self.slow_discarded,"total_us":self.total_us,"peak_us":self.peak_us})
+        serde_json::json!({"calls":self.calls,"timed":self.timed,"average_us":(self.timed>0).then(||self.total_us as f64/self.timed as f64),"discarded":self.discarded,"visible_gaps":self.gaps,"slow_8ms":self.slow,"slow_gaps":self.slow_gaps,"slow_discarded":self.slow_discarded,"total_us":self.total_us,"peak_us":self.peak_us})
     }
 }
 #[derive(Default)]
 struct Feedback {
-    outcomes: [Outcome; 4],
+    outcomes: [Outcome; 9],
     // (commit serial, previous sampled serial), no image references.
     outstanding: [Option<(u64, u64, Option<(usize, u64)>)>; 4],
     last_requested: u64,
@@ -185,6 +185,7 @@ impl Feedback {
         serial: u64,
         elapsed: std::time::Duration,
         state: Option<crate::video_vulkan::Completion>,
+        slow_trigger: bool,
     ) {
         use crate::video_vulkan::Completion::*;
         if let Some((_, _, trace)) = self
@@ -199,7 +200,10 @@ impl Feedback {
                 Some(DecodePending) => 2,
                 None => 3,
             };
-            *trace = Some((bucket, elapsed.as_micros() as u64));
+            *trace = Some((
+                bucket + if slow_trigger { 4 } else { 0 },
+                elapsed.as_micros() as u64,
+            ));
         }
     }
     fn complete(&mut self, serial: u64, time: Option<(u64, u32)>) {
@@ -211,7 +215,7 @@ impl Feedback {
             return;
         };
         {
-            let (bucket, us) = trace.map_or((3, None), |(index, time)| (index, Some(time)));
+            let (bucket, us) = trace.map_or((8, None), |(index, time)| (index, Some(time)));
             let gap = serial == previous + 1
                 && previous == self.newest_reply
                 && serial > self.newest_reply
@@ -272,10 +276,10 @@ fn feedback_pairs_completion_only_with_matching_commits() {
         None,
     ] {
         let id = f.request().unwrap();
-        f.annotate(id, std::time::Duration::from_millis(9), state);
+        f.annotate(id, std::time::Duration::from_millis(9), state, false);
     }
     assert!(f.request().is_none());
-    f.annotate(5, std::time::Duration::ZERO, None);
+    f.annotate(5, std::time::Duration::ZERO, None, false);
     f.complete(1, Some((1, 0)));
     f.complete(2, None);
     f.complete(3, Some((33_000_001, 0)));
@@ -288,9 +292,19 @@ fn feedback_pairs_completion_only_with_matching_commits() {
     assert_eq!(f.outcomes[3].gaps, 0);
     let id = f.request().unwrap();
     f.complete(id, None);
-    assert_eq!(f.outcomes[3].calls, 2);
+    assert_eq!(f.outcomes[8].calls, 1);
     assert_eq!(f.outcomes[3].timed, 1);
-    assert_eq!(f.outcomes[3].discarded, 1);
+    assert_eq!(f.outcomes[8].discarded, 1);
+    assert!(f.outcomes[8].report()["average_us"].is_null());
+    let id = f.request().unwrap();
+    f.annotate(
+        id,
+        std::time::Duration::from_millis(10),
+        Some(Rendered),
+        true,
+    );
+    f.complete(id, None);
+    assert_eq!(f.outcomes[4].report()["average_us"], 10000.);
 }
 
 #[test]
@@ -497,6 +511,7 @@ impl Native {
             serial,
             trace.returned.duration_since(trace.present),
             trace.completion,
+            trace.slow_trigger,
         );
     }
     pub(super) fn sample(&mut self) -> serde_json::Value {
@@ -504,6 +519,8 @@ impl Native {
         let f = &self.state.feedback;
         serde_json::json!({"idle_supported":self.idle.is_some(),"idle_requested":self.inhibitor.is_some(),
         "feedback":self.presentation.as_ref().map(|_|serde_json::json!({
+           "slow_trigger_only":{"rendered":f.outcomes[4].report(),"render_pending":f.outcomes[5].report(),"decode_pending":f.outcomes[6].report(),"unmeasured":f.outcomes[7].report()},
+           "untraced":f.outcomes[8].report(),
            "at_present_return":{"rendered":f.outcomes[0].report(),"render_pending":f.outcomes[1].report(),"decode_pending":f.outcomes[2].report(),"unmeasured":f.outcomes[3].report()},
            "submitted":f.submitted,"presented":f.presented,"discarded":f.discarded,
            "pending":f.pending(),"coverage_breaks":f.coverage_breaks,"reordered":f.reordered,"unsampled":f.unsampled,"visible_intervals":f.visible_intervals,

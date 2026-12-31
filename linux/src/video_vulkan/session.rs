@@ -1462,7 +1462,6 @@ impl Session {
                 job.command,
                 start.is_some() && resources.timings.upload.count % 32 == 1,
             );
-            context.sync2.barrier(raw, job.command, barriers);
             if resources.jobs[resources.active].query != vk::QueryPool::null() {
                 raw.cmd_reset_query_pool(
                     resources.jobs[resources.active].command,
@@ -1472,6 +1471,8 @@ impl Session {
                 );
             }
             let job = &mut resources.jobs[resources.active];
+            job.stamp.before_barriers(raw, job.command);
+            context.sync2.barrier(raw, job.command, barriers);
             job.stamp.decode(raw, job.command);
             context.video.cmd_begin_video_coding(
                 resources.jobs[resources.active].command,

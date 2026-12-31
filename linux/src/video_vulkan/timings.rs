@@ -166,6 +166,12 @@ impl Stamp {
             unsafe {
                 raw.cmd_reset_query_pool(cmd, self.pool, 0, 4);
                 raw.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, self.pool, 0);
+            }
+        }
+    }
+    pub unsafe fn before_barriers(&self, raw: &ash::Device, cmd: vk::CommandBuffer) {
+        if self.started.is_some() {
+            unsafe {
                 raw.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.pool, 1);
             }
         }
@@ -389,6 +395,7 @@ mod fixture {
             let mut query = Stamp::new(&raw, enabled);
             unsafe {
                 query.begin(&raw, cmd, sample);
+                query.before_barriers(&raw, cmd);
                 query.decode(&raw, cmd);
                 query.end(&raw, cmd);
                 query.started = query.started.map(|at| at - Duration::from_millis(5));

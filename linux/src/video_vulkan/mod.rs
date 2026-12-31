@@ -31,6 +31,7 @@ pub(crate) struct PresentTrace {
     pub present: std::time::Instant,
     pub returned: std::time::Instant,
     pub completion: Option<Completion>,
+    pub slow_trigger: bool,
 }
 pub struct Decoder {
     pub(crate) trace: Option<PresentTrace>,
@@ -658,7 +659,9 @@ impl Decoder {
         let elapsed = returned.duration_since(start);
         self.present_call.record(elapsed);
         if crate::event_log::enabled() {
-            let completion = if self.presented.is_multiple_of(32) {
+            let periodic = self.presented.is_multiple_of(32);
+            let slow_trigger = !periodic && elapsed >= std::time::Duration::from_millis(8);
+            let completion = if periodic || slow_trigger {
                 dependency.and_then(|values| frame.sync.as_ref()?.completed_at_return(values))
             } else {
                 None
@@ -668,6 +671,7 @@ impl Decoder {
                 prepare: preparing,
                 present: start,
                 returned,
+                slow_trigger,
                 completion,
             });
         }

@@ -615,6 +615,7 @@ fn recover_surface(
 struct QueueTimes {
     last: Option<video_vulkan::PresentTrace>,
     sleep: Option<(Instant, Instant)>,
+    traced: u64,
     totals: [u128; 6],
     count: u64,
 }
@@ -626,13 +627,17 @@ impl QueueTimes {
                 .as_nanos()
         };
         let total = now.saturating_duration_since(queued).as_nanos();
-        let [acquire, prepare, present] = self.last.take().map_or([0; 3], |t| {
-            [
-                overlap(t.acquire, t.prepare),
-                overlap(t.prepare, t.present),
-                overlap(t.present, t.returned),
-            ]
-        });
+        let [acquire, prepare, present] =
+            self.last
+                .filter(|t| t.returned > queued)
+                .map_or([0; 3], |t| {
+                    self.traced += 1;
+                    [
+                        overlap(t.acquire, t.prepare),
+                        overlap(t.prepare, t.present),
+                        overlap(t.present, t.returned),
+                    ]
+                });
         let scheduled = self.sleep.take().map_or(0, |(s, e)| overlap(s, e));
         let other = total.saturating_sub(acquire + prepare + present + scheduled);
         self.count += 1;
@@ -651,7 +656,8 @@ impl QueueTimes {
         let [total, acquire, prepare, present, sleep, other] =
             std::mem::take(&mut self.totals).map(|v| v as f64 / self.count as f64 / 1e6);
         let count = std::mem::take(&mut self.count);
-        serde_json::json!({"count":count,"total_ms":total,"previous_acquire_ms":acquire,"previous_prepare_ms":prepare,"previous_present_ms":present,"last_scheduled_sleep_ms":sleep,"unattributed_ms":other})
+        let traced = std::mem::take(&mut self.traced);
+        serde_json::json!({"count":count,"overlapping_frames":traced,"mean_present_when_overlapping_ms":(traced>0).then(||present*count as f64/traced as f64),"total_ms":total,"previous_acquire_ms":acquire,"previous_prepare_ms":prepare,"previous_present_ms":present,"last_scheduled_sleep_ms":sleep,"unattributed_ms":other})
     }
 }
 #[test]
@@ -666,6 +672,7 @@ fn queue_attribution_clips_to_frame_lifetime_and_consumes_sleep_once() {
         present: at(6),
         returned: at(10),
         completion: None,
+        slow_trigger: false,
     });
     q.sleep = Some((at(11), at(14)));
     q.pop(at(3), at(15));
@@ -673,9 +680,12 @@ fn queue_attribution_clips_to_frame_lifetime_and_consumes_sleep_once() {
     q.pop(at(8), at(16));
     let report = q.report_and_reset();
     assert_eq!(report["total_ms"], 10.);
-    assert_eq!(report["previous_present_ms"], 2.);
+    assert_eq!(report["previous_present_ms"], 3.);
     assert_eq!(report["last_scheduled_sleep_ms"], 1.5);
-    assert_eq!(report["unattributed_ms"], 5.);
+    assert_eq!(report["unattributed_ms"], 4.);
+    assert_eq!(report["overlapping_frames"], 2);
+    q.pop(at(20), at(22));
+    assert_eq!(q.report_and_reset()["overlapping_frames"], 0);
     assert!(q.report_and_reset().is_null());
     assert_eq!(q.totals, [0; 6]);
 }
@@ -1086,6 +1096,9 @@ pub(crate) fn render<T>(
                     if let Some(size) = decoder.frame_size() {
                         native.source = size;
                     }
+                    // All queued frames can overlap a single presentation. Retire
+                    // it on the next attempt, including direct or skipped output.
+                    queue_times.last = None;
                     surface = stats.present_once(
                         &window,
                         surface,
