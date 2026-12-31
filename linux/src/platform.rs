@@ -252,7 +252,7 @@ impl Window {
         use evoparseq_core::control::{ABSOLUTE, RELATIVE};
         match self.panel.state().input {
             ABSOLUTE => {
-                if crate::session_controls::enter_relative(
+                if crate::session_controls::restore_relative(
                     &self.controls,
                     &self.released_input,
                     &self.panel,
@@ -262,10 +262,10 @@ impl Window {
                 }
             }
             RELATIVE => {
+                self.automatic_input.store(false, Ordering::Release);
                 let mut controls = self.controls();
                 crate::session_controls::release_relative(
                     &self.panel,
-                    &self.automatic_input,
                     &self.released_input,
                     &mut controls,
                 );

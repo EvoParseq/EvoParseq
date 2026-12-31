@@ -9,7 +9,8 @@ pub fn start(slot: &Latest) -> Option<mpsc::Sender<()>> {
         .name("stream-load".into())
         .spawn(move || {
             let mut sampler = Sampler::new();
-            while stop.recv_timeout(Duration::from_secs(1)) == Err(RecvTimeoutError::Timeout) {
+            while stop.recv_timeout(crate::load::SAMPLE_INTERVAL) == Err(RecvTimeoutError::Timeout)
+            {
                 slot.publish(sampler.read());
             }
         })

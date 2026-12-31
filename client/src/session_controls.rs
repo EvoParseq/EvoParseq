@@ -140,19 +140,32 @@ pub fn apply_controls(
 #[cfg(any(windows, target_os = "linux"))]
 pub fn release_relative(
     panel: &evoparseq_core::control::Panel,
-    automatic: &std::sync::atomic::AtomicBool,
     saved: &std::sync::Mutex<Option<Capture>>,
     controls: &mut Controls,
 ) {
-    automatic.store(false, std::sync::atomic::Ordering::Release);
     *saved.lock().unwrap() = Some(controls.capture);
     panel.change(|s| release_capture(controls, s));
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-pub fn enter_relative(
+pub fn restore_relative(
     controls: &std::sync::Mutex<Controls>,
     saved: &std::sync::Mutex<Option<Capture>>,
+    panel: &evoparseq_core::control::Panel,
+    automatic: &std::sync::atomic::AtomicBool,
+) -> bool {
+    if !enter_relative(panel, automatic) {
+        return false;
+    }
+    let restore = saved.lock().unwrap().take();
+    if let Some(capture) = restore {
+        controls.lock().unwrap().capture = capture;
+    }
+    true
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub fn enter_relative(
     panel: &evoparseq_core::control::Panel,
     automatic: &std::sync::atomic::AtomicBool,
 ) -> bool {
@@ -177,12 +190,6 @@ pub fn enter_relative(
             switched = true;
         }
     });
-    if switched {
-        let restore = saved.lock().unwrap().take();
-        if let Some(capture) = restore {
-            controls.lock().unwrap().capture = capture;
-        }
-    }
     switched
 }
 
@@ -256,22 +263,22 @@ mod tests {
             let controls = Mutex::new(original);
             panel.change(|s| s.input = RELATIVE);
             let mut value = original;
-            release_relative(&panel, &automatic, &saved, &mut value);
+            release_relative(&panel, &saved, &mut value);
             apply_controls(&panel, &controls, &saved, value);
             assert_eq!(panel.state().input, ABSOLUTE);
             assert_eq!(controls.lock().unwrap().capture, Capture::None);
-            assert!(!automatic.load(Ordering::Acquire));
-            assert!(!enter_relative(&controls, &saved, &panel, &automatic));
+            assert!(!restore_relative(&controls, &saved, &panel, &automatic));
             assert_eq!(*saved.lock().unwrap(), Some(capture));
             *panel.stats.lock().unwrap() = Some(Stats {
                 permissions: [true, false, false],
                 ..Default::default()
             });
-            assert!(enter_relative(&controls, &saved, &panel, &automatic));
+            assert!(restore_relative(&controls, &saved, &panel, &automatic));
+            assert!(!automatic.load(Ordering::Acquire));
             assert_eq!(panel.state().input, RELATIVE);
             assert_eq!(*controls.lock().unwrap(), original);
             assert_eq!(*saved.lock().unwrap(), None);
-            assert!(!enter_relative(&controls, &saved, &panel, &automatic));
+            assert!(!restore_relative(&controls, &saved, &panel, &automatic));
             *saved.lock().unwrap() = Some(capture);
             apply_controls(
                 &panel,

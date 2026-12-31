@@ -883,7 +883,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                             return 0;
                         }
                         if input == ABSOLUTE {
-                            if crate::session_controls::enter_relative(
+                            if crate::session_controls::restore_relative(
                                 &window.controls,
                                 &window.released_input,
                                 &window.panel,
@@ -905,9 +905,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         if wp == 0x48 {
                             controls.overlay_hidden = !controls.overlay_hidden;
                         } else {
+                            window.automatic_input.store(false, Ordering::Release);
                             crate::session_controls::release_relative(
                                 &window.panel,
-                                &window.automatic_input,
                                 &window.released_input,
                                 &mut controls,
                             );

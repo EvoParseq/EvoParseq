@@ -1,5 +1,5 @@
 //! Process counters only. Missing kernel/driver data remains unknown.
-use evoparseq_core::load::{Latest, Load, Sample};
+use evoparseq_core::load::{Engine, Latest, Load, SAMPLE_INTERVAL, Sample};
 use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
@@ -71,9 +71,9 @@ fn engines() -> Engines {
     out
 }
 fn delta(old: &Engines, new: &Engines, interval: Duration) -> [Option<u16>; 7] {
-    let mut load = [None; 7];
+    let mut load = Load::default();
     if interval.is_zero() {
-        return load;
+        return load.engines;
     }
     let mut totals = BTreeMap::new();
     for (key, &(n, cap)) in new {
@@ -88,26 +88,26 @@ fn delta(old: &Engines, new: &Engines, interval: Duration) -> [Option<u16>; 7] {
     }
     for ((_, name, cap), elapsed) in totals {
         // A shared video engine cannot be attributed exclusively to decoding.
-        let index = match name.as_str() {
-            "render" | "gfx" | "3d" => 0,
-            "compute" => 1,
-            "copy" | "dma" => 2,
-            "dec" | "decode" => 3,
-            "enc" | "encode" => 4,
-            "video-enhance" => 5,
-            _ => 6,
+        let engine = match name.as_str() {
+            "render" | "gfx" | "3d" => Engine::Render,
+            "compute" => Engine::Compute,
+            "copy" | "dma" => Engine::Copy,
+            "dec" | "decode" => Engine::Decode,
+            "enc" | "encode" => Engine::Encode,
+            "video-enhance" => Engine::VideoProcessing,
+            _ => Engine::Other,
         };
         let value = (elapsed * 1000 / (interval.as_nanos() * u128::from(cap))).min(1000) as u16;
-        load[index] = Some(load[index].unwrap_or(0u16).max(value));
+        load.record_engine(engine, value);
     }
-    load
+    load.engines
 }
 impl Sampler {
     pub fn sample(&mut self, now: Instant, latest: &Latest) {
         if self
             .previous
             .as_ref()
-            .is_some_and(|(at, _, _)| now.duration_since(*at) < Duration::from_secs(1))
+            .is_some_and(|(at, _, _)| now.duration_since(*at) < SAMPLE_INTERVAL)
         {
             return;
         }
