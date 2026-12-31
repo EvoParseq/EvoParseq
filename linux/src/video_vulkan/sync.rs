@@ -90,12 +90,12 @@ impl Sync {
         hal.add_signal_semaphore(self.graphics, Some(value));
         Some((ready, value))
     }
-    // Latest submitted decode on this timeline, not a scanout timestamp.
-    pub fn decode_done(&self) -> Option<bool> {
-        let target = self.decoded.load(Ordering::Acquire);
-        if target == 0 {
-            return None;
-        }
+    pub fn decode_done(&self, surface: usize) -> Option<bool> {
+        let target = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ready_value(surface)?;
         // SAFETY: the session owns this timeline throughout the nonblocking query.
         unsafe { self.context.raw.get_semaphore_counter_value(self.decode) }
             .ok()

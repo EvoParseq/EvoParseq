@@ -136,7 +136,14 @@ fn submit_current(
 ) -> Result<(u64, bool)> {
     let current = generation == window.frames.lock().unwrap().reset_generation;
     let started = Instant::now();
-    let selected = current && submit(&frame)?;
+    let submitted = current.then(|| submit(&frame)).transpose();
+    let selected = match submitted {
+        Ok(value) => value.unwrap_or(false),
+        Err(error) => {
+            window.frames.lock().unwrap().recycle(frame.bytes);
+            return Err(error);
+        }
+    };
     let elapsed = started.elapsed();
     let mut queue = window.frames.lock().unwrap();
     // Decide only after the slot wait and decode submission. Packets may
@@ -450,10 +457,6 @@ impl Overlap {
         credit: Duration,
         times: &mut QueueTimes,
     ) -> Result<()> {
-        if self.cooldown > 0 {
-            self.cooldown -= 1;
-            return Ok(());
-        }
         if window.closing.load(Ordering::Acquire)
             || !window
                 .frames
@@ -471,6 +474,10 @@ impl Overlap {
             return Ok(());
         };
         if !q.overlap_candidate(generation) {
+            return Ok(());
+        }
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
             return Ok(());
         }
         let now = Instant::now();
@@ -533,12 +540,30 @@ fn overlap_never_waits_or_consumes_setup_and_preserves_generation() {
         .advance(&mut Slot(0), &window, g, Duration::ZERO, &mut times)
         .unwrap();
     assert_eq!(state.busy, 1);
+    state.cooldown = 1;
+    state
+        .advance(&mut Slot(1), &window, g + 1, Duration::ZERO, &mut times)
+        .unwrap();
+    assert_eq!(state.cooldown, 1);
+    state
+        .advance(&mut Slot(1), &window, g, Duration::ZERO, &mut times)
+        .unwrap();
+    assert_eq!(state.cooldown, 0);
     assert!(!state.selected);
     state
         .advance(&mut Slot(1), &window, g, Duration::ZERO, &mut times)
         .unwrap();
     assert!(state.selected);
     assert_eq!(state.report()["submitted"], 1);
+    let mut queue = window.frames.lock().unwrap();
+    assert!(queue.submit_native_codec(vec![1; 256], false, false, 2, Codec::Hevc));
+    let frame = queue
+        .pop_scheduled(Instant::now(), Duration::ZERO)
+        .0
+        .unwrap();
+    drop(queue);
+    assert!(submit_current(&window, g, frame, |_| anyhow::bail!("rejected")).is_err());
+    assert!(window.frames.lock().unwrap().take_buffer().capacity() >= 256);
     assert!(!window.frames.lock().unwrap().overlap_candidate(g));
     assert_eq!(
         lead(Duration::ZERO, Duration::from_millis(20)),
@@ -1216,9 +1241,11 @@ pub(crate) fn render<T>(
                     data["display_index"] = serde_json::json!(window.index);
                     data["wayland"] = native.sample();
                     data["decode_overlap"] = overlap.report();
-                    let [done, completed, pending] = decoder.acquire_progress;
-                    data["acquire_decode"] = serde_json::json!({"already_done":done,"completed_during_acquire":completed,"still_pending":pending});
-                    let [rendered, render_pending, decode_pending] = decoder.before_fifo;
+                    let [done, completed, pending, unavailable] =
+                        std::mem::take(&mut decoder.acquire_progress);
+                    data["acquire_decode"] = serde_json::json!({"already_done":done,"completed_during_acquire":completed,"still_pending":pending,"unavailable":unavailable});
+                    let [rendered, render_pending, decode_pending] =
+                        std::mem::take(&mut decoder.before_fifo);
                     data["before_fifo"] = serde_json::json!({"rendered":rendered,"render_pending":render_pending,"decode_pending":decode_pending});
                     data["queue_overlap_average"] = queue_times.report_and_reset();
                     data["vulkan"] = stats.vulkan_sample(
@@ -1291,7 +1318,7 @@ pub(crate) fn render<T>(
                 // All queued frames can overlap a single presentation. Retire
                 // it on the next attempt, including direct or skipped output.
                 queue_times.last = None;
-                surface = stats.present_once(
+                let presentation_result = stats.present_once(
                     &window,
                     surface,
                     &mut native,
@@ -1339,8 +1366,10 @@ pub(crate) fn render<T>(
                             &config,
                         )
                     },
-                )?;
-                if decode_step(&window, generation, "submit", advance)?.is_none() {
+                );
+                let advanced = decode_step(&window, generation, "submit", advance)?;
+                surface = presentation_result?;
+                if advanced.is_none() {
                     overlap.rejected += 1;
                     overlap.selected = false;
                     reset_after_rejection(&mut decoder, &native, &window, &socket, sample).await?;

@@ -38,7 +38,7 @@ pub(crate) struct PresentTrace {
 }
 pub struct Decoder {
     pub(crate) trace: Option<PresentTrace>,
-    pub(crate) acquire_progress: [u64; 3],
+    pub(crate) acquire_progress: [u64; 4],
     pub(crate) before_fifo: [u64; 3],
     context: Arc<Context>,
     stream: Option<Stream>,
@@ -140,6 +140,25 @@ fn describe_decoder(
     report.decoded_bit_depth = format.map(|f| if f.ten_bit { 10 } else { 8 });
     report.decoded_chroma = format.map(|f| f.chroma());
 }
+fn acquire_bucket(before: Option<bool>, after: impl FnOnce() -> Option<bool>) -> usize {
+    match before {
+        Some(true) => 0,
+        Some(false) => match after() {
+            Some(true) => 1,
+            Some(false) => 2,
+            None => 3,
+        },
+        None => 3,
+    }
+}
+#[test]
+fn acquisition_progress_preserves_unknown_samples() {
+    assert_eq!(acquire_bucket(None, || panic!()), 3);
+    assert_eq!(acquire_bucket(Some(true), || panic!()), 0);
+    for (after, index) in [(Some(true), 1), (Some(false), 2), (None, 3)] {
+        assert_eq!(acquire_bucket(Some(false), || after), index);
+    }
+}
 impl Decoder {
     pub fn new(context: Arc<Context>, format: wgpu::TextureFormat) -> Self {
         let device = &context.device;
@@ -208,7 +227,7 @@ impl Decoder {
             completed_in_session: 0,
             presented: 0,
             trace: None,
-            acquire_progress: [0; 3],
+            acquire_progress: [0; 4],
             before_fifo: [0; 3],
             present_call: Default::default(),
             acquire: Default::default(),
@@ -624,7 +643,10 @@ impl Decoder {
         let periodic = self.presented.is_multiple_of(32);
         let measured = periodic && crate::event_log::enabled();
         let pending = if measured {
-            frame.sync.as_ref().and_then(|s| s.decode_done())
+            frame
+                .sync
+                .as_ref()
+                .and_then(|s| s.decode_done(frame.surface))
         } else {
             None
         };
@@ -634,14 +656,16 @@ impl Decoder {
         let Some(target) = acquired_texture(texture, &mut self.acquire_timeouts)? else {
             return Ok(false);
         };
-        if let Some(done) = pending {
-            if done {
-                self.acquire_progress[0] += 1;
-            } else if let Some(now) = frame.sync.as_ref().and_then(|s| s.decode_done()) {
-                self.acquire_progress[if now { 1 } else { 2 }] += 1;
-            }
-        }
         let preparing = std::time::Instant::now();
+        if measured {
+            let index = acquire_bucket(pending, || {
+                frame
+                    .sync
+                    .as_ref()
+                    .and_then(|s| s.decode_done(frame.surface))
+            });
+            self.acquire_progress[index] += 1;
+        }
         let view = target.texture.create_view(&Default::default());
         let mut commands = self
             .context

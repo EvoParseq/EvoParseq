@@ -53,6 +53,10 @@ impl Usage {
     pub fn selected(&self, surface: usize) -> bool {
         self.selected == Some(surface)
     }
+    pub fn ready_value(&self, surface: usize) -> Option<u64> {
+        let value = self.surfaces.get(surface)?.decode;
+        (self.selected(surface) && value != 0).then_some(value)
+    }
     pub fn prepare(&mut self, surface: usize) {
         if self.selected(surface) {
             self.surfaces[surface].render = true;
@@ -98,7 +102,10 @@ mod tests {
         // Decoding another image does not wait for image 0's GPU reader.
         assert_eq!(usage.decode_wait(&[1]), 0);
         usage.decoded(2);
+        assert_eq!(usage.ready_value(0), Some(1));
+        assert_eq!(usage.ready_value(1), None);
         usage.select(1);
+        assert_eq!(usage.ready_value(1), Some(2));
         usage.prepare(1);
         assert_eq!(usage.stage(), Some((2, 2)));
         usage.finish();
