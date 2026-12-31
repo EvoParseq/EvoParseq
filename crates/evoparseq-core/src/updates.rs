@@ -6,6 +6,11 @@ pub const REPOSITORY: &str = "https://github.com/EvoParseq/EvoParseq";
 pub const MARKER: &str = "<!-- evoparseq-native-release:1 -->";
 pub const MAX_METADATA: usize = 1024 * 1024;
 pub const PAGE_SIZE: usize = 100;
+pub const API_HOST: &str = "api.github.com";
+pub fn releases_path(page: u8) -> String {
+    format!("/repos/EvoParseq/EvoParseq/releases?per_page={PAGE_SIZE}&page={page}")
+}
+
 pub const MAX_PAGES: u8 = 3;
 pub const TITLE: &str = "Version & updates";
 pub const RELEASE_NOTES: &str = "Release notes";
@@ -302,6 +307,17 @@ pub fn check_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalog_request_matches_the_shared_pagination_limit() {
+        assert_eq!(API_HOST, "api.github.com");
+        for page in 1..=MAX_PAGES {
+            assert_eq!(
+                releases_path(page),
+                format!("/repos/EvoParseq/EvoParseq/releases?per_page=100&page={page}")
+            );
+        }
+    }
     const INSTALLED: &str = "1.0.0-next.1";
     fn release(tag: &str) -> serde_json::Value {
         let pre = tag.contains('-');

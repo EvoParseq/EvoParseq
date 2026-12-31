@@ -67,8 +67,9 @@ pub fn check_updates() -> Result<updates::Outcome> {
     updates::check_with(updates::Component::Flatpak, updates::version(), |page| {
         let response = http
             .get(format!(
-                "https://api.github.com/repos/EvoParseq/EvoParseq/releases?per_page={}&page={page}",
-                updates::PAGE_SIZE
+                "https://{}{}",
+                updates::API_HOST,
+                updates::releases_path(page)
             ))
             .send()?;
         ensure!(response.status().is_success(), "Release query failed");
@@ -241,29 +242,29 @@ impl Window {
         slot.lock().unwrap().clone()
     }
     pub fn count(&self) -> usize {
-        if self.panel.multiple_displays.load(Ordering::Acquire) {
-            evoparseq_core::control::display_count(self.panel.state().display)
-        } else {
-            1
-        }
+        self.panel.active_display_count()
     }
     pub fn toggle_input(&self) {
         use evoparseq_core::control::{ABSOLUTE, RELATIVE};
         match self.panel.state().input {
             ABSOLUTE => {
-                if crate::session_controls::enter_relative(&self.panel, &self.automatic_input) {
-                    if let Some(saved) = self.released_input.lock().unwrap().take() {
-                        self.controls.lock().unwrap().capture = saved;
-                    }
+                if crate::session_controls::restore_relative(
+                    &self.controls,
+                    &self.released_input,
+                    &self.panel,
+                    &self.automatic_input,
+                ) {
                     self.refresh_capture();
                 }
             }
             RELATIVE => {
                 self.automatic_input.store(false, Ordering::Release);
                 let mut controls = self.controls();
-                *self.released_input.lock().unwrap() = Some(controls.capture);
-                self.panel
-                    .change(|s| crate::session_controls::release_capture(&mut controls, s));
+                crate::session_controls::release_relative(
+                    &self.panel,
+                    &self.released_input,
+                    &mut controls,
+                );
                 self.set_controls(controls);
             }
             _ => {}
@@ -293,11 +294,12 @@ impl Window {
         *self.controls.lock().unwrap()
     }
     pub fn set_controls(&self, value: Controls) {
-        if value.capture != Capture::None {
-            self.released_input.lock().unwrap().take();
-        }
-        self.panel.release();
-        *self.controls.lock().unwrap() = value;
+        crate::session_controls::apply_controls(
+            &self.panel,
+            &self.controls,
+            &self.released_input,
+            value,
+        );
         self.wake.notify_one();
     }
     pub fn toggle_overlay(&self) {
