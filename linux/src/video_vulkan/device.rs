@@ -96,6 +96,8 @@ pub struct Context {
     pub hevc: bool,
     pub hevc10: bool,
     pub formats: crate::video_format::Capabilities,
+    pub timestamp_bits: u32,
+    pub timestamp_period: f32,
     pub decode_status: bool,
     pub timeline_sync: bool,
     pub decode_queue: vk::Queue,
@@ -382,6 +384,30 @@ mod tests {
     }
 }
 
+fn output_features(
+    available: wgpu::Features,
+    ten_bit: bool,
+    direct: bool,
+) -> Result<wgpu::Features> {
+    if direct {
+        // DMA-BUF output never creates wgpu plane views.
+        return Ok(wgpu::Features::empty());
+    }
+    sampling_features(available, ten_bit)
+}
+
+#[test]
+fn export_does_not_require_shader_plane_sampling() {
+    for ten in [false, true] {
+        assert!(
+            output_features(wgpu::Features::empty(), ten, true)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(output_features(wgpu::Features::empty(), ten, false).is_err());
+    }
+}
+
 fn sampling_features(available: wgpu::Features, ten_bit: bool) -> Result<wgpu::Features> {
     let features = wgpu::Features::TEXTURE_FORMAT_NV12
         | (available
@@ -485,7 +511,7 @@ unsafe fn create_on(
         .context("Vulkan adapter unavailable")?;
     let raw_instance = hal_instance.shared_instance().raw_instance();
     let physical = hal_adapter.raw_physical_device();
-    let features = sampling_features(adapter.features(), ten_bit).context(Sampling)?;
+    let features = output_features(adapter.features(), ten_bit, direct).context(Sampling)?;
     let extensions = unsafe { raw_instance.enumerate_device_extension_properties(physical)? };
     let available = |name: &CStr| {
         extensions
@@ -555,6 +581,7 @@ unsafe fn create_on(
                 ten_bit,
                 full_chroma: false,
             },
+            direct,
         )
         .context("AV1 Main original-surface path unavailable")?;
     } else {
@@ -563,6 +590,7 @@ unsafe fn create_on(
             physical,
             false,
             crate::video_format::Format::NV12,
+            direct,
         )
         .context("H.264 original-surface path unavailable")?;
     }
@@ -572,15 +600,18 @@ unsafe fn create_on(
             physical,
             true,
             crate::video_format::Format::NV12,
+            direct,
         )
         .is_ok()
         && operations[decode_family as usize]
             .video_codec_operations
             .contains(vk::VideoCodecOperationFlagsKHR::DECODE_H265);
-    let hevc10 =
-        hevc && features.contains(
-            wgpu::Features::TEXTURE_FORMAT_P010 | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
-        ) && codec_available(
+    let hevc10 = hevc
+        && (direct
+            || features.contains(
+                wgpu::Features::TEXTURE_FORMAT_P010 | wgpu::Features::TEXTURE_FORMAT_16BIT_NORM,
+            ))
+        && codec_available(
             raw_instance,
             physical,
             true,
@@ -588,10 +619,11 @@ unsafe fn create_on(
                 full_chroma: false,
                 ten_bit: true,
             },
+            direct,
         )
         .is_ok();
     let formats = crate::video_format::Capabilities::query(hevc, hevc10, |format| {
-        codec_available(raw_instance, physical, true, format).is_ok()
+        codec_available(raw_instance, physical, true, format, direct).is_ok()
     });
     if hevc && !required.contains(&ash::khr::video_decode_h265::NAME) {
         required.push(ash::khr::video_decode_h265::NAME);
@@ -615,10 +647,9 @@ unsafe fn create_on(
     let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
     let mut queried = vk::PhysicalDeviceFeatures2::default().push_next(&mut timeline);
     unsafe { raw_instance.get_physical_device_features2(physical, &mut queried) };
-    let timeline_sync = unsafe { raw_instance.get_physical_device_properties(physical) }
-        .api_version
-        >= vk::API_VERSION_1_2
-        && timeline.timeline_semaphore != 0;
+    let properties = unsafe { raw_instance.get_physical_device_properties(physical) };
+    let timeline_sync =
+        properties.api_version >= vk::API_VERSION_1_2 && timeline.timeline_semaphore != 0;
     let mut physical_features = hal_adapter.physical_device_features(&required, features);
     let info = physical_features.add_to_device_create(
         vk::DeviceCreateInfo::default()
@@ -669,6 +700,8 @@ unsafe fn create_on(
         hevc10,
         formats,
         timeline_sync,
+        timestamp_bits: families[decode_family as usize].timestamp_valid_bits,
+        timestamp_period: properties.limits.timestamp_period,
         decode_status: statuses[decode_family as usize].query_result_status_support != 0,
         decode_queue: unsafe { raw.get_device_queue(decode_family, 0) },
         properties: unsafe { raw_instance.get_physical_device_memory_properties(physical) },
@@ -775,6 +808,7 @@ fn codec_available(
     physical: vk::PhysicalDevice,
     hevc: bool,
     format: crate::video_format::Format,
+    direct: bool,
 ) -> Result<()> {
     let entry = unsafe { ash::Entry::load()? };
     let video = ash::khr::video_queue::Instance::new(&entry, instance);
@@ -787,6 +821,7 @@ fn codec_available(
             crate::video_profile::Codec::H264
         },
         format,
+        direct,
     )
     .inspect_err(|error| {
         if hevc {

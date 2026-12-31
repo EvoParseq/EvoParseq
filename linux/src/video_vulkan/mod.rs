@@ -6,8 +6,10 @@ mod hevc_parameters;
 mod output;
 mod parameters;
 mod session;
+mod submission;
 mod surface_usage;
 mod sync;
+mod timings;
 
 use anyhow::{Context as _, Result, ensure};
 pub use device::{Context, adapters, create, create_for, create_for_output};
@@ -497,6 +499,9 @@ impl Decoder {
         std::time::Duration::from_secs_f64(self.acquire.latest_ms / 1000.)
     }
 
+    pub(crate) fn decode_timings(&self) -> Option<serde_json::Value> {
+        self.session.as_ref().and_then(session::Session::timings)
+    }
     pub fn snapshot(&self, report: &mut crate::video_output::Snapshot) {
         report.enabled = true;
         report.frames_decoded = self.decoded;

@@ -979,6 +979,9 @@ pub(crate) fn render<T>(
                         decoder.acquire_timeouts,
                         (zero_copy, presentation),
                     );
+                    if let Some(timings) = decoder.decode_timings() {
+                        data["vulkan"]["decode_timings"] = timings;
+                    }
                     crate::event_log::record("INFO", "linux_session_sample", data);
                 }
             }
