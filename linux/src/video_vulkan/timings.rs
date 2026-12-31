@@ -12,6 +12,7 @@ pub(super) struct Timings {
     preparation: Timing,
     slot_wait: Timing,
     invalid_preparation: u64,
+    below_tick: u64,
     skipped: u64,
     invalid: u64,
 }
@@ -40,6 +41,7 @@ impl Timings {
             "gpu_decode_window":summary(&self.gpu),
             "gpu_pre_decode_window":summary(&self.preparation),
             "invalid_pre_decode_samples":self.invalid_preparation,
+            "pre_decode_below_tick": self.below_tick,
             "slot_wait_cpu":summary(&self.slot_wait),
             "timestamp_queries":enabled,
             "unavailable_samples":self.skipped,
@@ -75,7 +77,16 @@ impl Timings {
     // The first interval includes scheduling and barriers, not just semaphore
     // stalls. Only the matching BOTTOM pair contributes to decode duration.
     fn sample(&mut self, bits: u32, period: f32, [entry, begin, end]: [u64; 3], wall: Duration) {
-        if let Some(duration) = Self::bounded(
+        // Adjacent timestamps can land on the same hardware tick. Preserve
+        // this as a separate outcome, never invent a zero-duration sample.
+        if (1..=64).contains(&bits)
+            && period.is_finite()
+            && period > 0.
+            && ((entry ^ begin) & (u64::MAX >> (64 - bits))) == 0
+            && (wall.as_nanos() as f64) < (1u128 << bits) as f64 * f64::from(period)
+        {
+            self.below_tick += 1;
+        } else if let Some(duration) = Self::bounded(
             &mut self.invalid_preparation,
             bits,
             period,
@@ -130,7 +141,7 @@ impl Stamp {
         if self.started.is_some() {
             unsafe {
                 raw.cmd_reset_query_pool(cmd, self.pool, 0, 3);
-                raw.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, self.pool, 0);
+                raw.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.pool, 0);
             }
         }
     }
@@ -233,6 +244,20 @@ fn broken_entry_does_not_discard_valid_decode_or_poison_waits() {
     assert_eq!(report["unavailable_samples"], 0);
 }
 
+#[test]
+fn same_tick_is_distinct_from_missing_and_invalid() {
+    let mut t = Timings::default();
+    for entry in [4, 4 + (1u64 << 36)] {
+        t.sample(36, 83.3333, [entry, 4, 50_004], Duration::from_millis(9));
+    }
+    assert_eq!(t.below_tick, 2);
+    assert_eq!(t.invalid_preparation, 0);
+    assert_eq!(t.preparation.count, 0);
+    assert_eq!(t.gpu.count, 2);
+    t.sample(0, 0., [0; 3], Duration::ZERO);
+    assert_eq!(t.invalid_preparation, 1);
+}
+
 #[cfg(test)]
 mod fixture {
     use super::*;
@@ -272,7 +297,7 @@ mod fixture {
         _: vk::QueryPool,
         index: u32,
     ) {
-        if index == 0 && stage == vk::PipelineStageFlags::TOP_OF_PIPE {
+        if index == 0 && stage == vk::PipelineStageFlags::BOTTOM_OF_PIPE {
             CALLS.fetch_or(16, Ordering::Relaxed);
         }
         if index == 1 && stage == vk::PipelineStageFlags::BOTTOM_OF_PIPE {

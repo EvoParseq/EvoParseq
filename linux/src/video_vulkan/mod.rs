@@ -17,7 +17,23 @@ pub use device::{Context, adapters, create, create_for, create_for_output};
 use lowlat_decode::h264::{Read, Stream};
 use std::sync::Arc;
 
+#[derive(Clone, Copy)]
+pub(crate) enum Completion {
+    Rendered,
+    RenderPending,
+    DecodePending,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PresentTrace {
+    pub acquire: std::time::Instant,
+    pub prepare: std::time::Instant,
+    pub present: std::time::Instant,
+    pub returned: std::time::Instant,
+    pub completion: Option<Completion>,
+}
 pub struct Decoder {
+    pub(crate) trace: Option<PresentTrace>,
     context: Arc<Context>,
     stream: Option<Stream>,
     av1: Option<Box<av1::Stream>>,
@@ -185,6 +201,7 @@ impl Decoder {
             decoded: 0,
             completed_in_session: 0,
             presented: 0,
+            trace: None,
             present_call: Default::default(),
             acquire: Default::default(),
             acquire_timeouts: 0,
@@ -624,10 +641,10 @@ impl Decoder {
         }
         let commands = commands.finish();
         let queue = &self.context.queue;
-        if let Some(sync) = &frame.sync {
+        let dependency = frame.sync.as_ref().and_then(|sync| {
             sync.prepare_submit(frame.surface);
-            sync.before_submit(queue);
-        }
+            sync.before_submit(queue)
+        });
         queue.submit([commands]);
         if let Some(sync) = &frame.sync {
             sync.after_submit();
@@ -636,7 +653,25 @@ impl Decoder {
         before_present();
         let start = std::time::Instant::now();
         target.present();
-        self.present_call.record(start.elapsed());
+        let returned = std::time::Instant::now();
+        let elapsed = returned.duration_since(start);
+        self.present_call.record(elapsed);
+        if crate::event_log::enabled() {
+            let completion = if self.presented.is_multiple_of(32)
+                || elapsed >= std::time::Duration::from_millis(8)
+            {
+                dependency.and_then(|values| frame.sync.as_ref()?.completed_at_return(values))
+            } else {
+                None
+            };
+            self.trace = Some(PresentTrace {
+                acquire: acquiring,
+                prepare: preparing,
+                present: start,
+                returned,
+                completion,
+            });
+        }
         self.presented = self.presented.saturating_add(1);
         Ok(true)
     }

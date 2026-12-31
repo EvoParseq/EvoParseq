@@ -608,6 +608,74 @@ fn recover_surface(
     Ok(surface)
 }
 
+// Split observed compressed-queue residence by overlap with the last
+// presentation and scheduled sleep. Remaining time is unattributed, not
+// assumed to be CPU work. No images, per-picture history or extra wakeups.
+#[derive(Default)]
+struct QueueTimes {
+    last: Option<video_vulkan::PresentTrace>,
+    sleep: Option<(Instant, Instant)>,
+    totals: [u128; 6],
+    count: u64,
+}
+impl QueueTimes {
+    fn pop(&mut self, queued: Instant, now: Instant) {
+        let overlap = |start: Instant, end: Instant| {
+            end.min(now)
+                .saturating_duration_since(start.max(queued))
+                .as_nanos()
+        };
+        let total = now.saturating_duration_since(queued).as_nanos();
+        let [acquire, prepare, present] = self.last.map_or([0; 3], |t| {
+            [
+                overlap(t.acquire, t.prepare),
+                overlap(t.prepare, t.present),
+                overlap(t.present, t.returned),
+            ]
+        });
+        let scheduled = self.sleep.take().map_or(0, |(s, e)| overlap(s, e));
+        let other = total.saturating_sub(acquire + prepare + present + scheduled);
+        self.count += 1;
+        for (sum, value) in self
+            .totals
+            .iter_mut()
+            .zip([total, acquire, prepare, present, scheduled, other])
+        {
+            *sum += value;
+        }
+    }
+    fn report(&self) -> serde_json::Value {
+        if self.count == 0 {
+            return serde_json::Value::Null;
+        }
+        let [total, acquire, prepare, present, sleep, other] =
+            self.totals.map(|v| v as f64 / self.count as f64 / 1e6);
+        serde_json::json!({"count":self.count,"total_ms":total,"previous_acquire_ms":acquire,"previous_prepare_ms":prepare,"previous_present_ms":present,"last_scheduled_sleep_ms":sleep,"unattributed_ms":other})
+    }
+}
+#[test]
+fn queue_attribution_clips_to_frame_lifetime_and_consumes_sleep_once() {
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mut q = QueueTimes::default();
+    assert!(q.report().is_null());
+    q.last = Some(video_vulkan::PresentTrace {
+        acquire: t,
+        prepare: at(5),
+        present: at(6),
+        returned: at(10),
+        completion: None,
+    });
+    q.sleep = Some((at(11), at(14)));
+    q.pop(at(3), at(15));
+    assert_eq!(q.totals, [12, 2, 1, 4, 3, 2].map(|n: u128| n * 1_000_000));
+    q.pop(at(8), at(16));
+    let report = q.report();
+    assert_eq!(report["total_ms"], 10.);
+    assert_eq!(report["previous_present_ms"], 3.);
+    assert_eq!(report["last_scheduled_sleep_ms"], 1.5);
+    assert_eq!(report["unattributed_ms"], 4.);
+}
 #[derive(Default)]
 struct PlaybackStats {
     rates: crate::video_rates::RateSampler,
@@ -941,6 +1009,7 @@ pub(crate) fn render<T>(
         let mut generation = 0;
         let mut sample = Instant::now();
         let mut stats = PlaybackStats::default();
+        let mut queue_times = QueueTimes::default();
         while !window.closing.load(Ordering::Acquire) {
             native
                 .dispatch()
@@ -972,6 +1041,7 @@ pub(crate) fn render<T>(
                     let mut data = session_sample(&window, extent, native.size, native.source);
                     data["display_index"] = serde_json::json!(window.index);
                     data["wayland"] = native.sample();
+                    data["queue_overlap_average"] = queue_times.report();
                     data["vulkan"] = stats.vulkan_sample(
                         catch_ups,
                         context.decode_status,
@@ -986,18 +1056,20 @@ pub(crate) fn render<T>(
                 }
             }
             let mut deadline = sample;
-            let (frame, reset) = dequeue(
-                &window,
-                Instant::now(),
-                &mut deadline,
-                decoder.last_acquire(),
-            )?;
+            let dequeue_at = Instant::now();
+            let (frame, reset) =
+                dequeue(&window, dequeue_at, &mut deadline, decoder.last_acquire())?;
             if reset != generation {
+                queue_times.last = None;
+                queue_times.sleep = None;
                 decoder.reset_stream();
                 generation = reset;
             }
             let busy = frame.is_some();
             if let Some(frame) = frame {
+                if crate::event_log::enabled() {
+                    queue_times.pop(frame.queued_at, dequeue_at);
+                }
                 let Some((next_generation, present)) =
                     decode_frame(&mut decoder, &window, generation, frame, &mut stats)?
                 else {
@@ -1023,9 +1095,17 @@ pub(crate) fn render<T>(
                             }
                             ensure!(!zero_copy, crate::presentation::ZERO_COPY_UNAVAILABLE);
                             native.restore_rendering();
-                            decoder.present_with(surface, extent, || {
-                                native.before_present(crate::event_log::enabled())
-                            })
+                            let mut serial = None;
+                            let shown = decoder.present_with(surface, extent, || {
+                                serial = native.before_present(crate::event_log::enabled());
+                            })?;
+                            if shown && let Some(trace) = decoder.trace.take() {
+                                queue_times.last = Some(trace);
+                                if let Some(serial) = serial {
+                                    native.annotate_present(serial, trace);
+                                }
+                            }
+                            Ok(shown)
                         },
                         |err, surface, native| {
                             recover_surface(
@@ -1046,7 +1126,13 @@ pub(crate) fn render<T>(
                 .await
                 .inspect_err(|e| render_error("wayland_read", e))?;
             if let Some(wait) = scheduled {
-                stats.display.local_timing.audio_wait.record(wait.elapsed());
+                let woke = Instant::now();
+                queue_times.sleep = Some((wait, woke));
+                stats
+                    .display
+                    .local_timing
+                    .audio_wait
+                    .record(woke.duration_since(wait));
             }
         }
         Ok(())
