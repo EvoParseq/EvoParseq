@@ -18,6 +18,7 @@ use lowlat_decode::h264::{Read, Stream};
 use std::sync::Arc;
 
 #[derive(Clone, Copy)]
+#[repr(usize)]
 pub(crate) enum Completion {
     Rendered,
     RenderPending,
@@ -28,13 +29,17 @@ pub(crate) enum Completion {
 pub(crate) struct PresentTrace {
     pub acquire: std::time::Instant,
     pub prepare: std::time::Instant,
+    pub hook: std::time::Instant,
     pub present: std::time::Instant,
     pub returned: std::time::Instant,
     pub completion: Option<Completion>,
+    pub before_fifo: Option<Completion>,
     pub slow_trigger: bool,
 }
 pub struct Decoder {
     pub(crate) trace: Option<PresentTrace>,
+    pub(crate) acquire_progress: [u64; 3],
+    pub(crate) before_fifo: [u64; 3],
     context: Arc<Context>,
     stream: Option<Stream>,
     av1: Option<Box<av1::Stream>>,
@@ -203,6 +208,8 @@ impl Decoder {
             completed_in_session: 0,
             presented: 0,
             trace: None,
+            acquire_progress: [0; 3],
+            before_fifo: [0; 3],
             present_call: Default::default(),
             acquire: Default::default(),
             acquire_timeouts: 0,
@@ -514,6 +521,9 @@ impl Decoder {
         Ok(output.is_some())
     }
 
+    pub(crate) fn last_present_cost(&self) -> std::time::Duration {
+        std::time::Duration::from_secs_f64(self.present_call.latest_ms / 1000.)
+    }
     pub(crate) fn last_acquire(&self) -> std::time::Duration {
         std::time::Duration::from_secs_f64(self.acquire.latest_ms / 1000.)
     }
@@ -573,7 +583,7 @@ impl Decoder {
     /// Present only a freshly selected decoder output. The draw samples the
     /// original planes directly into the swapchain, including color conversion.
     pub fn present(&mut self, surface: &wgpu::Surface<'_>, size: (u32, u32)) -> Result<bool> {
-        self.present_with(surface, size, || {})
+        self.present_with(surface, size, |_, _| {})
     }
     pub(crate) fn present_direct(
         &mut self,
@@ -590,7 +600,7 @@ impl Decoder {
         &mut self,
         surface: &wgpu::Surface<'_>,
         size: (u32, u32),
-        before_present: impl FnOnce(),
+        before_present: impl FnOnce(&mut Self, bool),
     ) -> Result<bool> {
         self.trace = None;
         let Some(frame) = &self.frame else {
@@ -610,12 +620,27 @@ impl Decoder {
         {
             return Ok(false);
         }
+        // Decode was queued before acquire. Never wait for its fence here.
+        let periodic = self.presented.is_multiple_of(32);
+        let measured = periodic && crate::event_log::enabled();
+        let pending = if measured {
+            frame.sync.as_ref().and_then(|s| s.decode_done())
+        } else {
+            None
+        };
         let acquiring = std::time::Instant::now();
         let texture = surface.get_current_texture();
         self.acquire.record(acquiring.elapsed());
         let Some(target) = acquired_texture(texture, &mut self.acquire_timeouts)? else {
             return Ok(false);
         };
+        if let Some(done) = pending {
+            if done {
+                self.acquire_progress[0] += 1;
+            } else if let Some(now) = frame.sync.as_ref().and_then(|s| s.decode_done()) {
+                self.acquire_progress[if now { 1 } else { 2 }] += 1;
+            }
+        }
         let preparing = std::time::Instant::now();
         let view = target.texture.create_view(&Default::default());
         let mut commands = self
@@ -652,27 +677,40 @@ impl Decoder {
             sync.after_submit();
         }
         self.prepare.record(preparing.elapsed());
-        before_present();
+        // The draw has its graphics timeline value now. Keep its sync alive
+        // even if the decoder selects another surface before FIFO present.
+        let drawn = frame.sync.clone();
+        let hook = std::time::Instant::now();
+        before_present(self, dependency.is_some());
+        let before_fifo = if measured {
+            dependency.and_then(|values| drawn.as_ref()?.completed_at_return(values))
+        } else {
+            None
+        };
+        if let Some(state) = before_fifo {
+            self.before_fifo[state as usize] += 1;
+        }
         let start = std::time::Instant::now();
         target.present();
         let returned = std::time::Instant::now();
         let elapsed = returned.duration_since(start);
         self.present_call.record(elapsed);
         if crate::event_log::enabled() {
-            let periodic = self.presented.is_multiple_of(32);
             let slow_trigger = !periodic && elapsed >= std::time::Duration::from_millis(8);
             let completion = if periodic || slow_trigger {
-                dependency.and_then(|values| frame.sync.as_ref()?.completed_at_return(values))
+                dependency.and_then(|values| drawn.as_ref()?.completed_at_return(values))
             } else {
                 None
             };
             self.trace = Some(PresentTrace {
                 acquire: acquiring,
                 prepare: preparing,
+                hook,
                 present: start,
                 returned,
                 slow_trigger,
                 completion,
+                before_fifo,
             });
         }
         self.presented = self.presented.saturating_add(1);
