@@ -61,10 +61,11 @@ fn scope(b: &vk::ImageMemoryBarrier<'_>) -> vk::ImageMemoryBarrier2<'static> {
     if b.new_layout == dpb || b.new_layout == dst {
         // Chain the graphics timeline wait into the layout transition.
         // Foreign images are acquired only after compositor release.
+        image = image.src_stage_mask(VIDEO);
         if b.old_layout != vk::ImageLayout::UNDEFINED
             && b.src_queue_family_index != vk::QUEUE_FAMILY_FOREIGN_EXT
         {
-            image = image.src_stage_mask(VIDEO).src_access_mask(READ | WRITE);
+            image = image.src_access_mask(READ | WRITE);
         }
         image
             .dst_stage_mask(VIDEO)
@@ -126,16 +127,18 @@ impl Path {
             return;
         }
         let mut storage = [vk::ImageMemoryBarrier2::default(); MAX_FRAMES + 2];
-        let barriers = &mut storage[..images.len()];
-        for (out, b) in barriers.iter_mut().zip(images) {
-            *out = scope(b);
-        }
-        let info = vk::DependencyInfo::default().image_memory_barriers(barriers);
-        unsafe {
-            match self {
-                Self::Core => raw.cmd_pipeline_barrier2(cmd, &info),
-                Self::Khr(ext) => ext.cmd_pipeline_barrier2(cmd, &info),
-                Self::Legacy => unreachable!(),
+        for images in images.chunks(storage.len()) {
+            let barriers = &mut storage[..images.len()];
+            for (out, b) in barriers.iter_mut().zip(images) {
+                *out = scope(b);
+            }
+            let info = vk::DependencyInfo::default().image_memory_barriers(barriers);
+            unsafe {
+                match self {
+                    Self::Core => raw.cmd_pipeline_barrier2(cmd, &info),
+                    Self::Khr(ext) => ext.cmd_pipeline_barrier2(cmd, &info),
+                    Self::Legacy => unreachable!(),
+                }
             }
         }
     }
@@ -251,7 +254,8 @@ mod tests {
                     a.dst_access_mask.contains(READ),
                     layout == L::VIDEO_DECODE_DPB_KHR
                 );
-                assert_eq!(a.src_stage_mask.is_empty(), foreign || old == L::UNDEFINED);
+                assert!(a.src_stage_mask == VIDEO);
+                assert_eq!(a.src_access_mask.is_empty(), foreign || old == L::UNDEFINED);
                 let release = scope(
                     &b.old_layout(layout)
                         .new_layout(if foreign {
@@ -280,9 +284,10 @@ mod tests {
 
     static CALLS: AtomicU32 = AtomicU32::new(0);
     unsafe extern "system" fn barrier(_: vk::CommandBuffer, info: *const vk::DependencyInfo<'_>) {
-        if unsafe { (*info).image_memory_barrier_count } == 1 {
-            CALLS.fetch_add(1, Ordering::Relaxed);
-        }
+        CALLS.fetch_add(
+            unsafe { (*info).image_memory_barrier_count },
+            Ordering::Relaxed,
+        );
     }
     unsafe extern "system" fn submit(
         _: vk::Queue,
@@ -390,6 +395,13 @@ mod tests {
             };
             assert!(send(Some(&d)).is_ok());
             if path.enabled() {
+                unsafe {
+                    path.barrier(
+                        &raw,
+                        cmd,
+                        &[vk::ImageMemoryBarrier::default(); MAX_FRAMES + 3],
+                    );
+                }
                 assert!(send(None).is_ok());
                 let initial = Dependency {
                     ready: 0,
@@ -404,6 +416,6 @@ mod tests {
                 ));
             }
         }
-        assert_eq!(CALLS.load(Ordering::Relaxed), 2);
+        assert_eq!(CALLS.load(Ordering::Relaxed), (MAX_FRAMES + 5) as u32);
     }
 }
