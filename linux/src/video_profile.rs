@@ -83,29 +83,58 @@ fn compatible_format(
                 .image_create_flags
                 .contains(vk::ImageCreateFlags::MUTABLE_FORMAT))
 }
-pub unsafe fn validate_formats(
+// Direct output is checked against the compositor modifier list in the
+// session. Only internal reference images need optimal tiling in that path.
+pub fn select_formats(
     video: &ash::khr::video_queue::Instance,
     gpu: vk::PhysicalDevice,
     profile: &vk::VideoProfileInfoKHR<'_>,
     surfaces: Surfaces,
-) -> anyhow::Result<()> {
+    flags: vk::VideoDecodeCapabilityFlagsKHR,
+    direct: bool,
+) -> anyhow::Result<Surfaces> {
     let pixel = crate::video_layout::pixel(crate::video_layout::from_profile(profile));
-    let output = unsafe { formats(video, gpu, profile, surfaces.output_usage())? };
+    choose_layout(surfaces, flags, direct, |usage, sampled| {
+        // SAFETY: profile and its chain remain alive for both synchronous queries.
+        let result = unsafe { formats(video, gpu, profile, usage) };
+        match result {
+            Ok(list) => Ok(list.iter().any(|f| compatible_format(f, pixel, sampled))),
+            Err(e)
+                if e.downcast_ref::<vk::Result>()
+                    == Some(&vk::Result::ERROR_FORMAT_NOT_SUPPORTED) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    })
+}
+
+fn choose_layout(
+    mut layout: Surfaces,
+    flags: vk::VideoDecodeCapabilityFlagsKHR,
+    direct: bool,
+    mut supports: impl FnMut(vk::ImageUsageFlags, bool) -> anyhow::Result<bool>,
+) -> anyhow::Result<Surfaces> {
+    if !direct && !layout.distinct && supports(layout.output_usage(), true)? {
+        return Ok(layout);
+    }
     anyhow::ensure!(
-        output.iter().any(|f| compatible_format(f, pixel, true)),
+        flags.contains(vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT),
+        "No compatible independent Vulkan decode output"
+    );
+    layout.distinct = true;
+    anyhow::ensure!(
+        direct || supports(layout.output_usage(), true)?,
         "Decode output requires sampleable mutable 2D optimal-tiling surfaces"
     );
-    if surfaces.distinct {
-        let references = unsafe { formats(video, gpu, profile, surfaces.reference_usage())? };
-        anyhow::ensure!(
-            references
-                .iter()
-                .any(|f| compatible_format(f, pixel, false)),
-            "Decode reference surfaces are unavailable"
-        );
-    }
-    Ok(())
+    anyhow::ensure!(
+        supports(layout.reference_usage(), false)?,
+        "Decode reference surfaces are unavailable"
+    );
+    Ok(layout)
 }
+
 pub unsafe fn formats(
     video: &ash::khr::video_queue::Instance,
     gpu: vk::PhysicalDevice,
@@ -145,6 +174,51 @@ pub unsafe fn formats(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn output_policy_keeps_direct_and_sampled_requirements_separate() {
+        use vk::VideoDecodeCapabilityFlagsKHR as D;
+        let both = D::DPB_AND_OUTPUT_COINCIDE | D::DPB_AND_OUTPUT_DISTINCT;
+        let first = Surfaces {
+            layered: true,
+            distinct: false,
+        };
+        let split = Surfaces {
+            distinct: true,
+            ..first
+        };
+        let dpb = vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR;
+        let mut calls = Vec::new();
+        let actual = choose_layout(first, both, false, |usage, sampled| {
+            calls.push((usage, sampled));
+            Ok(usage != first.output_usage())
+        })
+        .unwrap();
+        assert_eq!(actual, split);
+        assert!(
+            calls
+                == [
+                    (first.output_usage(), true),
+                    (split.output_usage(), true),
+                    (dpb, false)
+                ]
+        );
+        assert_eq!(
+            choose_layout(first, both, true, |usage, sampled| {
+                assert!(usage == dpb && !sampled);
+                Ok(true)
+            })
+            .unwrap(),
+            split
+        );
+        assert!(choose_layout(first, both, true, |_, _| Ok(false)).is_err());
+        assert!(choose_layout(first, D::DPB_AND_OUTPUT_COINCIDE, true, |_, _| panic!()).is_err());
+        assert!(choose_layout(first, both, false, |_, _| anyhow::bail!("device lost")).is_err());
+        assert!(choose_layout(first, both, false, |_, _| Ok(false)).is_err());
+        assert_eq!(
+            choose_layout(first, both, false, |_, _| Ok(true)).unwrap(),
+            first
+        );
+    }
     #[test]
     fn linux_surface_layout_handles_intel_nvidia_and_amd_capabilities() {
         for layered in [false, true] {
@@ -249,6 +323,7 @@ pub fn available(
     physical: vk::PhysicalDevice,
     codec: Codec,
     format: crate::video_format::Format,
+    direct: bool,
 ) -> anyhow::Result<()> {
     let hevc = codec == Codec::Hevc;
     let av1 = codec == Codec::Av1;
@@ -305,7 +380,12 @@ pub fn available(
         "AV1 requires eight retained pictures and a decode target"
     );
     let surfaces = crate::video_profile::original_surfaces(flags, dpb, references, decode.flags)?;
-    unsafe { crate::video_profile::validate_formats(video, physical, &profile, surfaces) }
+    // The actual sequence, export capabilities and DPB are checked together
+    // when opening the direct session, retaining the specific rejection reason.
+    if direct {
+        return Ok(());
+    }
+    select_formats(video, physical, &profile, surfaces, decode.flags, false)
         .map_err(|error| error.context(SurfaceFormat))?;
     Ok(())
 }
@@ -392,6 +472,9 @@ mod driver_tests {
                 unsafe { &mut *header.cast::<vk::VideoDecodeCapabilitiesKHR<'_>>() }.flags =
                     if driver.failure == 3 {
                         vk::VideoDecodeCapabilityFlagsKHR::empty()
+                    } else if matches!(driver.failure, 11..=13) {
+                        vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_COINCIDE
+                            | vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT
                     } else if driver.distinct {
                         vk::VideoDecodeCapabilityFlagsKHR::DPB_AND_OUTPUT_DISTINCT
                     } else {
@@ -433,7 +516,13 @@ mod driver_tests {
                 None
             },
         );
-        if driver.failure == 4 {
+        let combined = usage.contains(
+            vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR | vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
+        );
+        if driver.failure == 13 && combined {
+            return vk::Result::ERROR_DEVICE_LOST;
+        }
+        if driver.failure == 4 || (driver.failure == 11 && combined) {
             return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
         }
         // A successful count query is not proof that enumeration will succeed.
@@ -462,11 +551,13 @@ mod driver_tests {
                     })
                     .image_type(vk::ImageType::TYPE_2D)
                     .image_tiling(vk::ImageTiling::OPTIMAL)
-                    .image_create_flags(if driver.failure == 7 {
-                        vk::ImageCreateFlags::empty()
-                    } else {
-                        vk::ImageCreateFlags::MUTABLE_FORMAT
-                    });
+                    .image_create_flags(
+                        if driver.failure == 7 || (driver.failure == 12 && combined) {
+                            vk::ImageCreateFlags::empty()
+                        } else {
+                            vk::ImageCreateFlags::MUTABLE_FORMAT
+                        },
+                    );
             }
         }
         vk::Result::SUCCESS
@@ -497,6 +588,9 @@ mod driver_tests {
     }
 
     fn query(driver: &mut Driver, codec: Codec) -> anyhow::Result<()> {
+        query_output(driver, codec, false)
+    }
+    fn query_output(driver: &mut Driver, codec: Codec, direct: bool) -> anyhow::Result<()> {
         let entry = unsafe {
             ash::Entry::from_static_fn(ash::StaticFn {
                 get_instance_proc_addr: load,
@@ -510,7 +604,42 @@ mod driver_tests {
             vk::PhysicalDevice::from_raw(driver as *mut Driver as u64),
             codec,
             format,
+            direct,
         )
+    }
+
+    #[test]
+    fn exact_profiles_retry_only_incompatible_combined_outputs() {
+        for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
+            for failure in [11, 12] {
+                let mut driver = Driver {
+                    failure,
+                    ..Default::default()
+                };
+                query(&mut driver, codec).unwrap();
+                assert!(driver.usages.contains(
+                    &(vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR | vk::ImageUsageFlags::SAMPLED)
+                ));
+                assert!(
+                    driver
+                        .usages
+                        .contains(&vk::ImageUsageFlags::VIDEO_DECODE_DPB_KHR)
+                );
+            }
+            let mut lost = Driver {
+                failure: 13,
+                ..Default::default()
+            };
+            assert!(query(&mut lost, codec).is_err());
+            assert_eq!(lost.usages.len(), 1);
+            let mut export = Driver {
+                failure: 7,
+                distinct: true,
+                ..Default::default()
+            };
+            query_output(&mut export, codec, true).unwrap();
+            assert!(export.usages.is_empty());
+        }
     }
 
     #[test]

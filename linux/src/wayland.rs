@@ -111,9 +111,46 @@ pub struct Native {
 }
 // Protocol metadata only. Never wait for replies or keep a frame alive.
 #[derive(Default)]
+struct Outcome {
+    timed: u64,
+    calls: u64,
+    discarded: u64,
+    gaps: u64,
+    slow: u64,
+    slow_gaps: u64,
+    slow_discarded: u64,
+    total_us: u64,
+    peak_us: u64,
+}
+impl Outcome {
+    fn record(&mut self, us: Option<u64>, discard: bool, gap: bool) {
+        self.calls += 1;
+        self.discarded += u64::from(discard);
+        self.gaps += u64::from(gap);
+        let Some(us) = us else {
+            return;
+        };
+        self.timed += 1;
+        self.total_us = self.total_us.saturating_add(us);
+        self.peak_us = self.peak_us.max(us);
+
+        if us >= 8000 {
+            self.slow += 1;
+            self.slow_gaps += u64::from(gap);
+            self.slow_discarded += u64::from(discard);
+        }
+    }
+    fn report(&self) -> serde_json::Value {
+        serde_json::json!({"calls":self.calls,"timed":self.timed,"average_us":(self.timed>0).then(||self.total_us as f64/self.timed as f64),"discarded":self.discarded,"visible_gaps":self.gaps,"slow_8ms":self.slow,"slow_gaps":self.slow_gaps,"slow_discarded":self.slow_discarded,"total_us":self.total_us,"peak_us":self.peak_us})
+    }
+}
+type CommitTiming = (usize, u64, Option<usize>);
+#[derive(Default)]
 struct Feedback {
+    outcomes: [Outcome; 9],
     // (commit serial, previous sampled serial), no image references.
-    outstanding: [Option<(u64, u64)>; 4],
+    outstanding: [Option<(u64, u64, Option<CommitTiming>)>; 4],
+    at_fifo: [Outcome; 3],
     last_requested: u64,
     coverage_breaks: u64,
     reordered: u64,
@@ -141,18 +178,60 @@ impl Feedback {
             self.unsampled += 1;
             return None;
         };
-        *slot = Some((self.submitted, self.last_requested));
+        *slot = Some((self.submitted, self.last_requested, None));
         self.last_requested = self.submitted;
         Some(self.submitted)
     }
-    fn complete(&mut self, serial: u64, time: Option<(u64, u32)>) {
-        let Some((_, previous)) = self
+    fn annotate(
+        &mut self,
+        serial: u64,
+        elapsed: std::time::Duration,
+        state: Option<crate::video_vulkan::Completion>,
+        slow_trigger: bool,
+        entry: Option<crate::video_vulkan::Completion>,
+    ) {
+        use crate::video_vulkan::Completion::*;
+        if let Some((_, _, trace)) = self
             .outstanding
             .iter_mut()
-            .find_map(|s| s.take_if(|(id, _)| *id == serial))
+            .flatten()
+            .find(|x| x.0 == serial)
+        {
+            let bucket = match state {
+                Some(Rendered) => 0,
+                Some(RenderPending) => 1,
+                Some(DecodePending) => 2,
+                None => 3,
+            };
+            *trace = Some((
+                bucket + if slow_trigger { 4 } else { 0 },
+                elapsed.as_micros() as u64,
+                entry.map(|state| state as usize),
+            ));
+        }
+    }
+    fn complete(&mut self, serial: u64, time: Option<(u64, u32)>) {
+        let Some((_, previous, trace)) = self
+            .outstanding
+            .iter_mut()
+            .find_map(|s| s.take_if(|(id, _, _)| *id == serial))
         else {
             return;
         };
+        {
+            let (bucket, us) = trace.map_or((8, None), |(index, time, _)| (index, Some(time)));
+            let gap = serial == previous + 1
+                && previous == self.newest_reply
+                && serial > self.newest_reply
+                && self
+                    .last
+                    .zip(time)
+                    .is_some_and(|((_, last), (now, _))| now.saturating_sub(last) >= 25_000_000);
+            self.outcomes[bucket].record(us, time.is_none(), gap);
+            if let Some((_, _, Some(index))) = trace {
+                self.at_fifo[index].record(us, time.is_none(), gap);
+            }
+        }
         if time.is_some() {
             self.presented += 1;
         } else {
@@ -193,6 +272,56 @@ impl Feedback {
         }
     }
 }
+#[test]
+fn feedback_pairs_completion_only_with_matching_commits() {
+    use crate::video_vulkan::Completion::*;
+    let mut f = Feedback::default();
+    for state in [
+        Some(Rendered),
+        Some(RenderPending),
+        Some(DecodePending),
+        None,
+    ] {
+        let id = f.request().unwrap();
+        f.annotate(
+            id,
+            std::time::Duration::from_millis(9),
+            state,
+            false,
+            Some(RenderPending),
+        );
+    }
+    assert!(f.request().is_none());
+    f.annotate(5, std::time::Duration::ZERO, None, false, None);
+    f.complete(1, Some((1, 0)));
+    f.complete(2, None);
+    f.complete(3, Some((33_000_001, 0)));
+    f.complete(4, Some((49_000_001, 0)));
+    f.complete(4, None);
+    assert_eq!(f.outcomes[0].report()["peak_us"], 9000);
+    assert_eq!(f.outcomes[1].slow_discarded, 1);
+    assert_eq!(f.outcomes[2].slow_gaps, 1);
+    assert!(f.at_fifo[1].slow_gaps >= 1);
+    assert_eq!(f.outcomes[3].calls, 1);
+    assert_eq!(f.outcomes[3].gaps, 0);
+    let id = f.request().unwrap();
+    f.complete(id, None);
+    assert_eq!(f.outcomes[8].calls, 1);
+    assert_eq!(f.outcomes[3].timed, 1);
+    assert_eq!(f.outcomes[8].discarded, 1);
+    assert!(f.outcomes[8].report()["average_us"].is_null());
+    let id = f.request().unwrap();
+    f.annotate(
+        id,
+        std::time::Duration::from_millis(10),
+        Some(Rendered),
+        true,
+        None,
+    );
+    f.complete(id, None);
+    assert_eq!(f.outcomes[4].report()["average_us"], 10000.);
+}
+
 #[test]
 fn feedback_does_not_count_unsampled_commits_as_stalls() {
     let mut f = Feedback::default();
@@ -377,19 +506,39 @@ impl Native {
             fullscreen: layout.is_some_and(|l| l.fullscreen),
         })
     }
-    pub(super) fn before_present(&mut self, diagnostics: bool) {
+    pub(super) fn before_present(&mut self, diagnostics: bool) -> Option<u64> {
         if let Some(presentation) = &self.presentation
             && diagnostics
             && let Some(serial) = self.state.feedback.request()
         {
             presentation.feedback(&self.handles.surface, &self.queue.handle(), serial);
+            return Some(serial);
         }
+        None
+    }
+    pub(super) fn annotate_present(
+        &mut self,
+        serial: u64,
+        trace: crate::video_vulkan::PresentTrace,
+    ) {
+        let f = &mut self.state.feedback;
+        f.annotate(
+            serial,
+            trace.returned.duration_since(trace.present),
+            trace.completion,
+            trace.slow_trigger,
+            trace.before_fifo,
+        );
     }
     pub(super) fn sample(&mut self) -> serde_json::Value {
         let window_peak = std::mem::take(&mut self.state.feedback.window_peak_ns);
         let f = &self.state.feedback;
         serde_json::json!({"idle_supported":self.idle.is_some(),"idle_requested":self.inhibitor.is_some(),
         "feedback":self.presentation.as_ref().map(|_|serde_json::json!({
+           "slow_trigger_only":{"rendered":f.outcomes[4].report(),"render_pending":f.outcomes[5].report(),"decode_pending":f.outcomes[6].report(),"unmeasured":f.outcomes[7].report()},
+           "untraced":f.outcomes[8].report(),
+           "at_fifo_entry":{"rendered":f.at_fifo[0].report(),"render_pending":f.at_fifo[1].report(),"decode_pending":f.at_fifo[2].report()},
+           "at_present_return":{"rendered":f.outcomes[0].report(),"render_pending":f.outcomes[1].report(),"decode_pending":f.outcomes[2].report(),"unmeasured":f.outcomes[3].report()},
            "submitted":f.submitted,"presented":f.presented,"discarded":f.discarded,
            "pending":f.pending(),"coverage_breaks":f.coverage_breaks,"reordered":f.reordered,"unsampled":f.unsampled,"visible_intervals":f.visible_intervals,
            "window_peak_ns":(window_peak>0).then_some(window_peak),"visible_gaps_25ms":f.visible_gaps,"visible_peak_ns":f.peak_ns,
@@ -438,7 +587,7 @@ impl Native {
     }
     pub(super) fn attach_original(&mut self, buffer: &wl_buffer::WlBuffer) -> Result<()> {
         self.update_original(self.source)?;
-        self.before_present(crate::event_log::enabled());
+        let _ = self.before_present(crate::event_log::enabled());
         let surface = &self.handles.surface;
         surface.attach(Some(buffer), 0, 0);
         surface.damage(0, 0, i32::MAX, i32::MAX);
@@ -1398,9 +1547,9 @@ fn isolated_linux_wayland_session() {
         });
     }
     queue.submit([encoder.finish()]);
-    native.before_present(false);
+    let _ = native.before_present(false);
     assert_eq!(native.state.feedback.pending(), 0);
-    native.before_present(true);
+    let _ = native.before_present(true);
     assert_eq!(
         native.state.feedback.pending(),
         usize::from(native.presentation.is_some())

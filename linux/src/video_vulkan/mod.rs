@@ -6,15 +6,88 @@ mod hevc_parameters;
 mod output;
 mod parameters;
 mod session;
+mod submission;
 mod surface_usage;
 mod sync;
+mod sync2;
+mod timings;
 
 use anyhow::{Context as _, Result, ensure};
 pub use device::{Context, adapters, create, create_for, create_for_output};
 use lowlat_decode::h264::{Read, Stream};
 use std::sync::Arc;
 
+#[derive(Clone, Copy)]
+#[repr(usize)]
+pub(crate) enum Completion {
+    Rendered,
+    RenderPending,
+    DecodePending,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PresentTrace {
+    pub acquire: std::time::Instant,
+    pub prepare: std::time::Instant,
+    pub hook: std::time::Instant,
+    pub present: std::time::Instant,
+    pub returned: std::time::Instant,
+    pub completion: Option<Completion>,
+    pub before_fifo: Option<Completion>,
+    pub slow_trigger: bool,
+}
+impl PresentTrace {
+    fn finish(
+        [acquire, prepare, hook, present, returned]: [std::time::Instant; 5],
+        periodic: bool,
+        before_fifo: Option<Completion>,
+        read: impl FnOnce() -> Option<Completion>,
+    ) -> Self {
+        let slow_trigger =
+            !periodic && returned.duration_since(present) >= std::time::Duration::from_millis(8);
+        let completion = if periodic || slow_trigger {
+            read()
+        } else {
+            None
+        };
+        Self {
+            acquire,
+            prepare,
+            hook,
+            present,
+            returned,
+            slow_trigger,
+            completion,
+            before_fifo,
+        }
+    }
+}
+#[test]
+fn periodic_and_slow_present_measurements_do_not_double_count() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let run = |ms, periodic| {
+        PresentTrace::finish(
+            [now, now, now, now, now + Duration::from_millis(ms)],
+            periodic,
+            None,
+            || Some(Completion::Rendered),
+        )
+    };
+    let fast = run(7, false);
+    assert!(!fast.slow_trigger && fast.completion.is_none());
+    let slow = run(8, false);
+    assert!(slow.slow_trigger && matches!(slow.completion, Some(Completion::Rendered)));
+    let periodic = run(9, true);
+    assert!(!periodic.slow_trigger && periodic.completion.is_some());
+    let hook = now + Duration::from_millis(12);
+    let no_read = PresentTrace::finish([now, now, now, hook, hook], false, None, || panic!());
+    assert!(!no_read.slow_trigger);
+}
 pub struct Decoder {
+    pub(crate) trace: Option<PresentTrace>,
+    pub(crate) acquire_progress: [u64; 4],
+    pub(crate) before_fifo: [u64; 3],
     context: Arc<Context>,
     stream: Option<Stream>,
     av1: Option<Box<av1::Stream>>,
@@ -115,6 +188,25 @@ fn describe_decoder(
     report.decoded_bit_depth = format.map(|f| if f.ten_bit { 10 } else { 8 });
     report.decoded_chroma = format.map(|f| f.chroma());
 }
+fn acquire_bucket(before: Option<bool>, after: impl FnOnce() -> Option<bool>) -> usize {
+    match before {
+        Some(true) => 0,
+        Some(false) => match after() {
+            Some(true) => 1,
+            Some(false) => 2,
+            None => 3,
+        },
+        None => 3,
+    }
+}
+#[test]
+fn acquisition_progress_preserves_unknown_samples() {
+    assert_eq!(acquire_bucket(None, || panic!()), 3);
+    assert_eq!(acquire_bucket(Some(true), || panic!()), 0);
+    for (after, index) in [(Some(true), 1), (Some(false), 2), (None, 3)] {
+        assert_eq!(acquire_bucket(Some(false), || after), index);
+    }
+}
 impl Decoder {
     pub fn new(context: Arc<Context>, format: wgpu::TextureFormat) -> Self {
         let device = &context.device;
@@ -182,6 +274,9 @@ impl Decoder {
             decoded: 0,
             completed_in_session: 0,
             presented: 0,
+            trace: None,
+            acquire_progress: [0; 4],
+            before_fifo: [0; 3],
             present_call: Default::default(),
             acquire: Default::default(),
             acquire_timeouts: 0,
@@ -493,10 +588,16 @@ impl Decoder {
         Ok(output.is_some())
     }
 
+    pub(crate) fn last_present_cost(&self) -> std::time::Duration {
+        std::time::Duration::from_secs_f64(self.present_call.latest_ms / 1000.)
+    }
     pub(crate) fn last_acquire(&self) -> std::time::Duration {
         std::time::Duration::from_secs_f64(self.acquire.latest_ms / 1000.)
     }
 
+    pub(crate) fn decode_timings(&self) -> Option<serde_json::Value> {
+        self.session.as_ref().and_then(session::Session::timings)
+    }
     pub fn snapshot(&self, report: &mut crate::video_output::Snapshot) {
         report.enabled = true;
         report.frames_decoded = self.decoded;
@@ -549,7 +650,7 @@ impl Decoder {
     /// Present only a freshly selected decoder output. The draw samples the
     /// original planes directly into the swapchain, including color conversion.
     pub fn present(&mut self, surface: &wgpu::Surface<'_>, size: (u32, u32)) -> Result<bool> {
-        self.present_with(surface, size, || {})
+        self.present_with(surface, size, |_, _| {})
     }
     pub(crate) fn present_direct(
         &mut self,
@@ -566,8 +667,9 @@ impl Decoder {
         &mut self,
         surface: &wgpu::Surface<'_>,
         size: (u32, u32),
-        before_present: impl FnOnce(),
+        before_present: impl FnOnce(&mut Self, bool),
     ) -> Result<bool> {
+        self.trace = None;
         let Some(frame) = &self.frame else {
             return Ok(false);
         };
@@ -585,6 +687,17 @@ impl Decoder {
         {
             return Ok(false);
         }
+        // Decode was queued before acquire. Never wait for its fence here.
+        let periodic = self.presented.is_multiple_of(32);
+        let measured = periodic && crate::event_log::enabled();
+        let pending = if measured {
+            frame
+                .sync
+                .as_ref()
+                .and_then(|s| s.decode_done(frame.surface))
+        } else {
+            None
+        };
         let acquiring = std::time::Instant::now();
         let texture = surface.get_current_texture();
         self.acquire.record(acquiring.elapsed());
@@ -592,6 +705,15 @@ impl Decoder {
             return Ok(false);
         };
         let preparing = std::time::Instant::now();
+        if measured {
+            let index = acquire_bucket(pending, || {
+                frame
+                    .sync
+                    .as_ref()
+                    .and_then(|s| s.decode_done(frame.surface))
+            });
+            self.acquire_progress[index] += 1;
+        }
         let view = target.texture.create_view(&Default::default());
         let mut commands = self
             .context
@@ -618,19 +740,41 @@ impl Decoder {
         }
         let commands = commands.finish();
         let queue = &self.context.queue;
-        if let Some(sync) = &frame.sync {
+        let dependency = frame.sync.as_ref().and_then(|sync| {
             sync.prepare_submit(frame.surface);
-            sync.before_submit(queue);
-        }
+            sync.before_submit(queue)
+        });
         queue.submit([commands]);
         if let Some(sync) = &frame.sync {
             sync.after_submit();
         }
         self.prepare.record(preparing.elapsed());
-        before_present();
+        // The draw has its graphics timeline value now. Keep its sync alive
+        // even if the decoder selects another surface before FIFO present.
+        let drawn = frame.sync.clone();
+        let hook = std::time::Instant::now();
+        before_present(self, dependency.is_some());
+        let before_fifo = if measured {
+            dependency.and_then(|values| drawn.as_ref()?.completed_at_return(values))
+        } else {
+            None
+        };
+        if let Some(state) = before_fifo {
+            self.before_fifo[state as usize] += 1;
+        }
         let start = std::time::Instant::now();
         target.present();
-        self.present_call.record(start.elapsed());
+        let returned = std::time::Instant::now();
+        let elapsed = returned.duration_since(start);
+        self.present_call.record(elapsed);
+        if crate::event_log::enabled() {
+            self.trace = Some(PresentTrace::finish(
+                [acquiring, preparing, hook, start, returned],
+                periodic,
+                before_fifo,
+                || dependency.and_then(|values| drawn.as_ref()?.completed_at_return(values)),
+            ));
+        }
         self.presented = self.presented.saturating_add(1);
         Ok(true)
     }

@@ -72,11 +72,12 @@ impl Sync {
             .unwrap_or_else(|e| e.into_inner())
             .prepare(surface);
     }
-    pub fn before_submit(&self, queue: &wgpu::Queue) {
-        let Some((ready, value)) = self.state.lock().unwrap_or_else(|e| e.into_inner()).stage()
-        else {
-            return;
-        };
+    pub fn before_submit(&self, queue: &wgpu::Queue) -> Option<(u64, u64)> {
+        let (ready, value) = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stage()?;
         // Called only from the Linux painter's immediate submit hook. No
         // other submission/mapping can consume the staged dependencies.
         let hal =
@@ -84,9 +85,46 @@ impl Sync {
         hal.add_wait_semaphore(
             self.decode,
             Some(ready),
-            vk::PipelineStageFlags::ALL_COMMANDS,
+            self.context.sync2.graphics_stage(),
         );
         hal.add_signal_semaphore(self.graphics, Some(value));
+        Some((ready, value))
+    }
+    pub fn decode_done(&self, surface: usize) -> Option<bool> {
+        let target = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ready_value(surface)?;
+        // SAFETY: the session owns this timeline throughout the nonblocking query.
+        unsafe { self.context.raw.get_semaphore_counter_value(self.decode) }
+            .ok()
+            .map(|value| value >= target)
+    }
+    // Only synchronization metadata. No wait, command submission or image access.
+    pub fn completed_at_return(&self, (ready, value): (u64, u64)) -> Option<super::Completion> {
+        // SAFETY: this Sync owns both timeline semaphores on the live device.
+        unsafe {
+            if self
+                .context
+                .raw
+                .get_semaphore_counter_value(self.graphics)
+                .ok()?
+                >= value
+            {
+                return Some(super::Completion::Rendered);
+            }
+            if self
+                .context
+                .raw
+                .get_semaphore_counter_value(self.decode)
+                .ok()?
+                < ready
+            {
+                return Some(super::Completion::DecodePending);
+            }
+        }
+        Some(super::Completion::RenderPending)
     }
     pub fn after_submit(&self) {
         self.state

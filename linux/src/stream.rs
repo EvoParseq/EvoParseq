@@ -136,7 +136,14 @@ fn submit_current(
 ) -> Result<(u64, bool)> {
     let current = generation == window.frames.lock().unwrap().reset_generation;
     let started = Instant::now();
-    let selected = current && submit(&frame)?;
+    let submitted = current.then(|| submit(&frame)).transpose();
+    let selected = match submitted {
+        Ok(value) => value.unwrap_or(false),
+        Err(error) => {
+            window.frames.lock().unwrap().recycle(frame.bytes);
+            return Err(error);
+        }
+    };
     let elapsed = started.elapsed();
     let mut queue = window.frames.lock().unwrap();
     // Decide only after the slot wait and decode submission. Packets may
@@ -418,6 +425,256 @@ impl PlaybackStats {
 
 // Keep slot waits outside the compressed queue lock. Any of the three
 // operations can retire an older submission and report its status.
+// No second output queue: only remember whether the decoder's existing
+// selection should be drawn at the next pump iteration.
+#[derive(Default)]
+struct Overlap {
+    selected: bool,
+    submitted: u64,
+    busy: u64,
+    held: u64,
+    rejected: u64,
+    submit_ns: u128,
+    cooldown: u8,
+}
+
+fn lead(acquire: Duration, present: Duration) -> Duration {
+    // Spend only existing audio slack; never advance the playout target.
+    acquire
+        .saturating_add((present / 4).min(Duration::from_micros(1500)))
+        .min(Duration::from_millis(4))
+}
+struct DisplayWork {
+    frame: Option<crate::video_output::Frame>,
+    prepared: bool,
+    generation: u64,
+}
+impl Overlap {
+    fn next_work(
+        &mut self,
+        window: &Window,
+        generation: u64,
+        now: Instant,
+        deadline: &mut Instant,
+        credit: Duration,
+    ) -> Result<DisplayWork> {
+        if std::mem::take(&mut self.selected) {
+            let queue = window.frames.lock().unwrap();
+            ensure!(queue.report.failure_stage.is_none(), "Video queue failed");
+            return Ok(DisplayWork {
+                frame: None,
+                prepared: queue.reset_generation == generation && !queue.stopped,
+                generation: queue.reset_generation,
+            });
+        }
+        let (frame, generation) = dequeue(window, now, deadline, credit)?;
+        Ok(DisplayWork {
+            frame,
+            prepared: false,
+            generation,
+        })
+    }
+    fn record_submission(&mut self, cost: Duration, selected: bool) {
+        self.submitted += 1;
+        self.submit_ns += cost.as_nanos();
+        if cost > Duration::from_millis(2) {
+            self.cooldown = 30;
+        }
+        self.selected = selected;
+    }
+    fn sample(
+        &mut self,
+        data: &mut serde_json::Value,
+        progress: &mut [u64; 4],
+        fifo: &mut [u64; 3],
+        times: &mut QueueTimes,
+    ) {
+        data["decode_overlap"] = self.report();
+        self.submitted = 0;
+        self.busy = 0;
+        self.held = 0;
+        self.rejected = 0;
+        self.submit_ns = 0;
+        let [done, completed, pending, unavailable] = std::mem::take(progress);
+        data["acquire_decode"] = serde_json::json!({"already_done":done,"completed_during_acquire":completed,"still_pending":pending,"unavailable":unavailable});
+        let [rendered, render_pending, decode_pending] = std::mem::take(fifo);
+        data["before_fifo"] = serde_json::json!({"rendered":rendered,"render_pending":render_pending,"decode_pending":decode_pending});
+        data["queue_overlap_average"] = times.report_and_reset();
+    }
+    fn report(&self) -> serde_json::Value {
+        serde_json::json!({"submitted":self.submitted,"no_slot":self.busy,"scheduled":self.held,"rejected":self.rejected,
+        "mean_submit_ms":(self.submitted>0).then(||self.submit_ns as f64/self.submitted as f64/1e6)})
+    }
+    fn advance(
+        &mut self,
+        decoder: &mut impl DecodeSlots,
+        window: &Window,
+        generation: u64,
+        credit: Duration,
+        times: &mut QueueTimes,
+    ) -> Result<()> {
+        if window.closing.load(Ordering::Acquire)
+            || !window
+                .frames
+                .try_lock()
+                .is_ok_and(|q| q.overlap_candidate(generation))
+        {
+            return Ok(());
+        }
+        // Never block the current present waiting for a decoder slot.
+        if decoder.poll_slots()? == 0 {
+            self.busy += 1;
+            return Ok(());
+        }
+        let Ok(mut q) = window.frames.try_lock() else {
+            return Ok(());
+        };
+        if !q.overlap_candidate(generation) {
+            return Ok(());
+        }
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+            return Ok(());
+        }
+        let now = Instant::now();
+        let (frame, wait) = q.pop_scheduled(now, credit);
+        drop(q);
+        let Some(frame) = frame else {
+            self.held += u64::from(wait.is_some());
+            return Ok(());
+        };
+        if crate::event_log::enabled() {
+            times.pop(frame.queued_at, now);
+        }
+        let (next, selected) = submit_current(window, generation, frame, |frame| {
+            decoder.submit_frame(frame)
+        })?;
+        self.record_submission(now.elapsed(), next == generation && selected);
+        Ok(())
+    }
+}
+
+#[test]
+fn pending_display_is_consumed_once_and_invalidated_on_reset() {
+    let w = Window::new(Default::default());
+    let mut queue = w.frames.lock().unwrap();
+    let g = queue.reset_generation;
+    assert!(queue.submit_native_codec(vec![7], true, true, 0, crate::video_stream::Codec::Hevc));
+    drop(queue);
+    let now = Instant::now();
+    let mut deadline = now + Duration::from_secs(1);
+    let mut next = |state: &mut Overlap| state.next_work(&w, g, now, &mut deadline, Duration::ZERO);
+    let mut state = Overlap::default();
+    state.record_submission(Duration::from_millis(2), true);
+    assert_eq!(state.cooldown, 0);
+    let draw = next(&mut state).unwrap();
+    assert!(draw.prepared && draw.frame.is_none());
+    let work = next(&mut state).unwrap();
+    assert!(!work.prepared);
+    assert_eq!(work.frame.unwrap().bytes, vec![7]);
+    state.record_submission(Duration::ZERO, true);
+    w.frames.lock().unwrap().reset_generation += 1;
+    let stale = next(&mut state).unwrap();
+    assert!(!stale.prepared && stale.frame.is_none());
+    assert_eq!(stale.generation, g + 1);
+    state.record_submission(Duration::ZERO, true);
+    w.frames.lock().unwrap().fail("test", None);
+    assert!(next(&mut state).is_err());
+    assert!(next(&mut state).is_err());
+}
+#[test]
+fn samples_clear_only_counters_and_keep_slow_submit_backoff() {
+    let mut state = Overlap::default();
+    state.record_submission(Duration::from_millis(1), false);
+    state.record_submission(Duration::from_millis(3), true);
+    let mut data = serde_json::json!({});
+    let mut progress = [1, 2, 3, 4];
+    let mut fifo = [5, 6, 7];
+    let mut times = QueueTimes::default();
+    state.sample(&mut data, &mut progress, &mut fifo, &mut times);
+    assert_eq!(data["decode_overlap"]["mean_submit_ms"], 2.);
+    assert_eq!(data["acquire_decode"]["unavailable"], 4);
+    assert_eq!(data["before_fifo"]["decode_pending"], 7);
+    assert_eq!(progress, [0; 4]);
+    assert_eq!(fifo, [0; 3]);
+    state.sample(&mut data, &mut progress, &mut fifo, &mut times);
+    assert!(data["decode_overlap"]["mean_submit_ms"].is_null());
+    assert_eq!(data["decode_overlap"]["submitted"], 0);
+    assert!(state.selected);
+    assert_eq!(state.cooldown, 30);
+}
+
+#[test]
+fn overlap_never_waits_or_consumes_setup_and_preserves_generation() {
+    use crate::video_stream::Codec;
+    struct Slot(usize);
+    impl DecodeSlots for Slot {
+        fn poll_slots(&mut self) -> Result<usize> {
+            Ok(self.0)
+        }
+        fn wait_slot(&mut self) -> Result<()> {
+            panic!("blocking overlap")
+        }
+        fn submit_frame(&mut self, f: &crate::video_output::Frame) -> Result<bool> {
+            assert!(!f.idr && f.picture);
+            Ok(true)
+        }
+    }
+    let window = Window::new(Default::default());
+    let mut q = window.frames.lock().unwrap();
+    let g = q.reset_generation;
+    assert!(q.submit_native_codec(vec![1], true, true, 0, Codec::Hevc));
+    q.set_last_packet(0, true);
+    assert!(!q.overlap_candidate(g));
+    let frame = q.pop_scheduled(Instant::now(), Duration::ZERO).0.unwrap();
+    q.recycle(frame.bytes);
+    q.recovered(Instant::now());
+    assert!(q.submit_native_codec(vec![2], false, false, 1, Codec::Hevc));
+    q.set_last_packet(0, true);
+    assert!(q.overlap_candidate(g));
+    assert!(!q.overlap_candidate(g + 1));
+    drop(q);
+    let mut state = Overlap::default();
+    let mut times = QueueTimes::default();
+    state
+        .advance(&mut Slot(0), &window, g, Duration::ZERO, &mut times)
+        .unwrap();
+    assert_eq!(state.busy, 1);
+    state.cooldown = 1;
+    state
+        .advance(&mut Slot(1), &window, g + 1, Duration::ZERO, &mut times)
+        .unwrap();
+    assert_eq!(state.cooldown, 1);
+    state
+        .advance(&mut Slot(1), &window, g, Duration::ZERO, &mut times)
+        .unwrap();
+    assert_eq!(state.cooldown, 0);
+    assert!(!state.selected);
+    state
+        .advance(&mut Slot(1), &window, g, Duration::ZERO, &mut times)
+        .unwrap();
+    assert!(state.selected);
+    assert_eq!(state.report()["submitted"], 1);
+    let mut queue = window.frames.lock().unwrap();
+    assert!(queue.submit_native_codec(vec![1; 256], false, false, 2, Codec::Hevc));
+    let frame = queue
+        .pop_scheduled(Instant::now(), Duration::ZERO)
+        .0
+        .unwrap();
+    drop(queue);
+    assert!(submit_current(&window, g, frame, |_| anyhow::bail!("rejected")).is_err());
+    assert!(window.frames.lock().unwrap().take_buffer().capacity() >= 256);
+    assert!(!window.frames.lock().unwrap().overlap_candidate(g));
+    assert_eq!(
+        lead(Duration::ZERO, Duration::from_millis(20)),
+        Duration::from_micros(1500)
+    );
+    assert_eq!(
+        lead(Duration::from_millis(9), Duration::ZERO),
+        Duration::from_millis(4)
+    );
+}
+
 trait DecodeSlots {
     fn poll_slots(&mut self) -> Result<usize>;
     fn wait_slot(&mut self) -> Result<()>;
@@ -608,6 +865,112 @@ fn recover_surface(
     Ok(surface)
 }
 
+// Split observed compressed-queue residence by overlap with the last
+// presentation and scheduled sleep. Remaining time is unattributed, not
+// assumed to be CPU work. No images, per-picture history or extra wakeups.
+#[derive(Default)]
+struct QueueTimes {
+    last: Option<video_vulkan::PresentTrace>,
+    sleep: Option<(Instant, Instant)>,
+    pump: Option<(Instant, Instant)>,
+    dispatch: Option<(Instant, Instant)>,
+    traced: u64,
+    totals: [u128; 9],
+    count: u64,
+}
+impl QueueTimes {
+    fn pop(&mut self, queued: Instant, now: Instant) {
+        let overlap = |start: Instant, end: Instant| {
+            end.min(now)
+                .saturating_duration_since(start.max(queued))
+                .as_nanos()
+        };
+        let total = now.saturating_duration_since(queued).as_nanos();
+        let [acquire, prepare, present, hook] =
+            self.last
+                .filter(|t| t.returned > queued)
+                .map_or([0; 4], |t| {
+                    self.traced += 1;
+                    [
+                        overlap(t.acquire, t.prepare),
+                        overlap(t.prepare, t.hook),
+                        overlap(t.present, t.returned),
+                        overlap(t.hook, t.present),
+                    ]
+                });
+        let scheduled = self.sleep.take().map_or(0, |(s, e)| overlap(s, e));
+        let pump = self.pump.take().map_or(0, |(s, e)| overlap(s, e));
+        let dispatch = self.dispatch.take().map_or(0, |(s, e)| overlap(s, e));
+        let other =
+            total.saturating_sub(acquire + prepare + present + scheduled + hook + pump + dispatch);
+        self.count += 1;
+        for (sum, value) in self.totals.iter_mut().zip([
+            total, acquire, prepare, present, scheduled, other, hook, pump, dispatch,
+        ]) {
+            *sum += value;
+        }
+    }
+    fn report_and_reset(&mut self) -> serde_json::Value {
+        if self.count == 0 {
+            return serde_json::Value::Null;
+        }
+        let [
+            total,
+            acquire,
+            prepare,
+            present,
+            sleep,
+            other,
+            hook,
+            pump,
+            dispatch,
+        ] = std::mem::take(&mut self.totals).map(|v| v as f64 / self.count as f64 / 1e6);
+        let count = std::mem::take(&mut self.count);
+        let traced = std::mem::take(&mut self.traced);
+        serde_json::json!({"count":count,"overlapping_frames":traced,"mean_present_when_overlapping_ms":(traced>0).then(||present*count as f64/traced as f64),"total_ms":total,"previous_acquire_ms":acquire,"previous_prepare_ms":prepare,"previous_present_ms":present,"last_scheduled_sleep_ms":sleep,"unattributed_ms":other,"submission_hook_ms":hook,"event_wait_ms":pump,"dispatch_and_stats_ms":dispatch})
+    }
+}
+#[test]
+fn queue_attribution_clips_to_frame_lifetime_and_consumes_sleep_once() {
+    let t = Instant::now();
+    let at = |ms| t + Duration::from_millis(ms);
+    let mut q = QueueTimes::default();
+    assert!(q.report_and_reset().is_null());
+    q.last = Some(video_vulkan::PresentTrace {
+        acquire: t,
+        prepare: at(5),
+        hook: at(6),
+        before_fifo: None,
+        present: at(6),
+        returned: at(10),
+        completion: None,
+        slow_trigger: false,
+    });
+    q.sleep = Some((at(11), at(14)));
+    q.pop(at(3), at(15));
+    assert_eq!(
+        q.totals,
+        [12, 2, 1, 4, 3, 2, 0, 0, 0].map(|n: u128| n * 1_000_000)
+    );
+    q.pop(at(8), at(16));
+    let report = q.report_and_reset();
+    assert_eq!(report["total_ms"], 10.);
+    assert_eq!(report["previous_present_ms"], 3.);
+    assert_eq!(report["last_scheduled_sleep_ms"], 1.5);
+    assert_eq!(report["unattributed_ms"], 4.);
+    assert_eq!(report["overlapping_frames"], 2);
+    q.pump = Some((at(16), at(19)));
+    q.dispatch = Some((at(19), at(20)));
+    q.pop(at(17), at(21));
+    let report = q.report_and_reset();
+    assert_eq!(report["event_wait_ms"], 2.);
+    assert_eq!(report["dispatch_and_stats_ms"], 1.);
+    assert_eq!(report["unattributed_ms"], 1.);
+    q.pop(at(20), at(22));
+    assert_eq!(q.report_and_reset()["overlapping_frames"], 0);
+    assert!(q.report_and_reset().is_null());
+    assert_eq!(q.totals, [0; 9]);
+}
 #[derive(Default)]
 struct PlaybackStats {
     rates: crate::video_rates::RateSampler,
@@ -941,7 +1304,11 @@ pub(crate) fn render<T>(
         let mut generation = 0;
         let mut sample = Instant::now();
         let mut stats = PlaybackStats::default();
+        let mut queue_times = QueueTimes::default();
+        let mut overlap = Overlap::default();
+        let mut credit = Duration::ZERO;
         while !window.closing.load(Ordering::Acquire) {
+            let dispatch_at = crate::event_log::enabled().then(Instant::now);
             native
                 .dispatch()
                 .inspect_err(|e| render_error("wayland_dispatch", e))?;
@@ -956,6 +1323,7 @@ pub(crate) fn render<T>(
             if now >= sample {
                 sample = now + Duration::from_secs(1);
                 if decode_step(&window, generation, "completion", decoder.available())?.is_none() {
+                    overlap.selected = false;
                     reset_after_rejection(&mut decoder, &native, &window, &socket, sample).await?;
                     continue;
                 }
@@ -972,6 +1340,12 @@ pub(crate) fn render<T>(
                     let mut data = session_sample(&window, extent, native.size, native.source);
                     data["display_index"] = serde_json::json!(window.index);
                     data["wayland"] = native.sample();
+                    overlap.sample(
+                        &mut data,
+                        &mut decoder.acquire_progress,
+                        &mut decoder.before_fifo,
+                        &mut queue_times,
+                    );
                     data["vulkan"] = stats.vulkan_sample(
                         catch_ups,
                         context.decode_status,
@@ -979,22 +1353,42 @@ pub(crate) fn render<T>(
                         decoder.acquire_timeouts,
                         (zero_copy, presentation),
                     );
+                    if let Some(timings) = decoder.decode_timings() {
+                        data["vulkan"]["decode_timings"] = timings;
+                    }
                     crate::event_log::record("INFO", "linux_session_sample", data);
                 }
             }
             let mut deadline = sample;
-            let (frame, reset) = dequeue(
+            let dequeue_at = Instant::now();
+            queue_times.dispatch = dispatch_at.map(|at| (at, dequeue_at));
+            let DisplayWork {
+                frame,
+                prepared,
+                generation: reset,
+            } = overlap.next_work(
                 &window,
-                Instant::now(),
+                generation,
+                dequeue_at,
                 &mut deadline,
-                decoder.last_acquire(),
+                if zero_copy {
+                    decoder.last_acquire()
+                } else {
+                    credit
+                },
             )?;
             if reset != generation {
+                queue_times.last = None;
+                queue_times.sleep = None;
+                credit = Duration::ZERO;
                 decoder.reset_stream();
                 generation = reset;
             }
-            let busy = frame.is_some();
-            if let Some(frame) = frame {
+            let busy = prepared || frame.is_some();
+            let draw = if let Some(frame) = frame {
+                if crate::event_log::enabled() {
+                    queue_times.pop(frame.queued_at, dequeue_at);
+                }
                 let Some((next_generation, present)) =
                     decode_frame(&mut decoder, &window, generation, frame, &mut stats)?
                 else {
@@ -1004,46 +1398,93 @@ pub(crate) fn render<T>(
                 if generation != next_generation {
                     decoder.reset_stream();
                     generation = next_generation;
-                } else if present {
-                    if let Some(size) = decoder.frame_size() {
-                        native.source = size;
-                    }
-                    surface = stats.present_once(
-                        &window,
-                        surface,
-                        &mut native,
-                        |surface, native| {
-                            if let Some(shown) =
-                                decoder.present_direct(|b| native.attach_original(b))?
-                            {
-                                return Ok(shown);
+                    false
+                } else {
+                    present
+                }
+            } else {
+                prepared && decoder.frame_size().is_some()
+            };
+            if draw {
+                let mut advance = Ok(());
+                if let Some(size) = decoder.frame_size() {
+                    native.source = size;
+                }
+                // All queued frames can overlap a single presentation. Retire
+                // it on the next attempt, including direct or skipped output.
+                queue_times.last = None;
+                let presentation_result = stats.present_once(
+                    &window,
+                    surface,
+                    &mut native,
+                    |surface, native| {
+                        if let Some(shown) =
+                            decoder.present_direct(|b| native.attach_original(b))?
+                        {
+                            return Ok(shown);
+                        }
+                        ensure!(!zero_copy, crate::presentation::ZERO_COPY_UNAVAILABLE);
+                        native.restore_rendering();
+                        let mut serial = None;
+                        let shown =
+                            decoder.present_with(surface, extent, |decoder, can_overlap| {
+                                if can_overlap {
+                                    advance = overlap.advance(
+                                        decoder,
+                                        &window,
+                                        generation,
+                                        credit,
+                                        &mut queue_times,
+                                    );
+                                }
+                                serial = native.before_present(crate::event_log::enabled());
+                            })?;
+                        if shown {
+                            credit = lead(decoder.last_acquire(), decoder.last_present_cost());
+                        }
+                        if shown && let Some(trace) = decoder.trace.take() {
+                            queue_times.last = Some(trace);
+                            if let Some(serial) = serial {
+                                native.annotate_present(serial, trace);
                             }
-                            ensure!(!zero_copy, crate::presentation::ZERO_COPY_UNAVAILABLE);
-                            native.restore_rendering();
-                            decoder.present_with(surface, extent, || {
-                                native.before_present(crate::event_log::enabled())
-                            })
-                        },
-                        |err, surface, native| {
-                            recover_surface(
-                                err,
-                                surface,
-                                &instance,
-                                native,
-                                (&context.adapter, &context.device),
-                                video.hdr,
-                                &config,
-                            )
-                        },
-                    )?;
+                        }
+                        Ok(shown)
+                    },
+                    |err, surface, native| {
+                        recover_surface(
+                            err,
+                            surface,
+                            &instance,
+                            native,
+                            (&context.adapter, &context.device),
+                            video.hdr,
+                            &config,
+                        )
+                    },
+                );
+                let advanced = decode_step(&window, generation, "submit", advance)?;
+                surface = presentation_result?;
+                if advanced.is_none() {
+                    overlap.rejected += 1;
+                    overlap.selected = false;
+                    reset_after_rejection(&mut decoder, &native, &window, &socket, sample).await?;
+                    continue;
                 }
             }
             let scheduled = (!busy && deadline < sample).then(Instant::now);
+            let pump_at = (scheduled.is_none() && crate::event_log::enabled()).then(Instant::now);
             wait_for_event(&native, &window, &socket, busy, deadline)
                 .await
                 .inspect_err(|e| render_error("wayland_read", e))?;
+            queue_times.pump = pump_at.map(|at| (at, Instant::now()));
             if let Some(wait) = scheduled {
-                stats.display.local_timing.audio_wait.record(wait.elapsed());
+                let woke = Instant::now();
+                queue_times.sleep = Some((wait, woke));
+                stats
+                    .display
+                    .local_timing
+                    .audio_wait
+                    .record(woke.duration_since(wait));
             }
         }
         Ok(())

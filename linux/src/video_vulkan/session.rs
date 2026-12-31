@@ -1,3 +1,4 @@
+use super::timings::{Stamp, Timings};
 use super::{device::Context, direct::Stage, parameters};
 use anyhow::{Context as _, Result, ensure};
 use ash::vk::{self, native as n};
@@ -55,7 +56,7 @@ fn mixed_completed_slots_preserve_fatal_status() {
     }
 }
 const WAIT_NS: u64 = 100_000_000;
-const MAX_INPUT: u64 = crate::video_output::MAX_BYTES as u64;
+pub(super) const MAX_INPUT: u64 = crate::video_output::MAX_BYTES as u64;
 
 pub struct Session {
     resources: Option<Box<Resources>>,
@@ -96,11 +97,14 @@ struct Resources {
     jobs: Vec<Submission>,
     active: usize,
     completed: u64,
+    timings: Timings,
     residence: crate::video_output::Timing,
     pool: vk::CommandPool,
 }
 
 struct Submission {
+    stamp: Stamp,
+    mapping: Option<super::submission::Mapping>,
     buffer: vk::Buffer,
     buffer_memory: vk::DeviceMemory,
     command: vk::CommandBuffer,
@@ -152,6 +156,7 @@ impl Resources {
             jobs: Vec::new(),
             active: 0,
             completed: 0,
+            timings: Timings::default(),
             residence: Default::default(),
             pool: vk::CommandPool::null(),
         })
@@ -197,6 +202,14 @@ impl Resources {
                     continue;
                 }
             }
+            unsafe {
+                job.stamp.completed(
+                    &self.context.raw,
+                    self.context.timestamp_bits,
+                    self.context.timestamp_period,
+                    &mut self.timings,
+                );
+            }
             // Observed submit-to-fence time includes polling delay; it is not GPU execution time.
             self.residence.record(job.started.elapsed());
             job.pending = false;
@@ -223,7 +236,11 @@ impl Drop for Resources {
         // Only destroyed after all decode and graphics submissions completed.
         unsafe {
             let raw = &self.context.raw;
-            for job in &self.jobs {
+            for job in &mut self.jobs {
+                if job.mapping.take().is_some() {
+                    raw.unmap_memory(job.buffer_memory);
+                }
+                raw.destroy_query_pool(job.stamp.pool, None);
                 raw.destroy_fence(job.fence, None);
                 raw.destroy_query_pool(job.query, None);
                 raw.destroy_buffer(job.buffer, None);
@@ -301,6 +318,7 @@ impl Session {
             .filter(|j| j.pending)
             .min_by_key(|j| j.started)
         {
+            let start = Timings::start();
             // SAFETY: this session owns the submitted fence, device and command pool
             // until reap has observed completion. No concurrent reset is possible.
             unsafe {
@@ -308,6 +326,9 @@ impl Session {
                     .context
                     .raw
                     .wait_for_fences(&[job.fence], true, WAIT_NS)?;
+            }
+            if let Some(at) = start {
+                resources.timings.waited(at.elapsed());
             }
             resources.reap(false)?;
         }
@@ -318,6 +339,13 @@ impl Session {
             .as_mut()
             .context("Video session closed")?
             .wait()
+    }
+    pub fn timings(&self) -> Option<serde_json::Value> {
+        let r = self.resources.as_ref()?;
+        Some(
+            r.timings
+                .report(r.jobs.iter().any(|j| j.stamp.pool != vk::QueryPool::null())),
+        )
     }
     pub fn residence(&self) -> Option<&crate::video_output::Timing> {
         self.resources.as_ref().map(|r| &r.residence)
@@ -644,20 +672,20 @@ impl Session {
                 pixel,
                 vk::ImageUsageFlags::VIDEO_DECODE_DST_KHR,
             )?;
-            resources.surfaces.distinct = true;
+            // The output layout is selected separately from the reference layout.
             self.direct = Some(pool);
             // Fence completion in the existing single-job path precedes external ownership.
             self.sync = None;
         }
         let profiles = [profile];
-        unsafe {
-            crate::video_profile::validate_formats(
-                &video,
-                context.physical,
-                &profile,
-                resources.surfaces,
-            )?
-        };
+        resources.surfaces = crate::video_profile::select_formats(
+            &video,
+            context.physical,
+            &profile,
+            resources.surfaces,
+            decode_caps.flags,
+            direct,
+        )?;
         let graphics_family = unsafe { context.device.as_hal::<wgpu::hal::api::Vulkan>() }
             .context("Vulkan device unavailable")?
             .queue_family_index();
@@ -833,6 +861,11 @@ impl Session {
         };
         for _ in 0..if self.sync.is_some() { 2 } else { 1 } {
             resources.jobs.push(Submission {
+                stamp: Stamp::new(
+                    raw,
+                    context.timestamp_bits != 0 && crate::event_log::enabled(),
+                ),
+                mapping: None,
                 buffer: vk::Buffer::null(),
                 buffer_memory: vk::DeviceMemory::null(),
                 command: vk::CommandBuffer::null(),
@@ -886,6 +919,8 @@ impl Session {
                     0,
                 )?
             };
+            let job = &mut resources.jobs[resources.active];
+            job.mapping = Some(unsafe { super::submission::Mapping::new(raw, job.buffer_memory)? });
             resources.jobs[resources.active].command = unsafe {
                 raw.allocate_command_buffers(
                     &vk::CommandBufferAllocateInfo::default()
@@ -905,6 +940,9 @@ impl Session {
                 "decoded_bit_depth": format.depth(), "decoded_chroma": format.chroma(),
                 "max_encoded_bytes": MAX_INPUT,
                 "gpu_timeline_sync": self.sync.is_some(),
+                "synchronization2": context.sync2.enabled(),
+                "timestamp_valid_bits":context.timestamp_bits,
+                "timestamp_period_ns":context.timestamp_period,
                 "surface_tracking": self.sync.is_some(),
                 "selected_output_lease": true,
                 "submission_slots": resources.jobs.len(),
@@ -1122,12 +1160,13 @@ impl Session {
             .setup_reference_slot(&target_slot)
             .reference_slots(&slots)
             .push_next(&mut codec_info);
-        let used: Vec<_> = references
-            .iter()
-            .map(|r| r.slot)
-            .chain(std::iter::once(job.current.slot))
-            .collect();
-        self.execute(bytes, size, target, &slots, &decode, &used)?;
+        let mut ids = [0; MAX_FRAMES + 1];
+        let used = super::submission::used_slots(
+            &mut ids,
+            references.iter().map(|r| r.slot),
+            job.current.slot,
+        )?;
+        self.execute(bytes, size, target, &slots, &decode, used)?;
         let _ = &mut target_standard;
         Ok(())
     }
@@ -1357,12 +1396,13 @@ impl Session {
             .setup_reference_slot(&target_slot)
             .reference_slots(&slots)
             .push_next(&mut codec);
-        let used: Vec<_> = references
-            .iter()
-            .map(|r| r.slot)
-            .chain(std::iter::once(job.current.slot))
-            .collect();
-        self.execute(bytes, size, target, &slots, &decode, &used)
+        let mut ids = [0; MAX_FRAMES + 1];
+        let used = super::submission::used_slots(
+            &mut ids,
+            references.iter().map(|r| r.slot),
+            job.current.slot,
+        )?;
+        self.execute(bytes, size, target, &slots, &decode, used)
     }
     fn execute(
         &mut self,
@@ -1376,27 +1416,18 @@ impl Session {
         let resources = self.resources.as_mut().context("Video session closed")?;
         let context = resources.context.clone();
         let raw = &context.raw;
-        let mut begin_slots = slots.to_vec();
-        // Bind the destination as an inactive slot before its first decode.
-        begin_slots.push(
-            vk::VideoReferenceSlotInfoKHR::default()
-                .slot_index(-1)
-                .picture_resource(&target),
-        );
+        let mut bindings = [vk::VideoReferenceSlotInfoKHR::default(); MAX_FRAMES + 1];
+        let begin_slots = super::submission::begin_slots(&mut bindings, slots, &target)?;
+        let job = &mut resources.jobs[resources.active];
+        let start = Timings::start();
+        job.mapping
+            .as_mut()
+            .context("Missing Vulkan input mapping")?
+            .write(job.pending, bytes, size)?;
+        if let Some(at) = start {
+            resources.timings.upload.record(at.elapsed());
+        }
         unsafe {
-            let mapped = raw.map_memory(
-                resources.jobs[resources.active].buffer_memory,
-                0,
-                size,
-                vk::MemoryMapFlags::empty(),
-            )?;
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), mapped.cast(), bytes.len());
-            std::ptr::write_bytes(
-                mapped.cast::<u8>().add(bytes.len()),
-                0,
-                size as usize - bytes.len(),
-            );
-            raw.unmap_memory(resources.jobs[resources.active].buffer_memory);
             raw.reset_command_buffer(
                 resources.jobs[resources.active].command,
                 vk::CommandBufferResetFlags::empty(),
@@ -1406,69 +1437,30 @@ impl Session {
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
-            let range = vk::ImageSubresourceRange::default()
-                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                .level_count(1)
-                .layer_count(1);
-            let mut barriers: Vec<_> = used
-                .iter()
-                .map(|slot| {
-                    vk::ImageMemoryBarrier::default()
-                        .image(resources.images[*slot].image)
-                        .subresource_range(range.base_array_layer(if resources.surfaces.layered {
-                            *slot as u32
-                        } else {
-                            0
-                        }))
-                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                        .old_layout(if resources.surfaces.distinct {
-                            if resources.reference_initialized[*slot] {
-                                vk::ImageLayout::VIDEO_DECODE_DPB_KHR
-                            } else {
-                                vk::ImageLayout::UNDEFINED
-                            }
-                        } else if self.full_chroma && !resources.reference_initialized[*slot] {
-                            vk::ImageLayout::UNDEFINED
-                        } else {
-                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                        })
-                        .new_layout(vk::ImageLayout::VIDEO_DECODE_DPB_KHR)
-                        .src_access_mask(
-                            if resources.surfaces.distinct
-                                && !resources.reference_initialized[*slot]
-                            {
-                                vk::AccessFlags::empty()
-                            } else {
-                                vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE
-                            },
-                        )
-                        .dst_access_mask(
-                            vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE,
-                        )
-                })
-                .collect();
-            if resources.surfaces.distinct {
-                let direct_slot = resources.direct_slot;
-                let slot = direct_slot.unwrap_or(*used.last().context("Missing output slot")?);
-                barriers.push(
+            let mut storage = [vk::ImageMemoryBarrier::default(); MAX_FRAMES + 2];
+            let barriers = prepare_barriers(
+                &mut storage,
+                resources.surfaces,
+                used,
+                &resources.reference_initialized,
+                self.full_chroma,
+                |slot| resources.images[slot].image,
+                |target| {
+                    let slot = resources.direct_slot.unwrap_or(target);
                     output_acquire(
                         self.direct.as_ref().map(|p| p.initialized[slot]),
                         context.decode_family,
                         self.full_chroma && !resources.reference_initialized[slot],
                     )
                     .image(resources.outputs[slot].image)
-                    .subresource_range(range),
-                );
-            }
-            raw.cmd_pipeline_barrier(
-                resources.jobs[resources.active].command,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &barriers,
+                },
+            )?;
+            // Timestamp one submission per 32, outside the video coding scope.
+            let job = &mut resources.jobs[resources.active];
+            job.stamp.begin(
+                raw,
+                job.command,
+                start.is_some() && resources.timings.upload.count % 32 == 1,
             );
             if resources.jobs[resources.active].query != vk::QueryPool::null() {
                 raw.cmd_reset_query_pool(
@@ -1478,12 +1470,16 @@ impl Session {
                     1,
                 );
             }
+            let job = &mut resources.jobs[resources.active];
+            job.stamp.before_barriers(raw, job.command);
+            context.sync2.barrier(raw, job.command, barriers);
+            job.stamp.decode(raw, job.command);
             context.video.cmd_begin_video_coding(
                 resources.jobs[resources.active].command,
                 &vk::VideoBeginCodingInfoKHR::default()
                     .video_session(resources.session)
                     .video_session_parameters(resources.parameters)
-                    .reference_slots(&begin_slots),
+                    .reference_slots(begin_slots),
             );
             if !self.initialized {
                 context.video.cmd_control_video_coding(
@@ -1514,66 +1510,46 @@ impl Session {
                 resources.jobs[resources.active].command,
                 &Default::default(),
             );
-            let direct = self.direct.is_some();
-            let barriers: Vec<_> = barriers
-                .iter()
-                // Distinct DPB layers stay in decode layout; only the output
-                // is sampled by graphics. Coinciding images retain Intel's path.
-                .filter(|barrier| {
-                    !resources.surfaces.distinct
-                        || barrier.new_layout == vk::ImageLayout::VIDEO_DECODE_DST_KHR
-                })
-                .map(|barrier| output_release(*barrier, direct.then_some(context.decode_family)))
-                .collect();
-            raw.cmd_pipeline_barrier(
-                resources.jobs[resources.active].command,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                &barriers,
+            let job = &resources.jobs[resources.active];
+            job.stamp.end(raw, job.command);
+            let release = release_barriers(
+                barriers,
+                resources.surfaces.distinct,
+                self.direct.as_ref().map(|_| context.decode_family),
             );
+            context
+                .sync2
+                .barrier(raw, resources.jobs[resources.active].command, release);
             raw.end_command_buffer(resources.jobs[resources.active].command)?;
             raw.reset_fences(&[resources.jobs[resources.active].fence])?;
-            let commands = [resources.jobs[resources.active].command];
-            let waits = self.sync.as_ref().map(|sync| [sync.graphics]);
-            let signals = self.sync.as_ref().map(|sync| [sync.decode]);
             let output_used = if resources.surfaces.distinct {
                 &used[used.len() - 1..]
             } else {
                 used
             };
-            let wait_values = self
-                .sync
-                .as_ref()
-                .map(|sync| [sync.graphics_value(output_used)]);
-            let signal_values = self.sync.as_ref().map(|sync| [sync.next_decode()]);
-            let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
-            let mut timeline = vk::TimelineSemaphoreSubmitInfo::default();
-            let mut submit = vk::SubmitInfo::default().command_buffers(&commands);
-            if let (Some(waits), Some(signals), Some(wv), Some(sv)) =
-                (&waits, &signals, &wait_values, &signal_values)
-            {
-                timeline = timeline
-                    .wait_semaphore_values(wv)
-                    .signal_semaphore_values(sv);
-                submit = submit
-                    .wait_semaphores(waits)
-                    .wait_dst_stage_mask(&stages)
-                    .signal_semaphores(signals)
-                    .push_next(&mut timeline);
-            }
-            raw.queue_submit(
+            let dependency = self.sync.as_ref().map(|sync| super::sync2::Dependency {
+                graphics: sync.graphics,
+                ready: sync.graphics_value(output_used),
+                decode: sync.decode,
+                next: sync.next_decode(),
+            });
+            let submitted = start.map(|_| std::time::Instant::now());
+            let job = &resources.jobs[resources.active];
+            context.sync2.submit(
+                raw,
                 context.decode_queue,
-                &[submit],
-                resources.jobs[resources.active].fence,
+                job.command,
+                job.fence,
+                dependency.as_ref(),
             )?;
+            if let Some(at) = submitted {
+                resources.timings.submit.record(at.elapsed());
+            }
             for &slot in used {
                 resources.reference_initialized[slot] = true;
             }
-            if let (Some(sync), Some(values)) = (&self.sync, signal_values) {
-                sync.submitted(values[0]);
+            if let (Some(sync), Some(d)) = (&self.sync, dependency) {
+                sync.submitted(d.next);
             }
             resources.jobs[resources.active].started = std::time::Instant::now();
             resources.jobs[resources.active].pending = true;
@@ -1600,6 +1576,186 @@ enum Sequence<'a> {
         &'a lowlat_decode::hevc::sps::Sps,
         &'a super::hevc_parameters::Header,
     ),
+}
+
+fn prepare_barriers<'a>(
+    storage: &'a mut [vk::ImageMemoryBarrier<'static>; MAX_FRAMES + 2],
+    layout: crate::video_profile::Surfaces,
+    used: &[usize],
+    initialized: &[bool; MAX_FRAMES],
+    full_chroma: bool,
+    image: impl Fn(usize) -> vk::Image,
+    output: impl FnOnce(usize) -> vk::ImageMemoryBarrier<'static>,
+) -> Result<&'a mut [vk::ImageMemoryBarrier<'static>]> {
+    let target = *used.last().context("Missing output slot")?;
+    ensure!(used.len() <= MAX_FRAMES + 1, "Invalid Vulkan surface count");
+    let range = vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .level_count(1)
+        .layer_count(1);
+    let count = used.len() + usize::from(layout.distinct);
+    let barriers = &mut storage[..count];
+    for (dst, &slot) in barriers.iter_mut().zip(used) {
+        let ready = *initialized
+            .get(slot)
+            .context("Invalid Vulkan reference slot")?;
+        *dst = reference_barrier(layout, slot, ready, full_chroma, range).image(image(slot));
+    }
+    if layout.distinct {
+        barriers[used.len()] = output(target).subresource_range(range);
+    }
+    Ok(barriers)
+}
+
+// A distinct output is always last. Internal reference images stay in DPB layout.
+fn release_barriers<'a>(
+    barriers: &'a mut [vk::ImageMemoryBarrier<'static>],
+    distinct: bool,
+    family: Option<u32>,
+) -> &'a mut [vk::ImageMemoryBarrier<'static>] {
+    let start = if distinct {
+        barriers.len().saturating_sub(1)
+    } else {
+        0
+    };
+    let release = &mut barriers[start..];
+    for barrier in release.iter_mut() {
+        *barrier = output_release(*barrier, family);
+    }
+    release
+}
+
+#[test]
+fn submission_releases_only_display_images_and_rejects_bad_slots() {
+    use crate::video_profile::Surfaces;
+    use ash::vk::Handle;
+    let mut storage = [vk::ImageMemoryBarrier::default(); MAX_FRAMES + 2];
+    let initialized = [true; MAX_FRAMES];
+    let image = |slot: usize| vk::Image::from_raw(slot as u64 + 1);
+    for distinct in [true, false] {
+        let layout = Surfaces {
+            distinct,
+            layered: true,
+        };
+        for bad in [&[][..], &[MAX_FRAMES][..], &[0; MAX_FRAMES + 2][..]] {
+            assert!(
+                prepare_barriers(
+                    &mut storage,
+                    layout,
+                    bad,
+                    &initialized,
+                    false,
+                    image,
+                    |_| panic!()
+                )
+                .is_err()
+            );
+        }
+        for family in [None, Some(3)] {
+            if family.is_some() && !distinct {
+                continue;
+            }
+            let used = [2, 0, 1];
+            let b = prepare_barriers(
+                &mut storage,
+                layout,
+                &used,
+                &initialized,
+                false,
+                image,
+                |target| {
+                    assert!(distinct);
+                    assert_eq!(target, 1);
+                    output_acquire(family.map(|_| true), 3, false).image(image(9))
+                },
+            )
+            .unwrap();
+            assert_eq!(b.len(), 3 + usize::from(distinct));
+            for (barrier, &slot) in b.iter().zip(&used) {
+                assert!(barrier.image == image(slot));
+                assert_eq!(barrier.subresource_range.base_array_layer, slot as u32);
+            }
+            let released = release_barriers(b, distinct, family);
+            assert_eq!(released.len(), if distinct { 1 } else { 3 });
+            assert!(released[0].image == image(if distinct { 9 } else { 2 }));
+            for item in released {
+                assert_eq!(item.subresource_range.layer_count, 1);
+                if family.is_some() {
+                    assert!(item.new_layout == vk::ImageLayout::GENERAL);
+                    assert_eq!(item.dst_queue_family_index, vk::QUEUE_FAMILY_FOREIGN_EXT);
+                } else {
+                    assert!(item.new_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                }
+            }
+            if distinct {
+                assert!(
+                    storage[..used.len()]
+                        .iter()
+                        .all(|v| v.new_layout == vk::ImageLayout::VIDEO_DECODE_DPB_KHR)
+                );
+            }
+        }
+    }
+}
+
+fn reference_barrier(
+    layout: crate::video_profile::Surfaces,
+    slot: usize,
+    initialized: bool,
+    full_chroma: bool,
+    range: vk::ImageSubresourceRange,
+) -> vk::ImageMemoryBarrier<'static> {
+    let access = vk::AccessFlags::MEMORY_READ | vk::AccessFlags::MEMORY_WRITE;
+    let old = if layout.distinct && initialized {
+        vk::ImageLayout::VIDEO_DECODE_DPB_KHR
+    } else if (layout.distinct || full_chroma) && !initialized {
+        vk::ImageLayout::UNDEFINED
+    } else {
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+    };
+    vk::ImageMemoryBarrier::default()
+        .subresource_range(range.base_array_layer(if layout.layered { slot as u32 } else { 0 }))
+        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+        .old_layout(old)
+        .new_layout(vk::ImageLayout::VIDEO_DECODE_DPB_KHR)
+        .src_access_mask(if layout.distinct && !initialized {
+            vk::AccessFlags::empty()
+        } else {
+            access
+        })
+        .dst_access_mask(access)
+}
+
+#[test]
+fn reference_layout_tracks_first_use_and_retained_layers() {
+    for distinct in [false, true] {
+        for layered in [false, true] {
+            for full in [false, true] {
+                for initialized in [false, true] {
+                    let b = reference_barrier(
+                        crate::video_profile::Surfaces { distinct, layered },
+                        3,
+                        initialized,
+                        full,
+                        Default::default(),
+                    );
+                    assert_eq!(
+                        b.subresource_range.base_array_layer,
+                        if layered { 3 } else { 0 }
+                    );
+                    assert_eq!(b.src_access_mask.is_empty(), distinct && !initialized);
+                    assert!(b.new_layout == vk::ImageLayout::VIDEO_DECODE_DPB_KHR);
+                    let expected = match (distinct, initialized, full) {
+                        (true, true, _) => vk::ImageLayout::VIDEO_DECODE_DPB_KHR,
+                        (true, false, _) | (false, false, true) => vk::ImageLayout::UNDEFINED,
+                        _ => vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    };
+                    assert!(b.old_layout == expected);
+                }
+            }
+        }
+    }
 }
 
 fn output_acquire(

@@ -840,6 +840,20 @@ impl Queue {
         self.pop_for_display(false)
     }
 
+    /// Only an ordinary picture can run between drawing and presentation.
+    /// Setup, recovery and stream changes stay on the normal submission path.
+    #[cfg(target_os = "linux")]
+    pub fn overlap_candidate(&self, generation: u64) -> bool {
+        !self.stopped
+            && self.reset_generation == generation
+            && self.report.failure_stage.is_none()
+            && !self.report.waiting_for_idr
+            && self
+                .frames
+                .front()
+                .is_some_and(|f| f.picture && !f.idr && !f.parameters)
+    }
+
     /// Use the same timestamp for the wakeup decision and queue accounting.
     #[cfg(any(target_os = "linux", test))]
     pub fn pop_scheduled(
