@@ -100,6 +100,7 @@ pub struct Context {
     pub timestamp_period: f32,
     pub decode_status: bool,
     pub timeline_sync: bool,
+    pub(super) sync2: super::sync2::Path,
     pub decode_queue: vk::Queue,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
@@ -641,21 +642,37 @@ unsafe fn create_on(
                 .queue_priorities(&priorities),
         );
     }
-    let names: Vec<_> = required.iter().map(|name| name.as_ptr()).collect();
+    use super::sync2::Api;
+    let properties = unsafe { raw_instance.get_physical_device_properties(physical) };
+    let candidate = Api::select(
+        hal_instance.shared_instance().instance_api_version(),
+        properties.api_version,
+        available(ash::khr::synchronization2::NAME),
+    );
+    let mut sync_features = vk::PhysicalDeviceSynchronization2Features::default();
     // HAL enables this feature when supported (also used for its own fences).
     // Preserve the synchronous path on devices without timeline semaphores.
     let mut timeline = vk::PhysicalDeviceTimelineSemaphoreFeatures::default();
     let mut queried = vk::PhysicalDeviceFeatures2::default().push_next(&mut timeline);
+    if candidate != Api::Legacy {
+        queried = queried.push_next(&mut sync_features);
+    }
     unsafe { raw_instance.get_physical_device_features2(physical, &mut queried) };
-    let properties = unsafe { raw_instance.get_physical_device_properties(physical) };
+    let api = candidate.enable(sync_features.synchronization2 != 0, &mut required);
+    let names: Vec<_> = required.iter().map(|name| name.as_ptr()).collect();
     let timeline_sync =
         properties.api_version >= vk::API_VERSION_1_2 && timeline.timeline_semaphore != 0;
     let mut physical_features = hal_adapter.physical_device_features(&required, features);
-    let info = physical_features.add_to_device_create(
+    let mut info = physical_features.add_to_device_create(
         vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
             .enabled_extension_names(&names),
     );
+    // The pinned HAL does not chain Vulkan13 or Synchronization2 itself.
+    let mut enable = vk::PhysicalDeviceSynchronization2Features::default().synchronization2(true);
+    if api != Api::Legacy {
+        info = info.push_next(&mut enable);
+    }
     let raw = unsafe { raw_instance.create_device(physical, &info, None)? };
     let memory = wgpu::MemoryHints::MemoryUsage;
     let opened = match unsafe {
@@ -700,6 +717,7 @@ unsafe fn create_on(
         hevc10,
         formats,
         timeline_sync,
+        sync2: super::sync2::Path::new(api, raw_instance, &raw),
         timestamp_bits: families[decode_family as usize].timestamp_valid_bits,
         timestamp_period: properties.limits.timestamp_period,
         decode_status: statuses[decode_family as usize].query_result_status_support != 0,

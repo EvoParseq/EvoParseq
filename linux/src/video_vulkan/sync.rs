@@ -84,7 +84,7 @@ impl Sync {
         hal.add_wait_semaphore(
             self.decode,
             Some(ready),
-            vk::PipelineStageFlags::ALL_COMMANDS,
+            self.context.sync2.graphics_stage(),
         );
         hal.add_signal_semaphore(self.graphics, Some(value));
     }

@@ -318,6 +318,7 @@ impl Session {
             .filter(|j| j.pending)
             .min_by_key(|j| j.started)
         {
+            let start = Timings::start();
             // SAFETY: this session owns the submitted fence, device and command pool
             // until reap has observed completion. No concurrent reset is possible.
             unsafe {
@@ -325,6 +326,9 @@ impl Session {
                     .context
                     .raw
                     .wait_for_fences(&[job.fence], true, WAIT_NS)?;
+            }
+            if let Some(at) = start {
+                resources.timings.waited(at.elapsed());
             }
             resources.reap(false)?;
         }
@@ -936,6 +940,9 @@ impl Session {
                 "decoded_bit_depth": format.depth(), "decoded_chroma": format.chroma(),
                 "max_encoded_bytes": MAX_INPUT,
                 "gpu_timeline_sync": self.sync.is_some(),
+                "synchronization2": context.sync2.enabled(),
+                "timestamp_valid_bits":context.timestamp_bits,
+                "timestamp_period_ns":context.timestamp_period,
                 "surface_tracking": self.sync.is_some(),
                 "selected_output_lease": true,
                 "submission_slots": resources.jobs.len(),
@@ -1448,15 +1455,14 @@ impl Session {
                     .image(resources.outputs[slot].image)
                 },
             )?;
-            raw.cmd_pipeline_barrier(
-                resources.jobs[resources.active].command,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                barriers,
+            // Timestamp one submission per 32, outside the video coding scope.
+            let job = &mut resources.jobs[resources.active];
+            job.stamp.begin(
+                raw,
+                job.command,
+                start.is_some() && resources.timings.upload.count % 32 == 1,
             );
+            context.sync2.barrier(raw, job.command, barriers);
             if resources.jobs[resources.active].query != vk::QueryPool::null() {
                 raw.cmd_reset_query_pool(
                     resources.jobs[resources.active].command,
@@ -1465,13 +1471,8 @@ impl Session {
                     1,
                 );
             }
-            // Timestamp one submission per 32, outside the video coding scope.
             let job = &mut resources.jobs[resources.active];
-            job.stamp.begin(
-                raw,
-                job.command,
-                start.is_some() && resources.timings.upload.count % 32 == 1,
-            );
+            job.stamp.decode(raw, job.command);
             context.video.cmd_begin_video_coding(
                 resources.jobs[resources.active].command,
                 &vk::VideoBeginCodingInfoKHR::default()
@@ -1515,50 +1516,30 @@ impl Session {
                 resources.surfaces.distinct,
                 self.direct.as_ref().map(|_| context.decode_family),
             );
-            raw.cmd_pipeline_barrier(
-                resources.jobs[resources.active].command,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::PipelineStageFlags::ALL_COMMANDS,
-                vk::DependencyFlags::empty(),
-                &[],
-                &[],
-                release,
-            );
+            context
+                .sync2
+                .barrier(raw, resources.jobs[resources.active].command, release);
             raw.end_command_buffer(resources.jobs[resources.active].command)?;
             raw.reset_fences(&[resources.jobs[resources.active].fence])?;
-            let commands = [resources.jobs[resources.active].command];
-            let waits = self.sync.as_ref().map(|sync| [sync.graphics]);
-            let signals = self.sync.as_ref().map(|sync| [sync.decode]);
             let output_used = if resources.surfaces.distinct {
                 &used[used.len() - 1..]
             } else {
                 used
             };
-            let wait_values = self
-                .sync
-                .as_ref()
-                .map(|sync| [sync.graphics_value(output_used)]);
-            let signal_values = self.sync.as_ref().map(|sync| [sync.next_decode()]);
-            let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
-            let mut timeline = vk::TimelineSemaphoreSubmitInfo::default();
-            let mut submit = vk::SubmitInfo::default().command_buffers(&commands);
-            if let (Some(waits), Some(signals), Some(wv), Some(sv)) =
-                (&waits, &signals, &wait_values, &signal_values)
-            {
-                timeline = timeline
-                    .wait_semaphore_values(wv)
-                    .signal_semaphore_values(sv);
-                submit = submit
-                    .wait_semaphores(waits)
-                    .wait_dst_stage_mask(&stages)
-                    .signal_semaphores(signals)
-                    .push_next(&mut timeline);
-            }
+            let dependency = self.sync.as_ref().map(|sync| super::sync2::Dependency {
+                graphics: sync.graphics,
+                ready: sync.graphics_value(output_used),
+                decode: sync.decode,
+                next: sync.next_decode(),
+            });
             let submitted = start.map(|_| std::time::Instant::now());
-            raw.queue_submit(
+            let job = &resources.jobs[resources.active];
+            context.sync2.submit(
+                raw,
                 context.decode_queue,
-                &[submit],
-                resources.jobs[resources.active].fence,
+                job.command,
+                job.fence,
+                dependency.as_ref(),
             )?;
             if let Some(at) = submitted {
                 resources.timings.submit.record(at.elapsed());
@@ -1566,8 +1547,8 @@ impl Session {
             for &slot in used {
                 resources.reference_initialized[slot] = true;
             }
-            if let (Some(sync), Some(values)) = (&self.sync, signal_values) {
-                sync.submitted(values[0]);
+            if let (Some(sync), Some(d)) = (&self.sync, dependency) {
+                sync.submitted(d.next);
             }
             resources.jobs[resources.active].started = std::time::Instant::now();
             resources.jobs[resources.active].pending = true;

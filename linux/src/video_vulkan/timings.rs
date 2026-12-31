@@ -1,4 +1,4 @@
-//! Optional diagnostics. Read two timestamps only after the existing decode
+//! Optional diagnostics. Read three timestamps only after the existing decode
 //! fence retires. No WAIT flag, image mapping, copy command or extra submission.
 use crate::video_output::Timing;
 use ash::vk;
@@ -9,6 +9,9 @@ pub(super) struct Timings {
     pub upload: Timing,
     pub submit: Timing,
     gpu: Timing,
+    preparation: Timing,
+    slot_wait: Timing,
+    invalid_preparation: u64,
     skipped: u64,
     invalid: u64,
 }
@@ -35,6 +38,9 @@ impl Timings {
             "bitstream_upload":summary(&self.upload),
             "queue_submit_cpu":summary(&self.submit),
             "gpu_decode_window":summary(&self.gpu),
+            "gpu_pre_decode_window":summary(&self.preparation),
+            "invalid_pre_decode_samples":self.invalid_preparation,
+            "slot_wait_cpu":summary(&self.slot_wait),
             "timestamp_queries":enabled,
             "unavailable_samples":self.skipped,
             "invalid_samples":self.invalid
@@ -44,7 +50,7 @@ impl Timings {
     // A fenced command cannot take longer than the enclosing CPU interval.
     // Reject ambiguous wraps as well as inconsistent timestamp domains.
     fn bounded(
-        &mut self,
+        invalid: &mut u64,
         bits: u32,
         period: f32,
         data: [u64; 2],
@@ -57,9 +63,31 @@ impl Timings {
                 && d <= enclosing.saturating_add(Duration::from_micros(20))
         });
         if duration.is_none() {
-            self.invalid = self.invalid.saturating_add(1);
+            *invalid = invalid.saturating_add(1);
         }
         duration
+    }
+
+    pub fn waited(&mut self, elapsed: Duration) {
+        self.slot_wait.record(elapsed);
+    }
+
+    // The first interval includes scheduling and barriers, not just semaphore
+    // stalls. Only the matching BOTTOM pair contributes to decode duration.
+    fn sample(&mut self, bits: u32, period: f32, [entry, begin, end]: [u64; 3], wall: Duration) {
+        if let Some(duration) = Self::bounded(
+            &mut self.invalid_preparation,
+            bits,
+            period,
+            [entry, begin],
+            wall,
+        ) {
+            self.preparation.record(duration);
+        }
+        let value = Self::bounded(&mut self.invalid, bits, period, [begin, end], wall);
+        if let Some(d) = value {
+            self.observe(Some(d));
+        }
     }
 
     fn observe(&mut self, value: Option<Duration>) {
@@ -85,7 +113,7 @@ impl Stamp {
         let pool = if enabled {
             let info = vk::QueryPoolCreateInfo::default()
                 .query_type(vk::QueryType::TIMESTAMP)
-                .query_count(2);
+                .query_count(3);
             // Diagnostics must not prevent playback on unsupported drivers.
             unsafe { raw.create_query_pool(&info, None) }.unwrap_or_default()
         } else {
@@ -101,16 +129,23 @@ impl Stamp {
         self.started = (sample && self.pool != vk::QueryPool::null()).then(Instant::now);
         if self.started.is_some() {
             unsafe {
-                raw.cmd_reset_query_pool(cmd, self.pool, 0, 2);
+                raw.cmd_reset_query_pool(cmd, self.pool, 0, 3);
+                raw.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, self.pool, 0);
+            }
+        }
+    }
+    pub unsafe fn decode(&self, raw: &ash::Device, cmd: vk::CommandBuffer) {
+        if self.started.is_some() {
+            unsafe {
                 // Use the same pipeline stage for both timestamps.
-                raw.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.pool, 0);
+                raw.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.pool, 1);
             }
         }
     }
     pub unsafe fn end(&self, raw: &ash::Device, cmd: vk::CommandBuffer) {
         if self.started.is_some() {
             unsafe {
-                raw.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.pool, 1);
+                raw.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.pool, 2);
             }
         }
     }
@@ -124,13 +159,17 @@ impl Stamp {
         let Some(start) = self.started else {
             return;
         };
-        let mut data = [0u64; 2];
-        let value = unsafe {
+        let mut data = [0u64; 3];
+        let wall = start.elapsed();
+        if unsafe {
             raw.get_query_pool_results(self.pool, 0, &mut data, vk::QueryResultFlags::TYPE_64)
         }
-        .ok()
-        .and_then(|_| timings.bounded(bits, period, data, start.elapsed()));
-        timings.observe(value);
+        .is_ok()
+        {
+            timings.sample(bits, period, data, wall);
+        } else {
+            timings.observe(None);
+        }
     }
 }
 
@@ -168,15 +207,30 @@ fn rejects_stale_or_ambiguous_measurements_without_poisoning_averages() {
     let mut t = Timings::default();
     let wall = Duration::from_millis(20);
     for data in [[0, 0], [1, 104_948_549_870], [3, 2], [0, 296_440_442_000]] {
-        assert!(t.bounded(64, 1., data, wall).is_none());
+        assert!(Timings::bounded(&mut t.invalid, 64, 1., data, wall).is_none());
     }
-    assert!(t.bounded(32, 1., [7, 10], Duration::from_secs(5)).is_none());
-    let valid = t.bounded(32, 1., [u64::from(u32::MAX) - 1, 1], wall);
+    assert!(Timings::bounded(&mut t.invalid, 32, 1., [7, 10], Duration::from_secs(5)).is_none());
+    let valid = Timings::bounded(&mut t.invalid, 32, 1., [u64::from(u32::MAX) - 1, 1], wall);
     assert_eq!(valid, Some(Duration::from_nanos(3)));
     t.observe(valid);
     let r = t.report(true);
     assert_eq!(r["invalid_samples"], 5);
     assert_eq!(r["gpu_decode_window"]["count"], 1);
+}
+
+#[test]
+fn broken_entry_does_not_discard_valid_decode_or_poison_waits() {
+    let mut t = Timings::default();
+    t.sample(64, 1., [200, 1, 1001], Duration::from_millis(1));
+    t.sample(64, 1., [1, 5, 104_948_549_870], Duration::from_millis(1));
+    t.waited(Duration::from_millis(1));
+    let report = t.report(true);
+    assert_eq!(report["invalid_pre_decode_samples"], 1);
+    assert_eq!(report["invalid_samples"], 1);
+    assert_eq!(report["gpu_pre_decode_window"]["count"], 1);
+    assert_eq!(report["slot_wait_cpu"]["latest_ms"], 1.);
+    assert_eq!(report["gpu_decode_window"]["count"], 1);
+    assert_eq!(report["unavailable_samples"], 0);
 }
 
 #[cfg(test)]
@@ -196,7 +250,7 @@ mod fixture {
         out: *mut vk::QueryPool,
     ) -> vk::Result {
         let info = unsafe { &*info };
-        if info.query_count != 2 || info.query_type != vk::QueryType::TIMESTAMP {
+        if info.query_count != 3 || info.query_type != vk::QueryType::TIMESTAMP {
             return vk::Result::ERROR_INITIALIZATION_FAILED;
         }
         unsafe { out.write(vk::QueryPool::from_raw(1)) };
@@ -208,7 +262,7 @@ mod fixture {
         first: u32,
         count: u32,
     ) {
-        if first == 0 && count == 2 {
+        if first == 0 && count == 3 {
             CALLS.fetch_or(1, Ordering::Relaxed);
         }
     }
@@ -218,10 +272,13 @@ mod fixture {
         _: vk::QueryPool,
         index: u32,
     ) {
-        if index == 0 && stage == vk::PipelineStageFlags::BOTTOM_OF_PIPE {
-            CALLS.fetch_or(2, Ordering::Relaxed);
+        if index == 0 && stage == vk::PipelineStageFlags::TOP_OF_PIPE {
+            CALLS.fetch_or(16, Ordering::Relaxed);
         }
         if index == 1 && stage == vk::PipelineStageFlags::BOTTOM_OF_PIPE {
+            CALLS.fetch_or(2, Ordering::Relaxed);
+        }
+        if index == 2 && stage == vk::PipelineStageFlags::BOTTOM_OF_PIPE {
             CALLS.fetch_or(4, Ordering::Relaxed);
         }
     }
@@ -236,14 +293,14 @@ mod fixture {
         flags: vk::QueryResultFlags,
     ) -> vk::Result {
         if first != 0
-            || count != 2
-            || size != 16
+            || count != 3
+            || size != 24
             || stride != 8
             || flags != vk::QueryResultFlags::TYPE_64
         {
             return vk::Result::NOT_READY;
         }
-        unsafe { data.cast::<[u64; 2]>().write([3, 1_000_003]) };
+        unsafe { data.cast::<[u64; 3]>().write([1, 3, 1_000_003]) };
         CALLS.fetch_or(8, Ordering::Relaxed);
         vk::Result::SUCCESS
     }
@@ -278,15 +335,17 @@ mod fixture {
             let mut query = Stamp::new(&raw, enabled);
             unsafe {
                 query.begin(&raw, cmd, sample);
+                query.decode(&raw, cmd);
                 query.end(&raw, cmd);
                 query.started = query.started.map(|at| at - Duration::from_millis(5));
                 query.completed(&raw, 64, 1., &mut timings);
             }
             assert_eq!(
                 CALLS.load(Ordering::Relaxed),
-                if enabled && sample { 15 } else { 0 }
+                if enabled && sample { 31 } else { 0 }
             );
         }
+        assert_eq!(timings.preparation.count, 1);
         assert_eq!(timings.gpu.count, 1);
         assert_eq!(timings.gpu.latest_ms, 1.);
     }
