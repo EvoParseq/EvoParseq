@@ -10,6 +10,7 @@ pub(super) struct Timings {
     pub submit: Timing,
     gpu: Timing,
     skipped: u64,
+    invalid: u64,
 }
 
 fn elapsed_ns(bits: u32, period: f32, [begin, end]: [u64; 2]) -> Option<Duration> {
@@ -35,8 +36,30 @@ impl Timings {
             "queue_submit_cpu":summary(&self.submit),
             "gpu_decode_window":summary(&self.gpu),
             "timestamp_queries":enabled,
-            "unavailable_samples":self.skipped
+            "unavailable_samples":self.skipped,
+            "invalid_samples":self.invalid
         })
+    }
+
+    // A fenced command cannot take longer than the enclosing CPU interval.
+    // Reject ambiguous wraps as well as inconsistent timestamp domains.
+    fn bounded(
+        &mut self,
+        bits: u32,
+        period: f32,
+        data: [u64; 2],
+        enclosing: Duration,
+    ) -> Option<Duration> {
+        let duration = elapsed_ns(bits, period, data).filter(|&d| {
+            let wrap_ns = (1_u128 << bits) as f64 * f64::from(period);
+            !d.is_zero()
+                && (enclosing.as_nanos() as f64) < wrap_ns
+                && d <= enclosing.saturating_add(Duration::from_micros(20))
+        });
+        if duration.is_none() {
+            self.invalid = self.invalid.saturating_add(1);
+        }
+        duration
     }
 
     fn observe(&mut self, value: Option<Duration>) {
@@ -54,7 +77,7 @@ impl Timings {
 
 pub(super) struct Stamp {
     pub pool: vk::QueryPool,
-    sampled: bool,
+    started: Option<Instant>,
 }
 
 impl Stamp {
@@ -70,21 +93,22 @@ impl Stamp {
         };
         Self {
             pool,
-            sampled: false,
+            started: None,
         }
     }
 
     pub unsafe fn begin(&mut self, raw: &ash::Device, cmd: vk::CommandBuffer, sample: bool) {
-        self.sampled = sample && self.pool != vk::QueryPool::null();
-        if self.sampled {
+        self.started = (sample && self.pool != vk::QueryPool::null()).then(Instant::now);
+        if self.started.is_some() {
             unsafe {
                 raw.cmd_reset_query_pool(cmd, self.pool, 0, 2);
-                raw.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, self.pool, 0);
+                // Use the same pipeline stage for both timestamps.
+                raw.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.pool, 0);
             }
         }
     }
     pub unsafe fn end(&self, raw: &ash::Device, cmd: vk::CommandBuffer) {
-        if self.sampled {
+        if self.started.is_some() {
             unsafe {
                 raw.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, self.pool, 1);
             }
@@ -97,15 +121,15 @@ impl Stamp {
         period: f32,
         timings: &mut Timings,
     ) {
-        if !self.sampled {
+        let Some(start) = self.started else {
             return;
-        }
+        };
         let mut data = [0u64; 2];
         let value = unsafe {
             raw.get_query_pool_results(self.pool, 0, &mut data, vk::QueryResultFlags::TYPE_64)
         }
         .ok()
-        .and_then(|_| elapsed_ns(bits, period, data));
+        .and_then(|_| timings.bounded(bits, period, data, start.elapsed()));
         timings.observe(value);
     }
 }
@@ -137,6 +161,22 @@ fn timestamps_respect_valid_bits_and_never_report_missing_as_zero() {
     assert_eq!(report["gpu_decode_window"]["peak_ms"], 4.);
     assert_eq!(report["bitstream_upload"]["latest_ms"], 0.5);
     assert!(report["queue_submit_cpu"].is_null());
+}
+
+#[test]
+fn rejects_stale_or_ambiguous_measurements_without_poisoning_averages() {
+    let mut t = Timings::default();
+    let wall = Duration::from_millis(20);
+    for data in [[0, 0], [1, 104_948_549_870], [3, 2], [0, 296_440_442_000]] {
+        assert!(t.bounded(64, 1., data, wall).is_none());
+    }
+    assert!(t.bounded(32, 1., [7, 10], Duration::from_secs(5)).is_none());
+    let valid = t.bounded(32, 1., [u64::from(u32::MAX) - 1, 1], wall);
+    assert_eq!(valid, Some(Duration::from_nanos(3)));
+    t.observe(valid);
+    let r = t.report(true);
+    assert_eq!(r["invalid_samples"], 5);
+    assert_eq!(r["gpu_decode_window"]["count"], 1);
 }
 
 #[cfg(test)]
@@ -178,7 +218,7 @@ mod fixture {
         _: vk::QueryPool,
         index: u32,
     ) {
-        if index == 0 && stage == vk::PipelineStageFlags::TOP_OF_PIPE {
+        if index == 0 && stage == vk::PipelineStageFlags::BOTTOM_OF_PIPE {
             CALLS.fetch_or(2, Ordering::Relaxed);
         }
         if index == 1 && stage == vk::PipelineStageFlags::BOTTOM_OF_PIPE {
@@ -239,6 +279,7 @@ mod fixture {
             unsafe {
                 query.begin(&raw, cmd, sample);
                 query.end(&raw, cmd);
+                query.started = query.started.map(|at| at - Duration::from_millis(5));
                 query.completed(&raw, 64, 1., &mut timings);
             }
             assert_eq!(
