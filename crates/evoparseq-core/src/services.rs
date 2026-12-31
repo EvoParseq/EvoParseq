@@ -32,24 +32,28 @@ pub async fn send_status(conn: &DTLSConn, sequence: u32, report: &Stats) -> Resu
         conn,
         Channel::Control,
         sequence,
-        status_tag(report.host_probe),
+        status_tag(report.host_probe, report.fixed_fps),
         &crate::control::status_bytes(report)?,
     )
     .await
 }
 #[cfg(any(feature = "host-capture", test))]
-fn status_tag(probe: Option<bool>) -> u32 {
-    match probe {
-        Some(false) => 0x45505110,
-        Some(true) => 0x45505111,
-        None => 0,
+fn status_tag(probe: Option<bool>, fixed: Option<bool>) -> u32 {
+    // Separate the extended tags from the legacy route and encoder error tags.
+    match fixed {
+        Some(enabled) => {
+            0x45505120 | (u32::from(enabled) << 2) | probe.map_or(0, |v| 1 + u32::from(v))
+        }
+        None => probe.map_or(0, |v| 0x45505110 + u32::from(v)),
     }
 }
-fn status_probe(tag: u32) -> Option<bool> {
+fn status_flags(tag: u32) -> (Option<bool>, Option<bool>) {
     match tag {
-        0x45505110 => Some(false),
-        0x45505111 => Some(true),
-        _ => None,
+        0x45505110 | 0x45505111 => (Some(tag == 0x45505111), None),
+        0x45505120..=0x45505122 | 0x45505124..=0x45505126 => {
+            ((tag & 3 != 0).then_some(tag & 3 == 2), Some(tag & 4 != 0))
+        }
+        _ => (None, None),
     }
 }
 #[test]
@@ -80,10 +84,13 @@ fn encoder_errors_require_a_tagged_control_packet() {
 #[test]
 fn route_metadata_preserves_unknown_legacy_and_future_tags() {
     for value in [None, Some(false), Some(true)] {
-        assert_eq!(status_probe(status_tag(value)), value);
+        for fixed in [None, Some(false), Some(true)] {
+            assert_eq!(status_flags(status_tag(value, fixed)), (value, fixed));
+        }
     }
-    assert_eq!(status_probe(0), None);
-    assert_eq!(status_probe(u32::MAX), None);
+    for tag in [0, u32::MAX, ENCODER_ISSUE, 0x45505123, 0x45505127] {
+        assert_eq!(status_flags(tag), (None, None));
+    }
 }
 async fn send_tagged(
     conn: &DTLSConn,
@@ -193,7 +200,8 @@ pub async fn controls(conn: &DTLSConn, panel: Option<Arc<Panel>>) -> Result<()> 
         };
         pending.set(panel.next());
         pad_first = true;
-        send(conn, Channel::Control, seq, &state.encode()).await?;
+        let bytes = state.encode_cadence(panel.fixed_fps.load(Ordering::Acquire));
+        send(conn, Channel::Control, seq, &bytes).await?;
         seq = seq.wrapping_add(1);
         let revision = panel.cursor_ack.load(Ordering::Acquire);
         if revision != 0 {
@@ -387,6 +395,11 @@ impl Host {
             return Ok(());
         }
         let s = State::decode(bytes)?.allowed(worker.permissions);
+        let fixed = bytes[2] & 0x80 != 0;
+        if worker.meters.fixed_fps.load(Ordering::Acquire) != fixed {
+            worker.set_fixed_fps(fixed);
+            log::info!(target:crate::diagnostics::TARGET,"fixed_fps={fixed}");
+        }
         self.absolute_drag = s.input == crate::control::ABSOLUTE && s.buttons & 1 != 0;
         if self.input_enabled != (s.input != 0) {
             self.input_enabled = s.input != 0;
@@ -588,6 +601,7 @@ impl Host {
         Some((
             seq,
             Stats {
+                fixed_fps: Some(worker.meters.fixed_fps.load(Ordering::Acquire)),
                 pad_protocol: cfg!(feature = "devices")
                     .then_some(worker.permissions.input && self.input_enabled),
                 motors,
@@ -673,7 +687,7 @@ impl Receiver {
             Channel::Control => {
                 if self.last.is_none_or(|seq| newer(h.sequence, seq)) {
                     let mut report: Stats = serde_json::from_slice(payload)?;
-                    report.host_probe = status_probe(h.frame);
+                    (report.host_probe, report.fixed_fps) = status_flags(h.frame);
                     if report.cursor == Some(0) {
                         let state = panel.state();
                         report.hidden_during_drag =
@@ -964,6 +978,30 @@ mod tests {
         fn set_bitrate(&mut self, _: u32) -> Result<()> {
             Ok(())
         }
+    }
+    #[test]
+    fn fixed_cadence_is_negotiated_and_survives_reordering() -> Result<()> {
+        let panel = Panel::default();
+        panel.set_fixed_fps(true);
+        assert!(!panel.fixed_fps.load(Ordering::Acquire));
+        *panel.stats.lock().unwrap() = Some(Stats {
+            fixed_fps: Some(false),
+            ..Default::default()
+        });
+        panel.set_fixed_fps(true);
+        assert!(panel.fixed_fps.load(Ordering::Acquire));
+        let mut host = Host::default();
+        let worker = Worker::spawn(|| -> Result<NoFrames> { anyhow::bail!("synthetic") });
+        let (tx, _) = tokio::sync::mpsc::channel(1);
+        let state = State::default();
+        let bytes = state.encode_cadence(true);
+        assert_eq!(State::decode(&bytes)?, state);
+        host.apply(&worker, 2, &bytes, &tx)?;
+        host.apply(&worker, 1, &state.encode(), &tx)?;
+        assert!(worker.meters.fixed_fps.load(Ordering::Acquire));
+        host.apply(&worker, 3, &state.encode(), &tx)?;
+        assert!(!worker.meters.fixed_fps.load(Ordering::Acquire));
+        Ok(())
     }
     #[test]
     fn only_a_fresh_configuration_updates_the_requested_rate() -> Result<()> {

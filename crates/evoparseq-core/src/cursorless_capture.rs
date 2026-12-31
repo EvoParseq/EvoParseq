@@ -120,8 +120,10 @@ impl Capture {
         capture.session.StartCapture()?;
         Ok(capture)
     }
-    pub fn next(&self) -> Result<Option<(Frame, ID3D11Texture2D)>> {
-        self.arrived.wait(std::time::Duration::from_millis(100));
+    pub fn next(&self, nonblocking: bool) -> Result<Option<(Frame, ID3D11Texture2D)>> {
+        if !nonblocking {
+            self.arrived.wait(std::time::Duration::from_millis(100));
+        }
         ensure!(
             !self
                 .arrived
