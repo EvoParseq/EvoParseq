@@ -1,3 +1,46 @@
+EvoParseq 1.0.0-pre-alpha.4
+
+Fourth public pre-alpha of the native Windows host and desktop clients
+
+What changed since v1.0.0-pre-alpha.3
+
+You can now spread a remote desktop across up to three virtual displays, share a session without handing over control and choose how the host handles still images. This preview also adds new video and network options for Windows and Linux.
+
+Displays and controls
+
+• Add or remove virtual displays from the session overlay. Each display opens in its own client window. You can drag windows between displays and switch between desktop and game controls.
+• Turn on Spectator mode in the Windows host settings to block remote keyboard, mouse and controller input. The client shows when the host has disabled input.
+• The Windows host supports native XInput for compatible games. Updated Rubylight drivers handle virtual displays and remote input.
+
+Video and presentation
+
+• Enable Fix FPS in the overlay to use the selected maximum FPS as a fixed target. On supported capture paths the host repeats the last image when the desktop is still. Leave it off to avoid sending unnecessary frames.
+• Require Zero copy to present original decoder surfaces without an application-side decoded-frame copy or a separate conversion pass. This option is off by default. If the selected configuration cannot use it, the client explains why and stops the stream.
+• Video settings now check combinations of HDR, 10-bit color, 4:4:4 and Zero copy against the selected video path. Support depends on the codec, hardware, driver and display.
+• Linux can submit the next ready picture for Vulkan decoding while the previous picture is being presented. The Windows host also handles gaps in desktop capture more gracefully.
+
+Connections and diagnostics
+
+• Packet repair and pacing adapt to short bursts of loss. On supported systems you can reduce background Wi-Fi scans during a session.
+• Direct + Tailcat tries a direct connection first and uses Tailcat as the alternative to Cloudflare TURN. DERP and unidentified Tailcat paths are limited to 10 Mbps.
+• Export diagnostic logs from Settings on both desktop clients and the Windows host. Host export requests administrator approval without changing access to the protected log folder.
+
+Installing and updating
+
+1. Keep the host and client on matching versions. If you use pre-alpha.3, check for updates in Settings or download the packages below.
+2. Run the Windows x64 host MSI over the existing installation to preserve keys, pairing, settings and logs. Uninstalling first deletes host data. The installer now checks the Rubylight display and input drivers automatically and installs missing drivers or updates older versions. Windows may require approval.
+3. On Windows, close the client before replacing its files. Extract the client ZIP and run EvoParseq.exe, or download the portable EXE.
+4. On Linux, install the Flatpak on a Wayland desktop with PipeWire, a Secret portal and Vulkan Video support for your codec. For gamepad access, use Flatpak 1.15.6 or newer.
+
+This release uses GPLv3 with an additional permission for GPU drivers. Earlier releases keep their original license terms.
+
+This is a testing release. Keep a second way to access the host while evaluating drivers, HDR and unattended sign-in. The previous stable release remains available.
+
+What’s next
+
+• Further reduce presentation delays on Linux while keeping motion smooth.
+• Continue testing Wi-Fi and unstable connections to reduce short interruptions during play.
+
 EvoParseq 1.0.0-pre-alpha.3
 
 Third public pre-alpha of the native Windows host and desktop clients
