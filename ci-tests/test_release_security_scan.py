@@ -222,12 +222,13 @@ class Fixtures(unittest.TestCase):
         unpack.mkdir()
         self.assertEqual(scan.flatpak_payload(bundle, unpack).read_bytes(), exe.read_bytes())
 
-    def run_release(self, initial, latest=None, client=None, extraction=None, publish=False):
+    def run_release(self, initial, latest=None, client=None, extraction=None, publish=False,
+                    repo="a/b", release_id=1):
         reads = 0
         self.updates = []
         def api(endpoint, method="GET", payload=None):
             nonlocal reads
-            if endpoint == "repos/a/b":
+            if endpoint == f"repos/{repo}":
                 return {"private": False}
             if method == "PATCH":
                 self.assertIn("Existing release notes", payload["body"])
@@ -246,7 +247,36 @@ class Fixtures(unittest.TestCase):
         with patch.object(scan, "github", side_effect=api), patch.object(scan, "download", side_effect=download), \
                 patch.object(scan, "command") as upload, patch.object(scan, "flatpak_payload", side_effect=extraction), \
                 patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(self.root / "summary.md")}):
-            return scan.scan_release("a/b", 1, client, self.root, publish=publish), upload
+            return scan.scan_release(repo, release_id, client, self.root, publish=publish), upload
+
+    def test_pa4_exception_preserves_detection_and_scans_remaining_exe(self):
+        draft = release([asset(scan.PA4_BUNDLE), asset()]) | {
+            "draft": True, "published_at": None, "tag_name": "v1.0.0-pre-alpha.4", "prerelease": True}
+        ms = {"engine_name": "Microsoft", "category": "malicious", "result": "Trojan:Script/Wacatac.B!ml"}
+        results = {str(i): {"category": "undetected"} for i in range(64)} | {"Microsoft": ms}
+        stats = STATS | {"malicious": 1, "undetected": 64, "timeout": 0}
+        client = Mock(scan=Mock(side_effect=[DONE, DONE | {"stats": stats, "results": results}, DONE]))
+        payload = self.root / "payload"
+        payload.write_bytes(b"synthetic")
+        with patch.object(scan, "sha256", side_effect=[scan.PA4_CONTAINER, scan.PA4_ELF, HASH]):
+            result, _ = self.run_release(draft, client=client, extraction=lambda *_: payload,
+                                         publish=True, repo="EvoParseq/EvoParseq", release_id=505648521)
+        self.assertEqual(result, 0)
+        self.assertEqual(client.scan.call_count, 3)
+        self.assertFalse(self.updates[-1]["draft"])
+        self.assertIn("Accepted exception (Microsoft)", self.updates[-1]["body"])
+        report = json.loads((self.root / "security-scan-results/SECURITY-SCAN.json").read_text())
+        row = report["files"][1]
+        self.assertEqual(row["stats"], stats)
+        self.assertEqual(row["accepted_exception"]["result"], ms["result"])
+        invalid = [{"source": row["source"] | {key: "changed"}} for key in row["source"]]
+        invalid += [{"name": "other"}, {"sha256": HASH}, {"status": "error"},
+                    {"stats": stats | {"timeout": 1}}, {"stats": stats | {"suspicious": 1}},
+                    {"results": results | {"other": ms}}, {"results": {"Microsoft": ms}},
+                    {"results": results | {"Microsoft": ms | {"result": "Trojan:Script/Wacatac.C!ml"}}}]
+        for change in invalid:
+            with self.subTest(change=change):
+                self.assertTrue(scan.needs_attention(row | change))
 
     def test_clean_draft_is_published_only_after_completed_scans(self):
         draft = release() | {"draft": True, "published_at": None}
