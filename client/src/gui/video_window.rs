@@ -267,11 +267,12 @@ impl Window {
         *self.controls.lock().unwrap()
     }
     pub fn set_controls(&self, value: crate::session_controls::Controls) {
-        if value.capture != crate::session_controls::Capture::None {
-            self.released_input.lock().unwrap().take();
-        }
-        self.panel.release();
-        *self.controls.lock().unwrap() = value;
+        crate::session_controls::apply_controls(
+            &self.panel,
+            &self.controls,
+            &self.released_input,
+            value,
+        );
         self.refresh_capture();
         self.refresh_overlay();
     }
@@ -883,14 +884,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         }
                         if input == ABSOLUTE {
                             if crate::session_controls::enter_relative(
+                                &window.controls,
+                                &window.released_input,
                                 &window.panel,
                                 &window.automatic_input,
                             ) {
                                 log::info!(target:evoparseq_core::diagnostics::TARGET,"input_toggle source=shortcut mode=relative");
-                                let saved = window.released_input.lock().unwrap().take();
-                                if let Some(capture) = saved {
-                                    window.controls.lock().unwrap().capture = capture;
-                                }
                                 window.cursor_anchor.lock().unwrap().reset();
                                 window.refresh_capture();
                                 window.refresh_overlay();
@@ -906,11 +905,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         if wp == 0x48 {
                             controls.overlay_hidden = !controls.overlay_hidden;
                         } else {
-                            window.automatic_input.store(false, Ordering::Release);
-                            *window.released_input.lock().unwrap() = Some(controls.capture);
-                            window.panel.change(|s| {
-                                crate::session_controls::release_capture(&mut controls, s)
-                            });
+                            crate::session_controls::release_relative(
+                                &window.panel,
+                                &window.automatic_input,
+                                &window.released_input,
+                                &mut controls,
+                            );
                             log::info!(target:evoparseq_core::diagnostics::TARGET,"input_toggle source=shortcut mode=absolute");
                         }
                         window.set_controls(controls);

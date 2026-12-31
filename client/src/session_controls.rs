@@ -124,7 +124,35 @@ pub fn release_capture(controls: &mut Controls, state: &mut evoparseq_core::cont
     }
 }
 #[cfg(any(windows, target_os = "linux"))]
+pub fn apply_controls(
+    panel: &evoparseq_core::control::Panel,
+    controls: &std::sync::Mutex<Controls>,
+    saved: &std::sync::Mutex<Option<Capture>>,
+    value: Controls,
+) {
+    if value.capture != Capture::None {
+        saved.lock().unwrap().take();
+    }
+    panel.release();
+    *controls.lock().unwrap() = value;
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub fn release_relative(
+    panel: &evoparseq_core::control::Panel,
+    automatic: &std::sync::atomic::AtomicBool,
+    saved: &std::sync::Mutex<Option<Capture>>,
+    controls: &mut Controls,
+) {
+    automatic.store(false, std::sync::atomic::Ordering::Release);
+    *saved.lock().unwrap() = Some(controls.capture);
+    panel.change(|s| release_capture(controls, s));
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 pub fn enter_relative(
+    controls: &std::sync::Mutex<Controls>,
+    saved: &std::sync::Mutex<Option<Capture>>,
     panel: &evoparseq_core::control::Panel,
     automatic: &std::sync::atomic::AtomicBool,
 ) -> bool {
@@ -149,6 +177,12 @@ pub fn enter_relative(
             switched = true;
         }
     });
+    if switched {
+        let restore = saved.lock().unwrap().take();
+        if let Some(capture) = restore {
+            controls.lock().unwrap().capture = capture;
+        }
+    }
     switched
 }
 
@@ -203,6 +237,54 @@ pub fn follow_host_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[cfg(any(windows, target_os = "linux"))]
+    fn shortcut_restores_only_authorized_capture_and_preserves_overlay() {
+        use evoparseq_core::control::{Panel, Stats, ABSOLUTE, RELATIVE};
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Mutex,
+        };
+        for capture in Capture::ALL {
+            let panel = Panel::default();
+            let automatic = AtomicBool::new(true);
+            let saved = Mutex::new(None);
+            let original = Controls {
+                capture,
+                overlay_hidden: true,
+            };
+            let controls = Mutex::new(original);
+            panel.change(|s| s.input = RELATIVE);
+            let mut value = original;
+            release_relative(&panel, &automatic, &saved, &mut value);
+            apply_controls(&panel, &controls, &saved, value);
+            assert_eq!(panel.state().input, ABSOLUTE);
+            assert_eq!(controls.lock().unwrap().capture, Capture::None);
+            assert!(!automatic.load(Ordering::Acquire));
+            assert!(!enter_relative(&controls, &saved, &panel, &automatic));
+            assert_eq!(*saved.lock().unwrap(), Some(capture));
+            *panel.stats.lock().unwrap() = Some(Stats {
+                permissions: [true, false, false],
+                ..Default::default()
+            });
+            assert!(enter_relative(&controls, &saved, &panel, &automatic));
+            assert_eq!(panel.state().input, RELATIVE);
+            assert_eq!(*controls.lock().unwrap(), original);
+            assert_eq!(*saved.lock().unwrap(), None);
+            assert!(!enter_relative(&controls, &saved, &panel, &automatic));
+            *saved.lock().unwrap() = Some(capture);
+            apply_controls(
+                &panel,
+                &controls,
+                &saved,
+                Controls {
+                    capture: Capture::Keyboard,
+                    ..original
+                },
+            );
+            assert_eq!(*saved.lock().unwrap(), None);
+        }
+    }
     #[test]
     fn camera_capture_excludes_caption_and_resize_edges_for_both_preferences() {
         let controls = Controls::default();

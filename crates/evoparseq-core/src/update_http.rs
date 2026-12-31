@@ -31,9 +31,9 @@ fn ok(value: i32) -> Result<()> {
 pub fn check(component: Component) -> Result<Outcome> {
     updates::check_with(component, updates::version(), |page| {
         request(
-            "api.github.com",
+            updates::API_HOST,
             443,
-            &format!("/repos/EvoParseq/EvoParseq/releases?per_page=100&page={page}"),
+            &updates::releases_path(page),
             true,
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
         )
