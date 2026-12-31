@@ -242,11 +242,7 @@ impl Window {
         slot.lock().unwrap().clone()
     }
     pub fn count(&self) -> usize {
-        if self.panel.multiple_displays.load(Ordering::Acquire) {
-            evoparseq_core::control::display_count(self.panel.state().display)
-        } else {
-            1
-        }
+        self.panel.active_display_count()
     }
     pub fn toggle_input(&self) {
         use evoparseq_core::control::{ABSOLUTE, RELATIVE};

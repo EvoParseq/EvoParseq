@@ -689,6 +689,17 @@ impl Panel {
             pending.state.display = initial_display(pending.state.display);
         }
     }
+    /// Until multi-display support is negotiated, only the primary stream is active.
+    pub fn active_display_count(&self) -> usize {
+        if self
+            .multiple_displays
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            display_count(self.state().display)
+        } else {
+            1
+        }
+    }
     pub fn set_fixed_fps(&self, enabled: bool) {
         if self
             .stats
@@ -834,9 +845,12 @@ fn legacy_display_negotiation_preserves_input_edges() {
             s.buttons = 1;
         });
         p.change(|s| s.buttons = 0);
+        assert_eq!(p.active_display_count(), 1);
         p.negotiate_displays(true);
         assert_eq!(p.state().display, mode);
+        assert_eq!(p.active_display_count(), display_count(mode));
         p.negotiate_displays(false);
+        assert_eq!(p.active_display_count(), 1);
         assert!(!p
             .multiple_displays
             .load(std::sync::atomic::Ordering::Acquire));
