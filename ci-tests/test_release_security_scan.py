@@ -148,6 +148,45 @@ class Fixtures(unittest.TestCase):
             client.scan(path, HASH)
             self.assertEqual(request.call_args_list[1].args[0], scan.VT_API + "large")
 
+    @patch.object(scan.time, "sleep")
+    def test_known_exe_requests_new_analysis_without_upload(self, _sleep):
+        client = scan.VirusTotal(KEY)
+        path = self.root / "portable.EXE"
+        descriptor = {"data": {"type": "analysis", "id": "new/id"}}
+        completed = {"data": {"id": "new/id", "attributes": DONE},
+                     "meta": {"file_info": {"sha256": HASH}}}
+        replies = [json.dumps(body) + "\n200" for body in (descriptor, completed)]
+        with patch.object(scan, "command", side_effect=replies) as run:
+            row = client.scan(path, HASH)
+        self.assertEqual(row["submission"], "sha256-reanalysis")
+        first, second = [call.args[0] for call in run.call_args_list]
+        self.assertIn(scan.VT_API + f"files/{HASH}/analyse", first)
+        self.assertIn("POST", first)
+        self.assertNotIn("--form", first)
+        self.assertIn(scan.VT_API + "analyses/new%2Fid", second)
+        self.assertNotIn("POST", second)
+        for reply in [completed | {"meta": {}},
+                      completed | {"data": {"id": "old", "attributes": DONE}}]:
+            with patch.object(client, "request", side_effect=[descriptor, reply]):
+                with self.assertRaisesRegex(scan.ScanError, "identity mismatch"):
+                    client.scan(path, HASH)
+
+    @patch.object(scan.time, "sleep")
+    def test_only_unknown_exe_uses_original_upload(self, _sleep):
+        client = scan.VirusTotal(KEY)
+        path = self.root / "app.exe"
+        path.write_bytes(b"fixture")
+        with patch.object(scan, "command", side_effect=["{}\n404", '{"data":{"id":"new"}}\n200']) as run:
+            self.assertEqual(client.submit(path, HASH), ("new", False))
+            self.assertIn("--form", run.call_args.args[0])
+        for response in ["{}\n403", "{}\n409", '{"data":{"type":"file"}}\n200']:
+            with patch.object(scan, "command", return_value=response) as run:
+                with self.assertRaises(scan.ScanError):
+                    client.submit(path, HASH)
+                self.assertEqual(run.call_count, 1)
+        with self.assertRaises(scan.ScanError):
+            client.submit(path, "../bad")
+
     def test_same_hash_scanned_once_and_failures_do_not_turn_green(self):
         path = self.root / "a.exe"
         path.write_bytes(b"fixture")
@@ -284,6 +323,13 @@ class Fixtures(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(self.updates[-1]["draft"], False)
         self.assertEqual(self.updates[-1]["make_latest"], "true")
+        self.assertEqual(self.updates[-1]["tag_name"], draft["tag_name"])
+
+    def test_changed_release_tag_stops_publication(self):
+        draft = release() | {"draft": True, "published_at": None}
+        with self.assertRaisesRegex(scan.ScanError, "tag changed"):
+            self.run_release(draft, latest=draft | {"tag_name": "other"}, publish=True)
+        self.assertEqual(self.updates, [])
 
     def test_positive_verdict_stops_submissions_and_keeps_release_draft(self):
         draft = release([asset(), asset("a.apk")]) | {"draft": True, "published_at": None}
