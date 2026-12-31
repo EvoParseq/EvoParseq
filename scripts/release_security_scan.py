@@ -83,7 +83,7 @@ class VirusTotal:
         self.key = key
         self.next_request = 0.0
 
-    def request(self, url, file=None):
+    def request(self, url, file=None, *, reanalyse=False):
         parsed = urlsplit(url)
         if (parsed.scheme != "https" or parsed.hostname != "www.virustotal.com"
                 or parsed.port not in (None, 443) or parsed.username or parsed.password or parsed.fragment):
@@ -94,7 +94,9 @@ class VirusTotal:
             args = ["curl", "--silent", "--show-error", "--proto", "=https",
                     "--connect-timeout", "30", "--max-time", "180", "--max-redirs", "0",
                     "--config", "-", "--url", url, "--write-out", "\n%{http_code}"]
-            if file is not None:
+            if reanalyse:
+                args += ["--request", "POST"]
+            elif file is not None:
                 args += ["--form", f"file=@{file};filename=release{file.suffix}"]
             # The key is sent on stdin, never in command arguments or log output.
             output = command(args, input=f'header = "x-apikey: {self.key}"\n')
@@ -102,6 +104,8 @@ class VirusTotal:
             if status == "429" and attempt < 2:
                 time.sleep(60)
                 continue
+            if reanalyse and status == "404":
+                return None
             if status not in ("200", "201"):
                 raise ScanError(f"VirusTotal HTTP {status}")
             try:
@@ -109,11 +113,24 @@ class VirusTotal:
             except json.JSONDecodeError as error:
                 raise ScanError("Invalid VirusTotal JSON response") from error
 
-    def scan(self, path, digest):
+    def submit(self, path, digest):
+        if path.suffix.lower() == ".exe":
+            if not re.fullmatch(r"[a-f0-9]{64}", digest):
+                raise ScanError("Expected SHA-256 for VirusTotal reanalysis")
+            response = self.request(VT_API + f"files/{digest}/analyse", reanalyse=True)
+            if response is not None:
+                data = response["data"]
+                if data["type"] != "analysis" or not data["id"]:
+                    raise ScanError("Invalid VirusTotal reanalysis descriptor")
+                return data["id"], True
+            # Only an unknown file needs the original upload path.
         url = VT_API + "files"
         if path.stat().st_size > 32 * 1024 * 1024:
             url = self.request(VT_API + "files/upload_url")["data"]
-        analysis_id = self.request(url, file=path)["data"]["id"]
+        return self.request(url, file=path)["data"]["id"], False
+
+    def scan(self, path, digest):
+        analysis_id, rescan = self.submit(path, digest)
         deadline = time.monotonic() + 600
         while time.monotonic() < deadline:
             result = self.request(VT_API + "analyses/" + quote(analysis_id, safe=""))
@@ -122,7 +139,10 @@ class VirusTotal:
                 raise ScanError("VirusTotal analysis hash mismatch")
             attributes = result["data"]["attributes"]
             if attributes["status"] == "completed":
+                if rescan and (info.get("sha256") != digest or result["data"].get("id") != analysis_id):
+                    raise ScanError("VirusTotal reanalysis identity mismatch")
                 return {"analysis_id": analysis_id, "status": "completed",
+                        "submission": "sha256-reanalysis" if rescan else "upload",
                         "date": attributes.get("date"), "stats": attributes["stats"],
                         "results": attributes["results"]}
             time.sleep(30)
@@ -314,6 +334,8 @@ def scan_release(repo, release_id, scanner, directory, publish=False):
             report["files"].append({"name": asset["name"], "status": "error", "error": safe_error(error)})
         blocked = any(needs_attention(row) for row in report["files"])
     latest = github(endpoint)
+    if latest["tag_name"] != tag:
+        raise ScanError("Release tag changed during analysis")
     if asset_identity(select_assets(latest)) != asset_identity(assets):
         raise ScanError("Release assets changed during analysis; results were not published")
     if latest["draft"] != release["draft"]:
@@ -334,6 +356,8 @@ def scan_release(repo, release_id, scanner, directory, publish=False):
     command(["gh", "release", "upload", tag, "--repo", repo, "--clobber",
              *(str(output / name) for name in REPORTS)])
     update = {"body": notes}
+    if publish:
+        update["tag_name"] = tag
     if publish and not blocked:
         update.update(draft=False, make_latest="false" if latest.get("prerelease") else "true")
     github(endpoint, "PATCH", update)
