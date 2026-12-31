@@ -444,7 +444,63 @@ fn lead(acquire: Duration, present: Duration) -> Duration {
         .saturating_add((present / 4).min(Duration::from_micros(1500)))
         .min(Duration::from_millis(4))
 }
+struct DisplayWork {
+    frame: Option<crate::video_output::Frame>,
+    prepared: bool,
+    generation: u64,
+}
 impl Overlap {
+    fn next_work(
+        &mut self,
+        window: &Window,
+        generation: u64,
+        now: Instant,
+        deadline: &mut Instant,
+        credit: Duration,
+    ) -> Result<DisplayWork> {
+        if std::mem::take(&mut self.selected) {
+            let queue = window.frames.lock().unwrap();
+            ensure!(queue.report.failure_stage.is_none(), "Video queue failed");
+            return Ok(DisplayWork {
+                frame: None,
+                prepared: queue.reset_generation == generation && !queue.stopped,
+                generation: queue.reset_generation,
+            });
+        }
+        let (frame, generation) = dequeue(window, now, deadline, credit)?;
+        Ok(DisplayWork {
+            frame,
+            prepared: false,
+            generation,
+        })
+    }
+    fn record_submission(&mut self, cost: Duration, selected: bool) {
+        self.submitted += 1;
+        self.submit_ns += cost.as_nanos();
+        if cost > Duration::from_millis(2) {
+            self.cooldown = 30;
+        }
+        self.selected = selected;
+    }
+    fn sample(
+        &mut self,
+        data: &mut serde_json::Value,
+        progress: &mut [u64; 4],
+        fifo: &mut [u64; 3],
+        times: &mut QueueTimes,
+    ) {
+        data["decode_overlap"] = self.report();
+        self.submitted = 0;
+        self.busy = 0;
+        self.held = 0;
+        self.rejected = 0;
+        self.submit_ns = 0;
+        let [done, completed, pending, unavailable] = std::mem::take(progress);
+        data["acquire_decode"] = serde_json::json!({"already_done":done,"completed_during_acquire":completed,"still_pending":pending,"unavailable":unavailable});
+        let [rendered, render_pending, decode_pending] = std::mem::take(fifo);
+        data["before_fifo"] = serde_json::json!({"rendered":rendered,"render_pending":render_pending,"decode_pending":decode_pending});
+        data["queue_overlap_average"] = times.report_and_reset();
+    }
     fn report(&self) -> serde_json::Value {
         serde_json::json!({"submitted":self.submitted,"no_slot":self.busy,"scheduled":self.held,"rejected":self.rejected,
         "mean_submit_ms":(self.submitted>0).then(||self.submit_ns as f64/self.submitted as f64/1e6)})
@@ -493,15 +549,59 @@ impl Overlap {
         let (next, selected) = submit_current(window, generation, frame, |frame| {
             decoder.submit_frame(frame)
         })?;
-        let cost = now.elapsed();
-        self.submitted += 1;
-        self.submit_ns += cost.as_nanos();
-        if cost > Duration::from_millis(2) {
-            self.cooldown = 30;
-        }
-        self.selected = next == generation && selected;
+        self.record_submission(now.elapsed(), next == generation && selected);
         Ok(())
     }
+}
+
+#[test]
+fn pending_display_is_consumed_once_and_invalidated_on_reset() {
+    let w = Window::new(Default::default());
+    let mut queue = w.frames.lock().unwrap();
+    let g = queue.reset_generation;
+    assert!(queue.submit_native_codec(vec![7], true, true, 0, crate::video_stream::Codec::Hevc));
+    drop(queue);
+    let now = Instant::now();
+    let mut deadline = now + Duration::from_secs(1);
+    let mut next = |state: &mut Overlap| state.next_work(&w, g, now, &mut deadline, Duration::ZERO);
+    let mut state = Overlap::default();
+    state.record_submission(Duration::from_millis(2), true);
+    assert_eq!(state.cooldown, 0);
+    let draw = next(&mut state).unwrap();
+    assert!(draw.prepared && draw.frame.is_none());
+    let work = next(&mut state).unwrap();
+    assert!(!work.prepared);
+    assert_eq!(work.frame.unwrap().bytes, vec![7]);
+    state.record_submission(Duration::ZERO, true);
+    w.frames.lock().unwrap().reset_generation += 1;
+    let stale = next(&mut state).unwrap();
+    assert!(!stale.prepared && stale.frame.is_none());
+    assert_eq!(stale.generation, g + 1);
+    state.record_submission(Duration::ZERO, true);
+    w.frames.lock().unwrap().fail("test", None);
+    assert!(next(&mut state).is_err());
+    assert!(next(&mut state).is_err());
+}
+#[test]
+fn samples_clear_only_counters_and_keep_slow_submit_backoff() {
+    let mut state = Overlap::default();
+    state.record_submission(Duration::from_millis(1), false);
+    state.record_submission(Duration::from_millis(3), true);
+    let mut data = serde_json::json!({});
+    let mut progress = [1, 2, 3, 4];
+    let mut fifo = [5, 6, 7];
+    let mut times = QueueTimes::default();
+    state.sample(&mut data, &mut progress, &mut fifo, &mut times);
+    assert_eq!(data["decode_overlap"]["mean_submit_ms"], 2.);
+    assert_eq!(data["acquire_decode"]["unavailable"], 4);
+    assert_eq!(data["before_fifo"]["decode_pending"], 7);
+    assert_eq!(progress, [0; 4]);
+    assert_eq!(fifo, [0; 3]);
+    state.sample(&mut data, &mut progress, &mut fifo, &mut times);
+    assert!(data["decode_overlap"]["mean_submit_ms"].is_null());
+    assert_eq!(data["decode_overlap"]["submitted"], 0);
+    assert!(state.selected);
+    assert_eq!(state.cooldown, 30);
 }
 
 #[test]
@@ -1240,14 +1340,12 @@ pub(crate) fn render<T>(
                     let mut data = session_sample(&window, extent, native.size, native.source);
                     data["display_index"] = serde_json::json!(window.index);
                     data["wayland"] = native.sample();
-                    data["decode_overlap"] = overlap.report();
-                    let [done, completed, pending, unavailable] =
-                        std::mem::take(&mut decoder.acquire_progress);
-                    data["acquire_decode"] = serde_json::json!({"already_done":done,"completed_during_acquire":completed,"still_pending":pending,"unavailable":unavailable});
-                    let [rendered, render_pending, decode_pending] =
-                        std::mem::take(&mut decoder.before_fifo);
-                    data["before_fifo"] = serde_json::json!({"rendered":rendered,"render_pending":render_pending,"decode_pending":decode_pending});
-                    data["queue_overlap_average"] = queue_times.report_and_reset();
+                    overlap.sample(
+                        &mut data,
+                        &mut decoder.acquire_progress,
+                        &mut decoder.before_fifo,
+                        &mut queue_times,
+                    );
                     data["vulkan"] = stats.vulkan_sample(
                         catch_ups,
                         context.decode_status,
@@ -1264,25 +1362,22 @@ pub(crate) fn render<T>(
             let mut deadline = sample;
             let dequeue_at = Instant::now();
             queue_times.dispatch = dispatch_at.map(|at| (at, dequeue_at));
-            let mut prepared = std::mem::take(&mut overlap.selected);
-            let (frame, reset) = if prepared {
-                let queue = window.frames.lock().unwrap();
-                ensure!(queue.report.failure_stage.is_none(), "Video queue failed");
-                (None, queue.reset_generation)
-            } else {
-                dequeue(
-                    &window,
-                    dequeue_at,
-                    &mut deadline,
-                    if zero_copy {
-                        decoder.last_acquire()
-                    } else {
-                        credit
-                    },
-                )?
-            };
+            let DisplayWork {
+                frame,
+                prepared,
+                generation: reset,
+            } = overlap.next_work(
+                &window,
+                generation,
+                dequeue_at,
+                &mut deadline,
+                if zero_copy {
+                    decoder.last_acquire()
+                } else {
+                    credit
+                },
+            )?;
             if reset != generation {
-                prepared = false;
                 queue_times.last = None;
                 queue_times.sleep = None;
                 credit = Duration::ZERO;

@@ -36,6 +36,54 @@ pub(crate) struct PresentTrace {
     pub before_fifo: Option<Completion>,
     pub slow_trigger: bool,
 }
+impl PresentTrace {
+    fn finish(
+        [acquire, prepare, hook, present, returned]: [std::time::Instant; 5],
+        periodic: bool,
+        before_fifo: Option<Completion>,
+        read: impl FnOnce() -> Option<Completion>,
+    ) -> Self {
+        let slow_trigger =
+            !periodic && returned.duration_since(present) >= std::time::Duration::from_millis(8);
+        let completion = if periodic || slow_trigger {
+            read()
+        } else {
+            None
+        };
+        Self {
+            acquire,
+            prepare,
+            hook,
+            present,
+            returned,
+            slow_trigger,
+            completion,
+            before_fifo,
+        }
+    }
+}
+#[test]
+fn periodic_and_slow_present_measurements_do_not_double_count() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    let run = |ms, periodic| {
+        PresentTrace::finish(
+            [now, now, now, now, now + Duration::from_millis(ms)],
+            periodic,
+            None,
+            || Some(Completion::Rendered),
+        )
+    };
+    let fast = run(7, false);
+    assert!(!fast.slow_trigger && fast.completion.is_none());
+    let slow = run(8, false);
+    assert!(slow.slow_trigger && matches!(slow.completion, Some(Completion::Rendered)));
+    let periodic = run(9, true);
+    assert!(!periodic.slow_trigger && periodic.completion.is_some());
+    let hook = now + Duration::from_millis(12);
+    let no_read = PresentTrace::finish([now, now, now, hook, hook], false, None, || panic!());
+    assert!(!no_read.slow_trigger);
+}
 pub struct Decoder {
     pub(crate) trace: Option<PresentTrace>,
     pub(crate) acquire_progress: [u64; 4],
@@ -720,22 +768,12 @@ impl Decoder {
         let elapsed = returned.duration_since(start);
         self.present_call.record(elapsed);
         if crate::event_log::enabled() {
-            let slow_trigger = !periodic && elapsed >= std::time::Duration::from_millis(8);
-            let completion = if periodic || slow_trigger {
-                dependency.and_then(|values| drawn.as_ref()?.completed_at_return(values))
-            } else {
-                None
-            };
-            self.trace = Some(PresentTrace {
-                acquire: acquiring,
-                prepare: preparing,
-                hook,
-                present: start,
-                returned,
-                slow_trigger,
-                completion,
+            self.trace = Some(PresentTrace::finish(
+                [acquiring, preparing, hook, start, returned],
+                periodic,
                 before_fifo,
-            });
+                || dependency.and_then(|values| drawn.as_ref()?.completed_at_return(values)),
+            ));
         }
         self.presented = self.presented.saturating_add(1);
         Ok(true)
