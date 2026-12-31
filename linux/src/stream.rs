@@ -626,7 +626,7 @@ impl QueueTimes {
                 .as_nanos()
         };
         let total = now.saturating_duration_since(queued).as_nanos();
-        let [acquire, prepare, present] = self.last.map_or([0; 3], |t| {
+        let [acquire, prepare, present] = self.last.take().map_or([0; 3], |t| {
             [
                 overlap(t.acquire, t.prepare),
                 overlap(t.prepare, t.present),
@@ -644,13 +644,14 @@ impl QueueTimes {
             *sum += value;
         }
     }
-    fn report(&self) -> serde_json::Value {
+    fn report_and_reset(&mut self) -> serde_json::Value {
         if self.count == 0 {
             return serde_json::Value::Null;
         }
         let [total, acquire, prepare, present, sleep, other] =
-            self.totals.map(|v| v as f64 / self.count as f64 / 1e6);
-        serde_json::json!({"count":self.count,"total_ms":total,"previous_acquire_ms":acquire,"previous_prepare_ms":prepare,"previous_present_ms":present,"last_scheduled_sleep_ms":sleep,"unattributed_ms":other})
+            std::mem::take(&mut self.totals).map(|v| v as f64 / self.count as f64 / 1e6);
+        let count = std::mem::take(&mut self.count);
+        serde_json::json!({"count":count,"total_ms":total,"previous_acquire_ms":acquire,"previous_prepare_ms":prepare,"previous_present_ms":present,"last_scheduled_sleep_ms":sleep,"unattributed_ms":other})
     }
 }
 #[test]
@@ -658,7 +659,7 @@ fn queue_attribution_clips_to_frame_lifetime_and_consumes_sleep_once() {
     let t = Instant::now();
     let at = |ms| t + Duration::from_millis(ms);
     let mut q = QueueTimes::default();
-    assert!(q.report().is_null());
+    assert!(q.report_and_reset().is_null());
     q.last = Some(video_vulkan::PresentTrace {
         acquire: t,
         prepare: at(5),
@@ -670,11 +671,13 @@ fn queue_attribution_clips_to_frame_lifetime_and_consumes_sleep_once() {
     q.pop(at(3), at(15));
     assert_eq!(q.totals, [12, 2, 1, 4, 3, 2].map(|n: u128| n * 1_000_000));
     q.pop(at(8), at(16));
-    let report = q.report();
+    let report = q.report_and_reset();
     assert_eq!(report["total_ms"], 10.);
-    assert_eq!(report["previous_present_ms"], 3.);
+    assert_eq!(report["previous_present_ms"], 2.);
     assert_eq!(report["last_scheduled_sleep_ms"], 1.5);
-    assert_eq!(report["unattributed_ms"], 4.);
+    assert_eq!(report["unattributed_ms"], 5.);
+    assert!(q.report_and_reset().is_null());
+    assert_eq!(q.totals, [0; 6]);
 }
 #[derive(Default)]
 struct PlaybackStats {
@@ -1041,7 +1044,7 @@ pub(crate) fn render<T>(
                     let mut data = session_sample(&window, extent, native.size, native.source);
                     data["display_index"] = serde_json::json!(window.index);
                     data["wayland"] = native.sample();
-                    data["queue_overlap_average"] = queue_times.report();
+                    data["queue_overlap_average"] = queue_times.report_and_reset();
                     data["vulkan"] = stats.vulkan_sample(
                         catch_ups,
                         context.decode_status,

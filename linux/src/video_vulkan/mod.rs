@@ -591,6 +591,7 @@ impl Decoder {
         size: (u32, u32),
         before_present: impl FnOnce(),
     ) -> Result<bool> {
+        self.trace = None;
         let Some(frame) = &self.frame else {
             return Ok(false);
         };
@@ -657,9 +658,7 @@ impl Decoder {
         let elapsed = returned.duration_since(start);
         self.present_call.record(elapsed);
         if crate::event_log::enabled() {
-            let completion = if self.presented.is_multiple_of(32)
-                || elapsed >= std::time::Duration::from_millis(8)
-            {
+            let completion = if self.presented.is_multiple_of(32) {
                 dependency.and_then(|values| frame.sync.as_ref()?.completed_at_return(values))
             } else {
                 None

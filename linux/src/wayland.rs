@@ -112,6 +112,7 @@ pub struct Native {
 // Protocol metadata only. Never wait for replies or keep a frame alive.
 #[derive(Default)]
 struct Outcome {
+    timed: u64,
     calls: u64,
     discarded: u64,
     gaps: u64,
@@ -122,12 +123,17 @@ struct Outcome {
     peak_us: u64,
 }
 impl Outcome {
-    fn record(&mut self, us: u64, discard: bool, gap: bool) {
+    fn record(&mut self, us: Option<u64>, discard: bool, gap: bool) {
         self.calls += 1;
-        self.total_us = self.total_us.saturating_add(us);
-        self.peak_us = self.peak_us.max(us);
         self.discarded += u64::from(discard);
         self.gaps += u64::from(gap);
+        let Some(us) = us else {
+            return;
+        };
+        self.timed += 1;
+        self.total_us = self.total_us.saturating_add(us);
+        self.peak_us = self.peak_us.max(us);
+
         if us >= 8000 {
             self.slow += 1;
             self.slow_gaps += u64::from(gap);
@@ -135,7 +141,7 @@ impl Outcome {
         }
     }
     fn report(&self) -> serde_json::Value {
-        serde_json::json!({"calls":self.calls,"discarded":self.discarded,"visible_gaps":self.gaps,"slow_8ms":self.slow,"slow_gaps":self.slow_gaps,"slow_discarded":self.slow_discarded,"total_us":self.total_us,"peak_us":self.peak_us})
+        serde_json::json!({"calls":self.calls,"timed":self.timed,"discarded":self.discarded,"visible_gaps":self.gaps,"slow_8ms":self.slow,"slow_gaps":self.slow_gaps,"slow_discarded":self.slow_discarded,"total_us":self.total_us,"peak_us":self.peak_us})
     }
 }
 #[derive(Default)]
@@ -204,7 +210,8 @@ impl Feedback {
         else {
             return;
         };
-        if let Some((bucket, us)) = trace {
+        {
+            let (bucket, us) = trace.map_or((3, None), |(index, time)| (index, Some(time)));
             let gap = serial == previous + 1
                 && previous == self.newest_reply
                 && serial > self.newest_reply
@@ -279,6 +286,11 @@ fn feedback_pairs_completion_only_with_matching_commits() {
     assert_eq!(f.outcomes[2].slow_gaps, 1);
     assert_eq!(f.outcomes[3].calls, 1);
     assert_eq!(f.outcomes[3].gaps, 0);
+    let id = f.request().unwrap();
+    f.complete(id, None);
+    assert_eq!(f.outcomes[3].calls, 2);
+    assert_eq!(f.outcomes[3].timed, 1);
+    assert_eq!(f.outcomes[3].discarded, 1);
 }
 
 #[test]
