@@ -1430,38 +1430,24 @@ impl Session {
                 &vk::CommandBufferBeginInfo::default()
                     .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
             )?;
-            let range = vk::ImageSubresourceRange::default()
-                .aspect_mask(vk::ImageAspectFlags::COLOR)
-                .level_count(1)
-                .layer_count(1);
-            ensure!(
-                !used.is_empty() && used.len() <= MAX_FRAMES + 1,
-                "Invalid Vulkan surface count"
-            );
             let mut storage = [vk::ImageMemoryBarrier::default(); MAX_FRAMES + 2];
-            let count = used.len() + usize::from(resources.surfaces.distinct);
-            let barriers = &mut storage[..count];
-            for (dst, &slot) in barriers.iter_mut().zip(used) {
-                *dst = reference_barrier(
-                    resources.surfaces,
-                    slot,
-                    resources.reference_initialized[slot],
-                    self.full_chroma,
-                    range,
-                )
-                .image(resources.images[slot].image);
-            }
-            if resources.surfaces.distinct {
-                let direct_slot = resources.direct_slot;
-                let slot = direct_slot.unwrap_or(*used.last().context("Missing output slot")?);
-                barriers[used.len()] = output_acquire(
-                    self.direct.as_ref().map(|p| p.initialized[slot]),
-                    context.decode_family,
-                    self.full_chroma && !resources.reference_initialized[slot],
-                )
-                .image(resources.outputs[slot].image)
-                .subresource_range(range);
-            }
+            let barriers = prepare_barriers(
+                &mut storage,
+                resources.surfaces,
+                used,
+                &resources.reference_initialized,
+                self.full_chroma,
+                |slot| resources.images[slot].image,
+                |target| {
+                    let slot = resources.direct_slot.unwrap_or(target);
+                    output_acquire(
+                        self.direct.as_ref().map(|p| p.initialized[slot]),
+                        context.decode_family,
+                        self.full_chroma && !resources.reference_initialized[slot],
+                    )
+                    .image(resources.outputs[slot].image)
+                },
+            )?;
             raw.cmd_pipeline_barrier(
                 resources.jobs[resources.active].command,
                 vk::PipelineStageFlags::ALL_COMMANDS,
@@ -1524,17 +1510,11 @@ impl Session {
             );
             let job = &resources.jobs[resources.active];
             job.stamp.end(raw, job.command);
-            let direct = self.direct.is_some();
-            // The distinct output was appended last. Internal DPB images stay
-            // in decode layout and never participate in the release.
-            let release = if resources.surfaces.distinct {
-                &mut barriers[used.len()..]
-            } else {
-                barriers
-            };
-            for barrier in release.iter_mut() {
-                *barrier = output_release(*barrier, direct.then_some(context.decode_family));
-            }
+            let release = release_barriers(
+                barriers,
+                resources.surfaces.distinct,
+                self.direct.as_ref().map(|_| context.decode_family),
+            );
             raw.cmd_pipeline_barrier(
                 resources.jobs[resources.active].command,
                 vk::PipelineStageFlags::ALL_COMMANDS,
@@ -1614,6 +1594,126 @@ enum Sequence<'a> {
         &'a lowlat_decode::hevc::sps::Sps,
         &'a super::hevc_parameters::Header,
     ),
+}
+
+fn prepare_barriers<'a>(
+    storage: &'a mut [vk::ImageMemoryBarrier<'static>; MAX_FRAMES + 2],
+    layout: crate::video_profile::Surfaces,
+    used: &[usize],
+    initialized: &[bool; MAX_FRAMES],
+    full_chroma: bool,
+    image: impl Fn(usize) -> vk::Image,
+    output: impl FnOnce(usize) -> vk::ImageMemoryBarrier<'static>,
+) -> Result<&'a mut [vk::ImageMemoryBarrier<'static>]> {
+    let target = *used.last().context("Missing output slot")?;
+    ensure!(used.len() <= MAX_FRAMES + 1, "Invalid Vulkan surface count");
+    let range = vk::ImageSubresourceRange::default()
+        .aspect_mask(vk::ImageAspectFlags::COLOR)
+        .level_count(1)
+        .layer_count(1);
+    let count = used.len() + usize::from(layout.distinct);
+    let barriers = &mut storage[..count];
+    for (dst, &slot) in barriers.iter_mut().zip(used) {
+        let ready = *initialized
+            .get(slot)
+            .context("Invalid Vulkan reference slot")?;
+        *dst = reference_barrier(layout, slot, ready, full_chroma, range).image(image(slot));
+    }
+    if layout.distinct {
+        barriers[used.len()] = output(target).subresource_range(range);
+    }
+    Ok(barriers)
+}
+
+// A distinct output is always last. Internal reference images stay in DPB layout.
+fn release_barriers<'a>(
+    barriers: &'a mut [vk::ImageMemoryBarrier<'static>],
+    distinct: bool,
+    family: Option<u32>,
+) -> &'a mut [vk::ImageMemoryBarrier<'static>] {
+    let start = if distinct {
+        barriers.len().saturating_sub(1)
+    } else {
+        0
+    };
+    let release = &mut barriers[start..];
+    for barrier in release.iter_mut() {
+        *barrier = output_release(*barrier, family);
+    }
+    release
+}
+
+#[test]
+fn submission_releases_only_display_images_and_rejects_bad_slots() {
+    use crate::video_profile::Surfaces;
+    use ash::vk::Handle;
+    let mut storage = [vk::ImageMemoryBarrier::default(); MAX_FRAMES + 2];
+    let initialized = [true; MAX_FRAMES];
+    let image = |slot: usize| vk::Image::from_raw(slot as u64 + 1);
+    for distinct in [true, false] {
+        let layout = Surfaces {
+            distinct,
+            layered: true,
+        };
+        for bad in [&[][..], &[MAX_FRAMES][..], &[0; MAX_FRAMES + 2][..]] {
+            assert!(
+                prepare_barriers(
+                    &mut storage,
+                    layout,
+                    bad,
+                    &initialized,
+                    false,
+                    image,
+                    |_| panic!()
+                )
+                .is_err()
+            );
+        }
+        for family in [None, Some(3)] {
+            if family.is_some() && !distinct {
+                continue;
+            }
+            let used = [2, 0, 1];
+            let b = prepare_barriers(
+                &mut storage,
+                layout,
+                &used,
+                &initialized,
+                false,
+                image,
+                |target| {
+                    assert!(distinct);
+                    assert_eq!(target, 1);
+                    output_acquire(family.map(|_| true), 3, false).image(image(9))
+                },
+            )
+            .unwrap();
+            assert_eq!(b.len(), 3 + usize::from(distinct));
+            for (barrier, &slot) in b.iter().zip(&used) {
+                assert!(barrier.image == image(slot));
+                assert_eq!(barrier.subresource_range.base_array_layer, slot as u32);
+            }
+            let released = release_barriers(b, distinct, family);
+            assert_eq!(released.len(), if distinct { 1 } else { 3 });
+            assert!(released[0].image == image(if distinct { 9 } else { 2 }));
+            for item in released {
+                assert_eq!(item.subresource_range.layer_count, 1);
+                if family.is_some() {
+                    assert!(item.new_layout == vk::ImageLayout::GENERAL);
+                    assert_eq!(item.dst_queue_family_index, vk::QUEUE_FAMILY_FOREIGN_EXT);
+                } else {
+                    assert!(item.new_layout == vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+                }
+            }
+            if distinct {
+                assert!(
+                    storage[..used.len()]
+                        .iter()
+                        .all(|v| v.new_layout == vk::ImageLayout::VIDEO_DECODE_DPB_KHR)
+                );
+            }
+        }
+    }
 }
 
 fn reference_barrier(

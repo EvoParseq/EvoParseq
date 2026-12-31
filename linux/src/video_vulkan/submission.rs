@@ -80,6 +80,54 @@ pub(super) fn begin_slots<'a, 'b>(
 mod tests {
     use super::*;
     #[test]
+    fn map_once_and_reuse_the_same_coherent_allocation() {
+        use ash::vk::Handle;
+        use std::ffi::c_void;
+        unsafe extern "system" fn map(
+            _: vk::Device,
+            memory: vk::DeviceMemory,
+            offset: u64,
+            size: u64,
+            flags: vk::MemoryMapFlags,
+            out: *mut *mut c_void,
+        ) -> vk::Result {
+            if offset != 0
+                || size != super::super::session::MAX_INPUT
+                || !flags.is_empty()
+                || memory == vk::DeviceMemory::null()
+            {
+                return vk::Result::ERROR_MEMORY_MAP_FAILED;
+            }
+            // The test handle points at the fixture allocation for this call.
+            unsafe {
+                out.write(memory.as_raw() as *mut c_void);
+            }
+            vk::Result::SUCCESS
+        }
+        let device = unsafe {
+            ash::Device::load_with(
+                |name| {
+                    if name == c"vkMapMemory" {
+                        map as vk::PFN_vkMapMemory as *const () as *const c_void
+                    } else {
+                        std::ptr::null()
+                    }
+                },
+                vk::Device::null(),
+            )
+        };
+        let mut bytes = vec![0u8; super::super::session::MAX_INPUT as usize];
+        let memory = vk::DeviceMemory::from_raw(bytes.as_mut_ptr() as u64);
+        assert!(unsafe { Mapping::new(&device, vk::DeviceMemory::null()) }.is_err());
+        let mut mapping = unsafe { Mapping::new(&device, memory) }.unwrap();
+        mapping.write(false, &[5; 16], 16).unwrap();
+        mapping.write(false, &[1; 5], 8).unwrap();
+        assert_eq!(&bytes[..5], &[1; 5]);
+        assert_eq!(&bytes[5..8], &[0; 3]);
+        assert_eq!(&bytes[8..16], &[5; 8]);
+    }
+
+    #[test]
     fn padded_upload_never_overwrites_a_pending_slot_or_the_tail() {
         let mut storage = [0x55; 9];
         let mut mapping = Mapping(NonNull::new(storage.as_mut_ptr()).unwrap());
