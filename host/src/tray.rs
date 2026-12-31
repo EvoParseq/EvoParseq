@@ -41,6 +41,7 @@ const CHECK_UPDATE: usize = 109;
 const DOWNLOAD_UPDATE: usize = 110;
 const CHANGELOG: usize = 111;
 const VDD: usize = 112;
+const SPECTATOR: usize = 117;
 const PORT_MAPPING: usize = 114;
 const EXPORT: usize = 116;
 const DIAGNOSTICS: usize = 113;
@@ -273,6 +274,7 @@ impl State {
                 EnableWindow(handle, self.last.is_some() as i32);
             }
             for (id, value) in [
+                (SPECTATOR, self.last.as_ref().and_then(|r| r.spectator)),
                 (STARTUP, self.last.as_ref().and_then(|r| r.startup)),
                 (
                     PORT_MAPPING,
@@ -383,6 +385,11 @@ impl State {
                 }
             }
             DISCONNECT => self.apply(Request::Disconnect {})?,
+            SPECTATOR => {
+                if let Some(current) = self.last.as_ref().and_then(|r| r.spectator) {
+                    self.apply(Request::Spectator { enabled: !current })?;
+                }
+            }
             PORT_MAPPING => {
                 if let Some(current) = self.last.as_ref().and_then(|r| r.port_mapping) {
                     self.apply(Request::PortMapping { enabled: !current })?;
@@ -717,7 +724,7 @@ unsafe fn form(context: &Context, class: &[u16]) -> Result<HWND> {
         CW_USEDEFAULT,
         CW_USEDEFAULT,
         760,
-        608,
+        647,
         null_mut(),
         null_mut(),
         instance,
@@ -906,6 +913,16 @@ unsafe fn form(context: &Context, class: &[u16]) -> Result<HWND> {
         30,
         PORT_MAPPING,
     );
+    child(
+        "BUTTON",
+        "Spectator mode — disable remote keyboard, mouse and controllers",
+        BS_3STATE as u32,
+        20,
+        553,
+        700,
+        30,
+        SPECTATOR,
+    );
     if !state.managed {
         child(
             "BUTTON",
@@ -1023,6 +1040,7 @@ mod tests {
             configured: true,
             desired: !matches!(request, Request::Disconnect {}),
             startup: Some(!matches!(request, Request::Autostart { enabled: false })),
+            spectator: Some(matches!(request, Request::Spectator { enabled: true })),
             port_mapping: Some(matches!(request, Request::PortMapping { enabled: true })),
             diagnostics: Some(matches!(request, Request::Diagnostics { enabled: true })),
             known: true,
@@ -1206,6 +1224,13 @@ mod tests {
         state.action(DOWNLOAD_UPDATE).unwrap();
         assert!(!unsafe { GetDlgItem(hwnd, VDD as i32) }.is_null());
         assert!(open_release(hwnd, "https://untrusted.invalid").is_err());
+        for expected in [BST_CHECKED, BST_UNCHECKED] {
+            state.action(SPECTATOR).unwrap();
+            assert_eq!(
+                unsafe { SendMessageW(GetDlgItem(hwnd, SPECTATOR as i32), BM_GETCHECK, 0, 0) },
+                expected as isize
+            );
+        }
         for expected in [BST_CHECKED, BST_UNCHECKED] {
             state.action(PORT_MAPPING).unwrap();
             assert_eq!(

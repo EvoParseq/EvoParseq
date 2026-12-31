@@ -13,6 +13,7 @@ pub enum Request {
     Disconnect {},
     Reconnect {},
     Autostart { enabled: bool },
+    Spectator { enabled: bool },
     PortMapping { enabled: bool },
     Diagnostics { enabled: bool },
 }
@@ -29,6 +30,8 @@ pub struct Reply {
     pub startup: Option<bool>,
     #[serde(default)]
     pub diagnostics: Option<bool>,
+    #[serde(default)]
+    pub spectator: Option<bool>,
     #[serde(default)]
     pub port_mapping: Option<bool>,
     pub known: bool,
@@ -102,6 +105,7 @@ mod tests {
             Request::Disconnect {},
             Request::Reconnect {},
             Request::Autostart { enabled: true },
+            Request::Spectator { enabled: true },
             Request::PortMapping { enabled: true },
             Request::Diagnostics { enabled: false },
         ] {
@@ -126,6 +130,7 @@ mod tests {
             desired: true,
             startup: Some(true),
             diagnostics: None,
+            spectator: None,
             port_mapping: None,
             known: true,
             public_key: String::new(),

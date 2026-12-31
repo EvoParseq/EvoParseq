@@ -424,6 +424,7 @@ fn reply(profile: &Profile, shared: &Shared) -> Reply {
         desired: shared.policy.connect,
         startup: startup().ok(),
         diagnostics: super::diagnostics::enabled(profile).ok(),
+        spectator: profile.spectator().try_exists().ok(),
         port_mapping: profile.mapping_permission().try_exists().ok(),
         known,
         public_key: shared.public.clone(),
@@ -475,6 +476,13 @@ fn request(
                 shared.revision = shared.revision.saturating_add(1);
             }
             Request::Autostart { enabled } => set_startup(enabled)?,
+            Request::Spectator { enabled } => {
+                ensure!(
+                    client.sid == shared.policy.owner,
+                    "Only the host controller can change spectator mode"
+                );
+                super::diagnostics::set_marker(&profile.spectator(), enabled)?;
+            }
             Request::PortMapping { enabled } => {
                 ensure!(
                     client.sid == shared.policy.owner,
@@ -792,6 +800,24 @@ mod observation_tests {
                 Request::Diagnostics { enabled },
             )
         };
+        let spectator = |sid, enabled| {
+            request(
+                &profile,
+                &state,
+                wake.0 as usize,
+                ipc::Client { sid, pid: 3 },
+                Request::Spectator { enabled },
+            )
+        };
+        assert!(spectator("untrusted".into(), true).error.is_some());
+        assert!(!profile.spectator().exists());
+        for enabled in [true, false] {
+            assert_eq!(
+                spectator(ipc::current_sid().unwrap(), enabled).spectator,
+                Some(enabled)
+            );
+            assert_eq!(profile.spectator().exists(), enabled);
+        }
         let mapping = |sid, enabled| {
             request(
                 &profile,

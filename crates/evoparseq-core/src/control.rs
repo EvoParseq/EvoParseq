@@ -624,6 +624,8 @@ pub struct Panel {
     pub playout: Mutex<crate::audio::Playout>,
     pub video: Mutex<Option<LiveVideo>>,
     pub gpus: Mutex<Option<Vec<crate::connection_settings::GpuPreference>>>,
+    input_denied: std::sync::atomic::AtomicBool,
+    capture_revoked: std::sync::atomic::AtomicBool,
     pub absolute: std::sync::atomic::AtomicBool,
     pub multiple_displays: std::sync::atomic::AtomicBool,
     pub(crate) inner: Mutex<(State, VecDeque<QueuedState>)>,
@@ -647,6 +649,31 @@ pub struct Panel {
     pub audio_rate: Mutex<crate::audio::ReceivedRate>,
 }
 impl Panel {
+    pub fn input_denied(&self) -> bool {
+        self.input_denied.load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub fn take_capture_revocation(&self) -> bool {
+        self.capture_revoked
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+    pub fn publish_report(&self, report: Stats) {
+        let allowed = report.permissions[0];
+        *self.stats.lock().unwrap() = Some(report);
+        self.input_permission(allowed);
+    }
+    fn input_permission(&self, allowed: bool) {
+        use std::sync::atomic::Ordering;
+        let denied = !allowed;
+        if self.input_denied.swap(denied, Ordering::AcqRel) == denied {
+            return;
+        }
+        if !allowed {
+            self.release();
+            self.change(|s| s.input = 0);
+            *self.pads.lock().unwrap() = [None; 4];
+            self.capture_revoked.store(true, Ordering::Release);
+        }
+    }
     #[cfg(any(test, windows, all(target_os = "linux", feature = "linux-client")))]
     pub(crate) fn negotiate_displays(&self, multi: bool) {
         use std::sync::atomic::Ordering;
@@ -690,6 +717,13 @@ impl Panel {
         let (state, q) = &mut *guard;
         let old = *state;
         apply(state);
+        if self.input_denied() {
+            *state = state.allowed(Permissions {
+                input: false,
+                audio: true,
+                display: true,
+            });
+        }
         if state.input != old.input {
             state.desktop_pointer = None;
         }
@@ -755,6 +789,41 @@ pub(crate) fn initial_display(mode: u8) -> u8 {
     } else {
         mode
     }
+}
+#[test]
+fn spectator_drops_pending_edges_and_preserves_non_input_controls() {
+    let panel = Panel::default();
+    panel.change(|s| {
+        s.input = RELATIVE;
+        s.buttons = 1;
+        s.key(17, true);
+        s.audio = true;
+        s.display = 2;
+    });
+    panel.input_permission(false);
+    panel.change(|s| {
+        s.input = ABSOLUTE;
+        s.buttons = 1;
+        s.key(17, true);
+    });
+    panel.wheel(120);
+    let s = panel.state();
+    assert_eq!(
+        (s.input, s.buttons, s.wheel, s.pressed(17)),
+        (0, 0, 0, false)
+    );
+    assert!(s.audio && s.display == 2);
+    assert!(panel
+        .inner
+        .lock()
+        .unwrap()
+        .1
+        .iter()
+        .all(|s| s.state.input == 0));
+    panel.input_permission(true);
+    assert_eq!(panel.state().input, 0);
+    panel.change(|s| s.input = ABSOLUTE);
+    assert_eq!(panel.state().input, ABSOLUTE);
 }
 #[test]
 fn legacy_display_negotiation_preserves_input_edges() {

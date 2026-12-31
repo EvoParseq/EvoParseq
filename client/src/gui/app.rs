@@ -605,6 +605,11 @@ impl App {
             active
                 .load
                 .sample(std::time::Instant::now(), &active.window.panel.client_load);
+            if active.window.panel.take_capture_revocation() {
+                let mut controls = active.window.controls();
+                controls.capture = crate::session_controls::Capture::None;
+                active.window.set_controls(controls);
+            }
             self.live_video
                 .reconcile(&mut self.live_slice_rows, &active.window.panel);
             if let Some(report) = active.window.video_report.lock().unwrap().as_ref() {
@@ -743,7 +748,15 @@ impl App {
             Message::DefaultCapture(value) => self.edit.controls.capture = value,
             Message::DefaultOverlayHidden(value) => self.edit.controls.overlay_hidden = value,
             Message::Capture(value) => {
-                if let Some(active) = &self.active {
+                if let Some(active) = self.active.as_ref().filter(|a| {
+                    a.window
+                        .panel
+                        .stats
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|s| s.permissions[0])
+                }) {
                     let mut controls = active.window.controls();
                     controls.capture = value;
                     active.window.set_controls(controls);
@@ -1810,6 +1823,35 @@ mod tests {
         assert_eq!(
             window.panel.state().codec,
             evoparseq_core::audio::Codec::Pcm
+        );
+        let _ = app.update(Message::Capture(crate::session_controls::Capture::Keyboard));
+        assert_eq!(
+            window.controls().capture,
+            crate::session_controls::Capture::Keyboard
+        );
+        let mut report = window.panel.stats.lock().unwrap().clone().unwrap();
+        report.permissions[0] = false;
+        window.panel.publish_report(report.clone());
+        let _ = app.update(Message::Tick);
+        assert!(window.panel.input_denied());
+        assert_eq!(
+            window.controls().capture,
+            crate::session_controls::Capture::None
+        );
+        let _ = app.update(Message::Capture(crate::session_controls::Capture::Mouse));
+        assert_eq!(
+            window.controls().capture,
+            crate::session_controls::Capture::None
+        );
+        report.permissions[0] = true;
+        window.panel.publish_report(report);
+        let _ = app.update(Message::Tick);
+        assert!(!window.panel.input_denied());
+        assert_eq!(window.panel.state().input, 0);
+        let _ = app.update(Message::Capture(crate::session_controls::Capture::Mouse));
+        assert_eq!(
+            window.controls().capture,
+            crate::session_controls::Capture::Mouse
         );
         let _ = app.update(Message::LiveResolution("1280 × 720".into()));
         let _ = app.update(Message::FixedFps(true));

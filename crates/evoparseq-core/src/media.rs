@@ -201,6 +201,7 @@ pub struct Worker {
     combined: u32,
     #[cfg(any(test, all(feature = "host-capture", feature = "devices")))]
     group_mode: Option<u8>,
+    pub spectator: Option<tokio::sync::watch::Receiver<bool>>,
     pub host_probe: Option<bool>,
     pub permissions: crate::control::Permissions,
     pub meters: Arc<Meters>,
@@ -489,6 +490,7 @@ impl Worker {
             #[cfg(any(test, all(feature = "host-capture", feature = "devices")))]
             group_mode: None,
             host_probe: None,
+            spectator: None,
             permissions: Default::default(),
             meters: Default::default(),
             frames,

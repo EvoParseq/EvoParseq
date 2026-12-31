@@ -32,10 +32,13 @@ pub fn run(event: &str) -> Result<()> {
     let settings = profile
         .load()?
         .ok_or_else(|| anyhow::anyhow!("Host has not been paired"))?;
+    let (policy, spectator) =
+        tokio::sync::watch::channel(profile.spectator().try_exists().unwrap_or(true));
     let status = Arc::new(
         evoparseq_core::host_status::HostStatus::with_mapping_permission(
             profile.mapping_permission(),
-        ),
+        )
+        .with_spectator(spectator),
     );
     let notify = Arc::new(tokio::sync::Notify::new());
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -59,6 +62,11 @@ pub fn run(event: &str) -> Result<()> {
                     super::diagnostics::Role::Media,
                     &mut diagnostics,
                 );
+                // Use the existing observation thread. A permission read error must fail closed.
+                let restricted = profile.spectator().try_exists().unwrap_or(true);
+                if *policy.borrow() != restricted {
+                    policy.send_replace(restricted);
+                }
                 let snapshot = observed.snapshot();
                 let _ = super::ipc::call(
                     &Request::Report {
