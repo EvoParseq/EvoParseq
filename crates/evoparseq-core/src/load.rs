@@ -6,6 +6,21 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+const FRESH_FOR: Duration = Duration::from_secs(3);
+
+// Stable wire order. Native engine names are interpreted by their own adapter.
+#[derive(Clone, Copy)]
+pub enum Engine {
+    Render,
+    Compute,
+    Copy,
+    Decode,
+    Encode,
+    VideoProcessing,
+    Other,
+}
+
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Load {
     #[serde(rename = "c")]
@@ -28,20 +43,21 @@ impl Load {
         if !percent.is_finite() || percent < 0.0 {
             return;
         }
-        let index = match kind {
-            "3d" => 0,
-            "compute" => 1,
-            "copy" => 2,
-            "videodecode" => 3,
-            "videoencode" => 4,
-            "videoprocessing" => 5,
-            _ => 6,
+        let engine = match kind {
+            "3d" => Engine::Render,
+            "compute" => Engine::Compute,
+            "copy" => Engine::Copy,
+            "videodecode" => Engine::Decode,
+            "videoencode" => Engine::Encode,
+            "videoprocessing" => Engine::VideoProcessing,
+            _ => Engine::Other,
         };
-        let slot = &mut self.engines[index];
-        *slot = Some(
-            slot.unwrap_or_default()
-                .max((percent.min(100.0) * 10.).round() as u16),
-        );
+        self.record_engine(engine, (percent.min(100.0) * 10.).round() as u16);
+    }
+
+    pub fn record_engine(&mut self, engine: Engine, tenths: u16) {
+        let slot = &mut self.engines[engine as usize];
+        *slot = Some(slot.unwrap_or_default().max(tenths.min(1000)));
     }
 }
 
@@ -54,7 +70,7 @@ pub struct Sample {
 impl Sample {
     pub fn diagnostics(self) -> serde_json::Value {
         let pct = |v: Option<u16>| v.map(|n| f64::from(n) / 10.);
-        serde_json::json!({"interval_ms":self.interval.as_millis(),"cpu_process_pct":pct(self.load.cpu),"gpu_process_busiest_engine_pct":pct(self.load.gpu()),"gpu_process_video_decode_pct":pct(self.load.engines[3])})
+        serde_json::json!({"interval_ms":self.interval.as_millis(),"cpu_process_pct":pct(self.load.cpu),"gpu_process_busiest_engine_pct":pct(self.load.gpu()),"gpu_process_video_decode_pct":pct(self.load.engines[Engine::Decode as usize])})
     }
 }
 
@@ -65,7 +81,7 @@ impl Latest {
         self.0
             .lock()
             .ok()?
-            .filter(|s| now.saturating_duration_since(s.at) < Duration::from_secs(3))
+            .filter(|s| now.saturating_duration_since(s.at) < FRESH_FOR)
     }
     #[cfg(any(windows, test, all(target_os = "linux", feature = "linux-client")))]
     pub fn publish(&self, sample: Sample) {
@@ -74,13 +90,45 @@ impl Latest {
     #[cfg(any(all(windows, feature = "host-capture"), test))]
     pub(crate) fn take(&self) -> Option<Load> {
         let sample = self.0.lock().ok()?.take()?;
-        (sample.at.elapsed() < Duration::from_secs(3)).then_some(sample.load)
+        (sample.at.elapsed() < FRESH_FOR).then_some(sample.load)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wire_slots_preserve_peak_and_distinguish_zero_from_absent() {
+        let mut load = Load::default();
+        for (i, engine) in [
+            Engine::Render,
+            Engine::Compute,
+            Engine::Copy,
+            Engine::Decode,
+            Engine::Encode,
+            Engine::VideoProcessing,
+            Engine::Other,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(load.engines[i], None);
+            load.record_engine(engine, i as u16 * 200);
+            load.record_engine(engine, 0);
+        }
+        assert_eq!(
+            load.engines,
+            [
+                Some(0),
+                Some(200),
+                Some(400),
+                Some(600),
+                Some(800),
+                Some(1000),
+                Some(1000)
+            ]
+        );
+    }
     #[test]
     fn peaks_are_independent_and_missing_is_not_zero() {
         let mut load = Load::default();
