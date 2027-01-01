@@ -261,6 +261,7 @@ pub struct ComputeSkips {
 }
 
 /// Presentation policy for this output. No backend here proves panel activation.
+#[cfg(evoparseq_product)]
 #[derive(Clone, Copy, Default, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Vrr {
@@ -272,6 +273,7 @@ pub enum Vrr {
     CompositorManaged,
 }
 
+#[cfg(evoparseq_product)]
 impl Vrr {
     pub fn windows(requested: bool, original: bool, tearing: bool) -> Self {
         match (requested, original, tearing) {
@@ -303,6 +305,7 @@ impl Vrr {
 
 /// Exact nearest ranks for 120 successful submission intervals. Only the
 /// largest seven durations are needed (ranks 114 and 119 in ascending order).
+#[cfg(evoparseq_product)]
 #[derive(Clone, Default)]
 pub struct SubmissionTail {
     largest: [u32; 7],
@@ -310,6 +313,7 @@ pub struct SubmissionTail {
     pub last_us: Option<[u32; 2]>,
 }
 
+#[cfg(evoparseq_product)]
 impl SubmissionTail {
     fn record(&mut self, interval: Duration) {
         let us = interval.as_micros().min(u32::MAX as u128) as u32;
@@ -328,9 +332,12 @@ impl SubmissionTail {
 
 #[derive(Clone, Default, Serialize)]
 pub struct Snapshot {
+    #[cfg(evoparseq_product)]
     pub vrr: Vrr,
+    #[cfg(evoparseq_product)]
     #[serde(skip)]
     pub submission_tail: SubmissionTail,
+    #[cfg(all(windows, evoparseq_product))]
     #[serde(skip)]
     pub last_direct_submit: Option<Instant>,
     pub compute_skips: ComputeSkips,
@@ -422,6 +429,7 @@ pub struct GapSample {
     pub audio_wait_total: u64,
 }
 impl Snapshot {
+    #[cfg(evoparseq_product)]
     pub fn reject_dxgi_tearing(&mut self) {
         if self.vrr == Vrr::Dxgi {
             self.vrr = Vrr::Unavailable;
@@ -431,6 +439,7 @@ impl Snapshot {
     }
 
     pub fn record_present_gap(&mut self, interval: Duration, refreshing: bool) {
+        #[cfg(evoparseq_product)]
         if self.vrr != Vrr::Off {
             self.submission_tail.record(interval);
         }
@@ -470,6 +479,7 @@ impl Snapshot {
         }
     }
 }
+#[cfg(evoparseq_product)]
 #[test]
 fn rejected_tearing_only_changes_the_dxgi_path() {
     for (before, after) in [
@@ -494,6 +504,7 @@ fn rejected_tearing_only_changes_the_dxgi_path() {
     }
 }
 
+#[cfg(evoparseq_product)]
 #[test]
 fn vrr_reports_only_the_actual_submission_path() {
     for original in [true, false] {
@@ -511,6 +522,7 @@ fn vrr_reports_only_the_actual_submission_path() {
     assert_eq!(Vrr::wayland(true).label(), "Compositor managed");
 }
 
+#[cfg(evoparseq_product)]
 #[test]
 fn submission_percentiles_are_per_output_and_per_window() {
     let mut a = Snapshot::default();
