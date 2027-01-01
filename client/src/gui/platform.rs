@@ -1067,6 +1067,20 @@ mod tests {
             assert_eq!(IsZoomed(video.handle()), 0);
             let references = Arc::strong_count(&video);
             track(&video, Some(bar as usize), Some(panel as usize));
+            let original = video.panel.state().input;
+            video
+                .panel
+                .change(|s| s.input = evoparseq_core::control::ABSOLUTE);
+            assert!(video.controller_active_for(video.handle()));
+            assert!(video.controller_active_for(bar));
+            assert!(!video.controller_active_for(panel));
+            assert!(!video.controller_active_for(null_mut()));
+            video.panel.change(|s| s.input = 0);
+            assert!(!video.controller_active_for(bar));
+            video
+                .panel
+                .change(|s| s.input = evoparseq_core::control::RELATIVE);
+            assert!(video.controller_active_for(bar));
             assert_eq!(Arc::strong_count(&video), references + 1);
             assert_ne!(
                 IsWindowVisible(bar),
@@ -1098,6 +1112,8 @@ mod tests {
                 null(),
             );
             assert!(!other.is_null());
+            assert!(!video.controller_active_for(other));
+            video.panel.change(|s| s.input = original);
             let above = |a: HWND, b: HWND| {
                 let mut next = GetWindow(a, GW_HWNDNEXT);
                 for _ in 0..1024 {
