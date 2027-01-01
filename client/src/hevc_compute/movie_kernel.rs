@@ -1228,6 +1228,39 @@ void liveDisplay(uint3 id:SV_DispatchThreadID,uint3 localId:SV_GroupThreadID,uin
 
 #[cfg(test)]
 pub(super) const SAO_TEST: &str = r#"
+// The scalar reference deliberately does not use either shared scratch
+// array. Compare the entire synthetic picture, including untouched cells.
+[numthreads(8,8,1)]
+void scalarHaloTest(uint lane:SV_GroupIndex){
+    uint packed=uint(jobs[fractionBase()]);
+    uint2 base=uint2(packed&65534,packed>>16);
+    int2 mv=unpackVector(uint(jobs[vectorAt(base.x,base.y)]));
+    for(uint c=0;c<3;c++){
+        uint shift=uint(c!=0),n=8>>shift,bits=2+shift;
+        uint2 phase=uint2(mv)&((1u<<bits)-1);
+        if(!all(phase!=0) || jobs[80+(base.y>>5)]!=0)continue;
+        uint width=n;
+        int2 limit=int2(wide()>>shift,highY()>>shift)-1;
+        [loop]for(uint p=lane;p<n*width;p+=64){
+            uint2 xy=(base>>shift)+uint2(p%width,p/width);
+            int2 origin=int2(xy)+(mv>>bits)-(int(n/2)-1);
+            int sum=2048;
+            [loop]for(uint y=0;y<n;y++){
+                [loop]for(uint x=0;x<n;x++){
+                    int2 at=clamp(origin+int2(x,y),0,limit);
+                    sum+=int(priorFrame[sampleOffset(at.x,at.y,c)])*tap(c,phase.x,x)*tap(c,phase.y,y);
+                }
+            }
+            reconstructMotion(sampleOffset(xy.x,xy.y,c),clamp(sum>>12,0,255),(packed&1)!=0);
+        }
+    }
+}
+[numthreads(1,1,1)]
+void jobLayoutTest(){
+    picture[0]=fractionBase();
+    picture[1]=saoBase();
+    picture[2]=saoBase()+6*ctuCount();
+}
 // Synthetic row only. Write packed deltas outside the source row.
 [numthreads(4,1,1)]
 void scalarSaoTest(uint lane:SV_GroupIndex){
