@@ -100,12 +100,21 @@ impl<R: Read> Motion<R> {
 
 /// Offline only. Never opens a desktop or a network session.
 pub fn motion_probe(mode: &str, input: &str, output: &str) -> Result<()> {
+    motion_files(mode, input, output, |out, motion| {
+        sample(out, true, Some(motion))
+    })
+}
+
+fn motion_files(
+    mode: &str,
+    input: &str,
+    output: &str,
+    encode: impl FnOnce(&mut File, Motion<File>) -> Result<()>,
+) -> Result<()> {
     let file = File::open(input)?;
     let size = file.metadata()?.len();
     let motion = Motion::new(file, size, mode)?;
-    write_new(std::path::Path::new(output), |out| {
-        sample(out, true, Some(motion))
-    })
+    write_new(std::path::Path::new(output), |out| encode(out, motion))
 }
 
 fn write_new(path: &std::path::Path, encode: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
@@ -118,6 +127,18 @@ fn write_new(path: &std::path::Path, encode: impl FnOnce(&mut File) -> Result<()
         return Err(error);
     }
     Ok(())
+}
+
+fn sample_profile(live: bool) -> Video {
+    Video {
+        codec: VideoCodec::Hevc,
+        evohevc: live,
+        width: if live { WIDTH } else { 256 },
+        height: if live { HEIGHT } else { 128 },
+        fps: 60,
+        bitrate: 30_000_000,
+        ..Video::default()
+    }
 }
 
 fn sample(out: &mut dyn Write, live: bool, motion: Option<Motion<File>>) -> Result<()> {
@@ -144,15 +165,7 @@ fn sample(out: &mut dyn Write, live: bool, motion: Option<Motion<File>>) -> Resu
     }
     let device = device.context("D3D device")?;
     let ctx = ctx.context("D3D context")?;
-    let video = Video {
-        codec: VideoCodec::Hevc,
-        evohevc: live,
-        width: if live { WIDTH } else { 256 },
-        height: if live { HEIGHT } else { 128 },
-        fps: 60,
-        bitrate: 30_000_000,
-        ..Video::default()
-    };
+    let video = sample_profile(live);
     let mut texture = None;
     let desc = D3D11_TEXTURE2D_DESC {
         Width: video.width,
@@ -230,6 +243,46 @@ fn write_picture(out: &mut dyn Write, bytes: &[u8], live: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nv12_file_matches_the_compute_profile_only() -> Result<()> {
+        let small = sample_profile(false);
+        assert_eq!(
+            (small.width, small.height, small.evohevc),
+            (256, 128, false)
+        );
+        let video = sample_profile(true).validate()?;
+        assert_eq!(video.codec, VideoCodec::Hevc);
+        assert!(video.evohevc && !video.is_10bit() && !video.full_chroma);
+        assert_eq!((video.width, video.height, video.fps), (1920, 1080, 60));
+        assert_eq!(FRAME_BYTES, (video.width * video.height * 3 / 2) as usize);
+        Ok(())
+    }
+
+    #[test]
+    fn motion_files_validate_before_output_and_stream_in_order() -> Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("evohevc-fixture-{}.nv12", std::process::id()));
+        let input = path.to_str().unwrap();
+        let output = format!("{input}.epq");
+        let mut file = File::create_new(input)?;
+        file.write_all(&vec![4; FRAME_BYTES])?;
+        assert!(motion_probe("quarter", input, &output).is_err());
+        assert!(!std::path::Path::new(&output).try_exists()?);
+        file.write_all(&vec![5; FRAME_BYTES])?;
+        drop(file);
+        assert!(motion_probe("quarter", input, input).is_err());
+        motion_files("quarter", input, &output, |out, motion| {
+            assert_eq!(motion.precision, Some(Mv::QUARTER_PEL));
+            let times = motion.run(out, |pixels, i| Ok((vec![pixels[0]], i.into())))?;
+            assert_eq!(times, [1, 2, 2, 2]);
+            Ok(())
+        })?;
+        assert_eq!(std::fs::read(&output)?, [1, 0, 0, 0, 4, 1, 0, 0, 0, 5]);
+        std::fs::remove_file(output)?;
+        std::fs::remove_file(input)?;
+        Ok(())
+    }
 
     #[test]
     fn failed_sample_can_be_retried_without_overwriting_success() -> Result<()> {
