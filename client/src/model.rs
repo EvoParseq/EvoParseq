@@ -117,6 +117,8 @@ impl Host {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Book {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub vrr: bool,
     #[serde(default)]
     pub zero_copy: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,6 +145,7 @@ impl Default for Book {
     fn default() -> Self {
         Self {
             zero_copy: false,
+            vrr: false,
             decoder: None,
             controls: Default::default(),
             defaults: Default::default(),
@@ -423,7 +426,10 @@ mod tests {
             Book::load(&path)
         };
         assert!(!load(&saved).unwrap().zero_copy);
+        assert!(saved.get("vrr").is_none());
+        assert!(!load(&saved).unwrap().vrr);
         for enabled in [true, false] {
+            saved["vrr"] = serde_json::json!(enabled);
             saved["zero_copy"] = serde_json::json!(enabled);
             let mut loaded = load(&saved).unwrap();
             assert_eq!(loaded.hosts, book.hosts);
@@ -431,6 +437,7 @@ mod tests {
             loaded.save(&path).unwrap();
             let reopened = Book::load(&path).unwrap();
             assert_eq!(reopened.zero_copy, enabled);
+            assert_eq!(reopened.vrr, enabled);
             assert_eq!(reopened.hosts, book.hosts);
             assert_eq!(reopened.defaults.display, 5);
         }

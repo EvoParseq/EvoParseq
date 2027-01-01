@@ -122,6 +122,8 @@ pub fn gpu_choices(
     (choices, selected)
 }
 pub const DECODER_GPU: &str = "Decoder GPU · applies on next connection";
+pub const VRR_HINT: &str =
+    "Requires a VRR-compatible display. Screen tearing may occur on fixed-refresh displays.";
 pub const ROUTES: &[&str] = network::Route::LABELS;
 pub const RESOLUTIONS: [&str; 5] = [
     "1280 × 720",
@@ -349,6 +351,7 @@ impl VideoDraft {
     }
 }
 pub struct Editor {
+    pub vrr: bool,
     pub zero_copy: bool,
     pub decoder: Option<crate::connection_settings::GpuPreference>,
     pub local_gpus: Vec<crate::connection_settings::GpuPreference>,
@@ -368,6 +371,7 @@ impl Editor {
     pub fn new(book: &Book) -> Self {
         Self {
             zero_copy: book.zero_copy,
+            vrr: book.vrr,
             decoder: book.decoder.clone(),
             local_gpus: Vec::new(),
             controls: book.controls,
@@ -411,6 +415,7 @@ impl Editor {
     ) -> Result<Book> {
         let mut next = book.clone();
         next.zero_copy = self.zero_copy && self.video.direct_surface_candidate();
+        next.vrr = self.vrr;
         next.decoder = self.decoder.clone();
         next.video = self.video.video()?;
         next.slice_rows = self.slice_rows;

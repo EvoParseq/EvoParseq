@@ -38,6 +38,13 @@ fn decoder_sample(s: &crate::video_output::Snapshot) -> serde_json::Value {
         sample["last_av1_present_gap"] = serde_json::json!(s.av1_gap_sample);
     }
     sample["timing_ms"] = timings;
+    sample["vrr"] = serde_json::json!({
+        "requested":s.vrr != crate::video_output::Vrr::Off,
+        "path":s.vrr,
+        "panel_activation_verified":false,
+        "submission_interval_p95_us":s.submission_tail.last_us.map(|v| v[0]),
+        "submission_interval_p99_us":s.submission_tail.last_us.map(|v| v[1]),
+    });
     sample["timing_ms"]["graphics_wait"] =
         serde_json::json!(s.native_graphics_wait.as_ref().and_then(timing));
     sample["timing_ms"]["decode_wait"] =
@@ -74,6 +81,15 @@ mod tests {
         let sample = decoder_sample(&s);
         assert_eq!(sample["compute_skips"]["backlog"], 0);
         assert_eq!(sample["post_cabac_presents"], 0);
+        assert_eq!(sample["vrr"]["requested"], false);
+        assert!(sample["vrr"]["submission_interval_p99_us"].is_null());
+        s.vrr = crate::video_output::Vrr::Dxgi;
+        s.submission_tail.last_us = Some([16200, 22100]);
+        let vr = decoder_sample(&s);
+        assert_eq!(vr["vrr"]["path"], "dxgi");
+        assert_eq!(vr["vrr"]["panel_activation_verified"], false);
+        assert_eq!(vr["vrr"]["submission_interval_p95_us"], 16200);
+        assert_eq!(vr["vrr"]["submission_interval_p99_us"], 22100);
         assert!(sample.get("av1_arrival_gaps_25ms").is_none());
         let now = std::time::Instant::now();
         s.last_av1_arrival = Some(now);

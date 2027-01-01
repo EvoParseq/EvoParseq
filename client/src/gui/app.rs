@@ -175,6 +175,7 @@ pub enum Message {
     Hdr(bool),
     TenBit(bool),
     ZeroCopy(bool),
+    Vrr(bool),
     FullChroma(bool),
     VideoCodec(String),
     DefaultCodec(String),
@@ -573,13 +574,14 @@ impl App {
         self.throughput = None;
         self.edit.error = None;
         let zero_copy = self.book.zero_copy;
+        let vrr = self.book.vrr;
         let decoder = self.book.decoder.clone();
         let network = self.book.network.clone();
         let turn = self.turn.clone();
         Ok(Task::perform(
             async move {
                 let result = tokio::task::spawn_blocking(move || {
-                    platform::Session::start(settings, network, turn, decoder, zero_copy)
+                    platform::Session::start(settings, network, turn, decoder, zero_copy, vrr)
                 })
                 .await
                 .map_err(|e| e.to_string())
@@ -738,6 +740,7 @@ impl App {
                 | Message::Hdr(_)
                 | Message::TenBit(_)
                 | Message::ZeroCopy(_)
+                | Message::Vrr(_)
                 | Message::FullChroma(_)
                 | Message::VideoCodec(_)
                 | Message::DefaultCodec(_)
@@ -765,6 +768,7 @@ impl App {
             Message::TenBit(on) => self.edit.video.ten_bit = on,
             Message::Hdr(on) => self.edit.video.hdr = on,
             Message::ZeroCopy(on) => self.edit.zero_copy = on,
+            Message::Vrr(on) => self.edit.vrr = on,
             Message::FullChroma(on) => self.edit.video.full_chroma = on,
             Message::VideoCodec(value) => self.edit.video.select_codec(&value),
             Message::DefaultCodec(value) => {
@@ -1776,6 +1780,7 @@ mod tests {
             Message::DefaultAudio(true),
             Message::VideoCodec("HEVC".into()),
             Message::ZeroCopy(true),
+            Message::Vrr(true),
             Message::FullChroma(true),
             Message::TenBit(true),
             Message::Hdr(true),
@@ -1789,6 +1794,7 @@ mod tests {
         }
         let saved = Book::load(&app.path).unwrap();
         assert!(saved.zero_copy);
+        assert!(saved.vrr);
         assert_eq!(saved.decoder.as_ref(), Some(&local));
         assert_eq!(saved.hosts[0].encoder.as_ref(), Some(&gpu));
         assert_eq!(saved.defaults.display, 2);

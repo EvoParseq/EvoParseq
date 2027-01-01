@@ -34,6 +34,7 @@ pub struct Window {
     primary: std::sync::Weak<Window>,
     decoder: Option<GpuPreference>,
     zero_copy: bool,
+    vrr: bool,
     pub panel: Arc<evoparseq_core::control::Panel>,
     pub local: Mutex<String>,
     pub overlay_collapsed: AtomicBool,
@@ -63,20 +64,26 @@ impl Window {
     }
     #[cfg(any(test, feature = "ui-preview"))]
     pub fn create_for_gpu(decoder: Option<GpuPreference>) -> Result<Arc<Self>> {
-        Self::create_with_output(decoder, false)
+        Self::create_with_output(decoder, false, false)
     }
     pub fn create_with_output(
         decoder: Option<GpuPreference>,
         zero_copy: bool,
+        vrr: bool,
     ) -> Result<Arc<Self>> {
-        Self::create_output(decoder, None, 0, zero_copy)
+        Self::create_output(decoder, None, 0, zero_copy, vrr)
     }
     // Created on the existing UI thread only. Hidden shells have no active decoder.
     pub fn show_group(self: &Arc<Self>, count: usize) -> Result<()> {
         for (i, slot) in self.companions.iter().enumerate() {
             if i + 1 < count && slot.get().is_none() {
-                let other =
-                    Self::create_output(self.decoder.clone(), Some(self), i + 1, self.zero_copy)?;
+                let other = Self::create_output(
+                    self.decoder.clone(),
+                    Some(self),
+                    i + 1,
+                    self.zero_copy,
+                    self.vrr,
+                )?;
                 *other.controls.lock().unwrap() = self.controls();
                 slot.set(other)
                     .map_err(|_| anyhow::anyhow!("duplicate display"))?;
@@ -112,6 +119,7 @@ impl Window {
         owner: Option<&Arc<Self>>,
         index: usize,
         zero_copy: bool,
+        vrr: bool,
     ) -> Result<Arc<Self>> {
         // State::default remains the fail-safe released/off state. Only a new
         // product session requests input; host authorization still gates use.
@@ -125,6 +133,7 @@ impl Window {
         let window = Arc::new(Self {
             decoder,
             zero_copy,
+            vrr,
             companions: Default::default(),
             primary: owner.map(Arc::downgrade).unwrap_or_default(),
             panel,
@@ -502,7 +511,14 @@ impl Window {
         }
     }
     pub fn presentation_mode(&self) -> PresentationMode {
-        PresentationMode::LowLatency
+        if self.vrr && !self.zero_copy {
+            PresentationMode::Vrr
+        } else {
+            PresentationMode::LowLatency
+        }
+    }
+    pub fn vrr_requested(&self) -> bool {
+        self.vrr
     }
     pub fn video_gpu(&self) -> Option<GpuPreference> {
         self.decoder.clone()
@@ -1122,7 +1138,14 @@ mod tests {
     use super::*;
     #[test]
     fn overlay_resizes_the_group_on_its_ui_thread() {
-        let window = Window::create_with_output(None, true).unwrap();
+        let window = Window::create_with_output(None, true, true).unwrap();
+        assert_eq!(window.presentation_mode(), PresentationMode::LowLatency);
+        assert_eq!(
+            Window::create_with_output(None, false, true)
+                .unwrap()
+                .presentation_mode(),
+            PresentationMode::Vrr
+        );
         window.panel.change(|s| s.display = 5);
         assert_eq!(window.group_size(), 1);
         window
@@ -1136,6 +1159,7 @@ mod tests {
             for (i, slot) in window.companions.iter().enumerate() {
                 if let Some(other) = slot.get() {
                     assert!(other.zero_copy());
+                    assert!(other.vrr_requested());
                     assert_eq!(other.display_stream.load(Ordering::Acquire), i + 1);
                     assert!(Arc::ptr_eq(&window.panel, &other.panel));
                     if i + 1 < n {
