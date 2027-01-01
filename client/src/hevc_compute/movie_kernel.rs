@@ -214,8 +214,8 @@ void fractionalMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
             [loop]for(uint j=lane;j<stride*(2*n-1);j+=64){
                 // Only two halo widths per plane. Keep both divisors constant
                 // after unrolling, even when the pair flag varies by group.
-                uint line=cells==2?j/(3*n-1):j/(2*n-1);
-                int2 src=origin+int2(j-line*stride,line);
+                uint haloRow=cells==2?j/(3*n-1):j/(2*n-1);
+                int2 src=origin+int2(j-haloRow*stride,haloRow);
                 if(!inside)src=clamp(src,0,limit);
                 refTile[tile+j]=int(priorFrame[sampleOffset(src.x,src.y,c)]);
             }
