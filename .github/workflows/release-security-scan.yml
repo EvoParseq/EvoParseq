@@ -26,10 +26,10 @@ jobs:
     permissions:
       contents: write
     steps:
-      # Use the reviewed ZIP/MSI scanner for manual native releases only.
+      # Use the same reviewed scanner and tests for draft and published releases.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && '626fecf4c96daac13c7e6b3639bc874bcb9e18d4' || github.event.repository.default_branch }}
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
       - name: Validate scanner without network or secrets
         run: python3 -m unittest discover -s ci-tests -p test_release_security_scan.py

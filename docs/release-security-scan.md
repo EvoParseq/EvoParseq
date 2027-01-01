@@ -9,7 +9,8 @@ in source, logs, reports or command arguments. Only the scanner step receives it
 Prepare releases as drafts and upload **all final assets**. Include the Windows
 client ZIP, its matching raw EXE, the host MSI and the Linux Flatpak.
 Start this workflow on `main` with the draft's numeric `release_id` input.
-Manual runs use the reviewed scanner commit pinned in the workflow.
+Both manual and published-release runs check out the scanner and its tests
+from the repository default branch (`main`), independent of the draft tag.
 It scans and attaches evidence while the release remains a draft. Any malicious
 or suspicious verdict, except the narrow owner-approved exception below,
 immediately stops further submissions, fails the job and
@@ -36,7 +37,12 @@ engine key and engine name must identify Trapmine. Aggregate malicious/suspiciou
 counts and the per-engine findings must agree on exactly one finding, the analysis
 must be completed, and at least one supported engine must report undetected or
 harmless. A different Trapmine label, any second finding, missing finding detail,
-APK/Flatpak files or an incomplete analysis still blocks publication.
+an APK or Flatpak finding under this rule, or an incomplete analysis still blocks publication.
+
+The separate Linux exception is limited to the recorded pre-alpha.4 release ID,
+tag, Flatpak and ELF SHA-256 digests, and the exact single Microsoft finding
+checked by `accepted_linux_finding`. It does not apply to a rebuilt package
+with different bytes or to any other release.
 
 The original counts and engine result remain in both reports. Markdown shows
 **Accepted exception (Trapmine)** and JSON includes `accepted_exception` with the
