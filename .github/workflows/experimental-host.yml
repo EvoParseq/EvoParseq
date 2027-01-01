@@ -1,9 +1,9 @@
 name: Experimental EvoParseq host
 on:
   pull_request:
-    branches: [dev, evoparsec-next]
+    branches: [dev]
   push:
-    branches: [codex/experimental-windows-host]
+    branches: [main, dev]
   workflow_dispatch:
 permissions:
   contents: read

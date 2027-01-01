@@ -1,14 +1,14 @@
-name: EvoParseq Next PR checks
+name: EvoParseq dev PR checks
 
 on:
   pull_request:
-    branches: [evoparsec-next]
+    branches: [dev]
 
 permissions:
   contents: read
 
 concurrency:
-  group: next-pr-checks-${{ github.ref }}
+  group: dev-pr-checks-${{ github.ref }}
   cancel-in-progress: true
 
 # Run the platform suites regardless of changed paths on this target only.

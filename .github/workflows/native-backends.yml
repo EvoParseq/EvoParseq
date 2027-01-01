@@ -6,7 +6,7 @@ on:
     branches: [dev]
     paths: ['src-native/crates/**', '.github/workflows/native-backends.yml', 'scripts/test-lowlat-turn-stream.sh']
   pull_request:
-    branches-ignore: [evoparsec-next] # Covered by next-pr.yml without a path filter.
+    branches-ignore: [dev] # Covered by dev-pr.yml without a path filter.
     paths: ['src-native/crates/**', '.github/workflows/native-backends.yml', 'scripts/test-lowlat-turn-stream.sh']
 permissions:
   contents: read

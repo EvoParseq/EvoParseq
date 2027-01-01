@@ -1,8 +1,9 @@
 # EvoParseq Windows host
 
 The Windows host is the capture/encoding endpoint for the independent
-[EvoParseq client](../client/README.md). Use matching GitHub CI builds from
-`codex/experimental-windows-host`. The host has no account login; its user tray manages pairing and service controls.
+[EvoParseq client](../client/README.md). Use matching host and client builds from
+the same [release](https://github.com/EvoParseq/EvoParseq/releases) or the same development commit.
+The host tray manages pairing and service controls without an account login.
 The paired client controls media, input, audio and display settings.
 
 ## Install, update and remove

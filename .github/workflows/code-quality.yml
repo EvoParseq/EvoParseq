@@ -25,6 +25,11 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Verify both release scanner pins against the proposed source
+        run: |
+          pins=$(sed -nE 's/^ +([0-9a-f]{64}  (scripts\/release_security_scan|ci-tests\/test_release_security_scan)\.py)$/\1/p' .github/workflows/release-security-scan.yml)
+          test "$(echo "$pins" | cut -d' ' -f3 | sort -u | wc -l)" -eq 2
+          echo "$pins" | sha256sum --strict --check
       - name: Verify GPL scope and third-party license inventory
         run: python3 -m unittest discover -s ci-tests -p test_licensing.py -v
       - name: Prepare Flatpak inspection fixture tools

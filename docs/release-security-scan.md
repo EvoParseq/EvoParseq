@@ -6,8 +6,14 @@ upload anything. The explicit gate is started only for a prepared release.
 The workflow uses the repository secret `VIRUSTOTAL`; its value must never be put
 in source, logs, reports or command arguments. Only the scanner step receives it.
 
-Prepare releases as drafts, upload **all final assets** (including the signed APK),
-then start this workflow on main with the draft's numeric `release_id` input.
+Prepare releases as drafts and upload **all final assets**. Include the Windows
+client ZIP, its matching raw EXE, the host MSI and the Linux Flatpak.
+Start this workflow on `main` with the draft's numeric `release_id` input.
+Both manual and published-release runs check out the scanner and its tests
+from `refs/heads/main`, independent of the draft tag. Before executing either
+file the workflow verifies its reviewed SHA-256 digest. Update both pins in
+`release-security-scan.yml` alongside changes to the scanner or its tests.
+Code quality CI checks the pins on each PR. A mismatch blocks publication.
 It scans and attaches evidence while the release remains a draft. Any malicious
 or suspicious verdict, except the narrow owner-approved exception below,
 immediately stops further submissions, fails the job and
@@ -34,7 +40,12 @@ engine key and engine name must identify Trapmine. Aggregate malicious/suspiciou
 counts and the per-engine findings must agree on exactly one finding, the analysis
 must be completed, and at least one supported engine must report undetected or
 harmless. A different Trapmine label, any second finding, missing finding detail,
-APK/Flatpak files or an incomplete analysis still blocks publication.
+an APK or Flatpak finding under this rule, or an incomplete analysis still blocks publication.
+
+The separate Linux exception is limited to the recorded pre-alpha.4 release ID,
+tag, Flatpak and ELF SHA-256 digests, and the exact single Microsoft finding
+checked by `accepted_linux_finding`. It does not apply to a rebuilt package
+with different bytes or to any other release.
 
 The original counts and engine result remain in both reports. Markdown shows
 **Accepted exception (Trapmine)** and JSON includes `accepted_exception` with the
@@ -44,14 +55,14 @@ modified to avoid detection.
 
 ## Scope and published evidence
 
-- Intended-public release `.exe`, `.apk` and `.flatpak` assets, verified against GitHub's
+- Intended-public release `.exe`, `.msi`, `.flatpak`, native client ZIP and any legacy APK assets, verified against GitHub's
   SHA-256 digest and recorded size before submission. Assets need simple names
   containing letters, digits, dots, hyphens or underscores. No private repositories.
 - Each Flatpak's `files/bin/evoparseq-linux` ELF is extracted using a temporary
   OSTree repository and scanned separately. It is never installed or executed.
   External Flatpak runtimes and GPU-driver extensions are outside this report.
-- ZIP distribution wrappers are not submitted separately. Publish the raw EXE
-  and APK alongside their wrappers, as in the existing release format.
+- The scanner submits the native client ZIP and host MSI as containers and
+  checks the standalone EXE separately. Legacy ZIP wrappers are outside the scan.
 - Duplicate content within a release is submitted once, with each filename shown.
 - `SECURITY-SCAN.md` and `SECURITY-SCAN.json` are attached to the release. A marked
   section is inserted into its notes without replacing the existing description.

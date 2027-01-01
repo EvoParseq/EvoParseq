@@ -17,11 +17,13 @@ pub const RELEASE_NOTES: &str = "Release notes";
 pub const CHECK: &str = "Check for updates";
 pub const DOWNLOAD: &str = "Download from GitHub";
 pub const CHANGELOG: &str = "What's new";
-pub const NEXT_NOTES: &str =
-    "https://github.com/EvoParseq/EvoParseq/blob/evoparsec-next/CHANGELOG_NEXT.md";
+pub const NEXT_NOTES: &str = "https://github.com/EvoParseq/EvoParseq/blob/dev/CHANGELOG_NEXT.md";
 pub const STABLE_NOTES: &str = "https://github.com/EvoParseq/EvoParseq/blob/main/CHANGELOG_NEXT.md";
 pub fn notes_url() -> &'static str {
-    if Version::parse(version()).is_ok_and(|v| v.pre.is_empty()) {
+    notes_for_version(version())
+}
+fn notes_for_version(installed: &str) -> &'static str {
+    if Version::parse(installed).is_ok_and(|v| v.pre.is_empty()) {
         STABLE_NOTES
     } else {
         NEXT_NOTES
@@ -307,6 +309,22 @@ pub fn check_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changelog_targets_follow_release_channels() {
+        for (installed, branch) in [
+            ("1.0.0-pre-alpha.4", "dev"),
+            ("1.0.0-rc.1", "dev"),
+            ("1.0.0", "main"),
+        ] {
+            let url = notes_for_version(installed);
+            assert_eq!(url, format!("{REPOSITORY}/blob/{branch}/CHANGELOG_NEXT.md"));
+            assert!(allowed_url(url));
+        }
+        assert!(!allowed_url(&format!(
+            "{REPOSITORY}/blob/other/CHANGELOG_NEXT.md"
+        )));
+    }
 
     #[test]
     fn catalog_request_matches_the_shared_pagination_limit() {
