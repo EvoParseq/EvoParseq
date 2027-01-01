@@ -122,6 +122,8 @@ pub fn gpu_choices(
     (choices, selected)
 }
 pub const DECODER_GPU: &str = "Decoder GPU · applies on next connection";
+pub const VRR_HINT: &str =
+    "Requires a VRR-compatible display. Screen tearing may occur on fixed-refresh displays.";
 pub const ROUTES: &[&str] = network::Route::LABELS;
 pub const RESOLUTIONS: [&str; 5] = [
     "1280 × 720",
