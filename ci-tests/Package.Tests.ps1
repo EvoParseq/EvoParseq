@@ -5,11 +5,14 @@ BeforeAll {
 
 Describe 'Native release packaging' {
     It 'packages the real GUI executable, preserves its bytes and excludes user settings' {
-        & $packageScript
-        $version = (Get-Content (Join-Path $packageRoot 'VERSION') -Raw).Trim()
-        $expected = (Get-FileHash (Join-Path $packageRoot 'EvoParseq.exe') -Algorithm SHA256).Hash
+        # Both legacy archive layouts remain regression fixtures only. No legacy
+        # app is compiled and these archives are never exported as artifacts.
+        & $packageScript -FixtureDirectory $TestDrive
+        $version = (Get-Content (Join-Path $packageRoot 'VERSION_NEXT') -Raw).Trim()
+        $expected = (Get-FileHash (Join-Path $packageRoot 'client/target/x86_64-pc-windows-msvc/release/evoparseq-client.exe') -Algorithm SHA256).Hash
+        (Get-FileHash (Join-Path $TestDrive 'EvoParseq.exe') -Algorithm SHA256).Hash | Should -Be $expected
         foreach ($product in @('EvoParseq', 'ParsecWebTurn')) {
-            $file = Join-Path $packageRoot "dist/$product-v$version-win64.zip"
+            $file = Join-Path $TestDrive "dist/$product-v$version-win64.zip"
             Test-Path -LiteralPath $file | Should -BeTrue
             $zip = [IO.Compression.ZipFile]::OpenRead($file)
             try {
@@ -32,13 +35,14 @@ Describe 'Native release packaging' {
     }
 
     It 'rejects an invalid package version before touching executable data' {
-        Mock Get-Content { 'not-a-version' } -ParameterFilter { $Path -eq 'VERSION' }
-        { & $packageScript } | Should -Throw '*Invalid VERSION*'
+        Mock Get-Content { 'not-a-version' } -ParameterFilter { $Path -eq 'VERSION_NEXT' }
+        { & $packageScript -FixtureDirectory $TestDrive } | Should -Throw '*Invalid VERSION_NEXT*'
     }
 
     It 'rejects a version that differs from the executable manifest' {
-        Mock Get-Content { '0.0.0' } -ParameterFilter { $Path -eq 'VERSION' }
-        { & $packageScript } | Should -Throw '*Native version mismatch*'
+        Mock Get-Content { '0.0.0' } -ParameterFilter { $Path -eq 'VERSION_NEXT' }
+        Mock Get-Content { 'version = "1.2.3"' } -ParameterFilter { $Path -eq 'client/Cargo.toml' }
+        { & $packageScript -FixtureDirectory $TestDrive } | Should -Throw '*Native version mismatch*'
     }
 }
 

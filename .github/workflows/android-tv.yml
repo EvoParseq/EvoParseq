@@ -1,4 +1,4 @@
-name: EvoParseq Android TV preview
+name: Android TV compatibility checks
 
 on:
   workflow_call:
@@ -16,7 +16,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  apk:
+  compatibility:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -57,7 +57,7 @@ jobs:
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
           cargo install cargo-ndk --version 4.1.2 --locked
-      - name: Build ARM64 and ARMv7 Rust adapters
+      - name: Verify ARM64 and ARMv7 native library imports
         working-directory: android-tv/native
         run: |
           for abi in arm64-v8a armeabi-v7a; do
@@ -74,91 +74,6 @@ jobs:
               exit 1
             fi
           done
-      - name: Include license texts in both APK variants
-        run: install -Dm644 LICENSE GPU-EXCEPTION.md THIRD-PARTY.txt -t android-tv/app/src/main/assets/licenses
-      - name: Restore protected release signing key
-        if: github.event_name != 'pull_request'
-        env:
-          KEYSTORE: ${{ secrets.ANDROID_TV_KEYSTORE_BASE64 }}
-          PASSWORD: ${{ secrets.ANDROID_TV_KEYSTORE_PASSWORD }}
-        shell: bash
-        run: |
-          test -n "$KEYSTORE" && test -n "$PASSWORD" || { echo 'Android release signing secrets are required'; exit 1; }
-          umask 077
-          printf '%s' "$KEYSTORE" | base64 --decode > "$RUNNER_TEMP/evoparseq-tv.p12"
-          keytool -list -keystore "$RUNNER_TEMP/evoparseq-tv.p12" -storetype PKCS12 -storepass:env PASSWORD -alias evoparseq-tv > /dev/null
-      - name: Build and lint TV application
-        if: github.event_name != 'pull_request'
+      - name: Lint TV sources without assembling or signing an APK
         working-directory: android-tv
-        env:
-          ANDROID_TV_KEYSTORE: ${{ runner.temp }}/evoparseq-tv.p12
-          ANDROID_TV_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_TV_KEYSTORE_PASSWORD }}
-        run: gradle --no-daemon assembleRelease lintRelease
-      - name: Build and lint isolated PR debug APK without release keys
-        if: github.event_name == 'pull_request'
-        working-directory: android-tv
-        run: gradle --no-daemon assembleDebug lintDebug
-      - name: Verify signed APK
-        if: github.event_name != 'pull_request'
-        run: '"$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose --print-certs android-tv/app/build/outputs/apk/release/app-release.apk'
-      - name: Remove temporary signing key
-        if: always()
-        run: rm -f "$RUNNER_TEMP/evoparseq-tv.p12"
-      - name: Describe preview artifact
-        if: github.event_name != 'pull_request'
-        run: |
-          mkdir -p dist/android-tv
-          cp android-tv/app/build/outputs/apk/release/app-release.apk dist/android-tv/EvoParseq-TV.apk
-          cp android-tv/README.md LICENSE GPU-EXCEPTION.md THIRD-PARTY.txt dist/android-tv/
-          cp src-native/vendor/webrtc-0.14.0/LICENSE-MIT dist/android-tv/WEBRTC-LICENSE-MIT.txt
-          cp src-native/vendor/webrtc-0.14.0/LICENSE-APACHE dist/android-tv/WEBRTC-LICENSE-APACHE.txt
-          cp vendor/webrtc-util-0.12.0/LICENSE-MIT dist/android-tv/WEBRTC-UTIL-LICENSE-MIT.txt
-          cp vendor/webrtc-util-0.12.0/LICENSE-APACHE dist/android-tv/WEBRTC-UTIL-LICENSE-APACHE.txt
-          cp src-native/vendor/webrtc-0.14.0/LOCAL-CHANGES.md dist/android-tv/WEBRTC-LOCAL-CHANGES.md
-          cp vendor/dtls-0.13.0/LICENSE-MIT dist/android-tv/DTLS-LICENSE-MIT.txt
-          cp vendor/dtls-0.13.0/LICENSE-APACHE dist/android-tv/DTLS-LICENSE-APACHE.txt
-          cp vendor/webrtc-util-0.12.0/LOCAL-CHANGES.md dist/android-tv/WEBRTC-UTIL-LOCAL-CHANGES.md
-          cp vendor/dtls-0.13.0/EVOPARSEQ.md dist/android-tv/DTLS-LOCAL-CHANGES.md
-          cp vendor/webrtc-ice-0.14.0/LOCAL-CHANGES.md dist/android-tv/ICE-LOCAL-CHANGES.md
-          cp vendor/turn-0.11.0/LOCAL-CHANGES.md dist/android-tv/TURN-LOCAL-CHANGES.md
-          for opus in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/libopus_sys-0.3.3; do
-            if [ -f "$opus/LICENSE" ]; then
-              cp "$opus/LICENSE" dist/android-tv/LIBOPUS-SYS-LICENSE.txt
-              cp "$opus/opus/COPYING" dist/android-tv/OPUS-LICENSE.txt
-            fi
-          done
-          test -s dist/android-tv/OPUS-LICENSE.txt
-          for symphonia in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/symphonia-core-0.6.1; do
-            if [ -f "$symphonia/LICENSE" ]; then
-              cp "$symphonia/LICENSE" dist/android-tv/SYMPHONIA-MPL-2.0.txt
-            fi
-          done
-          test -s dist/android-tv/SYMPHONIA-MPL-2.0.txt
-          cp src-native/crates/host-interop/SYMPHONIA-NOTICE.txt dist/android-tv/
-          mkdir -p dist/android-tv/phaze-crypto-licenses
-          cp android-tv/native/vendor/purecrypto-0.10.4/LICENSE dist/android-tv/phaze-crypto-licenses/PURECRYPTO-MIT.txt
-          for package in aes-gcm-0.10.3 aes-0.8.4 ghash-0.5.1 polyval-0.6.2; do
-            for source in "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/"$package"; do
-              if [ -f "$source/LICENSE-MIT" ]; then
-                cp "$source/LICENSE-MIT" "dist/android-tv/phaze-crypto-licenses/$package-MIT.txt"
-                break
-              fi
-            done
-            test -s "dist/android-tv/phaze-crypto-licenses/$package-MIT.txt"
-          done
-          cp src-native/crates/lowlat/vendor/lowlat-client/LICENSE dist/android-tv/LOWLAT-LICENSE.txt
-          git rev-parse HEAD > dist/android-tv/SOURCE.txt
-          sha256sum dist/android-tv/EvoParseq-TV.apk > dist/android-tv/SHA256.txt
-          cp android-tv/app/build/reports/lint-results-release.html dist/android-tv/
-      - uses: actions/upload-artifact@v4
-        if: github.event_name != 'pull_request'
-        with:
-          name: EvoParseq-Android-TV-preview
-          path: dist/android-tv/*
-          if-no-files-found: error
-      - uses: actions/upload-artifact@v4
-        if: github.event_name == 'pull_request'
-        with:
-          name: EvoParseq-Android-TV-PR-debug
-          path: android-tv/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
+        run: gradle --no-daemon lintDebug
