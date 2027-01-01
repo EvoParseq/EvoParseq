@@ -422,6 +422,14 @@ pub struct GapSample {
     pub audio_wait_total: u64,
 }
 impl Snapshot {
+    pub fn reject_dxgi_tearing(&mut self) {
+        if self.vrr == Vrr::Dxgi {
+            self.vrr = Vrr::Unavailable;
+            // Do not mix samples from two different presentation policies.
+            self.submission_tail = SubmissionTail::default();
+        }
+    }
+
     pub fn record_present_gap(&mut self, interval: Duration, refreshing: bool) {
         if self.vrr != Vrr::Off {
             self.submission_tail.record(interval);
@@ -462,6 +470,30 @@ impl Snapshot {
         }
     }
 }
+#[test]
+fn rejected_tearing_only_changes_the_dxgi_path() {
+    for (before, after) in [
+        (Vrr::Off, Vrr::Off),
+        (Vrr::Dxgi, Vrr::Unavailable),
+        (Vrr::Unavailable, Vrr::Unavailable),
+        (Vrr::SystemManaged, Vrr::SystemManaged),
+        (Vrr::CompositorManaged, Vrr::CompositorManaged),
+    ] {
+        let mut s = Snapshot {
+            vrr: before,
+            ..Default::default()
+        };
+        s.record_present_gap(Duration::from_millis(12), false);
+        let count = s.submission_tail.count;
+        s.reject_dxgi_tearing();
+        assert_eq!(s.vrr, after);
+        assert_eq!(
+            s.submission_tail.count,
+            if before == Vrr::Dxgi { 0 } else { count }
+        );
+    }
+}
+
 #[test]
 fn vrr_reports_only_the_actual_submission_path() {
     for original in [true, false] {

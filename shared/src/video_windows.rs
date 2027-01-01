@@ -4670,7 +4670,7 @@ impl Renderer {
             self.timing_status = self.mode.timing_status(self.latency_event.is_some(), false);
             update(shared, |s| {
                 s.presentation_mode = Some(self.timing_status);
-                s.vrr = crate::video_output::Vrr::Unavailable;
+                s.reject_dxgi_tearing();
             });
             crate::event_log::record(
                 "WARN",
