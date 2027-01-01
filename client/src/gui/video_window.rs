@@ -232,10 +232,36 @@ impl Window {
         Ok(window)
     }
     pub(crate) fn controller_active(&self) -> bool {
-        !self.closing.load(Ordering::Acquire) && self.panel.state().input!=0 &&
-        self.released_input.lock().unwrap().is_none() &&
-        // SAFETY: only compare the active top-level HWND, without dereferencing it.
-        unsafe{!self.handle().is_null() && (GetForegroundWindow()==self.handle()||self.companions.iter().filter_map(|s|s.get()).any(|w|w.handle()==GetForegroundWindow()))}
+        // SAFETY: sample once so a foreground change cannot mix two windows.
+        self.controller_active_for(unsafe { GetForegroundWindow() })
+    }
+    pub(super) fn controller_active_for(&self, foreground: HWND) -> bool {
+        !foreground.is_null()
+            && !self.handle().is_null()
+            && self.panel.state().input != 0
+            && self.released_input.lock().unwrap().is_none()
+            && (self.controller_target(foreground)
+                || self
+                    .companions
+                    .iter()
+                    .filter_map(|s| s.get())
+                    .any(|w| w.controller_target(foreground)))
+            && !self.closing.load(Ordering::Acquire)
+    }
+    fn controller_target(&self, foreground: HWND) -> bool {
+        let video = self.handle();
+        if video.is_null() || self.closing.load(Ordering::Acquire) {
+            return false;
+        }
+        // Fullscreen is an Iced toolbar button. Activating that owned HWND
+        // must not unplug XInput. Settings and unrelated windows still pause it.
+        if foreground == video {
+            return true;
+        }
+        let bar = self.overlay_tracking.lock().unwrap().bar;
+        bar == Some(foreground as usize)
+            // SAFETY: read-only HWND queries. A detached toolbar fails the owner check.
+            && unsafe { GetWindow(foreground, GW_OWNER) == video && IsWindowVisible(foreground) != 0 }
     }
     pub fn is_fullscreen(&self) -> bool {
         self.fullscreen.load(Ordering::Acquire)
@@ -600,6 +626,7 @@ impl Window {
             );
         }
         self.fullscreen.store(active, Ordering::Release);
+        log::info!(target:evoparseq_core::diagnostics::TARGET,"video_fullscreen active={active}");
     }
 }
 unsafe fn layout(window: &Window) {
@@ -1157,6 +1184,27 @@ mod tests {
         for other in window.companions.iter().filter_map(|s| s.get()) {
             assert!(other.handle().is_null());
         }
+    }
+    #[test]
+    fn fullscreen_controller_follows_display_focus_and_respects_release() {
+        let window = Window::create_native().unwrap();
+        window.show_group(2).unwrap();
+        let secondary = window.companions[0].get().unwrap().handle();
+        window
+            .panel
+            .change(|s| s.input = evoparseq_core::control::RELATIVE);
+        // SAFETY: this test owns both windows and runs on their UI thread.
+        unsafe { window.toggle_fullscreen() };
+        assert!(window.is_fullscreen());
+        assert!(window.controller_active_for(window.handle()));
+        assert!(window.controller_active_for(secondary));
+        *window.released_input.lock().unwrap() = Some(crate::session_controls::Capture::Mouse);
+        assert!(!window.controller_active_for(secondary));
+        window.released_input.lock().unwrap().take();
+        window.request_stop();
+        assert!(!window.controller_active_for(secondary));
+        window.close();
+        assert!(!window.controller_active_for(secondary));
     }
     #[test]
     fn native_video_surface_generation_fullscreen_and_close_keep_ui_ownership() {
