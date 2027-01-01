@@ -58,6 +58,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: release-security-scan-${{ github.event.release.id }}
+          name: release-security-scan-${{ inputs.release_id || github.event.release.id }}
           path: security-scan-results/
           if-no-files-found: ignore
