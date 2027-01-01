@@ -41,6 +41,7 @@ Describe 'Native release packaging' {
 
     It 'rejects a version that differs from the executable manifest' {
         Mock Get-Content { '0.0.0' } -ParameterFilter { $Path -eq 'VERSION_NEXT' }
+        Mock Get-Content { 'version = "1.2.3"' } -ParameterFilter { $Path -eq 'client/Cargo.toml' }
         { & $packageScript -FixtureDirectory $TestDrive } | Should -Throw '*Native version mismatch*'
     }
 }
