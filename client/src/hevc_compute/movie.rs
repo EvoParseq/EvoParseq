@@ -550,6 +550,69 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn warp_job_layout_matches_allocation_and_each_list_capacity() -> Result<()> {
+        let gpu = Gpu::new(
+            None,
+            windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
+        )?;
+        let shader = gpu.compile(s!("jobLayoutTest"))?;
+        let kernels = [shader.clone(), shader];
+        for (w, h) in [
+            (32, 32),
+            (256, 128),
+            (512, 288),
+            (1024, 576),
+            (1280, 720),
+            (1920, 1080),
+        ] {
+            let out = compare_fixture(&gpu, &kernels, &[0; 512], &[0; 4], 1, [w, h], None)?;
+            let [fraction, sao, filter, end] = out[0];
+            let rows = h.div_ceil(32);
+            let ctus = (w / 32) * rows;
+            assert_eq!(fraction + 16 * ctus, sao);
+            assert_eq!(sao + 6 * ctus, filter);
+            assert_eq!(filter + ctus, end);
+            assert_eq!(end, super::super::live::job_words(w / 32, rows));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn paired_fractional_motion_matches_scalar_at_edges_and_inside() -> Result<()> {
+        let gpu = Gpu::new(
+            None,
+            windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
+        )?;
+        let kernels = [
+            gpu.compile(s!("scalarHaloTest"))?,
+            gpu.compile(s!("fractionalMotion"))?,
+        ];
+        let prior: [u32; 1536] =
+            std::array::from_fn(|i| ((i * 97 + i / 16 * 37 + i * i) % 256) as u32);
+        let input = [32771; 1536];
+        let mut jobs = [0u32; 512];
+        // One 32x32 CTU. Use both signed motion and chroma-only phases.
+        let vectors = 256 + 3 + 192 + 16;
+        let fraction = vectors + 16 + 4 * 2;
+        for (x, y, mv) in [
+            (0, 0, 0xffff_fffd),
+            (8, 8, 0x0001_0003),
+            (16, 24, 0x0007_0005),
+            (0, 16, 0xfffc_0004),
+        ] {
+            jobs[vectors + (y / 8) * 4 + x / 8] = mv;
+            for flags in 0..=5 {
+                jobs[fraction] = (x as u32) | ((y as u32) << 16) | flags;
+                let [scalar, optimized] =
+                    compare_fixture(&gpu, &kernels, &jobs, &input, 1, [32, 32], Some(&prior))?;
+                assert_eq!(scalar, optimized, "origin {x},{y}, flags {flags}");
+                assert_eq!(scalar == input, flags & 4 != 0);
+            }
+        }
+        Ok(())
+    }
+
     fn compare_kernels<const N: usize>(
         gpu: &Gpu,
         kernels: &[ID3D11ComputeShader; 2],
@@ -557,13 +620,33 @@ mod tests {
         input: &[u32; N],
         groups: u32,
     ) -> Result<[[u32; N]; 2]> {
+        compare_fixture(gpu, kernels, jobs, input, groups, [N as u32 / 32, 32], None)
+    }
+
+    fn compare_fixture<const N: usize>(
+        gpu: &Gpu,
+        kernels: &[ID3D11ComputeShader; 2],
+        jobs: &[u32; 512],
+        input: &[u32; N],
+        groups: u32,
+        size: [u32; 2],
+        prior: Option<&[u32; N]>,
+    ) -> Result<[[u32; N]; 2]> {
         use super::super::live::picture_view;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
         let ctx = &gpu.ctx;
-        let header = gpu.buffer(5, Some(&[0, 0, 0, N as u32 / 32, 32]))?;
+        let header = gpu.buffer(5, Some(&[0, 0, 0, size[0], size[1]]))?;
         let table = gpu.buffer(jobs.len() as u32, None)?;
         let picture = picture_view(&gpu.device, N as u32, DXGI_FORMAT_R32_UINT)?;
-        let views = [Some(gpu.view(&table)?), Some(picture.clone())];
+        let reference = prior
+            .map(|_| picture_view(&gpu.device, N as u32, DXGI_FORMAT_R32_UINT))
+            .transpose()?;
+        let views = [
+            Some(gpu.view(&table)?),
+            Some(picture.clone()),
+            None,
+            reference,
+        ];
         let mut srv = None;
         let mut staging = None;
         let mut limits = None;
@@ -572,6 +655,10 @@ mod tests {
         // SAFETY: one fixed-size R32 fixture and an equally sized staging buffer.
         // Upload slices exactly span their resources. Unmap before assertions.
         unsafe {
+            if let (Some(data), Some(view)) = (prior, &views[3]) {
+                let resource = view.GetResource()?;
+                ctx.UpdateSubresource(&resource, 0, None, data.as_ptr().cast(), 0, 0);
+            }
             let surface = picture.GetResource()?;
             gpu.device
                 .CreateShaderResourceView(&header, None, Some(&mut srv))?;
@@ -604,7 +691,7 @@ mod tests {
             for (kernel, out) in kernels.iter().zip(&mut outputs) {
                 ctx.UpdateSubresource(&surface, 0, None, input.as_ptr().cast(), 0, 0);
                 ctx.CSSetShaderResources(0, Some(std::slice::from_ref(&srv)));
-                ctx.CSSetUnorderedAccessViews(0, 2, Some(views.as_ptr()), None);
+                ctx.CSSetUnorderedAccessViews(0, 4, Some(views.as_ptr()), None);
                 ctx.CSSetShader(kernel, None);
                 ctx.CSSetConstantBuffers(0, Some(&bindings));
                 ctx.Dispatch(groups, 1, 1);

@@ -60,8 +60,8 @@ int2 unpackVector(uint v){return int2(int(v<<16)>>16,int(v)>>16);}
 // At most 5760 transforms per row, 34 rows. Pack start/end/row in 13/13/6 bits.
 uint chunkList(uint sizeId){return chunkBase()+sizeId*slices()*((maxBlocks()+63)/64);}
 uint fractionBase(){return chunkList(4);}
-uint filterBase(){return fractionBase()+22*ctuCount();}
 uint saoBase(){return fractionBase()+16*ctuCount();}
+uint filterBase(){return saoBase()+6*ctuCount();}
 // Each list still owns ceil(96 * columns / 64) records per row.
 // A 4:2:0 CTU contains at most 96/24/6/1 TUs by increasing size.
 uint chunkShift(uint sizeId){return 6-2*sizeId;}
@@ -1341,6 +1341,40 @@ void liveDisplay(uint3 id:SV_DispatchThreadID,uint3 localId:SV_GroupThreadID,uin
 
 #[cfg(test)]
 pub(super) const SAO_TEST: &str = r#"
+// The scalar reference deliberately does not use either shared scratch
+// array. Compare the entire synthetic picture, including untouched cells.
+[numthreads(8,8,1)]
+void scalarHaloTest(uint lane:SV_GroupIndex){
+    uint packed=uint(jobs[fractionBase()]);
+    uint2 base=uint2(packed&65528,packed>>16);
+    int2 mv=unpackVector(uint(jobs[vectorAt(base.x,base.y)]));
+    for(uint c=0;c<3;c++){
+        uint shift=uint(c!=0),n=8>>shift,bits=2+shift;
+        uint2 phase=uint2(mv)&((1u<<bits)-1);
+        if(!all(phase!=0) || (packed&4)!=0)continue;
+        uint width=(packed&2)!=0?2*n:n;
+        int2 limit=int2(wide()>>shift,highY()>>shift)-1;
+        [loop]for(uint p=lane;p<n*width;p+=64){
+            uint2 xy=(base>>shift)+uint2(p%width,p/width);
+            int2 origin=int2(xy)+(mv>>bits)-(int(n/2)-1);
+            int sum=2048;
+            [loop]for(uint y=0;y<n;y++){
+                [loop]for(uint x=0;x<n;x++){
+                    int2 at=clamp(origin+int2(x,y),0,limit);
+                    sum+=int(priorFrame[sampleOffset(at.x,at.y,c)])*tap(c,phase.x,x)*tap(c,phase.y,y);
+                }
+            }
+            reconstructMotion(sampleOffset(xy.x,xy.y,c),clamp(sum>>12,0,255),(packed&1)!=0);
+        }
+    }
+}
+[numthreads(1,1,1)]
+void jobLayoutTest(){
+    picture[0]=fractionBase();
+    picture[1]=saoBase();
+    picture[2]=filterBase();
+    picture[3]=filterBase()+ctuCount();
+}
 // Synthetic row only. Write packed deltas outside the source row.
 [numthreads(4,1,1)]
 void scalarSaoTest(uint lane:SV_GroupIndex){

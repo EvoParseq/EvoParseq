@@ -574,26 +574,12 @@ fn packed_filter_grid_and_indirect_lists_fit_every_profile() {
         }
     }
 }
-#[test]
-fn paired_halos_cover_both_independent_filters_without_overlap_in_scratch() {
-    for (n, tile, end, partial, stop) in [
-        (8, 0, 345, 0, 240),
-        (4, 345, 422, 240, 296),
-        (4, 422, 499, 296, 352),
-    ] {
-        for cells in 1..=2 {
-            let pitch = cells * n;
-            let stride = pitch + n - 1;
-            for x in 0..pitch {
-                for y in 0..n {
-                    for tap in 0..n {
-                        assert!(tile + (y + tap) * stride + x + n - 1 < end);
-                        assert!(partial + (y + tap) * pitch + x < stop);
-                    }
-                }
-            }
-        }
-    }
+// Edge tags and motion vectors are followed by four transform lists,
+// a fractional record per cell, six SAO records and one filter record per CTU.
+pub(super) fn job_words(columns: u32, rows: u32) -> u32 {
+    let chunks = (96 * columns).div_ceil(64);
+    let per_ctu = 3 + 192 + 32 + 16 + 6 + 1;
+    256 + rows * (per_ctu * columns + 4 * chunks)
 }
 
 #[test]
@@ -1093,11 +1079,10 @@ impl Decoder {
             )?;
         }
         let columns = width / 32;
-        let chunks = (96 * columns).div_ceil(64);
         let view = |n| gpu.view(&gpu.buffer(n, None)?).map(Some);
         let ([picture, prior], reference_bits) = references(device, pixels * 3 / 2, required_bits)?;
         let views = [
-            view(256 + rows * ((3 + 192 + 32 + 16 + 6 + 1) * columns + 4 * chunks))?,
+            view(job_words(columns, rows))?,
             Some(picture),
             view(257)?,
             Some(prior),
