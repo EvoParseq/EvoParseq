@@ -6,8 +6,10 @@ upload anything. The explicit gate is started only for a prepared release.
 The workflow uses the repository secret `VIRUSTOTAL`; its value must never be put
 in source, logs, reports or command arguments. Only the scanner step receives it.
 
-Prepare releases as drafts, upload **all final assets** (including the signed APK),
-then start this workflow on main with the draft's numeric `release_id` input.
+Prepare releases as drafts and upload **all final assets**. Include the Windows
+client ZIP, its matching raw EXE, the host MSI and the Linux Flatpak.
+Start this workflow on `main` with the draft's numeric `release_id` input.
+Manual runs use the reviewed scanner commit pinned in the workflow.
 It scans and attaches evidence while the release remains a draft. Any malicious
 or suspicious verdict, except the narrow owner-approved exception below,
 immediately stops further submissions, fails the job and
@@ -44,14 +46,14 @@ modified to avoid detection.
 
 ## Scope and published evidence
 
-- Intended-public release `.exe`, `.apk` and `.flatpak` assets, verified against GitHub's
+- Intended-public release `.exe`, `.msi`, `.flatpak`, native client ZIP and any legacy APK assets, verified against GitHub's
   SHA-256 digest and recorded size before submission. Assets need simple names
   containing letters, digits, dots, hyphens or underscores. No private repositories.
 - Each Flatpak's `files/bin/evoparseq-linux` ELF is extracted using a temporary
   OSTree repository and scanned separately. It is never installed or executed.
   External Flatpak runtimes and GPU-driver extensions are outside this report.
-- ZIP distribution wrappers are not submitted separately. Publish the raw EXE
-  and APK alongside their wrappers, as in the existing release format.
+- The scanner submits the native client ZIP and host MSI as containers and
+  checks the standalone EXE separately. Legacy ZIP wrappers are outside the scan.
 - Duplicate content within a release is submitted once, with each filename shown.
 - `SECURITY-SCAN.md` and `SECURITY-SCAN.json` are attached to the release. A marked
   section is inserted into its notes without replacing the existing description.

@@ -2,8 +2,9 @@
 
 For the portable Windows client, run `EvoParseq.exe --licenses > licenses.txt` in Windows Command Prompt from the executable’s directory to export the GPL, GPU permission and third-party notices. The ZIP also includes these files.
 
-This is the next EvoParseq client on `evoparsec-next`. It
-connects only to the independent EvoParseq host. Pairing uses public keys only.
+Use matching EvoParseq host and client builds from the same
+[release](https://github.com/EvoParseq/EvoParseq/releases) or the same development commit.
+Pairing uses public keys only.
 
 With host input permission and the Rubylight virtual input driver installed on the host, up to four local XInput controllers are forwarded as Xbox One HID devices. The active stream sends buttons, sticks and triggers and receives dual-motor feedback over its encrypted control channel. Losing focus, releasing input or unplugging a pad stops forwarding. Lost input expires after 750 ms. Older hosts without the EGP1 capability receive no controller messages. Game support depends on recognition of the virtual HID profile.
 
