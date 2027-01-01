@@ -6,6 +6,9 @@ Parsec hostot. Telepítés nélkül, normál felhasználóként futtatható.
 
 ## Használat
 
+A CI csak a formázást, a Clippyt és a szintetikus teszteket futtatja.
+Az alábbi útmutató a korábban elkészült ZIP-ekre vonatkozik.
+
 1. Csomagold ki a ZIP-et mindkét gépen egy írható könyvtárba.
 2. A másik gépen indítsd az **EvoParseq-QoS-Test.exe** fájlt, és válaszd az
    **1 — receiver** módot. Hagyd nyitva az ablakát.

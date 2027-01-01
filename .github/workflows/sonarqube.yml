@@ -85,11 +85,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Instrumented experimental host tests failed' }
           cargo llvm-cov --locked --manifest-path client/Cargo.toml --target x86_64-pc-windows-msvc --lcov --output-path coverage/client-raw.info -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'EvoParseq client measured coverage failed' }
-          # The package must contain the normal executable, never an instrumented build.
-          cargo clean --manifest-path src-native/Cargo.toml --release -p libopus_sys
-          if ($LASTEXITCODE -ne 0) { throw 'Release Opus cache reset failed' }
-          cargo build --locked --release --manifest-path src-native/Cargo.toml
-          if ($LASTEXITCODE -ne 0) { throw 'Normal packaging executable build failed' }
+          # Exercise packaging with the current GUI, separate from coverage binaries.
+          cargo build --locked --release --manifest-path client/Cargo.toml --bin evoparseq-client
+          if ($LASTEXITCODE -ne 0) { throw 'Windows client packaging fixture failed' }
       - name: Measure retained DTLS crypto regression fixtures
         shell: pwsh
         run: |

@@ -5,11 +5,14 @@ BeforeAll {
 
 Describe 'Native release packaging' {
     It 'packages the real GUI executable, preserves its bytes and excludes user settings' {
-        & $packageScript
+        # Both legacy archive layouts remain regression fixtures only. No legacy
+        # app is compiled and these archives are never exported as artifacts.
+        & $packageScript -FixtureDirectory $TestDrive
         $version = (Get-Content (Join-Path $packageRoot 'VERSION') -Raw).Trim()
-        $expected = (Get-FileHash (Join-Path $packageRoot 'EvoParseq.exe') -Algorithm SHA256).Hash
+        $expected = (Get-FileHash (Join-Path $packageRoot 'client/target/x86_64-pc-windows-msvc/release/evoparseq-client.exe') -Algorithm SHA256).Hash
+        (Get-FileHash (Join-Path $TestDrive 'EvoParseq.exe') -Algorithm SHA256).Hash | Should -Be $expected
         foreach ($product in @('EvoParseq', 'ParsecWebTurn')) {
-            $file = Join-Path $packageRoot "dist/$product-v$version-win64.zip"
+            $file = Join-Path $TestDrive "dist/$product-v$version-win64.zip"
             Test-Path -LiteralPath $file | Should -BeTrue
             $zip = [IO.Compression.ZipFile]::OpenRead($file)
             try {

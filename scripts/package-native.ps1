@@ -1,4 +1,4 @@
-param()
+param([string]$FixtureDirectory)
 $ErrorActionPreference = 'Stop'
 $taskRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $taskRoot
@@ -7,7 +7,13 @@ try {
     if ($taskVersion -notmatch '^\d+\.\d+\.\d+(?:-dev\.[1-9]\d*)?$') { throw 'Invalid VERSION' }
     $taskManifestVersion = [regex]::Match((Get-Content src-native/Cargo.toml -Raw), '(?m)^version = "([^"]+)"\r?$').Groups[1].Value
     if ($taskManifestVersion -ne $taskVersion) { throw 'Native version mismatch' }
-    $taskBinary = [IO.File]::ReadAllBytes((Join-Path $taskRoot 'src-native/target/x86_64-pc-windows-msvc/release/evoparseq.exe'))
+    $taskOutput = if ($FixtureDirectory) { (Resolve-Path -LiteralPath $FixtureDirectory).Path } else { $taskRoot }
+    $taskSource = if ($FixtureDirectory) {
+        'client/target/x86_64-pc-windows-msvc/release/evoparseq-client.exe'
+    } else {
+        'src-native/target/x86_64-pc-windows-msvc/release/evoparseq.exe'
+    }
+    $taskBinary = [IO.File]::ReadAllBytes((Join-Path $taskRoot $taskSource))
     $taskPeOffset = [BitConverter]::ToInt32($taskBinary, 0x3c)
     if ([BitConverter]::ToUInt16($taskBinary, $taskPeOffset + 24 + 68) -ne 2) { throw 'Only the normal Windows GUI executable may be packaged' }
     # Read the documented PE32+ import table, rather than searching incidental strings.
@@ -38,12 +44,14 @@ try {
     foreach ($taskMarker in @('video-hardware-probe', 'login-audit', 'synthetic-session-value', 'private-password-token-url', 'PARSEC_BUD_DIAGNOSTICS', 'cursor-visibility-trace.json', 'cursor-post-turn-output-flush', 'hid_button_report')) {
         if ($taskBinaryText.Contains($taskMarker)) { throw "Diagnostic marker in normal executable: $taskMarker" }
     }
-    Copy-Item src-native/target/x86_64-pc-windows-msvc/release/evoparseq.exe EvoParseq.exe -Force
-    $taskStaging = Join-Path $taskRoot ('dist/evoparseq-package-' + [guid]::NewGuid().ToString('N'))
+    $taskExe = Join-Path $taskOutput 'EvoParseq.exe'
+    Copy-Item -LiteralPath $taskSource -Destination $taskExe -Force
+    $taskStaging = Join-Path $taskOutput ('dist/evoparseq-package-' + [guid]::NewGuid().ToString('N'))
     $taskPackageName = "EvoParseq-v$taskVersion-win64"
     $taskPackage = Join-Path $taskStaging $taskPackageName
     New-Item -ItemType Directory -Path $taskPackage -Force | Out-Null
-    foreach ($taskFile in @('EvoParseq.exe','README.md','CHANGELOG.md','MIGRATION.md')) { Copy-Item -LiteralPath $taskFile -Destination $taskPackage }
+    Copy-Item -LiteralPath $taskExe -Destination $taskPackage
+    foreach ($taskFile in @('README.md','CHANGELOG.md','MIGRATION.md')) { Copy-Item -LiteralPath $taskFile -Destination $taskPackage }
     & (Join-Path $PSScriptRoot 'package-licenses.ps1') -Destination $taskPackage
     Copy-Item vendor/webrtc-util-0.12.0/LICENSE-MIT (Join-Path $taskPackage 'WEBRTC-UTIL-LICENSE-MIT.txt')
     Copy-Item vendor/webrtc-util-0.12.0/LICENSE-APACHE (Join-Path $taskPackage 'WEBRTC-UTIL-LICENSE-APACHE.txt')
@@ -73,7 +81,7 @@ try {
     Copy-Item (Join-Path $taskSymphonia.FullName 'LICENSE') (Join-Path $taskPackage 'SYMPHONIA-MPL-2.0.txt')
     'Symphonia 0.6.1 AAC decoder, core, common and metadata: Copyright (c) The Project Symphonia Developers. MPL-2.0. Unmodified open-source dependencies; source: https://github.com/pdeljanov/Symphonia/tree/v0.6.1 and https://crates.io/crates/symphonia-codec-aac/0.6.1 (also symphonia-core, symphonia-common and symphonia-metadata at version 0.6.1). See SYMPHONIA-MPL-2.0.txt. No native Phaze code or libraries are included.' | Set-Content (Join-Path $taskPackage 'SYMPHONIA-NOTICE.txt') -Encoding utf8
     if ((Get-ChildItem -LiteralPath $taskPackage -Filter '*.exe').Count -ne 1) { throw 'Single executable package violated' }
-    $taskZip = "dist/$taskPackageName.zip"
+    $taskZip = Join-Path $taskOutput "dist/$taskPackageName.zip"
     Compress-Archive -LiteralPath $taskPackage -DestinationPath $taskZip -Force
     # Legacy ParsecWebTurn updaters recognize this exact asset name. The ZIP
     # carries the identical native executable under the existing shortcut name.
@@ -83,12 +91,12 @@ try {
     Get-ChildItem -LiteralPath $taskPackage -File | Where-Object Extension -ne '.exe' | Copy-Item -Destination $taskTransition
     Copy-Item -LiteralPath (Join-Path $taskPackage 'EvoParseq.exe') -Destination (Join-Path $taskTransition 'ParsecWebTurn.exe')
     if ((Get-ChildItem -LiteralPath $taskTransition -Filter '*.exe').Count -ne 1) { throw 'Single executable transition package violated' }
-    if ((Get-FileHash (Join-Path $taskTransition 'ParsecWebTurn.exe')).Hash -ne (Get-FileHash EvoParseq.exe).Hash) { throw 'Transition executable differs from native build' }
-    $taskTransitionZip = "dist/$taskTransitionName.zip"
+    if ((Get-FileHash (Join-Path $taskTransition 'ParsecWebTurn.exe')).Hash -ne (Get-FileHash $taskExe).Hash) { throw 'Transition executable differs from native build' }
+    $taskTransitionZip = Join-Path $taskOutput "dist/$taskTransitionName.zip"
     Compress-Archive -LiteralPath $taskTransition -DestinationPath $taskTransitionZip -Force
     @(
-        "$((Get-FileHash EvoParseq.exe -Algorithm SHA256).Hash.ToLowerInvariant())  EvoParseq.exe"
+        "$((Get-FileHash $taskExe -Algorithm SHA256).Hash.ToLowerInvariant())  EvoParseq.exe"
         "$((Get-FileHash $taskZip -Algorithm SHA256).Hash.ToLowerInvariant())  $taskPackageName.zip"
         "$((Get-FileHash $taskTransitionZip -Algorithm SHA256).Hash.ToLowerInvariant())  $taskTransitionName.zip"
-    ) | Set-Content dist/SHA256SUMS.txt -Encoding ascii
+    ) | Set-Content (Join-Path $taskOutput 'dist/SHA256SUMS.txt') -Encoding ascii
 } finally { Pop-Location }

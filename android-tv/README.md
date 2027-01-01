@@ -123,11 +123,8 @@ input backends. No decoded-frame conversion/copy layer is added to Windows.
 
 ## Build / install
 
-The `EvoParseq Android TV preview` workflow runs common Rust tests/Clippy,
-ARM64/ARMv7 builds and Clippy, and Android release assemble/lint. It produces a
-side-load APK signed with the persistent distribution key, not a Play Store
-release. Older debug-signed previews require the one-time migration described
-under In-app updates below.
+The `Android TV compatibility checks` workflow runs shared Rust tests, Clippy,
+ARM64/ARMv7 library import checks and Android lint. It does not publish an APK.
 
 Prerequisites: JDK17, Gradle8.13, SDK36/build-tools36.0.0, NDK28.2.13676358,
 Rust and cargo-ndk4.1.2. See `.github/workflows/android-tv.yml` for the exact
@@ -139,7 +136,7 @@ from the repository root. CI runs this step automatically. It verifies the
 pinned purecrypto source archive and applies the checked-in AES-GCM patch.
 Only the Android ARMv7 build opts into the RustCrypto record implementation.
 
-CI APK: `EvoParseq-TV.apk` (from `app/build/outputs/apk/release/app-release.apk`).
+CI checks the shared Rust code, native library imports and Android lint. It no longer creates APKs.
 Local `assembleDebug` builds remain debug-signed and cannot replace the signed
 distribution build. Both ARM64 and ARMv7
 native libraries and Opus are included; no extra installation/root is required.
@@ -215,11 +212,8 @@ cross-certificate update is offered. Prepared downloads stay in private app
 storage and are removed after staging; stale uncommitted sessions are cleaned
 on startup. No credentials enter the update requests.
 
-CI now produces **EvoParseq-TV.apk**, signed with the persistent distribution
-key from `ANDROID_TV_KEYSTORE_BASE64` and `ANDROID_TV_KEYSTORE_PASSWORD` repository
-secrets. The key is not committed, included in artifacts or printed in logs.
-Missing signing secrets fail the release build; an ephemeral debug key is never
-substituted. Local debug builds remain available for development.
+The following describes historical **EvoParseq-TV.apk** releases signed with
+the persistent distribution key. Current CI has no signing or distribution step.
 
 Existing debug-signed preview installations generally cannot update in place
 to this distribution key. Install the signed build once after removing the old
