@@ -29,7 +29,7 @@ cbuffer WorkLimits:register(b0){uint4 limits[14];}
 [numthreads(64,1,1)]
 void resetFrame(uint3 id:SV_DispatchThreadID){
 
-    if(id.x<60)workSize[id.x]=(id.x==56 || id.x==58)?1:0;
+    workSize[id.x]=(id.x==56 || id.x==58 || id.x==60 || id.x==62)?1:0;
 }
 static const uint zig[85]={
     0,0,8,1,9,0,8,1,16,9,2,24,17,10,3,25,18,
@@ -60,6 +60,7 @@ int2 unpackVector(uint v){return int2(int(v<<16)>>16,int(v)>>16);}
 // At most 5760 transforms per row, 34 rows. Pack start/end/row in 13/13/6 bits.
 uint chunkList(uint sizeId){return chunkBase()+sizeId*slices()*((maxBlocks()+63)/64);}
 uint fractionBase(){return chunkList(4);}
+uint filterBase(){return fractionBase()+22*ctuCount();}
 uint saoBase(){return fractionBase()+16*ctuCount();}
 // Each list still owns ceil(96 * columns / 64) records per row.
 // A 4:2:0 CTU contains at most 96/24/6/1 TUs by increasing size.
@@ -106,10 +107,9 @@ static const int chromaFilter[32]={
 int tap(uint c,uint phase,uint i){
     return c==0?lumaFilter[8*phase+i]:chromaFilter[4*phase+i];
 }
-// One prediction cell shares its vector across 8x8 Y and two 4x4 chroma tiles.
-// The filter halo is 15x15 for Y and 7x7 for each chroma plane.
-groupshared int refTile[323];
-groupshared int horizontalTap[176];
+// Maximum paired tiles: 23x15 Y + two 11x7 UV. Horizontal pass: 16x15 + two 8x7.
+groupshared int refTile[499];
+groupshared int horizontalTap[352];
 void reconstructMotion(uint index,int pred,bool skip){
     // All interpolators return clipped samples. A true skip PU has no
     // transform data, including at a nonzero or fractional displacement.
@@ -193,40 +193,40 @@ void movieMotionImpl(uint3 gid,uint lane,bool xe){
 void movieMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){movieMotionImpl(gid,lane,false);}
 [numthreads(8,8,1)]
 void movieMotionXe(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){movieMotionImpl(gid,lane,true);}
-// Only cells with a two-axis filter enter this grid.
-[numthreads(8,8,1)]
+// A pair shares one filter halo only within the same prediction unit.
+// Both cells have the same residual/skip tag. Keep the original row offsets.
+[numthreads(64,1,1)]
 void fractionalMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
     uint packed=uint(jobs[fractionBase()+gid.y]);
-    // The aligned X coordinate leaves bit zero free for the skip flag.
-    uint2 base=uint2(packed&65534,packed>>16);
-    bool activeCell=jobs[80+(base.y>>5)]==0;
+    uint2 base=uint2(packed&65528,packed>>16);
+    bool activeCell=(packed&4)==0 && jobs[80+(base.y>>5)]==0;
+    uint cells=1+((packed>>1)&1);
     int2 mv=unpackVector(uint(jobs[vectorAt(base.x,base.y)]));
-
     [unroll]for(uint c=0;c<3;c++){
         uint shift=uint(c!=0),bits=2+shift;
-        uint n=8>>shift, stride=2*n-1;
-        uint2 pos=base>>shift;
+        uint n=8>>shift, stride=n*cells+n-1;
         uint2 phase=uint2(mv)&((1u<<bits)-1);
-        int2 origin=int2(pos)+(mv>>bits);
+        int2 origin=int2(base>>shift)+(mv>>bits)-(int(n/2)-1);
         int2 limit=int2(wide()>>shift,highY()>>shift)-1;
-        uint tile=c==0?0:(c==1?225:274);
-        int bias=int(n/2)-1;
+        uint tile=c==0?0:(c==1?345:422);
         if(activeCell && all(phase!=0)){
-            [loop]for(uint j=lane;j<stride*stride;j+=64){
-                int2 src=clamp(origin+int2(j%stride,j/stride)-bias,0,limit);
+            bool inside=all(origin>=0) && all(origin+int2(stride-1,2*n-2)<=limit);
+            [loop]for(uint j=lane;j<stride*(2*n-1);j+=64){
+                int2 src=origin+int2(j%stride,j/stride);
+                if(!inside)src=clamp(src,0,limit);
                 refTile[tile+j]=int(priorFrame[sampleOffset(src.x,src.y,c)]);
             }
         }
     }
     GroupMemoryBarrierWithGroupSync();
     [unroll]for(uint c=0;c<3;c++){
-        uint shift=uint(c!=0),n=8>>shift,stride=2*n-1;
+        uint shift=uint(c!=0),n=8>>shift,pitch=n*cells,stride=pitch+n-1;
         uint2 phase=uint2(mv)&((4u<<shift)-1);
-        uint tile=c==0?0:(c==1?225:274);
-        uint partial=c==0?0:(c==1?120:148);
+        uint tile=c==0?0:(c==1?345:422);
+        uint partial=c==0?0:(c==1?240:296);
         if(activeCell && all(phase!=0)){
-            [loop]for(uint t=lane;t<n*stride;t+=64){
-                uint addr=tile+(t/n)*stride+t%n;
+            [loop]for(uint t=lane;t<pitch*(2*n-1);t+=64){
+                uint addr=tile+(t/pitch)*stride+t%pitch;
                 int sum=0;
                 [loop]for(uint k=0;k<n;k++)sum+=refTile[addr+k]*tap(c,phase.x,k);
                 horizontalTap[partial+t]=sum;
@@ -235,14 +235,16 @@ void fractionalMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
     }
     GroupMemoryBarrierWithGroupSync();
     [unroll]for(uint c=0;c<3;c++){
-        uint shift=uint(c!=0),n=8>>shift;
+        uint shift=uint(c!=0),n=8>>shift,pitch=n*cells;
         uint2 phase=uint2(mv)&((4u<<shift)-1);
-        if(activeCell && all(phase!=0) && lane<n*n){
-            uint partial=c==0?0:(c==1?120:148);
-            uint2 xy=(base>>shift)+uint2(lane%n,lane/n);
-            int acc=2048;
-            [loop]for(uint i=0;i<n;i++)acc+=horizontalTap[partial+lane+i*n]*tap(c,phase.y,i);
-            reconstructMotion(sampleOffset(xy.x,xy.y,c),clamp(acc>>12,0,255),(packed&1)!=0);
+        if(activeCell && all(phase!=0)){
+            uint partial=c==0?0:(c==1?240:296);
+            [loop]for(uint p=lane;p<pitch*n;p+=64){
+                uint2 xy=(base>>shift)+uint2(p%pitch,p/pitch);
+                int acc=2048;
+                [loop]for(uint i=0;i<n;i++)acc+=horizontalTap[partial+p+i*pitch]*tap(c,phase.y,i);
+                reconstructMotion(sampleOffset(xy.x,xy.y,c),clamp(acc>>12,0,255),(packed&1)!=0);
+            }
         }
     }
 }
@@ -257,6 +259,13 @@ uint zOrder(uint x,uint y,uint c){
 groupshared int edgeData[258];
 static uint edgeOffset;
 groupshared int dcPairs[64];
+// Per-plane right edge of the previous transform. The existing end-of-block
+// barrier publishes it. The edge-load barrier protects it from overwrite.
+groupshared int precedingRight[64];
+int readLeft(bool reuse,uint offset,uint k,uint address){
+    [branch]if(reuse)return precedingRight[offset+(k&31)];
+    return int(picture[address]);
+}
 int neighbor(int k){return edgeData[edgeOffset+64+k];}
 int refValue(int k,uint n,bool smoothRef){
     int v=neighbor(k);
@@ -341,6 +350,7 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
     uint dcOffset=halfId*32;
     uint base=plane==0?0:(48+16*plane)*columns();
     uint count=(limits[5+(row>>2)][row&3]>>(groupId.y==0?0:16))&65535u;
+    uint prevEnd=0,prevY=0,prevN=0;
     // A constant-buffer bound keeps all lanes at the same barriers.
     [loop]for(uint block=0;block<count;block++){
         uint d=uint(jobs[blockIndex(row,base+block)]);
@@ -353,6 +363,7 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
         // Never substitute grey at an internal CU or transform boundary.
         uint shift=c==0?0u:1u;
         uint firstY=(row*32u)>>shift;
+        bool adjacent=x>0 && x==prevEnd && y==prevY && n==prevN;
         bool shortEdge=mode==1 || mode==10 || mode==26;
         // Each edge spans n or 2*n samples. Extend the low L bits
         // with the availability flag to form the inclusive last index.
@@ -370,7 +381,8 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
             [loop]for(uint k=lane;k<extent;k+=lanes){
                 uint tx=top?x+min(k,topLimit):x-1;
                 uint ty=top?y-1:y+min(k,leftLimit);
-                edgeData[edgeOffset+(top?65+k:63-k)]=int(picture[sampleOffset(tx,ty,c)]);
+                uint leftK=min(k,leftLimit);
+                edgeData[edgeOffset+(top?65+k:63-k)]=readLeft(adjacent && !top && leftK<n,dcOffset,leftK,sampleOffset(tx,ty,c));
             }
         }else if(xe && mode!=1 && extent*2<=lanes && x>0 && y>firstY){
             if(lane<extent*2){
@@ -378,7 +390,8 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
                 uint k=lane&(extent-1);
                 uint tx=top?x+min(k,topLimit):x-1;
                 uint ty=top?y-1:y+min(k,leftLimit);
-                edgeData[edgeOffset+(top?65+k:63-k)]=int(picture[sampleOffset(tx,ty,c)]);
+                uint leftK=min(k,leftLimit);
+                edgeData[edgeOffset+(top?65+k:63-k)]=readLeft(adjacent && !top && leftK<n,dcOffset,leftK,sampleOffset(tx,ty,c));
             }
             if(lane==0)edgeData[edgeOffset+64]=int(picture[sampleOffset(x-1,y-1,c)]);
         }else{
@@ -395,7 +408,7 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
                 uint a=sampleOffset(y>firstY?topX:lastX,lastY,c);
                 uint b=sampleOffset(lastX,x>0u?leftY:lastY,c);
                 int topValue=origin?128:int(picture[a]);
-                int leftValue=origin?128:int(picture[b]);
+                int leftValue=origin?128:readLeft(adjacent && leftY-y<n,dcOffset,leftY-y,b);
                 edgeData[edgeOffset+65+k]=topValue;
                 edgeData[edgeOffset+63-k]=leftValue;
                 // DC only reads n samples per edge.
@@ -429,8 +442,11 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
             uint loc=sampleOffset(x+dx,y+dy,c);
             int sampleYuv=predictSample(mode,int(dx),int(dy),int(n),L,c,dc,xe,planar);
             [branch]if(coded)sampleYuv+=residualAt(loc);
-            picture[loc]=uint(clamp(sampleYuv,0,255));
+            int clipped=clamp(sampleYuv,0,255);
+            picture[loc]=uint(clipped);
+            if(dx==n-1)precedingRight[dcOffset+dy]=clipped;
         }
+        prevEnd=x+n;prevY=y;prevN=n;
         // Each group owns an independent slice row and disjoint planes.
         // firstY prevents reading a preceding slice. Both chroma halves
         // share the same count from the uniform buffer. Only a successor
@@ -507,6 +523,28 @@ int weight(uint k,uint pos,uint L,bool sine){
     uint freq=1u<<freqLog; \
     bool dcOnly=coded && freqLog==0 && !sine && !skip;
 
+#define INNER_STAGE(L,SRC,DST) \
+        if(L>=4){ \
+            uint gap=step/2; \
+            int k1=0,k3=0,k5=0,k7=0; \
+            if(freq>n/8)k1=SRC[addr+gap]; \
+            if(freq>3*(n/8))k3=SRC[addr+3*gap]; \
+            if(freq>5*(n/8))k5=SRC[addr+5*gap]; \
+            if(freq>7*(n/8))k7=SRC[addr+7*gap]; \
+            int4 ev=int4(dc+b+odd0,dc-b+odd1,dc-b-odd1,dc+b-odd0); \
+            int4 od=k1*int4(89,75,50,18)+k3*int4(75,-18,-89,-50) \
+                   +k5*int4(50,-89,18,75)+k7*int4(18,-50,75,-89); \
+            [unroll]for(uint u8=0;u8<4;u8++){ \
+                DST[dest+u8*inc]=ev[u8]+od[u8]; \
+                DST[dest+(7-u8)*inc]=ev[u8]-od[u8]; \
+            } \
+        }else{ \
+            DST[dest]=dc+b+odd0; \
+            DST[dest+inc]=dc-b+odd1; \
+            DST[dest+2*inc]=dc-b-odd1; \
+            DST[dest+3*inc]=dc+b-odd0; \
+        }
+
 #define INVERSE_KERNEL(NAME,L,lanes,SIZE,VSTAGE,DEQUANT) \
 groupshared int VSTAGE[SIZE]; \
 groupshared int DEQUANT[SIZE]; \
@@ -521,7 +559,7 @@ void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
         DEQUANT[off+j]=value; \
     } \
     AllMemoryBarrierWithGroupSync(); \
-    /* Fuse the two innermost butterfly levels in registers. */  \
+    /* Fuse up to three inner butterfly levels before the first shared store. */  \
     if(L>=3 && coded && !skip && !dcOnly && lane<freq){ \
         uint lineId=lane; \
         uint addr=lineId,step=(n/4)*freq; \
@@ -532,15 +570,12 @@ void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
         if(freq>n/2)b=64*DEQUANT[addr+2*step]; \
         if(freq>3*(n/4))d3=DEQUANT[addr+3*step]; \
         int odd0=83*a+36*d3,odd1=36*a-83*d3; \
-        VSTAGE[dest]=dc+b+odd0; \
-        VSTAGE[dest+inc]=dc-b+odd1; \
-        VSTAGE[dest+2*inc]=dc-b-odd1; \
-        VSTAGE[dest+3*inc]=dc+b-odd0; \
+        INNER_STAGE(L,DEQUANT,VSTAGE) \
     } \
     if(L>=3){GroupMemoryBarrierWithGroupSync();} \
-    /* Expand the nested even transforms from size 2 through N/2. */ \
+    /* Expand the nested even transforms above size 8 through N/2. */ \
     /* Mirrored outputs share the unrounded even term. */ \
-    [unroll]for(uint level=3;level<(L>=3?L:1);level++){ \
+    [unroll]for(uint level=4;level<(L>=3?L:1);level++){ \
         uint halfSize=1u<<(level-1),stride=n>>level; \
         uint lines=freq; \
         [loop]for(uint q=lane;q<((coded && !dcOnly && !skip)?lines*halfSize:0);q+=stepSize){ \
@@ -576,7 +611,7 @@ void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
         } \
     } \
     GroupMemoryBarrierWithGroupSync(); \
-    /* Fuse the two innermost butterfly levels in registers. */  \
+    /* Fuse up to three inner butterfly levels before the first shared store. */  \
     if(L>=3 && coded && !skip && !dcOnly && lane<n){ \
         uint lineId=lane; \
         uint addr=lineId*freq,step=(n/4)*1; \
@@ -587,15 +622,12 @@ void NAME(uint3 id:SV_GroupID,uint tid:SV_GroupIndex){ \
         if(freq>n/2)b=64*VSTAGE[addr+2*step]; \
         if(freq>3*(n/4))d3=VSTAGE[addr+3*step]; \
         int odd0=83*a+36*d3,odd1=36*a-83*d3; \
-        DEQUANT[dest]=dc+b+odd0; \
-        DEQUANT[dest+inc]=dc-b+odd1; \
-        DEQUANT[dest+2*inc]=dc-b-odd1; \
-        DEQUANT[dest+3*inc]=dc+b-odd0; \
+        INNER_STAGE(L,VSTAGE,DEQUANT) \
     } \
     if(L>=3){GroupMemoryBarrierWithGroupSync();} \
-    /* Expand the nested even transforms from size 2 through N/2. */ \
+    /* Expand the nested even transforms above size 8 through N/2. */ \
     /* Mirrored outputs share the unrounded even term. */ \
-    [unroll]for(uint level=3;level<(L>=3?L:1);level++){ \
+    [unroll]for(uint level=4;level<(L>=3?L:1);level++){ \
         uint halfSize=1u<<(level-1),stride=n>>level; \
         uint lines=n; \
         [loop]for(uint q=lane;q<((coded && !dcOnly && !skip)?lines*halfSize:0);q+=stepSize){ \
@@ -763,17 +795,8 @@ void filterSide(int idx,int step,int4 p,int4 q,int tc,int adjust,bool strong,boo
         }
     }
 }
-// Pack U and V vertically next to Y. All widths are multiples of 128.
-uint filterPlane(inout uint x,inout uint y){
-    if(x<wide())return 0;
-    x-=wide();
-    if(y<highY()/2)return 1;
-    y-=highY()/2;
-    return 2;
-}
-void deblock(uint3 id,bool verticalEdge){
-    uint x=id.x*(verticalEdge?8:4),y=id.y*(verticalEdge?4:8);
-    uint c=filterPlane(x,y);
+// Plane-local segment coordinates, in units of samples.
+void deblock(uint x,uint y,uint c,bool verticalEdge){
     uint factor=uint(c!=0);
     uint w=wide()>>factor;
     if((verticalEdge?x:y)==0 || x>=w || y>=(highY()>>factor))return;
@@ -825,10 +848,37 @@ void deblock(uint3 id,bool verticalEdge){
         filterSide(o,dx,q,p,tc,-d,strong,sq);
     }
 }
-[numthreads(8,8,1)]
-void movieVertical(uint3 id:SV_DispatchThreadID){deblock(id,true);}
-[numthreads(8,8,1)]
-void movieHorizontal(uint3 id:SV_DispatchThreadID){deblock(id,false);}
+// One CTU per group. Xe reuses 16 lanes for chroma. The 64-thread
+// profile assigns separate lanes. IDR uses a dense grid without atomics.
+void filterCtu(uint slot,uint lane,bool verticalEdge,bool xe){
+    uint entry=slot|0xff0000u;
+    [branch]if(predictive())entry=uint(jobs[filterBase()+slot]);
+    uint strengths=entry>>16;
+    uint mask=verticalEdge?15u:240u;
+    if((strengths&mask)==0)return;
+    uint ctu=entry&65535u;
+    uint2 origin=32*uint2(ctu%columns(),ctu/columns());
+    uint2 luma=verticalEdge?uint2((lane&3)*8,(lane>>2)*4):uint2((lane&7)*4,(lane>>3)*8);
+    if(lane<32)deblock(origin.x+luma.x,origin.y+luma.y,0,verticalEdge);
+    if(!xe){
+        if(lane<32)return;
+        lane-=32u;
+    }
+    if(lane<16 && (strengths&(verticalEdge?2u:32u))!=0){
+        uint i=lane&7;
+        uint2 uv=verticalEdge?uint2((i&1)*8,(i>>1)*4):uint2((i&3)*4,(i>>2)*8);
+        uv+=origin>>1;
+        deblock(uv.x,uv.y,1+(lane>>3),verticalEdge);
+    }
+}
+[numthreads(32,1,1)]
+void movieVerticalXe(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){filterCtu(id.y,lane,true,true);}
+[numthreads(32,1,1)]
+void movieHorizontalXe(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){filterCtu(id.y,lane,false,true);}
+[numthreads(64,1,1)]
+void movieVertical(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){filterCtu(id.y,lane,true,false);}
+[numthreads(64,1,1)]
+void movieHorizontal(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){filterCtu(id.y,lane,false,false);}
 
 // Reuse the now-dead descriptor storage for signed 4-bit SAO corrections.
 // Separate classification from application so all neighbours are original.
@@ -886,6 +936,41 @@ uint saoLocation(uint slot,uint lane,out uint x,out uint y,out uint c,out uint c
     y=(ctu/columns())*size+((part&2)<<3)+(lane>>1);
     return sampleOffset(x,y,c);
 }
+// Vertical and diagonal modes traverse eight rows. Each row is a
+// permutation of 16 lanes. Wrapping changes ownership, never the filter
+// neighbourhood: restart at the real neighbour on the other side.
+int saoStep(uint kind){return kind==34?0:(kind==35?1:-1);}
+uint stripeX(uint lane,uint j,int stepX){
+    return uint(int(lane&15)+int(j)*stepX)&15u;
+}
+uint stripeDelta(uint lane,uint x,uint y,uint c,uint params){
+    uint w=wide()>>uint(c!=0),h=highY()>>uint(c!=0);
+    uint x0=x&~15u,y0=(y&~15u)+8*(lane>>4);
+    int dx=saoStep(params>>16);
+    int dist=int(w)+dx;
+    int val=0,previous=0;
+    uint packed=0;
+    [unroll]for(uint j=0;j<8;j++){
+        uint col=stripeX(lane,j,dx);
+        uint px=x0+col,py=y0+j;
+        int idx=int(sampleOffset(px,py,c));
+        bool before=py!=0 && (dx==0 || (dx>0?px!=0:px+1<w));
+        bool after=py+1<h && (dx==0 || (dx>0?px+1<w:px!=0));
+        if(j==0 || (dx>0 && col==0) || (dx<0 && col==15)){
+            val=int(picture[idx]);
+            previous=sign(val-int(picture[before?idx-dist:idx]));
+        }
+        int next=int(picture[after?idx+dist:idx]);
+        int following=sign(val-next);
+        int cls=previous+following;
+        uint which=uint(cls<0?cls+2:cls+1);
+        int delta=before && after && cls!=0?saoEntry(params,which):0;
+        packed|=(uint(delta)&15)<<(4*j);
+        previous=-following;
+        val=next;
+    }
+    return packed;
+}
 [numthreads(32,1,1)]
 void movieClassify(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
     uint x,y,c,ctu;
@@ -894,6 +979,8 @@ void movieClassify(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
     uint packedDelta=0;
     [branch]if((params>>16)==33){
         packedDelta=horizontalSao(loc,x,wide()>>uint(c!=0),params);
+    }else if((params>>16)>=34){
+        packedDelta=stripeDelta(lane,x,y,c,params);
     }else{
         [unroll]for(uint j=0;j<8;j++)packedDelta|=(uint(correction(x+j,y,c,params,loc+j))&15)<<(4*j);
     }
@@ -909,9 +996,18 @@ void movieApply(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
         return;
     }
     if(v!=0){
+        uint kind=uint(jobs[256+ctu*3+c])>>16;
         [unroll]for(uint i=0;i<8;i++){
             int d=(v<<(28-4*i))>>28;
-            if(d!=0)picture[startPos+i]=uint(clamp(int(picture[startPos+i])+d,0,255));
+            if(d!=0){
+                uint address=startPos+i;
+                if(kind>=34){
+                    uint px=(x&~15u)+stripeX(lane,i,saoStep(kind));
+                    uint py=(y&~15u)+8*(lane>>4)+i;
+                    address=sampleOffset(px,py,c);
+                }
+                picture[address]=uint(clamp(int(picture[address])+d,0,255));
+            }
         }
     }
 }
@@ -971,7 +1067,11 @@ void cpuRows(uint3 id:SV_GroupID,uint lane:SV_GroupIndex){
             if((mask&bit)!=0){
                 uint prefix=syntaxWords[root+8+8*col]>>1;
                 uint dst=fractionStart+prefix+countbits(mask&(bit-1));
-                jobs[fractionBase()+dst]=int(((tag>>13)&1)|(x<<3)|((y<<3)<<16));
+                // Same CTU-local partition origin and type imply identical vectors.
+                uint sibling=localId^1u;
+                bool pair=(mask&(1u<<sibling))!=0 && ((tag^syntaxWords[base+sibling])&0x7f00u)==0;
+                uint flags=pair?((localId&1)==0?2u:4u):0u;
+                jobs[fractionBase()+dst]=int(((tag>>13)&1)|flags|(x<<3)|((y<<3)<<16));
             }
         }
     }
@@ -1022,6 +1122,19 @@ void unpackBlocks(uint col,uint r,bool xe){
         if((params&0x7777u)!=0)active|=1u<<plane;
     }
     scheduleSao(ctu,active);
+    // Gather the already validated half-edge strengths. Only the low
+    // byte is meaningful. Invalid rows have already returned above.
+    if(predictive()){
+        uint tags=root+7+8*columns()+49*col;
+        uint strengths=0;
+        [unroll]for(uint e=0;e<16;e++)strengths|=syntaxWords[tags+e];
+        strengths&=255;
+        if(strengths!=0){
+            uint dst;
+            InterlockedAdd(workSize[61],1,dst);
+            jobs[filterBase()+dst]=int(ctu|(strengths<<16));
+        }
+    }
     [loop]for(uint b=0;b<96;b++){
         uint loc=syntaxWords[p++];
         if(loc==65535)break;
@@ -1240,5 +1353,22 @@ void scalarSaoTest(uint lane:SV_GroupIndex){
 [numthreads(4,1,1)]
 void sharedSaoTest(uint lane:SV_GroupIndex){
     picture[32+lane]=horizontalSao(lane*8,lane*8,32,uint(jobs[0]));
+}
+[numthreads(32,1,1)]
+void scalarStripeTest(uint lane:SV_GroupIndex){
+    uint params=uint(jobs[0]),packed=0;
+    [unroll]for(uint j=0;j<8;j++){
+        uint x=uint(jobs[1])+stripeX(lane,j,saoStep(params>>16));
+        uint y=uint(jobs[2])+8*(lane>>4)+j;
+        packed|=(uint(correction(x,y,0,params,y*32+x))&15)<<(4*j);
+    }
+    AllMemoryBarrierWithGroupSync();
+    picture[lane]=packed;
+}
+[numthreads(32,1,1)]
+void cachedStripeTest(uint lane:SV_GroupIndex){
+    uint packed=stripeDelta(lane,uint(jobs[1]),uint(jobs[2]),0,uint(jobs[0]));
+    AllMemoryBarrierWithGroupSync();
+    picture[lane]=packed;
 }
 "#;

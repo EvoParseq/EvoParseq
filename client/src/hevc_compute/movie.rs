@@ -454,6 +454,32 @@ mod tests {
     }
 
     #[test]
+    fn stripes_match_scalar_sao_at_frame_and_tile_boundaries() -> Result<()> {
+        let gpu = Gpu::new(
+            None,
+            windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
+        )?;
+        let kernels = [
+            gpu.compile(s!("scalarStripeTest"))?,
+            gpu.compile(s!("cachedStripeTest"))?,
+        ];
+        let input: [u32; 1024] =
+            std::array::from_fn(|i| ((i * 197 + i / 32 * 23 + i * i) % 256) as u32);
+        let mut jobs = [0u32; 512];
+        for kind in 34..=36 {
+            for tile in 0..4 {
+                jobs[0] = (kind << 16) | 0xfa31;
+                jobs[1] = (tile & 1) * 16;
+                jobs[2] = (tile >> 1) * 16;
+                let out = compare_kernels(&gpu, &kernels, &jobs, &input, 1)?;
+                assert_eq!(&out[0][..32], &out[1][..32], "mode {kind}, tile {tile}");
+                assert!(out[1][..32].iter().any(|v| *v != 0));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn horizontal_sao_reuses_sign_across_peaks_flats_and_row_edges() -> Result<()> {
         let gpu = Gpu::new(
             None,
