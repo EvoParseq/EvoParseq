@@ -54,8 +54,6 @@ fn compile_evohevc() {
         "moviePredictXe",
         "movieVertical",
         "movieHorizontal",
-        "movieVerticalXe",
-        "movieHorizontalXe",
         "movieClassify",
         "movieApply",
         "liveFinish",

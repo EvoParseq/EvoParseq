@@ -580,11 +580,7 @@ fn packed_filter_grid_and_indirect_lists_fit_every_profile() {
             assert!(records <= capacity && records * rows <= 65535);
         }
         assert!(6 * rows * cols <= 65535);
-        // Dense IDR and compact P lists must both fit a Y dispatch and
-        // the low 16 bits of the CTU/strength record. The original packed
-        // grid below is the baseline for per-plane edge coverage.
         let ctus = rows * cols;
-        assert!(u16::try_from(ctus).is_ok());
         let packed = width + width / 2;
         let mut total = 0;
         for (sx, sy) in [(8, 4), (4, 8)] {
@@ -592,6 +588,7 @@ fn packed_filter_grid_and_indirect_lists_fit_every_profile() {
             let h = rows * 32;
             total += packed / (8 * sx) * h.div_ceil(8 * sy);
             let mut visits = [0u32; 3];
+            let mut covered = vec![0u64; ctus as usize];
             for gy in 0..h.div_ceil(8 * sy) * 8 {
                 for gx in 0..packed / sx {
                     let x = gx * sx;
@@ -607,55 +604,30 @@ fn packed_filter_grid_and_indirect_lists_fit_every_profile() {
                         2
                     };
                     visits[plane] += 1;
+                    // The packed grid places U above V to the right of Y.
+                    // Each CTU must receive 32 Y, 8 U and 8 V edge segments.
+                    let (px, py, side, offset) = match plane {
+                        0 => (x, y, 32, 0),
+                        1 => (x - width, y, 16, 32),
+                        _ => (x - width, y - h / 2, 16, 40),
+                    };
+                    let ctu = (py / side) * cols + px / side;
+                    let segment = offset + (py % side / sy) * (side / sx) + px % side / sx;
+                    let mask = 1u64 << segment;
+                    let seen = &mut covered[ctu as usize];
+                    assert_eq!(*seen & mask, 0);
+                    *seen |= mask;
                 }
             }
             let y = width * h / (sx * sy);
             assert_eq!(visits, [y, y / 4, y / 4]);
-            assert_eq!(visits, [32 * ctus, 8 * ctus, 8 * ctus]);
+            assert!(covered.iter().all(|&bits| bits == (1u64 << 48) - 1));
         }
         if width == 1920 {
             assert_eq!(total, 3060);
         }
     }
 }
-// Edge tags and motion vectors are followed by four transform lists,
-// a fractional record per cell, six SAO records and one filter record per CTU.
-pub(super) fn job_words(columns: u32, rows: u32) -> u32 {
-    let chunks = (96 * columns).div_ceil(64);
-    let per_ctu = 3 + 192 + 32 + 16 + 6 + 1;
-    256 + rows * (per_ctu * columns + 4 * chunks)
-}
-
-#[test]
-fn filter_groups_cover_ctu_edges_once_on_both_profiles() {
-    for xe in [true, false] {
-        for vertical in [true, false] {
-            let mut visits = std::collections::BTreeSet::new();
-            for lane in 0usize..if xe { 32 } else { 64 } {
-                if lane < 32 {
-                    let (x, y) = if vertical {
-                        ((lane & 3) * 8, (lane >> 2) * 4)
-                    } else {
-                        ((lane & 7) * 4, (lane >> 3) * 8)
-                    };
-                    assert!(x < 32 && y < 32 && visits.insert((0, x, y)));
-                }
-                let uv = if xe { lane } else { lane.wrapping_sub(32) };
-                if uv < 16 {
-                    let i = uv & 7;
-                    let (x, y) = if vertical {
-                        ((i & 1) * 8, (i >> 1) * 4)
-                    } else {
-                        ((i & 3) * 4, (i >> 2) * 8)
-                    };
-                    assert!(x < 16 && y < 16 && visits.insert((1 + (uv >> 3), x, y)));
-                }
-            }
-            assert_eq!(visits.len(), 48);
-        }
-    }
-}
-
 #[test]
 fn active_sao_regions_cover_exactly_the_enabled_planes() {
     for active in 0u32..8 {
@@ -816,21 +788,6 @@ fn nested_even_stages_preserve_sparse_integer_dot_products() {
                 let (o0, o1) = (83 * a + 36 * c, 36 * a - 83 * c);
                 out[..4].copy_from_slice(&[dc + b + o0, dc - b + o1, dc - b - o1, dc + b - o0]);
                 let mut width = 8;
-                if n >= 16 {
-                    let step = n / 8;
-                    let [a, b, c, d] = [1, 3, 5, 7].map(|i| coeff(i * step));
-                    let odds = [
-                        89 * a + 75 * b + 50 * c + 18 * d,
-                        75 * a - 18 * b - 89 * c - 50 * d,
-                        50 * a - 89 * b + 18 * c + 75 * d,
-                        18 * a - 50 * b + 75 * c - 89 * d,
-                    ];
-                    for (pos, odd) in odds.into_iter().enumerate() {
-                        out[7 - pos] = out[pos] - odd;
-                        out[pos] += odd;
-                    }
-                    width = 16;
-                }
                 while width <= n {
                     let step = n / width;
                     for p in 0..width / 2 {
@@ -940,6 +897,13 @@ fn sequence_after(last: Option<u32>, idr: bool) -> Result<u32> {
     Ok(last.context("EvoHEVC needs an IDR")? % 256 + 1)
 }
 
+// Same layout as the original allocation. The WARP regression checks
+// the shader offsets against this exact capacity for every supported size.
+pub(super) fn job_words(columns: u32, rows: u32) -> u32 {
+    let chunks = (96 * columns).div_ceil(64);
+    256 + rows * ((3 + 192 + 32 + 16 + 6) * columns + 4 * chunks)
+}
+
 impl Decoder {
     pub(crate) fn new(
         device: &ID3D11Device,
@@ -1031,16 +995,8 @@ impl Decoder {
             } else {
                 kernel!("moviePredict")
             },
-            if vendor == super::INTEL {
-                kernel!("movieVerticalXe")
-            } else {
-                kernel!("movieVertical")
-            },
-            if vendor == super::INTEL {
-                kernel!("movieHorizontalXe")
-            } else {
-                kernel!("movieHorizontal")
-            },
+            kernel!("movieVertical"),
+            kernel!("movieHorizontal"),
             kernel!("movieClassify"),
             kernel!("movieApply"),
             kernel!("liveFinish"),
@@ -1085,7 +1041,7 @@ impl Decoder {
         unsafe {
             device.CreateBuffer(
                 &D3D11_BUFFER_DESC {
-                    ByteWidth: 256,
+                    ByteWidth: 240,
                     BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
                     MiscFlags: D3D11_RESOURCE_MISC_DRAWINDIRECT_ARGS.0 as u32,
                     ..Default::default()
@@ -1095,7 +1051,7 @@ impl Decoder {
             )?;
             device.CreateBuffer(
                 &D3D11_BUFFER_DESC {
-                    ByteWidth: 256,
+                    ByteWidth: 240,
                     BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
                     ..Default::default()
                 },
@@ -1105,7 +1061,7 @@ impl Decoder {
         }
         let args = args.context("EvoHEVC dispatch arguments")?;
         let mut work = None;
-        // SAFETY: 64 typed u32 entries span both 256-byte buffers.
+        // SAFETY: 60 typed u32 entries span both 240-byte buffers.
         unsafe {
             device.CreateUnorderedAccessView(
                 &args,
@@ -1114,7 +1070,7 @@ impl Decoder {
                     ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
                     Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
                         Buffer: D3D11_BUFFER_UAV {
-                            NumElements: 64,
+                            NumElements: 60,
                             ..Default::default()
                         },
                     },
@@ -1362,7 +1318,7 @@ impl Decoder {
         }
         stamp(3);
         // SAFETY: the work UAV is unbound before indirect dispatch.
-        // Only 256 bytes of scheduling metadata are copied on the GPU.
+        // Only 240 bytes of scheduling metadata are copied on the GPU.
         unsafe {
             ctx.CSSetShaderResources(1, Some(std::slice::from_ref(&self.cpu.view)));
             self.dispatch(1, rows, 1, 1);
@@ -1392,20 +1348,12 @@ impl Decoder {
         stamp(7);
         self.dispatch(4, rows, 2, 1);
         stamp(8);
-        // Keep the two edge directions ordered. P pictures share one
-        // compact CTU list, IDR has high density and uses a direct grid.
-        for stage in [5, 6] {
-            if idr {
-                self.dispatch(stage, 1, (w / 32) * rows, 1);
-            } else {
-                // SAFETY: words 60..62 are the seventh unbound XYZ record.
-                unsafe {
-                    ctx.CSSetShader(&self.shaders[stage], None);
-                    ctx.DispatchIndirect(&self.args, 60 * 4);
-                }
-            }
-            stamp(stage + 4);
-        }
+        // Every supported width aligns the stacked chroma column to whole groups.
+        let filter_width = w + w / 2;
+        self.dispatch(5, filter_width / 64, rows, 1);
+        stamp(9);
+        self.dispatch(6, filter_width / 32, rows.div_ceil(2), 1);
+        stamp(10);
         // SAFETY: the unbound work UAV holds a sixth XYZ record at word
         // 56. Both stages visit exactly the same active SAO regions.
         unsafe {

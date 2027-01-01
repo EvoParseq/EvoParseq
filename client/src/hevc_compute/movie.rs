@@ -462,26 +462,44 @@ mod tests {
     }
 
     #[test]
-    fn stripes_match_scalar_sao_at_frame_and_tile_boundaries() -> Result<()> {
+    fn sao_matches_scalar_at_frame_and_tile_boundaries() -> Result<()> {
         let gpu = Gpu::new(
             None,
             windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
         )?;
-        let kernels = [
-            gpu.compile(s!("scalarStripeTest"))?,
-            gpu.compile(s!("cachedStripeTest"))?,
+        let passes = [
+            gpu.compile(s!("movieClassify"))?,
+            gpu.compile(s!("movieApply"))?,
         ];
         let input: [u32; 1024] =
             std::array::from_fn(|i| ((i * 197 + i / 32 * 23 + i * i) % 256) as u32);
         let mut jobs = [0u32; 512];
-        for kind in 34..=36 {
+        // Last six records are the SAO list. Dispatch just the chosen luma tile.
+        let sao = super::super::live::job_words(1, 1) as usize - 6;
+        for (kind, dx) in [(34u32, 0isize), (35, 1), (36, -1)] {
             for tile in 0..4 {
-                jobs[0] = (kind << 16) | 0xfa31;
-                jobs[1] = (tile & 1) * 16;
-                jobs[2] = (tile >> 1) * 16;
-                let out = compare_kernels(&gpu, &kernels, &jobs, &input, 1)?;
-                assert_eq!(&out[0][..32], &out[1][..32], "mode {kind}, tile {tile}");
-                assert!(out[1][..32].iter().any(|v| *v != 0));
+                jobs[256] = (kind << 16) | 0xfa31;
+                jobs[sao] = tile;
+                let [out] = run_fixture(&gpu, [&passes], &jobs, &input, 1, [32, 32], None)?;
+                let mut expected = input;
+                for (idx, pixel) in expected.iter_mut().enumerate() {
+                    let (x, y) = (idx % 32, idx / 32);
+                    if (x / 16 + 2 * (y / 16)) as u32 != tile
+                        || y == 0
+                        || y == 31
+                        || (dx != 0 && (x == 0 || x == 31))
+                    {
+                        continue;
+                    }
+                    let step = (32 + dx) as usize;
+                    let value = input[idx] as i32;
+                    let class = (value - input[idx - step] as i32).signum()
+                        + (value - input[idx + step] as i32).signum();
+                    let delta = [1, 3, 0, -2, -7][(class + 2) as usize];
+                    *pixel = (value + delta).clamp(0, 255) as u32;
+                }
+                assert_ne!(expected, input);
+                assert_eq!(out, expected, "mode {kind}, tile {tile}");
             }
         }
         Ok(())
@@ -565,7 +583,7 @@ mod tests {
             windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
         )?;
         let shader = gpu.compile(s!("jobLayoutTest"))?;
-        let kernels = [shader.clone(), shader];
+        let kernels = [shader];
         for (w, h) in [
             (32, 32),
             (256, 128),
@@ -574,20 +592,19 @@ mod tests {
             (1280, 720),
             (1920, 1080),
         ] {
-            let out = compare_fixture(&gpu, &kernels, &[0; 512], &[0; 4], 1, [w, h], None)?;
-            let [fraction, sao, filter, end] = out[0];
+            let [out] = run_fixture(&gpu, [&kernels], &[0; 512], &[0; 3], 1, [w, h], None)?;
+            let [fraction, sao, end] = out;
             let rows = h.div_ceil(32);
             let ctus = (w / 32) * rows;
             assert_eq!(fraction + 16 * ctus, sao);
-            assert_eq!(sao + 6 * ctus, filter);
-            assert_eq!(filter + ctus, end);
+            assert_eq!(sao + 6 * ctus, end);
             assert_eq!(end, super::super::live::job_words(w / 32, rows));
         }
         Ok(())
     }
 
     #[test]
-    fn paired_fractional_motion_matches_scalar_at_edges_and_inside() -> Result<()> {
+    fn fractional_motion_matches_scalar_at_edges_and_inside() -> Result<()> {
         let gpu = Gpu::new(
             None,
             windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
@@ -606,19 +623,27 @@ mod tests {
         for (x, y, mv) in [
             (0, 0, 0xffff_fffd),
             (8, 8, 0x0001_0003),
-            (16, 24, 0x0007_0005),
+            (24, 24, 0x0007_0005),
             (0, 16, 0xfffc_0004),
-            (16, 0, 0xfffd_0002),
+            (24, 0, 0xfffd_0002),
             (0, 24, 0x0003_ffff),
             (8, 8, 0x0006_0006),
         ] {
             jobs[vectors + (y / 8) * 4 + x / 8] = mv;
-            for flags in 0..=5 {
-                jobs[fraction] = (x as u32) | ((y as u32) << 16) | flags;
-                let [scalar, optimized] =
-                    compare_fixture(&gpu, &kernels, &jobs, &input, 1, [32, 32], Some(&prior))?;
+            for flags in 0..4 {
+                jobs[80] = flags >> 1;
+                jobs[fraction] = (x as u32) | ((y as u32) << 16) | (flags & 1);
+                let [scalar, optimized] = run_fixture(
+                    &gpu,
+                    kernels.each_ref().map(std::slice::from_ref),
+                    &jobs,
+                    &input,
+                    1,
+                    [32, 32],
+                    Some(&prior),
+                )?;
                 assert_eq!(scalar, optimized, "origin {x},{y}, flags {flags}");
-                assert_eq!(scalar == input, flags & 4 != 0);
+                assert_eq!(scalar == input, jobs[80] != 0);
             }
         }
         Ok(())
@@ -631,18 +656,26 @@ mod tests {
         input: &[u32; N],
         groups: u32,
     ) -> Result<[[u32; N]; 2]> {
-        compare_fixture(gpu, kernels, jobs, input, groups, [N as u32 / 32, 32], None)
+        run_fixture(
+            gpu,
+            kernels.each_ref().map(std::slice::from_ref),
+            jobs,
+            input,
+            groups,
+            [N as u32 / 32, 32],
+            None,
+        )
     }
 
-    fn compare_fixture<const N: usize>(
+    fn run_fixture<const N: usize, const M: usize>(
         gpu: &Gpu,
-        kernels: &[ID3D11ComputeShader; 2],
+        passes: [&[ID3D11ComputeShader]; M],
         jobs: &[u32; 512],
         input: &[u32; N],
         groups: u32,
         size: [u32; 2],
         prior: Option<&[u32; N]>,
-    ) -> Result<[[u32; N]; 2]> {
+    ) -> Result<[[u32; N]; M]> {
         use super::super::live::picture_view;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
         let ctx = &gpu.ctx;
@@ -698,14 +731,16 @@ mod tests {
             let bindings = [Some(limit_buffer)];
 
             ctx.UpdateSubresource(&table, 0, None, jobs.as_ptr().cast(), 0, 0);
-            let mut outputs = [[0u32; N]; 2];
-            for (kernel, out) in kernels.iter().zip(&mut outputs) {
+            let mut outputs = [[0u32; N]; M];
+            for (kernels, out) in passes.into_iter().zip(&mut outputs) {
                 ctx.UpdateSubresource(&surface, 0, None, input.as_ptr().cast(), 0, 0);
                 ctx.CSSetShaderResources(0, Some(std::slice::from_ref(&srv)));
                 ctx.CSSetUnorderedAccessViews(0, 4, Some(views.as_ptr()), None);
-                ctx.CSSetShader(kernel, None);
                 ctx.CSSetConstantBuffers(0, Some(&bindings));
-                ctx.Dispatch(groups, 1, 1);
+                for kernel in kernels {
+                    ctx.CSSetShader(kernel, None);
+                    ctx.Dispatch(groups, 1, 1);
+                }
                 ctx.ClearState();
                 ctx.CopyResource(&staging, &surface);
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
