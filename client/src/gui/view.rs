@@ -1103,6 +1103,9 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                         (enabled && app.edit.video.direct_surface_candidate())
                             .then_some(Message::ZeroCopy)
                     ),
+                toggler(app.edit.vrr)
+                    .label("VRR · variable refresh rate (compatible display required)")
+                    .on_toggle_maybe(enabled.then_some(Message::Vrr)),
                 toggler(app.edit.video.full_chroma)
                     .label("4:4:4 · full chroma")
                     .on_toggle_maybe(

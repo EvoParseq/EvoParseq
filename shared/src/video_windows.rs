@@ -1461,6 +1461,16 @@ fn run(
                     native.fallback.clone()
                 };
                 s.renderer = Some(native.renderer_name());
+                #[cfg(evoparseq_product)]
+                {
+                    s.vrr = crate::video_output::Vrr::windows(
+                        window.vrr_requested(),
+                        native.direct.is_some(),
+                        native.renderer.as_ref().is_some_and(|r| r.allow_tearing),
+                    );
+                    s.last_direct_submit = None;
+                    s.submission_tail = Default::default();
+                }
                 s.presentation_mode = Some(
                     native
                         .renderer
@@ -4658,7 +4668,10 @@ impl Renderer {
         });
         if was_tearing && !self.allow_tearing {
             self.timing_status = self.mode.timing_status(self.latency_event.is_some(), false);
-            update(shared, |s| s.presentation_mode = Some(self.timing_status));
+            update(shared, |s| {
+                s.presentation_mode = Some(self.timing_status);
+                s.vrr = crate::video_output::Vrr::Unavailable;
+            });
             crate::event_log::record(
                 "WARN",
                 "video_vrr_fallback",

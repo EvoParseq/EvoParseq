@@ -1021,6 +1021,8 @@ impl PlaybackStats {
         mut snapshot: crate::video_output::Snapshot,
     ) {
         snapshot.local_timing.present_interval = self.display.local_timing.present_interval.clone();
+        snapshot.vrr = self.display.vrr;
+        snapshot.submission_tail = self.display.submission_tail.clone();
         snapshot.local_timing.audio_wait = self.display.local_timing.audio_wait.clone();
         snapshot.local_timing.decoder_slot_wait =
             self.display.local_timing.decoder_slot_wait.clone();
@@ -1163,6 +1165,7 @@ fn measured_session_reports_keep_input_permission_and_local_video_timing_separat
             .throughput
             .is_none()
     );
+    stats.display.vrr = crate::video_output::Vrr::CompositorManaged;
     stats.presented(t);
     stats.presented(t + Duration::from_millis(30));
     report.record_decoder_input(125_000);
@@ -1175,6 +1178,7 @@ fn measured_session_reports_keep_input_permission_and_local_video_timing_separat
     assert_eq!(rates.presentation_fps, 59.);
     assert_eq!(rates.decoder_input_mbps, Some(1.));
     assert_eq!(report.present_gaps_25ms, 1);
+    assert_eq!(report.vrr.label(), "Compositor managed");
     assert_eq!(report.local_timing.present_interval.count, 1);
 }
 pub fn run(
@@ -1304,6 +1308,7 @@ pub(crate) fn render<T>(
         let mut generation = 0;
         let mut sample = Instant::now();
         let mut stats = PlaybackStats::default();
+        stats.display.vrr = crate::video_output::Vrr::wayland(window.vrr);
         let mut queue_times = QueueTimes::default();
         let mut overlap = Overlap::default();
         let mut credit = Duration::ZERO;
@@ -1602,6 +1607,7 @@ fn incompatible_video_settings_are_refused_before_starting_a_worker() {
                 Default::default(),
                 Default::default(),
                 None,
+                false,
                 false
             )
             .is_err()
@@ -1629,6 +1635,7 @@ fn isolated_linux_missing_adapter_fails_before_network() {
         Default::default(),
         Some(missing),
         false,
+        true,
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);

@@ -517,6 +517,7 @@ fn stats_groups_at(
                     client.and_then(|c| c.zero_copy_label().map(String::from)),
                     "",
                 ),
+                metric("VRR", client.map(|c| c.vrr.label().into()), ""),
                 metric(
                     "Decoder fallback",
                     client.and_then(|c| {
@@ -577,6 +578,22 @@ fn stats_groups_at(
                     "Submission interval",
                     timing(client.map(|c| &c.local_timing.present_interval)),
                     "ms",
+                ),
+                metric(
+                    "Submit P95 / P99",
+                    client
+                        .and_then(|c| c.submission_tail.last_us)
+                        .map(|[a, b]| {
+                            format!("{:.2} / {:.2}", f64::from(a) / 1000., f64::from(b) / 1000.)
+                        }),
+                    "ms",
+                ),
+                metric(
+                    "Gaps ≥ 25 ms",
+                    client
+                        .filter(|c| c.local_timing.present_interval.count > 0)
+                        .map(|c| c.present_gaps_25ms.to_string()),
+                    "",
                 ),
                 metric(
                     "Dropped",
@@ -891,6 +908,25 @@ mod tests {
             decoder: Some("Media Foundation AV1"),
             ..Default::default()
         };
+        assert_eq!(
+            metric(stats_groups(&panel, None, Some(&client)), "VRR").value,
+            "Off"
+        );
+        let mut vrr = client.clone();
+        vrr.vrr = crate::video_output::Vrr::CompositorManaged;
+        for _ in 0..120 {
+            vrr.record_present_gap(std::time::Duration::from_millis(27), false);
+        }
+        for (name, value) in [
+            ("VRR", "Compositor managed"),
+            ("Submit P95 / P99", "27.00 / 27.00"),
+            ("Gaps ≥ 25 ms", "120"),
+        ] {
+            assert_eq!(
+                metric(stats_groups(&panel, None, Some(&vrr)), name).value,
+                value
+            );
+        }
         assert_eq!(
             metric(stats_groups(&panel, None, Some(&client)), "Decoder").value,
             "Media Foundation AV1"
