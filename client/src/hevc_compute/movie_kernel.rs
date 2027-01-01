@@ -531,13 +531,18 @@ int weight(uint k,uint pos,uint L,bool sine){
             if(freq>3*(n/8))k3=SRC[addr+3*gap]; \
             if(freq>5*(n/8))k5=SRC[addr+5*gap]; \
             if(freq>7*(n/8))k7=SRC[addr+7*gap]; \
-            int4 ev=int4(dc+b+odd0,dc-b+odd1,dc-b-odd1,dc+b-odd0); \
-            int4 od=k1*int4(89,75,50,18)+k3*int4(75,-18,-89,-50) \
-                   +k5*int4(50,-89,18,75)+k7*int4(18,-50,75,-89); \
-            [unroll]for(uint u8=0;u8<4;u8++){ \
-                DST[dest+u8*inc]=ev[u8]+od[u8]; \
-                DST[dest+(7-u8)*inc]=ev[u8]-od[u8]; \
-            } \
+            int t0=89*k1+75*k3+50*k5+18*k7; \
+            int t1=75*k1-18*k3-89*k5-50*k7; \
+            int t2=50*k1-89*k3+18*k5+75*k7; \
+            int t3=18*k1-50*k3+75*k5-89*k7; \
+            DST[dest]=dc+b+odd0+t0; \
+            DST[dest+inc]=dc-b+odd1+t1; \
+            DST[dest+2*inc]=dc-b-odd1+t2; \
+            DST[dest+3*inc]=dc+b-odd0+t3; \
+            DST[dest+4*inc]=dc+b-odd0-t3; \
+            DST[dest+5*inc]=dc-b-odd1-t2; \
+            DST[dest+6*inc]=dc-b+odd1-t1; \
+            DST[dest+7*inc]=dc+b+odd0-t0; \
         }else{ \
             DST[dest]=dc+b+odd0; \
             DST[dest+inc]=dc-b+odd1; \
