@@ -103,7 +103,21 @@ pub fn motion_probe(mode: &str, input: &str, output: &str) -> Result<()> {
     let file = File::open(input)?;
     let size = file.metadata()?.len();
     let motion = Motion::new(file, size, mode)?;
-    sample(&mut File::create_new(output)?, true, Some(motion))
+    write_new(std::path::Path::new(output), |out| {
+        sample(out, true, Some(motion))
+    })
+}
+
+fn write_new(path: &std::path::Path, encode: impl FnOnce(&mut File) -> Result<()>) -> Result<()> {
+    let mut out = File::create_new(path)?;
+    let result = encode(&mut out);
+    drop(out);
+    if let Err(error) = result {
+        std::fs::remove_file(path)
+            .with_context(|| format!("{error:#}. Failed to remove partial motion sample"))?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn sample(out: &mut dyn Write, live: bool, motion: Option<Motion<File>>) -> Result<()> {
@@ -216,6 +230,22 @@ fn write_picture(out: &mut dyn Write, bytes: &[u8], live: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_sample_can_be_retried_without_overwriting_success() -> Result<()> {
+        let path = std::env::temp_dir().join(format!("evohevc-motion-{}.epq", std::process::id()));
+        assert!(write_new(&path, |out| {
+            out.write_all(b"partial")?;
+            anyhow::bail!("encoder rejected request")
+        })
+        .is_err());
+        assert!(!path.try_exists()?);
+        write_new(&path, |out| Ok(out.write_all(b"complete")?))?;
+        assert!(write_new(&path, |_| unreachable!()).is_err());
+        assert_eq!(std::fs::read(&path)?, b"complete");
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
 
     #[test]
     fn bounded_offline_input_and_explicit_requests() {
