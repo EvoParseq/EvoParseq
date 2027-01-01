@@ -4,17 +4,20 @@
 
 # EvoParseq
 
-EvoParseq is an independent remote desktop system with its own native Rust
-client, Windows host and extensible EvoParseq protocol. The client manages
-paired host public keys through an Iced interface, with light/dark themes and
-translucent session controls. No account login is required.
+Stream a Windows desktop or game to a **Windows** or **[Linux](linux/README.md)** client.
+Pair the two machines with public keys. No account is required.
 
-This README describes `evoparsec-next`, the foundation for
-EvoParseq's next evolution. This preview includes a **Windows host** and clients for **Windows and [Linux](linux/README.md)**. Earlier Parsec/Phaze clients and Linux/Android applications belong
-to the previous product direction; they are being retired here as part of the
-[branch refactor](docs/BRANCH_REFACTOR.md). Reusable media and platform backends
-are retained for future ports. Other branches and published releases are
-unaffected. Use matching client and host builds from this branch.
+**[Download v1.0.0-pre-alpha.4](https://github.com/EvoParseq/EvoParseq/releases/tag/v1.0.0-pre-alpha.4)** · [Quick start](#quick-start) · [Hardware requirements](#hardware-and-display-requirements)
+
+| Branch | What to use it for |
+| --- | --- |
+| [main](https://github.com/EvoParseq/EvoParseq/tree/main) | Public preview. The [release tag](https://github.com/EvoParseq/EvoParseq/tree/v1.0.0-pre-alpha.4) identifies the exact source shipped with the downloads. |
+| [dev](https://github.com/EvoParseq/EvoParseq/tree/dev) | Ongoing development and new pull requests. Choose matching client and host builds from the same commit when testing. |
+
+**Available on `dev` after pre-alpha.4** — optional variable refresh rate (VRR)
+on Windows and Linux, a Windows controller focus fix for the fullscreen toolbar,
+and offline EvoHEVC and NVENC diagnostics. VRR defaults to off. A fixed-refresh
+display may show tearing when VRR is enabled.
 
 ## License
 
@@ -40,13 +43,23 @@ for source access, license choices and release requirements.
   relay lists and encrypted NIP-59 messages. Relays carry signaling, not media.
   They do not automatically synchronize their stored events with each other.
 - **H.264, HEVC and AV1** use native NVENC, AMF and Quick Sync encoders on supported GPUs. D3D11 converts capture surfaces to the encoder format on the GPU.
-- **Decoding** uses AMF on AMD, oneVPL on Intel and D3D11-aware Media Foundation on NVIDIA and other adapters. AMD and Intel automatically try Media Foundation if native initialization or decoding fails. Stats shows the active decoder and fallback state. The renderer reads GPU decoder surfaces and performs a conversion pass. This is GPU-resident processing.
+- **Windows decoding** uses AMF, Intel oneVPL or D3D11-aware Media Foundation.
+  Stats identifies the active decoder. The optional EvoHEVC preview uses CPU
+  entropy decoding and GPU reconstruction on Intel or AMD with a compatible NVIDIA host.
+- **Linux decoding** uses Vulkan Video on Wayland. Check the [Linux requirements](linux/README.md#requirements)
+  for driver, compositor, audio and desktop portal support.
+- **Zero copy** optionally presents original decoder surfaces without a separate
+  application conversion pass or decoded-frame copy. An unsupported request stops
+  the stream. The default renderer can perform GPU conversion and scaling.
 - **Client-controlled sessions**: saved defaults for resolution, FPS, bitrate,
   H.264 slices, audio, input and display. Live session controls apply supported
   changes immediately; changing the encoding GPU requires reconnecting.
 - **AAC-LC or PCM stereo audio**, WASAPI loopback capture, bounded audio queues
   and application A/V scheduling using common capture timestamps.
-- **Virtual HID keyboard and mouse** with absolute desktop and relative camera modes.
+- **Input and displays** support absolute desktop control, relative camera movement,
+  game controllers and up to three virtual displays in separate windows.
+  The host can enable Spectator mode to block remote keyboard, mouse and controller input.
+  Enable **Fix FPS** in the session overlay to request a steady target cadence.
   Rubylight virtual displays are scoped to a session. Automatic prefers an available physical display on a compatible encoder GPU.
   If none is available or desktop capture repeatedly times out for two seconds before the first frame, Automatic tries a session-owned virtual display. EvoHEVC requires NVIDIA on the host. Explicit Physical mode never creates a virtual display.
 - **Private host presence**: authenticated Online/Busy/Offline states with a
@@ -60,22 +73,39 @@ network conditions affect results. A 3–4 second first-image time is the setup
 latency target, not a guarantee for every network. Stats distinguish requested
 settings, confirmed applied state and unavailable measurements.
 
-## Try the Windows client and host
+## Quick start
 
-Download the matching Windows client ZIP, host MSI or Linux Flatpak from the [public preview](https://github.com/EvoParseq/EvoParseq/releases/tag/v1.0.0-pre-alpha.4). For development builds, download matching artifacts from successful [GitHub Actions runs](https://github.com/EvoParseq/EvoParseq/actions)
-for this branch/PR:
+Download the host and one client from the [same release](https://github.com/EvoParseq/EvoParseq/releases/tag/v1.0.0-pre-alpha.4).
+Use the accompanying `SHA256SUMS.txt` to verify your files.
 
-| Artifact | Executable | Guide |
+| Machine | Package | First step |
 | --- | --- | --- |
-| `EvoParseq-native-client-win64` | `EvoParseq.exe` | [Client and TURN settings](client/README.md) |
-| `EvoParseq-experimental-host-win64` | `EvoParseqHost-win64.msi` (installer), `evoparseq-host.exe` (console) | [Host setup and diagnostics](host/README.md) |
+| Windows host | [Host MSI](https://github.com/EvoParseq/EvoParseq/releases/download/v1.0.0-pre-alpha.4/EvoParseq-Host-v1.0.0-pre-alpha.4-win64.msi) | Install the service, then open **EvoParseq Host** from Start. |
+| Windows client | [Client ZIP](https://github.com/EvoParseq/EvoParseq/releases/download/v1.0.0-pre-alpha.4/EvoParseq-Client-v1.0.0-pre-alpha.4-win64.zip) | Extract the entire ZIP and run `EvoParseq.exe`. |
+| Linux client | [Flatpak](https://github.com/EvoParseq/EvoParseq/releases/download/v1.0.0-pre-alpha.4/EvoParseq-Linux-v1.0.0-pre-alpha.4-x86_64.flatpak) | Install the bundle on a Wayland desktop and launch EvoParseq. |
 
-Builds, compiled tests and Clippy run in GitHub CI only. Local compilation is
-not part of this branch's development workflow.
+On Linux, run these commands from the download directory.
 
-For the service, run **EvoParseqHost-win64.msi** and pair through its tray. Run a
-newer MSI to update while retaining keys, settings and logs; final uninstall from
-Windows Settings removes all host-owned data. See [installer lifecycle](host/README.md#install-update-and-remove).
+```sh
+flatpak install --user ./EvoParseq-Linux-v1.0.0-pre-alpha.4-x86_64.flatpak
+flatpak run io.github.vampywiz17.EvoParseq
+```
+
+1. Open the host tray **Settings** and copy the host public key.
+2. Select **Add host** on the client and paste that key.
+3. Authorize the client's public key in the host settings, then select **Connect** on the client.
+
+Exchange public keys over a trusted channel. Keep private identities on their original machines.
+For upgrades, run the newer MSI directly. Uninstalling first deletes host data,
+including pairing keys. See the [host installation guide](host/README.md#install-update-and-remove).
+
+### Development builds
+
+Use [GitHub Actions](https://github.com/EvoParseq/EvoParseq/actions) artifacts from a successful PR run.
+Look for `EvoParseq-native-client-win64`, `EvoParseq-experimental-host-win64`
+and `EvoParseq-Linux-Flatpak`. Compiled tests, Clippy and builds run in GitHub CI.
+
+### Optional Windows console setup
 
 For manual console testing:
 
@@ -184,7 +214,7 @@ RTP/SCTP engine or central EvoParseq signaling server is not required.
 The current classical security profile uses paired P-384 identities,
 AES-256-GCM/SHA-384 DTLS, certificate/key pinning and an additional authenticated
 P-384/AES-256-GCM signaling envelope inside Nostr's NIP-59 wrapping. Private
-identities and saved client credentials use Windows CurrentUser DPAPI.
+identities and saved client credentials on Windows use CurrentUser DPAPI.
 Bounds, expiry and replay protection are enforced at the endpoints. This is
 not a post-quantum profile or a claim of independent security certification.
 See [security and latency](docs/evoparseq-security-and-latency.md).
@@ -195,13 +225,27 @@ AMF requests two HEVC slices or AV1 tiles. The AV1 path tries fewer optional set
 
 Decoder submission uses complete pictures. Intel oneVPL accepts fragments but assembles them internally before decoding. AMF and the Windows transforms used here expose no verified early slice decoding contract. The client joins compressed data before validation. There is no additional decoded surface copy or polling thread. See the [oneVPL decoding guide](https://intel.github.io/libvpl/latest/architecture/VPL_decoding.html) and [NVENC API](https://github.com/FFmpeg/nv-codec-headers/blob/master/include/ffnvcodec/nvEncodeAPI.h).
 
-HDR requests a 10-bit virtual display or requires an active physical HDR display. GPU support for FP16 capture, PQ conversion, P010 and RGB10 presentation is required. HEVC 4:4:4 uses 8-bit AYUV on compatible NVIDIA or Intel hardware. AV1 Main uses 4:2:0. HDR and full chroma are mutually exclusive in this release.
+### Video options
+
+| Stream | 10-bit SDR | HDR | 4:4:4 | Zero copy |
+| --- | --- | --- | --- | --- |
+| H.264 | No | No | No | 4:2:0 |
+| HEVC | Yes | Yes | Yes | 4:2:0, plus 8-bit SDR 4:4:4 on Linux |
+| AV1 Main | Yes | Yes | No | 4:2:0 |
+| EvoHEVC preview (Windows) | No | No | No | No |
+
+These are selectable combinations. Actual support depends on the host GPU,
+decoder, driver and display. HDR requires a 10-bit path and an active HDR display
+or compatible virtual display on the host. HEVC can request HDR and 4:4:4 together
+when both endpoints support the format. This combination requires Zero copy
+to be off. Check Stats for the active path.
 
 ## Source and verification
 
 - Root `Cargo.toml`/`Cargo.lock`: the shared-library workspace and its pinned test graph.
   Client and host remain separate workspaces, with their own locked production graphs.
-- `client/`: Iced application, host book and Windows client adapters.
+- `client/` contains the shared desktop interface and Windows client adapters.
+- `linux/` contains the Wayland, Vulkan Video and Flatpak integration.
 - `host/`: command-line host entry point and CLI regression tests.
 - `crates/evoparseq-core/`: shared protocol, discovery, security, session models
   and explicitly enabled host backends. The client does not depend on the host
