@@ -244,6 +244,26 @@ fn write_picture(out: &mut dyn Write, bytes: &[u8], live: bool) -> Result<()> {
 mod tests {
     use super::*;
 
+    struct Fixture(std::path::PathBuf);
+    impl Fixture {
+        fn new(label: &str) -> Result<Self> {
+            let id = std::process::id();
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!("evohevc-{label}-{id}-{stamp}"));
+            std::fs::create_dir(&dir)?;
+            Ok(Self(dir))
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0.join("input.nv12"));
+            let _ = std::fs::remove_file(self.0.join("output.epq"));
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+
     #[test]
     fn nv12_file_matches_the_compute_profile_only() -> Result<()> {
         let small = sample_profile(false);
@@ -261,32 +281,40 @@ mod tests {
 
     #[test]
     fn motion_files_validate_before_output_and_stream_in_order() -> Result<()> {
-        let path =
-            std::env::temp_dir().join(format!("evohevc-fixture-{}.nv12", std::process::id()));
+        let fixture = Fixture::new("motion")?;
+        let path = fixture.0.join("input.nv12");
         let input = path.to_str().unwrap();
-        let output = format!("{input}.epq");
+        let output = fixture.0.join("output.epq");
+        let output = output.to_str().unwrap();
         let mut file = File::create_new(input)?;
         file.write_all(&vec![4; FRAME_BYTES])?;
-        assert!(motion_probe("quarter", input, &output).is_err());
-        assert!(!std::path::Path::new(&output).try_exists()?);
+        let short = motion_probe("quarter", input, output).unwrap_err();
+        assert!(short
+            .to_string()
+            .contains("2 to 300 complete 1080p NV12 frames"));
+        assert!(!std::path::Path::new(output).try_exists()?);
         file.write_all(&vec![5; FRAME_BYTES])?;
         drop(file);
-        assert!(motion_probe("quarter", input, input).is_err());
-        motion_files("quarter", input, &output, |out, motion| {
+        let collision = motion_probe("quarter", input, input).unwrap_err();
+        assert_eq!(
+            collision.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(path.metadata()?.len(), 2 * FRAME_BYTES as u64);
+        motion_files("quarter", input, output, |out, motion| {
             assert_eq!(motion.precision, Some(Mv::QUARTER_PEL));
             let times = motion.run(out, |pixels, i| Ok((vec![pixels[0]], i.into())))?;
             assert_eq!(times, [1, 2, 2, 2]);
             Ok(())
         })?;
-        assert_eq!(std::fs::read(&output)?, [1, 0, 0, 0, 4, 1, 0, 0, 0, 5]);
-        std::fs::remove_file(output)?;
-        std::fs::remove_file(input)?;
+        assert_eq!(std::fs::read(output)?, [1, 0, 0, 0, 4, 1, 0, 0, 0, 5]);
         Ok(())
     }
 
     #[test]
     fn failed_sample_can_be_retried_without_overwriting_success() -> Result<()> {
-        let path = std::env::temp_dir().join(format!("evohevc-motion-{}.epq", std::process::id()));
+        let fixture = Fixture::new("retry")?;
+        let path = fixture.0.join("output.epq");
         assert!(write_new(&path, |out| {
             out.write_all(b"partial")?;
             anyhow::bail!("encoder rejected request")
@@ -296,7 +324,6 @@ mod tests {
         write_new(&path, |out| Ok(out.write_all(b"complete")?))?;
         assert!(write_new(&path, |_| unreachable!()).is_err());
         assert_eq!(std::fs::read(&path)?, b"complete");
-        std::fs::remove_file(path)?;
         Ok(())
     }
 
