@@ -225,11 +225,45 @@ impl OutputTiming {
         }
     }
 }
+// Offline only. Keep the 60 Hz and throughput benchmarks independent
+// of the more intrusive per-stage timestamps.
+#[derive(Default)]
+struct Probe {
+    window: Option<serde_json::Value>,
+    stages: Option<Vec<Vec<f64>>>,
+}
+impl Probe {
+    fn summary(&self) -> Option<serde_json::Value> {
+        let rows = self.stages.as_ref()?;
+        let mut report = serde_json::json!({});
+        for (index, label) in STAGES.iter().enumerate() {
+            report[*label] =
+                super::movie::distribution(rows.iter().map(|row| row[index]).collect());
+        }
+        Some(report)
+    }
+}
+#[test]
+fn stage_summary_keeps_columns_and_reports_unavailable_samples() {
+    let mut probe = Probe::default();
+    assert!(probe.summary().is_none());
+    probe.stages = Some(vec![]);
+    assert!(probe.summary().unwrap()["motion"].is_null());
+    probe.stages = Some(vec![
+        (0..STAGES.len()).map(|i| i as f64).collect(),
+        vec![20.; STAGES.len()],
+    ]);
+    let report = probe.summary().unwrap();
+    assert_eq!(report["motion"]["p50_us"], 6.0);
+    assert_eq!(report["predict"]["p50_us"], 7.0);
+    assert_eq!(report["inverse"]["p95_us"], 20.0);
+    assert_eq!(report["display"]["samples"], 2);
+}
 struct Timing {
     conversion: Option<OutputTiming>,
     spans: [Span; 2],
     tail: Tail,
-    probe: Option<Option<serde_json::Value>>,
+    probe: Option<Box<Probe>>,
     clock: ID3D11Query,
     stamps: Vec<ID3D11Query>,
     pending: Option<usize>,
@@ -298,7 +332,11 @@ impl Timing {
             return false;
         }
         self.pending = Some(slot);
-        self.next = now + Duration::from_secs(1);
+        self.next = if self.probe.as_ref().is_some_and(|p| p.stages.is_some()) {
+            now
+        } else {
+            now + Duration::from_secs(1)
+        };
         self.key = key;
         self.picture_cleared = picture_cleared;
         self.output = output;
@@ -312,13 +350,13 @@ impl Timing {
     fn observe(&mut self, total: Option<f64>) {
         if let Some(report) = self.tail.push(total) {
             if let Some(latest) = &mut self.probe {
-                *latest = Some(report)
+                latest.window = Some(report)
             } else {
                 crate::event_log::record("INFO", "evohevc_reconstruction_window", report);
             }
         }
     }
-    fn log(&self, ctx: &ID3D11DeviceContext) -> Option<f64> {
+    fn log(&mut self, ctx: &ID3D11DeviceContext) -> Option<f64> {
         let mut clock = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
         let mut ticks = [0u64; STAGES.len() + 1];
         // SAFETY: only timestamp metadata, after the corresponding DXGI
@@ -349,6 +387,12 @@ impl Timing {
         }
         if let Some(us) = intervals(&ticks, clock.Frequency) {
             let us_total = us.iter().sum::<f64>();
+            if let Some(rows) = self.probe.as_mut().and_then(|p| p.stages.as_mut()) {
+                if !self.key && self.output {
+                    rows.push(us);
+                }
+                return Some(us_total);
+            }
             let reconstruction_us = us[..STAGES.len() - 1].iter().sum::<f64>();
             let mut fields = serde_json::json!({"reconstruction_us":reconstruction_us,"idr":self.key,"output":self.output,"total_us":us_total,"queue_waits":self.waits,"picture_cleared":self.picture_cleared});
             for (name, t) in STAGES.iter().zip(&us) {
@@ -1108,21 +1152,30 @@ impl Decoder {
             sequence: None,
         })
     }
-    pub(super) fn measure_probe(&mut self) -> Result<()> {
+    pub(super) fn measure_probe(&mut self, stages: bool) -> Result<()> {
         let mut timer = Timing::new(&self.gpu)?;
-        timer.probe = Some(None);
+        timer.probe = Some(Box::new(Probe {
+            window: None,
+            stages: stages.then(Vec::new),
+        }));
         self.timing = Some(timer);
         Ok(())
     }
     pub(super) fn probe_window(&mut self) -> Option<serde_json::Value> {
-        self.timing.as_mut()?.probe.as_mut()?.take()
+        self.timing.as_mut()?.probe.as_mut()?.window.take()
     }
-    pub(super) fn finish_probe(self) -> Result<()> {
+    pub(super) fn finish_probe(mut self) -> Result<Option<serde_json::Value>> {
         // Consume the decoder so these auto-reset events cannot be reused.
         for slot in &self.done {
             slot.acquire()?;
         }
-        Ok(())
+        if let Some(timer) = &mut self.timing {
+            if timer.pending.is_some() && timer.probe.as_ref().is_some_and(|p| p.stages.is_some()) {
+                timer.log(&self.gpu.ctx);
+            }
+            return Ok(timer.probe.as_ref().and_then(|p| p.summary()));
+        }
+        Ok(None)
     }
     pub(crate) fn enable_timing(&mut self) {
         if cfg!(test) || crate::event_log::enabled() {

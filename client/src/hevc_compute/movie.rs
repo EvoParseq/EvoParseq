@@ -104,10 +104,12 @@ pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Re
             json!({"error":"expected intel-ref16, intel-ref32, amd-ref16 or amd-ref32 for replay"})
         );
     })?;
+    let stages = matches!(target, "intel-stages" | "amd-stages");
     let v = match target {
         "intel-window" | "intel-max" | "intel-60" | "intel" | "intel-live" | "intel-cpu"
-        | "intel-hybrid" => INTEL,
-        "amd-window" | "amd-max" | "amd-60" | "amd" | "amd-live" | "amd-cpu" | "amd-hybrid" => AMD,
+        | "intel-hybrid" | "intel-stages" => INTEL,
+        "amd-window" | "amd-max" | "amd-60" | "amd" | "amd-live" | "amd-cpu" | "amd-hybrid"
+        | "amd-stages" => AMD,
         _ => anyhow::bail!("choose intel or amd"),
     };
     let adapter = crate::gpu_windows::enumerate()?
@@ -124,8 +126,8 @@ pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Re
     if matches!(target, "amd-cpu" | "intel-cpu") {
         return super::cpu_probe::run(&gpu, input, log);
     }
-    if matches!(target, "amd-60" | "intel-60" | "amd-max" | "intel-max") {
-        return benchmark(&gpu, input, log, target.ends_with("-60"));
+    if stages || matches!(target, "amd-60" | "intel-60" | "amd-max" | "intel-max") {
+        return benchmark(&gpu, input, log, stages || target.ends_with("-60"), stages);
     }
     let mut usage = evoparseq_core::load_windows::Sampler::new();
     replay_output(
@@ -176,13 +178,19 @@ fn output_texture(gpu: &Gpu, w: u32, h: u32) -> Result<ID3D11Texture2D> {
 }
 // Diagnostic playback only. No verification pass, readback, network or Present.
 // Use absolute deadlines, keeping the live decoder's existing two-slot bound.
-fn benchmark(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write, paced: bool) -> Result<()> {
+fn benchmark(
+    gpu: &Gpu,
+    input: &mut dyn Read,
+    log: &mut dyn Write,
+    paced: bool,
+    stages: bool,
+) -> Result<()> {
     use std::time::{Duration, Instant};
     let (w, h, profile) = size(input)?;
     ensure!(profile == b'5', "benchmark needs EVH5");
     let mut decoder = super::Decoder::create(&gpu.device, &gpu.ctx, w, h, None)?;
     let texture = output_texture(gpu, w, h)?;
-    decoder.measure_probe()?;
+    decoder.measure_probe(stages)?;
     let mut buf = vec![0u32; 5 + crate::video_output::MAX_BYTES / 4];
     let mut frames = 0usize;
     let mut load = evoparseq_core::load_windows::Sampler::new();
@@ -206,12 +214,12 @@ fn benchmark(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write, paced: bool) 
     }
     ensure!(frames > 0, "empty replay");
     let reference_bits = decoder.reference_bits;
-    decoder.finish_probe()?;
+    let stage_times = decoder.finish_probe()?;
     let elapsed = start.elapsed().as_secs_f64();
     writeln!(
         log,
         "{}",
-        json!({"offline_process_load":load.sample(),"frames":frames,"reference_bits":reference_bits,"target_fps":paced.then_some(60),"completed_fps":frames as f64/elapsed,"elapsed_s":elapsed,"presented":false,"verified":false})
+        json!({"offline_process_load":load.sample(),"frames":frames,"reference_bits":reference_bits,"target_fps":paced.then_some(60),"completed_fps":frames as f64/elapsed,"elapsed_s":elapsed,"presented":false,"verified":false,"p_stage_timings":stage_times})
     )?;
     Ok(())
 }
@@ -600,6 +608,9 @@ mod tests {
             (8, 8, 0x0001_0003),
             (16, 24, 0x0007_0005),
             (0, 16, 0xfffc_0004),
+            (16, 0, 0xfffd_0002),
+            (0, 24, 0x0003_ffff),
+            (8, 8, 0x0006_0006),
         ] {
             jobs[vectors + (y / 8) * 4 + x / 8] = mv;
             for flags in 0..=5 {
@@ -796,7 +807,7 @@ mod tests {
                     decoder.display_latest(&target, (193, 101))?;
                 }
             }
-            decoder.finish_probe()?;
+            assert!(decoder.finish_probe()?.is_none());
         }
         let mut wide_log = Vec::new();
         replay(
@@ -808,15 +819,17 @@ mod tests {
         let wide: serde_json::Value = serde_json::from_slice(&wide_log)?;
         assert_eq!(wide["reference_bits"], 32);
         assert_eq!(wide["verified"], report["verified"]);
-        for paced in [true, false] {
+        for (paced, stages) in [(true, false), (false, false), (true, true)] {
             let mut paced_log = Vec::new();
             benchmark(
                 &gpu,
                 &mut &include_bytes!("fixtures/motion_qp.evh")[..],
                 &mut paced_log,
                 paced,
+                stages,
             )?;
             let sample: serde_json::Value = serde_json::from_slice(&paced_log)?;
+            assert_eq!(sample["p_stage_timings"].is_object(), stages);
             assert_eq!(sample["frames"], 6);
             assert_eq!(sample["verified"], false);
             assert_eq!(sample["target_fps"], json!(paced.then_some(60)));

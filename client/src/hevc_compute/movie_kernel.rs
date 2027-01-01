@@ -212,7 +212,10 @@ void fractionalMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
         if(activeCell && all(phase!=0)){
             bool inside=all(origin>=0) && all(origin+int2(stride-1,2*n-2)<=limit);
             [loop]for(uint j=lane;j<stride*(2*n-1);j+=64){
-                int2 src=origin+int2(j%stride,j/stride);
+                // Only two halo widths per plane. Keep both divisors constant
+                // after unrolling, even when the pair flag varies by group.
+                uint line=cells==2?j/(3*n-1):j/(2*n-1);
+                int2 src=origin+int2(j-line*stride,line);
                 if(!inside)src=clamp(src,0,limit);
                 refTile[tile+j]=int(priorFrame[sampleOffset(src.x,src.y,c)]);
             }
@@ -226,7 +229,9 @@ void fractionalMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
         uint partial=c==0?0:(c==1?240:296);
         if(activeCell && all(phase!=0)){
             [loop]for(uint t=lane;t<pitch*(2*n-1);t+=64){
-                uint addr=tile+(t/pitch)*stride+t%pitch;
+                // pitch is a power of two. Each preceding row contributes
+                // n-1 extra taps to the source tile.
+                uint addr=tile+t+(t>>(3-shift+cells-1))*(n-1);
                 int sum=0;
                 [loop]for(uint k=0;k<n;k++)sum+=refTile[addr+k]*tap(c,phase.x,k);
                 horizontalTap[partial+t]=sum;
@@ -240,7 +245,7 @@ void fractionalMotion(uint3 gid:SV_GroupID,uint lane:SV_GroupIndex){
         if(activeCell && all(phase!=0)){
             uint partial=c==0?0:(c==1?240:296);
             [loop]for(uint p=lane;p<pitch*n;p+=64){
-                uint2 xy=(base>>shift)+uint2(p%pitch,p/pitch);
+                uint2 xy=(base>>shift)+uint2(p&(pitch-1),p>>(3-shift+cells-1));
                 int acc=2048;
                 [loop]for(uint i=0;i<n;i++)acc+=horizontalTap[partial+p+i*pitch]*tap(c,phase.y,i);
                 reconstructMotion(sampleOffset(xy.x,xy.y,c),clamp(acc>>12,0,255),(packed&1)!=0);
@@ -259,13 +264,6 @@ uint zOrder(uint x,uint y,uint c){
 groupshared int edgeData[258];
 static uint edgeOffset;
 groupshared int dcPairs[64];
-// Per-plane right edge of the previous transform. The existing end-of-block
-// barrier publishes it. The edge-load barrier protects it from overwrite.
-groupshared int precedingRight[64];
-int readLeft(bool reuse,uint offset,uint k,uint address){
-    [branch]if(reuse)return precedingRight[offset+(k&31)];
-    return int(picture[address]);
-}
 int neighbor(int k){return edgeData[edgeOffset+64+k];}
 int refValue(int k,uint n,bool smoothRef){
     int v=neighbor(k);
@@ -350,7 +348,6 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
     uint dcOffset=halfId*32;
     uint base=plane==0?0:(48+16*plane)*columns();
     uint count=(limits[5+(row>>2)][row&3]>>(groupId.y==0?0:16))&65535u;
-    uint prevEnd=0,prevY=0,prevN=0;
     // A constant-buffer bound keeps all lanes at the same barriers.
     [loop]for(uint block=0;block<count;block++){
         uint d=uint(jobs[blockIndex(row,base+block)]);
@@ -363,7 +360,6 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
         // Never substitute grey at an internal CU or transform boundary.
         uint shift=c==0?0u:1u;
         uint firstY=(row*32u)>>shift;
-        bool adjacent=x>0 && x==prevEnd && y==prevY && n==prevN;
         bool shortEdge=mode==1 || mode==10 || mode==26;
         // Each edge spans n or 2*n samples. Extend the low L bits
         // with the availability flag to form the inclusive last index.
@@ -381,8 +377,7 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
             [loop]for(uint k=lane;k<extent;k+=lanes){
                 uint tx=top?x+min(k,topLimit):x-1;
                 uint ty=top?y-1:y+min(k,leftLimit);
-                uint leftK=min(k,leftLimit);
-                edgeData[edgeOffset+(top?65+k:63-k)]=readLeft(adjacent && !top && leftK<n,dcOffset,leftK,sampleOffset(tx,ty,c));
+                edgeData[edgeOffset+(top?65+k:63-k)]=int(picture[sampleOffset(tx,ty,c)]);
             }
         }else if(xe && mode!=1 && extent*2<=lanes && x>0 && y>firstY){
             if(lane<extent*2){
@@ -390,8 +385,7 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
                 uint k=lane&(extent-1);
                 uint tx=top?x+min(k,topLimit):x-1;
                 uint ty=top?y-1:y+min(k,leftLimit);
-                uint leftK=min(k,leftLimit);
-                edgeData[edgeOffset+(top?65+k:63-k)]=readLeft(adjacent && !top && leftK<n,dcOffset,leftK,sampleOffset(tx,ty,c));
+                edgeData[edgeOffset+(top?65+k:63-k)]=int(picture[sampleOffset(tx,ty,c)]);
             }
             if(lane==0)edgeData[edgeOffset+64]=int(picture[sampleOffset(x-1,y-1,c)]);
         }else{
@@ -408,7 +402,7 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
                 uint a=sampleOffset(y>firstY?topX:lastX,lastY,c);
                 uint b=sampleOffset(lastX,x>0u?leftY:lastY,c);
                 int topValue=origin?128:int(picture[a]);
-                int leftValue=origin?128:readLeft(adjacent && leftY-y<n,dcOffset,leftY-y,b);
+                int leftValue=origin?128:int(picture[b]);
                 edgeData[edgeOffset+65+k]=topValue;
                 edgeData[edgeOffset+63-k]=leftValue;
                 // DC only reads n samples per edge.
@@ -442,11 +436,8 @@ void moviePredictImpl(uint3 groupId,uint lane,bool xe){
             uint loc=sampleOffset(x+dx,y+dy,c);
             int sampleYuv=predictSample(mode,int(dx),int(dy),int(n),L,c,dc,xe,planar);
             [branch]if(coded)sampleYuv+=residualAt(loc);
-            int clipped=clamp(sampleYuv,0,255);
-            picture[loc]=uint(clipped);
-            if(dx==n-1)precedingRight[dcOffset+dy]=clipped;
+            picture[loc]=uint(clamp(sampleYuv,0,255));
         }
-        prevEnd=x+n;prevY=y;prevN=n;
         // Each group owns an independent slice row and disjoint planes.
         // firstY prevents reading a preceding slice. Both chroma halves
         // share the same count from the uniform buffer. Only a successor
