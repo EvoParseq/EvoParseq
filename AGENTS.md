@@ -6,7 +6,7 @@ The user's standing requirement is to keep current and future development standa
 
 - Builds, Clippy and tests that require compilation must run only in GitHub CI. Do not run local compilation or create local build caches; download tested binaries from GitHub Actions. Source editing, formatting and read-only checks remain local.
 
-## Direction of `evoparsec-next`
+## Direction of `dev`
 
 - This branch is the foundation for EvoParseq's next evolution, not a disposable host experiment or an additional legacy protocol option. Design and name its product client as EvoParseq.
 - The client on this branch is EvoParseq-only: no Parsec/Phaze account login or legacy protocol selector. Its GUI manages host public keys and displays the client's own public key. Preserve the host's explicit permitted-client-key policy.
@@ -48,7 +48,7 @@ These rules apply to current and future changes.
 
 ## Pull requests and Gitar OSS review
 
-- For each new issue, create a separate branch from `evoparsec-next` and open a dedicated GitHub pull request with `evoparsec-next` as its base. Never target `dev` for these pull requests. Keep follow-up changes for the same issue on its existing branch and pull request.
+- For each new issue, create a separate branch from the latest `dev` and open a dedicated, ready-for-review GitHub pull request targeting `dev`. Do not target `evoparsec-next`. Keep follow-up changes for the same issue on its existing branch and pull request. Verify GitHub CI, SonarQube and Gitar review on the latest commit.
 - Keep an open `dev` → `main` pull request for the next stable release. Merge it only with explicit release approval after the required checks pass. Open the next pull request when new release changes are available.
 - Gitar OSS may review changes and apply small, unambiguous fixes within the repository criteria in `.gitar/config/apply.md`. Eligible fixes include mechanical compilation errors, formatting, behavior-preserving Clippy findings, unused imports/variables and straightforward static-analysis or code-related CI findings. Preserve side effects, resource lifetimes and application behavior.
 - Manual approval is required for changes affecting protocols; WebRTC/ICE/STUN/TURN; connection policy, routing, retries or transport timing; unsafe Rust or memory/resource management; concurrency or synchronization; platform APIs, media or input capture; dependencies; architecture or public interfaces; authentication, credentials or security; CI/release/deployment configuration; and agent instructions or automation permissions. These boundaries override the small-fix allowlist. Gitar must leave such findings open and propose a correction for review.
