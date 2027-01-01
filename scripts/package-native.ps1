@@ -1,18 +1,16 @@
-param([string]$FixtureDirectory)
+# Regression fixtures for the two historical archive layouts. Product releases
+# use package-next.ps1. Never stage these test files in the release directory.
+param([Parameter(Mandatory)][string]$FixtureDirectory)
 $ErrorActionPreference = 'Stop'
 $taskRoot = Split-Path -Parent $PSScriptRoot
 Push-Location $taskRoot
 try {
-    $taskVersion = (Get-Content VERSION -Raw).Trim()
-    if ($taskVersion -notmatch '^\d+\.\d+\.\d+(?:-dev\.[1-9]\d*)?$') { throw 'Invalid VERSION' }
-    $taskManifestVersion = [regex]::Match((Get-Content src-native/Cargo.toml -Raw), '(?m)^version = "([^"]+)"\r?$').Groups[1].Value
+    $taskVersion = (Get-Content VERSION_NEXT -Raw).Trim()
+    if ($taskVersion -notmatch '^\d+\.\d+\.\d+(-(next|pre-alpha|alpha|beta|rc)\.[1-9]\d*)?$') { throw 'Invalid VERSION_NEXT' }
+    $taskManifestVersion = [regex]::Match((Get-Content client/Cargo.toml -Raw), '(?m)^version = "([^"]+)"\r?$').Groups[1].Value
     if ($taskManifestVersion -ne $taskVersion) { throw 'Native version mismatch' }
-    $taskOutput = if ($FixtureDirectory) { (Resolve-Path -LiteralPath $FixtureDirectory).Path } else { $taskRoot }
-    $taskSource = if ($FixtureDirectory) {
-        'client/target/x86_64-pc-windows-msvc/release/evoparseq-client.exe'
-    } else {
-        'src-native/target/x86_64-pc-windows-msvc/release/evoparseq.exe'
-    }
+    $taskOutput = (Resolve-Path -LiteralPath $FixtureDirectory).Path
+    $taskSource = 'client/target/x86_64-pc-windows-msvc/release/evoparseq-client.exe'
     $taskBinary = [IO.File]::ReadAllBytes((Join-Path $taskRoot $taskSource))
     $taskPeOffset = [BitConverter]::ToInt32($taskBinary, 0x3c)
     if ([BitConverter]::ToUInt16($taskBinary, $taskPeOffset + 24 + 68) -ne 2) { throw 'Only the normal Windows GUI executable may be packaged' }

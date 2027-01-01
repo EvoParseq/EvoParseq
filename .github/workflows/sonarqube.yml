@@ -86,7 +86,7 @@ jobs:
           cargo llvm-cov --locked --manifest-path client/Cargo.toml --target x86_64-pc-windows-msvc --lcov --output-path coverage/client-raw.info -- --test-threads=1
           if ($LASTEXITCODE -ne 0) { throw 'EvoParseq client measured coverage failed' }
           # Exercise packaging with the current GUI, separate from coverage binaries.
-          cargo build --locked --release --manifest-path client/Cargo.toml --bin evoparseq-client
+          cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path client/Cargo.toml --bin evoparseq-client
           if ($LASTEXITCODE -ne 0) { throw 'Windows client packaging fixture failed' }
       - name: Measure retained DTLS crypto regression fixtures
         shell: pwsh
