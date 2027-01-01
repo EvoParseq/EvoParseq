@@ -29,8 +29,18 @@ jobs:
       # Use the same reviewed scanner and tests for draft and published releases.
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.event.repository.default_branch }}
+          ref: refs/heads/main
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/release_security_scan.py
+            /ci-tests/test_release_security_scan.py
           persist-credentials: false
+      - name: Require reviewed scanner and test contents before running Python
+        run: |
+          sha256sum --strict --check <<'HASHES'
+          fe1a3ab819a5aaa224cc62fe2770dc1129e90cc3ae990ef3ef461aa5a42955e8  scripts/release_security_scan.py
+          7de1fa68b494defaa7505faf87e698a83409a3c48381fc0d2f91dd174bc89507  ci-tests/test_release_security_scan.py
+          HASHES
       - name: Validate scanner without network or secrets
         run: python3 -m unittest discover -s ci-tests -p test_release_security_scan.py
       - name: Prepare offline Flatpak inspection tools

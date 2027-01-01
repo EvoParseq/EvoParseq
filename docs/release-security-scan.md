@@ -10,7 +10,10 @@ Prepare releases as drafts and upload **all final assets**. Include the Windows
 client ZIP, its matching raw EXE, the host MSI and the Linux Flatpak.
 Start this workflow on `main` with the draft's numeric `release_id` input.
 Both manual and published-release runs check out the scanner and its tests
-from the repository default branch (`main`), independent of the draft tag.
+from `refs/heads/main`, independent of the draft tag. Before executing either
+file the workflow verifies its reviewed SHA-256 digest. Update both pins in
+`release-security-scan.yml` alongside changes to the scanner or its tests.
+Code quality CI checks the pins on each PR. A mismatch blocks publication.
 It scans and attaches evidence while the release remains a draft. Any malicious
 or suspicious verdict, except the narrow owner-approved exception below,
 immediately stops further submissions, fails the job and
