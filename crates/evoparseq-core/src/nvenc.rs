@@ -320,6 +320,28 @@ impl Encoder {
         Self::with_api(Api::load()?, device, video, rows)
     }
     fn with_api(api: Api, device: &ID3D11Device, video: Video, rows: u32) -> Result<Self> {
+        Self::with_precision(api, device, video, rows, None)
+    }
+
+    pub(crate) fn open_motion_probe(
+        device: &ID3D11Device,
+        video: Video,
+        precision: Option<NV_ENC_MV_PRECISION>,
+    ) -> Result<Self> {
+        Self::with_precision(Api::load()?, device, video, 0, precision)
+    }
+
+    fn with_precision(
+        api: Api,
+        device: &ID3D11Device,
+        video: Video,
+        rows: u32,
+        precision: Option<NV_ENC_MV_PRECISION>,
+    ) -> Result<Self> {
+        ensure!(
+            precision.is_none() || (video.evohevc && video.codec == VideoCodec::Hevc),
+            "motion probe requires EvoHEVC"
+        );
         let video = video.validate()?;
         ensure!(
             rows <= video.height.div_ceil(16),
@@ -376,6 +398,9 @@ impl Encoder {
                 "preset",
             )?;
             *this.config = configuration(preset.presetCfg, video, rows);
+            if let Some(request) = precision {
+                this.config.mvPrecision = request;
+            }
             let initialize = this.api.table.nvEncInitializeEncoder.unwrap();
             let original = *this.config;
             if video.codec != VideoCodec::H264 && !video.evohevc {
@@ -1171,6 +1196,36 @@ mod tests {
     fn calls() -> Vec<&'static str> {
         TRACE.with(|trace| trace.borrow().calls.clone())
     }
+    #[test]
+    fn motion_probe_only_overrides_evohevc_precision() {
+        use NV_ENC_MV_PRECISION as Mv;
+        let d = device();
+        let video = Video {
+            codec: VideoCodec::Hevc,
+            evohevc: true,
+            ..Video::default()
+        };
+        for request in [
+            None,
+            Some(Mv::QUARTER_PEL),
+            Some(Mv::HALF_PEL),
+            Some(Mv::FULL_PEL),
+        ] {
+            reset(None);
+            TRACE.with(|t| t.borrow_mut().compute = true);
+            let enc = Encoder::with_precision(api(), &d, video, 0, request).unwrap();
+            assert_eq!(enc.config.mvPrecision, request.unwrap_or(Mv::DEFAULT));
+            assert_eq!(enc.config.frameIntervalP, 1);
+            assert_eq!(
+                enc.config.rcParams.rateControlMode,
+                NV_ENC_PARAMS_RC_MODE::CONSTQP
+            );
+        }
+        assert!(
+            Encoder::with_precision(api(), &d, Video::default(), 0, Some(Mv::FULL_PEL)).is_err()
+        );
+    }
+
     #[test]
     fn compute_hevc_has_one_reference_and_one_slice_per_ctu_row() {
         for (width, height, rows) in [(1280, 720, 23), (1920, 1080, 34)] {

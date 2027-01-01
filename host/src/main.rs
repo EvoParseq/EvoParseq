@@ -8,6 +8,10 @@ fn main() -> Result<()> {
             return evoparseq_core::run_tailcat_worker()
         }
         #[cfg(feature = "nvenc")]
+        [command, mode, input, output] if command == "evohevc-motion" => {
+            return evoparseq_core::evohevc_sample::motion_probe(mode, input, output);
+        }
+        #[cfg(feature = "nvenc")]
         [command, output] if command == "evohevc-stream" || command == "evohevc-live-sample" => {
             let live = command == "evohevc-live-sample";
             if output == "-" {
