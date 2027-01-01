@@ -1,7 +1,7 @@
 name: Linux desktop
 on:
   pull_request:
-    branches: [evoparsec-next]
+    branches: [dev]
     paths: ['linux/**', 'ci-tests/linux*.rs', 'client/**', 'shared/**', 'crates/**', '.github/workflows/linux-desktop.yml']
 permissions:
   contents: read

@@ -3,7 +3,7 @@ name: EvoParseq native client
 on:
   workflow_dispatch:
   pull_request:
-    branches: [dev, evoparsec-next]
+    branches: [dev]
   push:
     branches: [main, dev]
 
@@ -110,6 +110,9 @@ jobs:
               raise SystemExit("Portable client license export differs from source")
           archive, = Path("dist/next-release").glob("EvoParseq-Client-*.zip")
           with zipfile.ZipFile(archive) as package:
+              executables = [name for name in package.namelist() if name.lower().endswith(".exe")]
+              if executables != [exe.name] or package.read(exe.name) != exe.read_bytes():
+                  raise SystemExit("Client ZIP must contain only the tested EvoParseq executable as EXE")
               for name, contents in files.items():
                   if package.read(name) != contents:
                       raise SystemExit(f"Incorrect license file in client ZIP: {name}")

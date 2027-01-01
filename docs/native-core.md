@@ -5,13 +5,10 @@ Parsec hosts. It is not affiliated with Parsec/Unity or lowlat.
 
 ## Build and package
 
-The default build is the complete native application:
-
-```powershell
-cargo test --locked --manifest-path src-native/Cargo.toml
-cargo build --locked --release --manifest-path src-native/Cargo.toml
-./scripts/package-native.ps1
-```
+For current desktop builds see the [EvoParseq quick start](../README.md#quick-start).
+GitHub CI retains the older client tests and exercises historical archive
+layouts in a temporary test directory. It no longer distributes that client.
+The following legacy architecture notes describe the earlier application.
 
 The Windows SDK/MSVC toolchain and Rust are build-time requirements. The portable
 application uses EvoParseq.exe and settings.json; ordinary use does not require

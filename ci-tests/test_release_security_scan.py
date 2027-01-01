@@ -148,6 +148,45 @@ class Fixtures(unittest.TestCase):
             client.scan(path, HASH)
             self.assertEqual(request.call_args_list[1].args[0], scan.VT_API + "large")
 
+    @patch.object(scan.time, "sleep")
+    def test_known_exe_requests_new_analysis_without_upload(self, _sleep):
+        client = scan.VirusTotal(KEY)
+        path = self.root / "portable.EXE"
+        descriptor = {"data": {"type": "analysis", "id": "new/id"}}
+        completed = {"data": {"id": "new/id", "attributes": DONE},
+                     "meta": {"file_info": {"sha256": HASH}}}
+        replies = [json.dumps(body) + "\n200" for body in (descriptor, completed)]
+        with patch.object(scan, "command", side_effect=replies) as run:
+            row = client.scan(path, HASH)
+        self.assertEqual(row["submission"], "sha256-reanalysis")
+        first, second = [call.args[0] for call in run.call_args_list]
+        self.assertIn(scan.VT_API + f"files/{HASH}/analyse", first)
+        self.assertIn("POST", first)
+        self.assertNotIn("--form", first)
+        self.assertIn(scan.VT_API + "analyses/new%2Fid", second)
+        self.assertNotIn("POST", second)
+        for reply in [completed | {"meta": {}},
+                      completed | {"data": {"id": "old", "attributes": DONE}}]:
+            with patch.object(client, "request", side_effect=[descriptor, reply]):
+                with self.assertRaisesRegex(scan.ScanError, "identity mismatch"):
+                    client.scan(path, HASH)
+
+    @patch.object(scan.time, "sleep")
+    def test_only_unknown_exe_uses_original_upload(self, _sleep):
+        client = scan.VirusTotal(KEY)
+        path = self.root / "app.exe"
+        path.write_bytes(b"fixture")
+        with patch.object(scan, "command", side_effect=["{}\n404", '{"data":{"id":"new"}}\n200']) as run:
+            self.assertEqual(client.submit(path, HASH), ("new", False))
+            self.assertIn("--form", run.call_args.args[0])
+        for response in ["{}\n403", "{}\n409", '{"data":{"type":"file"}}\n200']:
+            with patch.object(scan, "command", return_value=response) as run:
+                with self.assertRaises(scan.ScanError):
+                    client.submit(path, HASH)
+                self.assertEqual(run.call_count, 1)
+        with self.assertRaises(scan.ScanError):
+            client.submit(path, "../bad")
+
     def test_same_hash_scanned_once_and_failures_do_not_turn_green(self):
         path = self.root / "a.exe"
         path.write_bytes(b"fixture")
@@ -222,12 +261,13 @@ class Fixtures(unittest.TestCase):
         unpack.mkdir()
         self.assertEqual(scan.flatpak_payload(bundle, unpack).read_bytes(), exe.read_bytes())
 
-    def run_release(self, initial, latest=None, client=None, extraction=None, publish=False):
+    def run_release(self, initial, latest=None, client=None, extraction=None, publish=False,
+                    repo="a/b", release_id=1):
         reads = 0
         self.updates = []
         def api(endpoint, method="GET", payload=None):
             nonlocal reads
-            if endpoint == "repos/a/b":
+            if endpoint == f"repos/{repo}":
                 return {"private": False}
             if method == "PATCH":
                 self.assertIn("Existing release notes", payload["body"])
@@ -246,7 +286,36 @@ class Fixtures(unittest.TestCase):
         with patch.object(scan, "github", side_effect=api), patch.object(scan, "download", side_effect=download), \
                 patch.object(scan, "command") as upload, patch.object(scan, "flatpak_payload", side_effect=extraction), \
                 patch.dict(os.environ, {"GITHUB_STEP_SUMMARY": str(self.root / "summary.md")}):
-            return scan.scan_release("a/b", 1, client, self.root, publish=publish), upload
+            return scan.scan_release(repo, release_id, client, self.root, publish=publish), upload
+
+    def test_pa4_exception_preserves_detection_and_scans_remaining_exe(self):
+        draft = release([asset(scan.PA4_BUNDLE), asset()]) | {
+            "draft": True, "published_at": None, "tag_name": "v1.0.0-pre-alpha.4", "prerelease": True}
+        ms = {"engine_name": "Microsoft", "category": "malicious", "result": "Trojan:Script/Wacatac.B!ml"}
+        results = {str(i): {"category": "undetected"} for i in range(64)} | {"Microsoft": ms}
+        stats = STATS | {"malicious": 1, "undetected": 64, "timeout": 0}
+        client = Mock(scan=Mock(side_effect=[DONE, DONE | {"stats": stats, "results": results}, DONE]))
+        payload = self.root / "payload"
+        payload.write_bytes(b"synthetic")
+        with patch.object(scan, "sha256", side_effect=[scan.PA4_CONTAINER, scan.PA4_ELF, HASH]):
+            result, _ = self.run_release(draft, client=client, extraction=lambda *_: payload,
+                                         publish=True, repo="EvoParseq/EvoParseq", release_id=505648521)
+        self.assertEqual(result, 0)
+        self.assertEqual(client.scan.call_count, 3)
+        self.assertFalse(self.updates[-1]["draft"])
+        self.assertIn("Accepted exception (Microsoft)", self.updates[-1]["body"])
+        report = json.loads((self.root / "security-scan-results/SECURITY-SCAN.json").read_text())
+        row = report["files"][1]
+        self.assertEqual(row["stats"], stats)
+        self.assertEqual(row["accepted_exception"]["result"], ms["result"])
+        invalid = [{"source": row["source"] | {key: "changed"}} for key in row["source"]]
+        invalid += [{"name": "other"}, {"sha256": HASH}, {"status": "error"},
+                    {"stats": stats | {"timeout": 1}}, {"stats": stats | {"suspicious": 1}},
+                    {"results": results | {"other": ms}}, {"results": {"Microsoft": ms}},
+                    {"results": results | {"Microsoft": ms | {"result": "Trojan:Script/Wacatac.C!ml"}}}]
+        for change in invalid:
+            with self.subTest(change=change):
+                self.assertTrue(scan.needs_attention(row | change))
 
     def test_clean_draft_is_published_only_after_completed_scans(self):
         draft = release() | {"draft": True, "published_at": None}
@@ -254,6 +323,13 @@ class Fixtures(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(self.updates[-1]["draft"], False)
         self.assertEqual(self.updates[-1]["make_latest"], "true")
+        self.assertEqual(self.updates[-1]["tag_name"], draft["tag_name"])
+
+    def test_changed_release_tag_stops_publication(self):
+        draft = release() | {"draft": True, "published_at": None}
+        with self.assertRaisesRegex(scan.ScanError, "tag changed"):
+            self.run_release(draft, latest=draft | {"tag_name": "other"}, publish=True)
+        self.assertEqual(self.updates, [])
 
     def test_positive_verdict_stops_submissions_and_keeps_release_draft(self):
         draft = release([asset(), asset("a.apk")]) | {"draft": True, "published_at": None}

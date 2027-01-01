@@ -6,7 +6,5 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Formatting failed' }
     cargo test --locked --manifest-path src-native/Cargo.toml -- --test-threads=1
     if ($LASTEXITCODE -ne 0) { throw 'EvoParseq tests failed' }
-    cargo build --locked --release --manifest-path src-native/Cargo.toml
-    if ($LASTEXITCODE -ne 0) { throw 'EvoParseq build failed' }
-    & ./scripts/package-native.ps1
+    Write-Output 'Legacy regression checks completed. Download current desktop builds from GitHub Actions.'
 } finally { Pop-Location }
