@@ -481,6 +481,29 @@ impl Window {
         });
         self.capture.lock().unwrap().shape(self, cursor);
     }
+    pub fn monitor_pixels(&self, index: usize) -> Option<(u32, u32)> {
+        let hwnd = if index == 0 {
+            self.handle()
+        } else {
+            self.companions.get(index - 1)?.get()?.handle()
+        };
+        if hwnd.is_null() {
+            return None;
+        }
+        // Stream HWNDs use physical desktop coordinates, independent of overlay DPI.
+        unsafe {
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL), &mut info) == 0 {
+                return None;
+            }
+            let r = info.rcMonitor;
+            Some((
+                (r.right - r.left).try_into().ok()?,
+                (r.bottom - r.top).try_into().ok()?,
+            ))
+        }
+    }
     pub fn handle(&self) -> HWND {
         self.handle.load(Ordering::Acquire) as HWND
     }

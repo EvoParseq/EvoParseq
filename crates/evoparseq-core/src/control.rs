@@ -181,6 +181,18 @@ fn sdr_depth_roundtrips_independently_of_hdr() {
     }
 }
 impl LiveVideo {
+    pub fn packed_size(self) -> u32 {
+        (self.video.width << 16) | self.video.height
+    }
+    pub fn companion(self, size: u32) -> Result<Self> {
+        if size == 0 {
+            return Ok(self);
+        }
+        let mut child = self;
+        child.video.width = size >> 16;
+        child.video.height = size & 65535;
+        child.validate()
+    }
     // The low 13 bits hold rows. Zero high bits preserve H.264 ECF1 packets.
     fn format_word(self) -> u32 {
         ((self.video.codec as u32 - 1) << 16)
@@ -450,6 +462,9 @@ pub struct Stats {
     #[serde(default)]
     #[serde(rename = "v")]
     pub video: Option<VideoStatus>,
+    // Presence advertises support for independently sized companion streams.
+    #[serde(default, rename = "sz", skip_serializing_if = "Option::is_none")]
+    pub companion_sizes: Option<[u32; 2]>,
     #[serde(default)]
     #[serde(rename = "g")]
     pub encoder: Option<u64>,
@@ -605,6 +620,7 @@ pub struct TailcatStatus {
 }
 #[derive(Default)]
 pub struct Panel {
+    pub local_audio: LocalAudio,
     pub fixed_fps: std::sync::atomic::AtomicBool,
     pub pads: Mutex<crate::gamepad::Pads>,
     pub pads_changed: tokio::sync::Notify,
@@ -623,6 +639,7 @@ pub struct Panel {
     pub synchronizing: std::sync::atomic::AtomicBool,
     pub playout: Mutex<crate::audio::Playout>,
     pub video: Mutex<Option<LiveVideo>>,
+    companion_sizes: Mutex<[u32; 2]>,
     pub gpus: Mutex<Option<Vec<crate::connection_settings::GpuPreference>>>,
     input_denied: std::sync::atomic::AtomicBool,
     capture_revoked: std::sync::atomic::AtomicBool,
@@ -648,6 +665,57 @@ pub struct Panel {
     pub audio_received_bytes: std::sync::atomic::AtomicU64,
     pub audio_rate: Mutex<crate::audio::ReceivedRate>,
 }
+pub struct LocalAudio {
+    level: std::sync::atomic::AtomicU8,
+    muted: std::sync::atomic::AtomicBool,
+}
+impl Default for LocalAudio {
+    fn default() -> Self {
+        Self {
+            level: 100.into(),
+            muted: false.into(),
+        }
+    }
+}
+impl LocalAudio {
+    pub fn level(&self) -> u8 {
+        self.level.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn muted(&self) -> bool {
+        self.muted.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    pub fn set_level(&self, value: u8) {
+        self.level
+            .store(value.min(100), std::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn mute(&self, value: bool) {
+        self.muted
+            .store(value, std::sync::atomic::Ordering::Relaxed);
+    }
+    pub fn gain(&self) -> u8 {
+        if self.muted() {
+            0
+        } else {
+            self.level()
+        }
+    }
+    pub fn scale(sample: i16, gain: u8) -> i16 {
+        (i32::from(sample) * i32::from(gain.min(100)) / 100) as i16
+    }
+}
+#[test]
+fn local_gain_preserves_level_and_host_state() {
+    let a = LocalAudio::default();
+    assert_eq!(a.gain(), 100);
+    a.set_level(45);
+    a.mute(true);
+    assert_eq!(LocalAudio::scale(i16::MAX, a.gain()), 0);
+    a.mute(false);
+    assert_eq!(LocalAudio::scale(-1000, a.gain()), -450);
+    a.set_level(255);
+    assert_eq!(LocalAudio::scale(i16::MIN, a.gain()), i16::MIN);
+}
+
 impl Panel {
     pub fn input_denied(&self) -> bool {
         self.input_denied.load(std::sync::atomic::Ordering::Acquire)
@@ -713,6 +781,30 @@ impl Panel {
                 .store(enabled, std::sync::atomic::Ordering::Release);
             self.wake.notify_one();
         }
+    }
+    pub fn configure_group(&self, value: LiveVideo, sizes: [Option<(u32, u32)>; 2]) -> Result<()> {
+        value.validate()?;
+        let mut packed = [0; 2];
+        for (slot, size) in packed.iter_mut().zip(sizes) {
+            if let Some((w, h)) = size {
+                let mut child = value;
+                child.video.width = w;
+                child.video.height = h;
+                *slot = child.validate()?.packed_size();
+            }
+        }
+        let mut primary = self.video.lock().unwrap();
+        let mut extra = self.companion_sizes.lock().unwrap();
+        if (*primary, *extra) != (Some(value), packed) {
+            *primary = Some(value);
+            *extra = packed;
+            self.wake.notify_one();
+        }
+        Ok(())
+    }
+    pub fn video_group(&self) -> Option<(LiveVideo, [u32; 2])> {
+        let primary = self.video.lock().unwrap();
+        primary.map(|v| (v, *self.companion_sizes.lock().unwrap()))
     }
     pub fn configure(&self, value: LiveVideo) -> Result<()> {
         value.validate()?;

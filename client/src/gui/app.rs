@@ -49,6 +49,7 @@ pub struct App {
     pub updates: evoparseq_core::updates::State,
     pub book: Book,
     pub edit: Editor,
+    monitor_poll: Option<std::time::Instant>,
     pub live_video: desktop::VideoDraft,
     pub live_slice_rows: u32,
     pub public: String,
@@ -160,7 +161,12 @@ pub enum Message {
     RememberSize(Option<desktop::WindowSize>),
     Encoder(desktop::GpuChoice),
     Decoder(desktop::GpuChoice),
+    EditDisplay(usize),
+    LiveDisplay(usize),
+    MonitorPixels(window::Id, usize, (u32, u32)),
     LiveResolution(String),
+    Volume(u8),
+    Mute(bool),
     FixedFps(bool),
     LiveFps(String),
     LiveBitrate(String),
@@ -282,6 +288,7 @@ pub fn run() -> Result<()> {
             scan_support: Default::default(),
             updates: Default::default(),
             edit: Editor::new(&book),
+            monitor_poll: None,
             live_video: desktop::VideoDraft::new(&book),
             live_slice_rows: book.slice_rows,
             book: book.clone(),
@@ -383,6 +390,7 @@ impl App {
             scan_support: Default::default(),
             updates: Default::default(),
             edit: Editor::new(&book),
+            monitor_poll: None,
             live_video: desktop::VideoDraft::new(&book),
             live_slice_rows: book.slice_rows,
             book,
@@ -595,7 +603,54 @@ impl App {
     pub(super) fn secondary(&self, id: window::Id) -> Option<&Arc<platform::Window>> {
         self.active.as_ref()?.secondary(id)
     }
+    fn monitor_tasks(&mut self) -> Task<Message> {
+        let (Some(active), Some(root)) = (&self.active, self.overlay) else {
+            return Task::none();
+        };
+        let count = active.window.panel.active_display_count();
+        if !(0..count).any(|i| self.live_video.follows(i))
+            || self
+                .monitor_poll
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(750))
+        {
+            return Task::none();
+        }
+        self.monitor_poll = Some(std::time::Instant::now());
+        Task::batch((0..count).filter(|&i| self.live_video.follows(i)).map(|i| {
+            #[cfg(windows)]
+            {
+                active
+                    .window
+                    .monitor_pixels(i)
+                    .map_or_else(Task::none, |size| {
+                        Task::done(Message::MonitorPixels(root, i, size))
+                    })
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let Some(id) = std::iter::once(root).chain(active.ids()).nth(i) else {
+                    return Task::none();
+                };
+                window::monitor_size(id).then(move |size| {
+                    let Some(size) = size else {
+                        return Task::none();
+                    };
+                    window::scale_factor(id).map(move |scale| {
+                        Message::MonitorPixels(
+                            id,
+                            i,
+                            (
+                                (size.width * scale).round() as u32,
+                                (size.height * scale).round() as u32,
+                            ),
+                        )
+                    })
+                })
+            }
+        }))
+    }
     fn tick(&mut self) -> Task<Message> {
+        let monitor_tasks = self.monitor_tasks();
         if self
             .size_changed
             .is_some_and(|t| t.elapsed() >= Duration::from_millis(500))
@@ -703,17 +758,16 @@ impl App {
             ) {
                 self.error(e);
             }
-            return Task::batch(
-                opening
-                    .into_iter()
-                    .chain(closing)
-                    .chain([self.resize_overlay(), regions]),
-            );
+            return Task::batch(opening.into_iter().chain(closing).chain([
+                self.resize_overlay(),
+                regions,
+                monitor_tasks,
+            ]));
         }
         #[cfg(windows)]
         {
             platform::track(&_active.window, self.overlay_handle, self.flyout_handle);
-            regions
+            Task::batch([regions, monitor_tasks])
         }
     }
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -854,13 +908,47 @@ impl App {
                     self.error(error);
                 }
             }
+            Message::EditDisplay(i) => self.edit.video.selected_display = i.min(2),
+            Message::LiveDisplay(i) => self.live_video.selected_display = i.min(2),
+            Message::MonitorPixels(id, i, size) => {
+                let Some(active) = self.active.as_ref() else {
+                    return Task::none();
+                };
+                #[cfg(windows)]
+                let current = self.overlay;
+                #[cfg(target_os = "linux")]
+                let current = self.overlay.into_iter().chain(active.ids()).nth(i);
+                if current == Some(id)
+                    && i < active.window.panel.active_display_count()
+                    && self.live_video.follows(i)
+                    && self.live_video.monitors[i] != Some(size)
+                {
+                    self.live_video.monitors[i] = Some(size);
+                    if let Err(e) = self.apply_video() {
+                        self.error(e);
+                    }
+                }
+            }
             Message::LiveResolution(value) => {
+                let count = self.panel().map_or(1, |p| p.active_display_count());
+                let index = self.live_video.selected_display.min(count - 1);
+                self.monitor_poll = None;
                 if let Err(error) = self
                     .live_video
-                    .select_resolution(&value)
+                    .select_size(index, &value)
                     .and_then(|_| self.apply_video())
                 {
                     self.error(error);
+                }
+            }
+            Message::Volume(value) => {
+                if let Some(panel) = self.panel() {
+                    panel.local_audio.set_level(value);
+                }
+            }
+            Message::Mute(muted) => {
+                if let Some(panel) = self.panel() {
+                    panel.local_audio.mute(muted);
                 }
             }
             Message::FixedFps(enabled) => {
@@ -1279,6 +1367,7 @@ impl App {
                         Ok(session) => {
                             self.learned_gpus = false;
                             self.live_video = desktop::VideoDraft::new(&self.book);
+                            self.monitor_poll = None;
                             self.live_slice_rows = self.book.slice_rows;
                             if self.quitting {
                                 session.window.request_stop()
@@ -1293,6 +1382,9 @@ impl App {
                             }
                             session.window.set_controls(self.book.controls);
                             self.active = Some(session);
+                            if let Err(e) = self.apply_video() {
+                                self.error(e);
+                            }
                             self.engines = [false; 2];
                             self.expanded = false;
                             self.stats = false;
@@ -1478,7 +1570,9 @@ impl App {
             }
             Message::Resolution(value) => {
                 if !self.busy() {
-                    if let Err(e) = self.edit.video.select_resolution(&value) {
+                    let count = evoparseq_core::control::display_count(self.edit.defaults.display);
+                    let index = self.edit.video.selected_display.min(count - 1);
+                    if let Err(e) = self.edit.video.select_size(index, &value) {
                         self.error(e)
                     }
                 }
@@ -1567,10 +1661,7 @@ impl App {
     }
     fn apply_video(&self) -> Result<()> {
         if let Some(panel) = self.panel() {
-            panel.configure(evoparseq_core::control::LiveVideo {
-                video: self.live_video.video()?,
-                slice_rows: self.live_slice_rows,
-            })?;
+            self.live_video.configure(panel, self.live_slice_rows)?;
         }
         Ok(())
     }

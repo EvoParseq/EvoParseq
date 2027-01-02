@@ -79,11 +79,38 @@ fn choice<'a, T: Clone + Eq + std::fmt::Display + 'a>(
 fn video_settings<'a>(
     draft: &desktop::VideoDraft,
     rows: u32,
+    displays: (usize, fn(usize) -> Message),
     events: [fn(String) -> Message; 4],
     enabled: bool,
     p: Palette,
 ) -> Element<'a, Message> {
-    let resolution = draft.resolution();
+    let (count, select) = displays;
+    let index = draft.selected_display.min(count - 1);
+    let (options, resolution) = draft.resolution_options(index);
+    let mut sizes = row![].spacing(10);
+    if count > 1 {
+        sizes = sizes.push(
+            column![
+                text("Display").size(13),
+                pick_list((1..=count).collect::<Vec<_>>(), Some(index + 1), move |n| {
+                    select(n - 1)
+                })
+                .padding(12)
+                .width(83)
+                .style(|theme, status| Palette::for_theme(theme).pick(status))
+                .menu_style(|theme| Palette::for_theme(theme).menu())
+            ]
+            .spacing(8),
+        );
+    }
+    let sizes = sizes.push(choice(
+        "Resolution",
+        options,
+        resolution,
+        events[0],
+        enabled,
+        p,
+    ));
     let limit = draft.video().map_or(0, |v| v.height.div_ceil(16));
     let choices = [0, 1, 2, 4, 8, 16, 32]
         .into_iter()
@@ -91,14 +118,7 @@ fn video_settings<'a>(
         .map(|v| v.to_string())
         .collect();
     column![
-        choice(
-            "Resolution",
-            desktop::choices(draft.resolutions(), &resolution),
-            resolution,
-            events[0],
-            enabled,
-            p
-        ),
+        sizes,
         row![
             choice(
                 "FPS",
@@ -923,6 +943,10 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
     let stream = video_settings(
         &app.edit.video,
         app.edit.slice_rows,
+        (
+            evoparseq_core::control::display_count(app.edit.defaults.display),
+            Message::EditDisplay,
+        ),
         [
             Message::Resolution,
             Message::Fps,
@@ -1355,8 +1379,7 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
             let state = panel.state();
             let stats = panel.stats.lock().unwrap().clone();
             let status = stats.as_ref().and_then(|s| s.video);
-            let applied = status.and_then(|s| s.applied);
-            let confirmed = applied.map(|v| desktop::VideoDraft::from_video(v.video));
+
             let waiting =
                 status.is_some_and(|s| s.pending || s.requested != *panel.video.lock().unwrap());
             let mode_label = crate::presentation::mode_label(stats.as_ref(), waiting);
@@ -1452,8 +1475,19 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
                                     p
                                 ),
                                 video_settings(
-                                    confirmed.as_ref().unwrap_or(&app.live_video),
+                                    &app.live_video,
                                     app.live_slice_rows,
+                                    (
+                                        if stats
+                                            .as_ref()
+                                            .is_some_and(|s| s.companion_sizes.is_some())
+                                        {
+                                            panel.active_display_count()
+                                        } else {
+                                            1
+                                        },
+                                        Message::LiveDisplay
+                                    ),
                                     [
                                         Message::LiveResolution,
                                         Message::LiveFps,
@@ -1479,6 +1513,28 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
                                 subtitle(mode_label, p),
                                 device("Keyboard and mouse", input_control),
                                 device("Host audio", audio.into()),
+                                row![
+                                    text(format!("Local {}%", panel.local_audio.level()))
+                                        .size(14)
+                                        .width(83),
+                                    iced::widget::slider(
+                                        0..=100,
+                                        panel.local_audio.level(),
+                                        Message::Volume
+                                    ),
+                                    button(
+                                        text(if panel.local_audio.muted() {
+                                            "Unmute"
+                                        } else {
+                                            "Mute"
+                                        })
+                                        .size(14)
+                                    )
+                                    .style(p.button(panel.local_audio.muted(), false))
+                                    .on_press(Message::Mute(!panel.local_audio.muted()))
+                                ]
+                                .spacing(10)
+                                .align_y(Alignment::Center),
                                 choice(
                                     "Audio codec",
                                     evoparseq_core::audio::Codec::LABELS

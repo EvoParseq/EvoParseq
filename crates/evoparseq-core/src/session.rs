@@ -2202,7 +2202,7 @@ async fn send_monitored(
                         return Err(error);
                     }
                 };
-                if let Some(mut configuration)=encoded.configuration {
+                if let Some(mut configuration)=encoded.configuration.filter(|_| encoded.output_index == 0) {
                     if let Some(policy)=&route_cap {configuration.video.bitrate=policy.cap();}
                     if configuration.video.bitrate!=video.bitrate{controller.set_cap(configuration.video.bitrate)?;worker.set_rate(controller.bitrate());pacer.set_bitrate(controller.wire_budget())?;}
                     video=configuration.video;

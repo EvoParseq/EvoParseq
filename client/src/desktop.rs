@@ -125,6 +125,44 @@ pub const DECODER_GPU: &str = "Decoder GPU · applies on next connection";
 pub const VRR_HINT: &str =
     "Requires a VRR-compatible display. Screen tearing may occur on fixed-refresh displays.";
 pub const ROUTES: &[&str] = network::Route::LABELS;
+#[test]
+fn independent_monitor_modes_follow_only_the_selected_output() -> Result<()> {
+    let mut book = Book::default();
+    let mut draft = VideoDraft::new(&book);
+    assert_eq!(draft.resolution_options(0).1, "1920 × 1080");
+    assert_eq!(draft.resolution_options(1).1, MIRROR);
+    assert!(draft.select_size(3, FOLLOW).is_err());
+    assert!(draft.select_size(1, "bad").is_err());
+    draft.select_size(0, FOLLOW)?;
+    draft.select_size(1, RESOLUTIONS[2])?;
+    draft.select_size(2, FOLLOW)?;
+    assert_eq!(draft.resolution_options(1).1, RESOLUTIONS[2]);
+    assert!(draft.follows(2));
+    assert_eq!(draft.resolution_options(2).1, FOLLOW);
+    book.display_modes = draft.modes;
+    book.validate()?;
+    let restored: Book = serde_json::from_slice(&serde_json::to_vec(&book)?)?;
+    let mut draft = VideoDraft::new(&restored);
+    let panel = evoparseq_core::control::Panel::default();
+    draft.monitors = [Some((1920, 1200)), None, Some((1280, 720))];
+    draft.configure(&panel, 0)?;
+    let (a, [b, c]) = panel.video_group().unwrap();
+    assert_eq!(a.video.height, 1200);
+    assert_eq!(a.companion(b)?.video.width, 2560);
+    assert_eq!(a.companion(c)?.video.width, 1280);
+    draft.select_size(1, MIRROR)?;
+    draft.select_size(0, RESOLUTIONS[1])?;
+    draft.configure(&panel, 0)?;
+    assert_eq!(panel.video_group().unwrap().1, [0, c]);
+    draft.select_size(1, RESOLUTIONS[2])?;
+    draft.select_codec(EVOHEVC);
+    assert_eq!(draft.resolution_options(1).1, MIRROR);
+    book.display_modes.0[0] = crate::model::ResolutionMode::Fixed(1920, 1080);
+    assert!(book.validate().is_err());
+    Ok(())
+}
+pub const FOLLOW: &str = "Follow monitor";
+pub const MIRROR: &str = "Match display 1";
 pub const RESOLUTIONS: [&str; 5] = [
     "1280 × 720",
     "1920 × 1080",
@@ -171,6 +209,9 @@ pub fn choices(presets: &[&str], current: &str) -> Vec<String> {
 }
 #[derive(Clone)]
 pub struct VideoDraft {
+    pub modes: crate::model::DisplayModes,
+    pub selected_display: usize,
+    pub monitors: [Option<(u32, u32)>; 3],
     pub evohevc: bool,
     pub hdr: bool,
     pub ten_bit: bool,
@@ -263,6 +304,14 @@ impl VideoDraft {
             self.hdr = false;
             self.ten_bit = false;
         }
+        if compute {
+            for mode in &mut self.modes.0 {
+                if matches!(*mode,crate::model::ResolutionMode::Fixed(w,h) if !matches!((w,h),(1280,720)|(1920,1080)))
+                {
+                    *mode = Default::default();
+                }
+            }
+        }
         if compute && !self.resolutions().contains(&self.resolution().as_str()) {
             self.width = "1920".into();
             self.height = "1080".into();
@@ -276,10 +325,16 @@ impl VideoDraft {
         }
     }
     pub fn new(book: &Book) -> Self {
-        Self::from_video(book.video)
+        Self {
+            modes: book.display_modes,
+            ..Self::from_video(book.video)
+        }
     }
     pub fn from_video(video: evoparseq_core::config::Video) -> Self {
         Self {
+            modes: Default::default(),
+            selected_display: 0,
+            monitors: Default::default(),
             evohevc: video.evohevc,
             codec: video.codec,
             hdr: video.hdr,
@@ -307,9 +362,69 @@ impl VideoDraft {
         }
         // Retire this rejected request so that the same selection can be tried again.
         if panel.configure(kept).is_ok() {
+            let modes = self.modes;
             *self = Self::from_video(kept.video);
+            self.modes = modes;
+            self.modes.0[0] = Default::default();
             *rows = kept.slice_rows;
         }
+    }
+    pub fn resolution_options(&self, index: usize) -> (Vec<String>, String) {
+        use crate::model::ResolutionMode::*;
+        let current = match self.modes.0[index] {
+            Monitor => FOLLOW.into(),
+            Fixed(w, h) => format!("{w} × {h}"),
+            Shared if index > 0 => MIRROR.into(),
+            Shared => self.resolution(),
+        };
+        let mut options = vec![FOLLOW.to_owned()];
+        if index > 0 {
+            options.push(MIRROR.to_owned());
+        }
+        options.extend(self.resolutions().iter().map(|s| s.to_string()));
+        if !options.contains(&current) {
+            options.push(current.clone());
+        }
+        (options, current)
+    }
+    pub fn select_size(&mut self, index: usize, value: &str) -> Result<()> {
+        use crate::model::ResolutionMode::*;
+        ensure!(index < 3, "Invalid display");
+        let mode = match value {
+            FOLLOW => Monitor,
+            MIRROR if index > 0 => Shared,
+            _ if index == 0 => {
+                self.select_resolution(value)?;
+                Shared
+            }
+            _ => {
+                ensure!(self.resolutions().contains(&value), "Unknown resolution");
+                let (w, h) = value.split_once(" × ").context("Invalid resolution")?;
+                Fixed(w.parse()?, h.parse()?)
+            }
+        };
+        self.modes.0[index] = mode;
+        Ok(())
+    }
+    pub fn follows(&self, index: usize) -> bool {
+        self.modes.0[index] == crate::model::ResolutionMode::Monitor
+    }
+    pub fn configure(&self, panel: &evoparseq_core::control::Panel, rows: u32) -> Result<()> {
+        use crate::model::ResolutionMode::*;
+        let mut request = evoparseq_core::control::LiveVideo {
+            video: self.video()?,
+            slice_rows: rows,
+        };
+        if let (Monitor, Some((w, h))) = (self.modes.0[0], self.monitors[0]) {
+            request.video.width = w;
+            request.video.height = h;
+        }
+        let sizes = std::array::from_fn(|i| match self.modes.0[i + 1] {
+            Shared => None,
+            Fixed(w, h) => Some((w, h)),
+            Monitor => self.monitors[i + 1],
+        });
+        panel.configure_group(request, sizes)
     }
     pub fn resolution(&self) -> String {
         format!("{} × {}", self.width, self.height)
@@ -416,6 +531,7 @@ impl Editor {
         let mut next = book.clone();
         next.zero_copy = self.zero_copy && self.video.direct_surface_candidate();
         next.vrr = self.vrr;
+        next.display_modes = self.video.modes;
         next.decoder = self.decoder.clone();
         next.video = self.video.video()?;
         next.slice_rows = self.slice_rows;
