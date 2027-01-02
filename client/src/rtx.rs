@@ -165,6 +165,18 @@ impl Vsr {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("VSR surfaces missing"))?;
         let (bars, n) = margins(size, target)?;
+        // Validate the actual output after every resize. With no UAV the
+        // SDK demo would copy a temporary output. Use ordinary rendering instead.
+        if self.report.target == [0, 0] {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            back.GetDesc(&mut desc);
+            anyhow::ensure!(
+                (desc.Width, desc.Height) == size
+                    && desc.Format == surfaces.key.2
+                    && desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS.0 as u32 != 0,
+                "Invalid RTX direct output"
+            );
+        }
         if n > 0 && self.bars.as_ref().is_none_or(|v| v.back != *back) {
             self.bars = Some(Bars::new(context, back)?);
         }
@@ -181,6 +193,11 @@ impl Vsr {
                 ..Default::default()
             };
         }
+        // Make NGX the final writer. No RTV operation may follow its UAV writes.
+        if let Some(v) = self.bars.as_ref().filter(|_| n > 0) {
+            v.context
+                .ClearView(&v.view, &[0., 0., 0., 1.], Some(&bars[..n]));
+        }
         let measure = self
             .clock
             .as_mut()
@@ -196,12 +213,6 @@ impl Vsr {
         if let Err(error) = result {
             self.release_output();
             return Err(error);
-        }
-        // Never black out the area written by NGX. Clear only the bars,
-        // after successful evaluation and without a separate output texture.
-        if let Some(v) = self.bars.as_ref().filter(|_| n > 0) {
-            v.context
-                .ClearView(&v.view, &[0., 0., 0., 1.], Some(&bars[..n]));
         }
         self.report.state = "Active";
         self.report.evaluated += 1;
@@ -576,7 +587,15 @@ mod sdk {
                 clock: Some(timing::Clock::new(&device).unwrap()),
             };
             let format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            let back = Surfaces::new(&device, (128, 96), format).unwrap().input;
+            let ordinary = Surfaces::new(&device, (128, 96), format).unwrap().input;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            ordinary.GetDesc(&mut desc);
+            desc.BindFlags |= D3D11_BIND_UNORDERED_ACCESS.0 as u32;
+            let mut back = None;
+            device
+                .CreateTexture2D(&desc, None, Some(&mut back))
+                .unwrap();
+            let back = back.unwrap();
             assert!(vsr
                 .evaluate(&context, &back, (128, 96), [0, 0, 128, 96])
                 .is_err());
@@ -586,6 +605,12 @@ mod sdk {
                 .input
                 .clone();
             assert_eq!(vsr.prepare(&device, (64, 48), format).unwrap().input, input);
+            assert!(vsr
+                .evaluate(&context, &ordinary, (128, 96), [0, 0, 128, 96])
+                .is_err());
+            assert!(vsr
+                .evaluate(&context, &back, (130, 96), [0, 0, 128, 96])
+                .is_err());
             vsr.evaluate(&context, &back, (128, 96), [0, 0, 128, 96])
                 .unwrap();
             vsr.evaluate(&context, &back, (128, 96), [0, 2, 128, 94])

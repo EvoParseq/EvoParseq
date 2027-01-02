@@ -585,6 +585,16 @@ impl App {
         let turn = self.turn.clone();
         Ok(Task::perform(
             async move {
+                // Resolve saved opt-in before opening the media session. An
+                // optional component failure must not block ordinary playback.
+                #[cfg(windows)]
+                if crate::rtx_install::prepare_saved(rtx).await.is_err() {
+                    crate::event_log::record(
+                        "WARN",
+                        "video_rtx_component_unavailable",
+                        serde_json::json!({"quality":rtx}),
+                    );
+                }
                 let result = tokio::task::spawn_blocking(move || {
                     platform::Session::start(
                         settings,

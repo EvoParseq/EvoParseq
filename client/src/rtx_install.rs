@@ -188,6 +188,15 @@ async fn acquire(hash: &str) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
+// Do not contact the package server or touch the filesystem when the
+// effective setting is off (including Zero copy and EvoHEVC).
+pub async fn prepare_saved(quality: u8) -> Result<()> {
+    if quality == 0 {
+        return Ok(());
+    }
+    ensure().await
+}
+
 pub async fn ensure() -> Result<()> {
     let hash = pin()?;
     if tokio::task::spawn_blocking(|| verified().is_ok()).await? {
@@ -253,12 +262,17 @@ async fn isolated_sidecar_install() {
         let root = directory().unwrap();
         assert!(root.starts_with(PathBuf::from(&source)));
         assert!(sidecar.is_file());
+        let stale = if hash.starts_with('0') { "1" } else { "0" }.repeat(64);
+        let previous = component(&root, &stale);
+        fs::create_dir_all(&previous).unwrap();
+        prepare_saved(0).await.unwrap();
         assert!(verified().is_err());
-        ensure().await.unwrap();
+        prepare_saved(1).await.unwrap();
+        assert!(previous.is_dir());
         let guard = verified().unwrap();
         assert_eq!(guard.root, component(&root, hash));
         assert_eq!(guard._locks.len(), 3);
-        ensure().await.unwrap();
+        prepare_saved(4).await.unwrap();
         return;
     }
     let profile = PathBuf::from(&source).join(evoparseq_core::signaling::session_id().unwrap());

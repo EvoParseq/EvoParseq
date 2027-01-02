@@ -3913,6 +3913,50 @@ impl Drop for ContextCleanup {
         }
     }
 }
+// Keep the low-latency two-buffer chain. Only NGX needs preserved
+// flip contents and an output that also supports shader and UAV bindings.
+fn output_policy(compute: bool, rtx: bool) -> (DXGI_SWAP_EFFECT, DXGI_USAGE) {
+    let target = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    if rtx && !compute {
+        (
+            DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            target | DXGI_USAGE_UNORDERED_ACCESS | DXGI_USAGE_SHADER_INPUT,
+        )
+    } else if compute {
+        (
+            DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            target | DXGI_USAGE_UNORDERED_ACCESS,
+        )
+    } else {
+        (DXGI_SWAP_EFFECT_FLIP_DISCARD, target)
+    }
+}
+
+#[test]
+fn only_rtx_changes_the_flip_contract() {
+    let normal = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    assert_eq!(
+        output_policy(false, false),
+        (DXGI_SWAP_EFFECT_FLIP_DISCARD, normal)
+    );
+    for rtx in [false, true] {
+        assert_eq!(
+            output_policy(true, rtx),
+            (
+                DXGI_SWAP_EFFECT_FLIP_DISCARD,
+                normal | DXGI_USAGE_UNORDERED_ACCESS
+            )
+        );
+    }
+    assert_eq!(
+        output_policy(false, true),
+        (
+            DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            normal | DXGI_USAGE_UNORDERED_ACCESS | DXGI_USAGE_SHADER_INPUT
+        )
+    );
+}
+
 /// Retry only optional swap-chain flags, before any decoded frame is used.
 fn timing_swapchain<T>(
     mut flags: u32,
@@ -4304,7 +4348,8 @@ impl Renderer {
                     && supported.as_bool()
             });
         let size = (1024, 720);
-        let rtx = rtx && desc.VendorId == 0x10de;
+        let rtx = rtx && !compute && desc.VendorId == 0x10de;
+        let (effect, usage) = output_policy(compute, rtx);
         let mut desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: size.0,
             Height: size.1,
@@ -4317,14 +4362,10 @@ impl Renderer {
                 Count: 1,
                 Quality: 0,
             },
-            BufferUsage: if compute || rtx {
-                DXGI_USAGE_UNORDERED_ACCESS | DXGI_USAGE_RENDER_TARGET_OUTPUT
-            } else {
-                DXGI_USAGE_RENDER_TARGET_OUTPUT
-            },
+            BufferUsage: usage,
             BufferCount: 2,
             Scaling: DXGI_SCALING_STRETCH,
-            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            SwapEffect: effect,
             AlphaMode: DXGI_ALPHA_MODE_IGNORE,
             Flags: (if mode == PresentationMode::Automatic && !compute {
                 0
@@ -4357,7 +4398,7 @@ impl Renderer {
                     return Err(e);
                 }
                 desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-                desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+                (desc.SwapEffect, desc.BufferUsage) = output_policy(false, false);
                 timing_swapchain(requested_flags, |flags| {
                     let mut candidate = desc;
                     candidate.Flags = flags;
@@ -5243,9 +5284,12 @@ impl Renderer {
         #[cfg(evoparseq_product)]
         if sdk_active {
             if let Some(crate::video_upscale::Effect::Sdk(sdk)) = &mut self.vsr {
-                let result = sdk.evaluate(&self.cleanup.0, &back, size, frame.rect);
-                self.cleanup.0.ClearState();
-                if result.is_err() {
+                // NGX preserves the D3D11 immediate context. Do not clear the
+                // decoder's shared state between a successful evaluation and Present.
+                if sdk
+                    .evaluate(&self.cleanup.0, &back, size, frame.rect)
+                    .is_err()
+                {
                     api("video-processor-blt", self.device.GetDeviceRemovedReason())?;
                     return Err(unavailable(VSR_RETRY));
                 }
