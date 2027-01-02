@@ -379,6 +379,17 @@ mod sdk {
             *out = device;
             1
         }
+        unsafe extern "C" fn reject(
+            _: *mut c_void,
+            _: *mut c_void,
+            _: *const u16,
+            _: *mut *mut c_void,
+            diagnostics: *mut CreateDiagnostics,
+            _: Option<SdkLogCallback>,
+        ) -> u32 {
+            (*diagnostics).stage = 5;
+            0
+        }
         unsafe extern "C" fn evaluate(
             _: *mut c_void,
             _: *mut c_void,
@@ -421,6 +432,24 @@ mod sdk {
             )
             .unwrap();
             assert!(lib.symbol::<Abi>(b"evoparseq_ngx_bridge_abi\0").is_err());
+            let failed = Instance::initialize(
+                &device,
+                crate::rtx_install::fixture(root.clone()),
+                lib,
+                reject,
+                evaluate,
+                destroy,
+            );
+            assert!(failed
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("VSR.Available is false"));
+            let lib = Library::open(
+                &std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                    .join("System32/kernel32.dll"),
+            )
+            .unwrap();
             let sdk = Instance::initialize(
                 &device,
                 crate::rtx_install::fixture(root),

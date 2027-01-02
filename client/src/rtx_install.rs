@@ -238,3 +238,56 @@ fn pin_layout_and_locks_protect_both_dlls() {
     assert!(verify(dir.clone(), hash).is_err());
     fs::remove_dir_all(root).unwrap();
 }
+
+// Only CI supplies a real component. Do not select or write the user's profile.
+#[cfg(test)]
+#[tokio::test(flavor = "current_thread")]
+async fn isolated_sidecar_install() {
+    let Some(source) = std::env::var_os("EVOPARSEQ_RTX_FIXTURE") else {
+        return;
+    };
+    let hash = pin().unwrap();
+    let name = format!("EvoParseq-RTX-{hash}.evortx");
+    let sidecar = std::env::current_exe().unwrap().with_file_name(&name);
+    if std::env::var_os("EVOPARSEQ_RTX_CHILD").is_some() {
+        let root = directory().unwrap();
+        assert!(root.starts_with(PathBuf::from(&source)));
+        assert!(sidecar.is_file());
+        assert!(verified().is_err());
+        ensure().await.unwrap();
+        let guard = verified().unwrap();
+        assert_eq!(guard.root, component(&root, hash));
+        assert_eq!(guard._locks.len(), 3);
+        ensure().await.unwrap();
+        return;
+    }
+    let profile = PathBuf::from(&source).join(evoparseq_core::signaling::session_id().unwrap());
+    fs::create_dir(&profile).unwrap();
+    let mut dst = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&sidecar)
+        .unwrap();
+    std::io::copy(
+        &mut File::open(PathBuf::from(source).join(name)).unwrap(),
+        &mut dst,
+    )
+    .unwrap();
+    drop(dst);
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "rtx_install::isolated_sidecar_install",
+            "--nocapture",
+        ])
+        .env("LOCALAPPDATA", &profile)
+        .env("EVOPARSEQ_RTX_CHILD", "1")
+        .status()
+        .unwrap();
+    fs::remove_file(sidecar).unwrap();
+    assert!(status.success());
+    assert!(component(&profile.join("EvoParseq/NVIDIA"), hash)
+        .join(NAMES[2])
+        .is_file());
+    fs::remove_dir_all(profile).unwrap();
+}

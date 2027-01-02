@@ -146,9 +146,13 @@ jobs:
           $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new([Convert]::FromBase64String($env:RTX_RECIPIENT))
           $key = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($cert)
           if (!$key -or $key.KeySize -lt 3072) { throw 'Expected RSA 3072 or stronger' }
+          if ($env:EVOPARSEQ_RTX_SHA256 -cnotmatch '^[0-9a-f]{64}$') { throw 'RTX component SHA-256 pin missing or invalid' }
           $name = "EvoParseq-RTX-$env:EVOPARSEQ_RTX_SHA256.evortx"
           $path = Join-Path "$env:RUNNER_TEMP/rtx" $name
-          $content = [Security.Cryptography.Pkcs.ContentInfo]::new([IO.File]::ReadAllBytes($path))
+          if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw 'Pinned RTX component missing' }
+          $bytes = [IO.File]::ReadAllBytes($path)
+          if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)) -ne $env:EVOPARSEQ_RTX_SHA256) { throw 'RTX component digest changed before sealing' }
+          $content = [Security.Cryptography.Pkcs.ContentInfo]::new($bytes)
           $algorithm = [Security.Cryptography.Pkcs.AlgorithmIdentifier]::new([Security.Cryptography.Oid]::new('2.16.840.1.101.3.4.1.42'))
           $cms = [Security.Cryptography.Pkcs.EnvelopedCms]::new($content, $algorithm)
           $cms.Encrypt([Security.Cryptography.Pkcs.CmsRecipient]::new($cert, [Security.Cryptography.RSAEncryptionPadding]::OaepSHA256))
