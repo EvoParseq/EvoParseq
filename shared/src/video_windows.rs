@@ -2406,9 +2406,15 @@ impl Session {
                 )?;
                 let device = vendor.native_device()?;
                 let context = device.GetImmediateContext()?;
-                let renderer =
-                    Renderer::create_on_device(hwnd, device, context, presentation_mode, false)
-                        .map_err(|e| anyhow::anyhow!("{}", e.stage))?;
+                let renderer = Renderer::create_on_device(
+                    hwnd,
+                    device,
+                    context,
+                    presentation_mode,
+                    false,
+                    false,
+                )
+                .map_err(|e| anyhow::anyhow!("{}", e.stage))?;
                 Ok(Some(Self {
                     hevc,
                     rotation: 0,
@@ -2523,8 +2529,18 @@ impl Session {
                 (device, context, None)
             }
         };
-        let mut renderer =
-            Renderer::create_on_device(hwnd, device, context, presentation_mode, compute)?;
+        let mut renderer = Renderer::create_on_device(
+            hwnd,
+            device,
+            context,
+            presentation_mode,
+            compute,
+            cfg!(evoparseq_product)
+                && !_zero_copy
+                && !compute
+                && !verify_synthetic_pixels
+                && _window.ai_upscale_quality() != 0,
+        )?;
         renderer.verify_synthetic_pixels = verify_synthetic_pixels;
         #[cfg(evoparseq_product)]
         {
@@ -4219,7 +4235,17 @@ impl Renderer {
         if quality == 0 {
             return;
         }
-        match crate::video_upscale::Effect::new(&self.device) {
+        let effect = crate::video_upscale::Effect::new(&self.device);
+        #[cfg(evoparseq_product)]
+        let effect = effect.and_then(|_| {
+            anyhow::ensure!(
+                self.output_format == DXGI_FORMAT_R8G8B8A8_UNORM,
+                "RTX swap chain unavailable"
+            );
+            crate::rtx::Vsr::new(&self.device, quality)
+                .map(|sdk| crate::video_upscale::Effect::Sdk(Box::new(sdk)))
+        });
+        match effect {
             Ok(vsr) => {
                 self.vsr_status = Some(vsr.ready_status());
                 self.vsr = Some(vsr);
@@ -4242,6 +4268,7 @@ impl Renderer {
         context: ID3D11DeviceContext,
         mode: PresentationMode,
         compute: bool,
+        rtx: bool,
     ) -> Result<Self> {
         let multithread: ID3D10Multithread = api("video-d3d11-multithread", device.cast())?;
         // Return value is the previous protection state, not success/failure.
@@ -4270,10 +4297,11 @@ impl Renderer {
                     && supported.as_bool()
             });
         let size = (1024, 720);
+        let rtx = rtx && desc.VendorId == 0x10de;
         let mut desc = DXGI_SWAP_CHAIN_DESC1 {
             Width: size.0,
             Height: size.1,
-            Format: if compute {
+            Format: if compute || rtx {
                 DXGI_FORMAT_R8G8B8A8_UNORM
             } else {
                 DXGI_FORMAT_B8G8R8A8_UNORM
@@ -4282,7 +4310,7 @@ impl Renderer {
                 Count: 1,
                 Quality: 0,
             },
-            BufferUsage: if compute {
+            BufferUsage: if compute || rtx {
                 DXGI_USAGE_UNORDERED_ACCESS | DXGI_USAGE_RENDER_TARGET_OUTPUT
             } else {
                 DXGI_USAGE_RENDER_TARGET_OUTPUT
@@ -4309,6 +4337,25 @@ impl Renderer {
                 let mut candidate = desc;
                 candidate.Flags = flags;
                 factory.CreateSwapChainForHwnd(&device, hwnd, &candidate, None, None)
+            })
+            .or_else(|e| {
+                if !rtx
+                    || matches!(
+                        e.code(),
+                        DXGI_ERROR_DEVICE_REMOVED
+                            | DXGI_ERROR_DEVICE_RESET
+                            | DXGI_ERROR_DEVICE_HUNG
+                    )
+                {
+                    return Err(e);
+                }
+                desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+                timing_swapchain(requested_flags, |flags| {
+                    let mut candidate = desc;
+                    candidate.Flags = flags;
+                    factory.CreateSwapChainForHwnd(&device, hwnd, &candidate, None, None)
+                })
             }),
         )?;
         desc.Flags = flags;
@@ -4809,6 +4856,10 @@ impl Renderer {
                 self.video_device.CreateVideoProcessorEnumerator(&desc),
             )?;
             let mut output_format = DXGI_FORMAT_B8G8R8A8_UNORM;
+            #[cfg(evoparseq_product)]
+            if matches!(self.vsr, Some(crate::video_upscale::Effect::Sdk(_))) && frame.upscale {
+                output_format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            }
             if self.hdr {
                 if !matches!(td.Format, DXGI_FORMAT_P010 | DXGI_FORMAT_Y410)
                     || !api(
@@ -4963,6 +5014,29 @@ impl Renderer {
         };
         #[cfg(not(feature = "vendor-video"))]
         let conversion_target = back.clone();
+        #[cfg(evoparseq_product)]
+        let sdk_target = if frame.upscale {
+            if let Some(crate::video_upscale::Effect::Sdk(sdk)) = &mut self.vsr {
+                match sdk.prepare(&self.device, source_size, self.output_format) {
+                    Ok(resources) => Some(resources.input.clone()),
+                    Err(error) => {
+                        self.disable_vsr(error);
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(evoparseq_product)]
+        let sdk_active = sdk_target.is_some();
+        #[cfg(evoparseq_product)]
+        let conversion_target = sdk_target.unwrap_or(conversion_target);
+        #[cfg(not(evoparseq_product))]
+        let sdk_active = false;
+        let source_target = vsr_output.is_some() || sdk_active;
         let cached = self.processor.as_mut().unwrap();
         let enumeration = &cached.enumeration;
         let processor = &cached.processor;
@@ -5038,7 +5112,7 @@ impl Renderer {
             output
         };
         // Preserve aspect ratio and letterbox on the GPU, without CPU pixels.
-        let (left, top, right, bottom) = if vsr_output.is_some() {
+        let (left, top, right, bottom) = if source_target {
             (0, 0, source_size.0 as i32, source_size.1 as i32)
         } else {
             (left, top, right, bottom)
@@ -5052,16 +5126,8 @@ impl Renderer {
         let full = RECT {
             left: 0,
             top: 0,
-            right: if vsr_output.is_some() {
-                source_size.0
-            } else {
-                size.0
-            } as i32,
-            bottom: if vsr_output.is_some() {
-                source_size.1
-            } else {
-                size.1
-            } as i32,
+            right: if source_target { source_size.0 } else { size.0 } as i32,
+            bottom: if source_target { source_size.1 } else { size.1 } as i32,
         };
         self.video_context
             .VideoProcessorSetOutputTargetRect(processor, true, Some(&full));
@@ -5133,6 +5199,20 @@ impl Renderer {
         ManuallyDrop::drop(&mut stream.pInputSurface);
         let driver_vsr = cached.nvidia_vsr_requested;
         vsr_blt_result(result, driver_vsr, || self.device.GetDeviceRemovedReason())?;
+        #[cfg(evoparseq_product)]
+        if sdk_active {
+            if let Some(crate::video_upscale::Effect::Sdk(sdk)) = &mut self.vsr {
+                let result = sdk.evaluate(&self.cleanup.0, &back, size, frame.rect);
+                self.cleanup.0.ClearState();
+                if let Err(error) = result {
+                    self.disable_vsr(error);
+                    self.processor = None;
+                    update(shared, |s| s.vsr_status = self.vsr_status);
+                    return Ok(Presentation::Busy);
+                }
+                self.vsr_status = Some("Active: NVIDIA RTX Video SDK");
+            }
+        }
         if driver_vsr {
             self.vsr_status = Some("Requested: NVIDIA driver VSR; verify in NVIDIA App");
         }

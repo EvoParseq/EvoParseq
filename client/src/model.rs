@@ -121,6 +121,8 @@ pub struct Book {
     pub vrr: bool,
     #[serde(default)]
     pub zero_copy: bool,
+    #[serde(default)]
+    pub rtx: crate::desktop::Rtx,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decoder: Option<crate::connection_settings::GpuPreference>,
     #[serde(default)]
@@ -145,6 +147,7 @@ impl Default for Book {
     fn default() -> Self {
         Self {
             zero_copy: false,
+            rtx: Default::default(),
             vrr: false,
             decoder: None,
             controls: Default::default(),

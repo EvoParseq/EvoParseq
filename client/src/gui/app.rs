@@ -175,6 +175,9 @@ pub enum Message {
     Hdr(bool),
     TenBit(bool),
     ZeroCopy(bool),
+    Rtx(crate::desktop::Rtx),
+    #[cfg(windows)]
+    RtxReady(Result<crate::desktop::Rtx, String>),
     Vrr(bool),
     FullChroma(bool),
     VideoCodec(String),
@@ -425,7 +428,7 @@ impl App {
         }
     }
     pub fn busy(&self) -> bool {
-        self.starting || self.active.is_some()
+        self.starting || self.active.is_some() || self.edit.rtx_pending
     }
     pub fn is_active_host(&self, key: &str) -> bool {
         self.busy() && self.peer.as_deref() == Some(key)
@@ -574,6 +577,8 @@ impl App {
         self.throughput = None;
         self.edit.error = None;
         let zero_copy = self.book.zero_copy;
+        #[cfg(windows)]
+        let rtx = self.book.rtx.effective(zero_copy, self.book.video.evohevc) as u8;
         let vrr = self.book.vrr;
         let decoder = self.book.decoder.clone();
         let network = self.book.network.clone();
@@ -581,7 +586,16 @@ impl App {
         Ok(Task::perform(
             async move {
                 let result = tokio::task::spawn_blocking(move || {
-                    platform::Session::start(settings, network, turn, decoder, zero_copy, vrr)
+                    platform::Session::start(
+                        settings,
+                        network,
+                        turn,
+                        decoder,
+                        zero_copy,
+                        vrr,
+                        #[cfg(windows)]
+                        rtx,
+                    )
                 })
                 .await
                 .map_err(|e| e.to_string())
@@ -740,6 +754,7 @@ impl App {
                 | Message::Hdr(_)
                 | Message::TenBit(_)
                 | Message::ZeroCopy(_)
+                | Message::Rtx(_)
                 | Message::Vrr(_)
                 | Message::FullChroma(_)
                 | Message::VideoCodec(_)
@@ -768,6 +783,37 @@ impl App {
             Message::TenBit(on) => self.edit.video.ten_bit = on,
             Message::Hdr(on) => self.edit.video.hdr = on,
             Message::ZeroCopy(on) => self.edit.zero_copy = on,
+            Message::Rtx(mode) => {
+                if !self.busy() {
+                    if mode == crate::desktop::Rtx::Off {
+                        self.edit.rtx = mode;
+                    }
+                    #[cfg(windows)]
+                    if mode != crate::desktop::Rtx::Off
+                        && !self.edit.zero_copy
+                        && !self.edit.video.evohevc
+                    {
+                        self.edit.rtx_pending = true;
+                        return Task::perform(
+                            async move {
+                                crate::rtx_install::ensure()
+                                    .await
+                                    .map(|()| mode)
+                                    .map_err(|e| e.to_string())
+                            },
+                            Message::RtxReady,
+                        );
+                    }
+                }
+            }
+            #[cfg(windows)]
+            Message::RtxReady(result) => {
+                self.edit.rtx_pending = false;
+                match result {
+                    Ok(mode) => self.edit.rtx = mode,
+                    Err(e) => self.error(e),
+                }
+            }
             Message::Vrr(on) => self.edit.vrr = on,
             Message::FullChroma(on) => self.edit.video.full_chroma = on,
             Message::VideoCodec(value) => self.edit.video.select_codec(&value),

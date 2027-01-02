@@ -353,6 +353,8 @@ impl VideoDraft {
 pub struct Editor {
     pub vrr: bool,
     pub zero_copy: bool,
+    pub rtx: Rtx,
+    pub rtx_pending: bool,
     pub decoder: Option<crate::connection_settings::GpuPreference>,
     pub local_gpus: Vec<crate::connection_settings::GpuPreference>,
     pub controls: crate::session_controls::Controls,
@@ -371,6 +373,8 @@ impl Editor {
     pub fn new(book: &Book) -> Self {
         Self {
             zero_copy: book.zero_copy,
+            rtx: book.rtx,
+            rtx_pending: false,
             vrr: book.vrr,
             decoder: book.decoder.clone(),
             local_gpus: Vec::new(),
@@ -415,6 +419,7 @@ impl Editor {
     ) -> Result<Book> {
         let mut next = book.clone();
         next.zero_copy = self.zero_copy && self.video.direct_surface_candidate();
+        next.rtx = self.rtx.effective(next.zero_copy, self.video.evohevc);
         next.vrr = self.vrr;
         next.decoder = self.decoder.clone();
         next.video = self.video.video()?;
@@ -751,5 +756,45 @@ mod tests {
             .settings(&book, |_| panic!("blank token must stay unchanged"))
             .unwrap();
         assert_eq!(book.video.fps, 120);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Rtx {
+    #[default]
+    Off,
+    Low,
+    Medium,
+    High,
+    Ultra,
+}
+impl Rtx {
+    pub const ALL: [Self; 5] = [Self::Off, Self::Low, Self::Medium, Self::High, Self::Ultra];
+    pub fn effective(self, zero: bool, compute: bool) -> Self {
+        if zero || compute {
+            Self::Off
+        } else {
+            self
+        }
+    }
+}
+impl std::fmt::Display for Rtx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Off => "Off",
+            Self::Low => "1 · Fastest",
+            Self::Medium => "2",
+            Self::High => "3",
+            Self::Ultra => "4 · Highest quality",
+        })
+    }
+}
+#[test]
+fn rtx_quality_is_exclusive_with_original_surfaces_and_compute() {
+    for (index, q) in Rtx::ALL.into_iter().enumerate() {
+        assert_eq!(q.effective(false, false) as usize, index);
+        assert_eq!(q.effective(true, false), Rtx::Off);
+        assert_eq!(q.effective(false, true), Rtx::Off);
+        assert!(!q.to_string().is_empty());
     }
 }

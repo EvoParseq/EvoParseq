@@ -36,3 +36,22 @@ As provided by section 7, you may remove this permission from your copy
 or from part of it. Modifiers can extend the permission to their own
 contributions but are not required to do so. Check the permissions on all
 parts before distributing a modified combination.
+
+## Optional NVIDIA RTX Video adapter
+
+As an additional permission under section 7 of the GNU GPL version 3,
+the copyright holders granting this notice permit linking their EvoParseq
+code with the optional Windows EvoParseq NGX adapter and combining the
+adapter with the NVIDIA RTX Video SDK 1.1.0 NGX static link library and
+unmodified NVIDIA VSR runtime through their documented interfaces solely
+for GPU video enhancement. This narrow permission supersedes the
+independently installed component restriction above for that combination.
+You may convey the resulting combination provided you comply with the
+GPLv3 for the covered work, provide Corresponding Source including the
+adapter source and build scripts, and retain this notice. No source for
+the proprietary NVIDIA portions is required under this permission.
+
+This does not license NVIDIA software or modify its terms. Obtain separate
+distribution rights and comply with the applicable NVIDIA terms before
+conveying any NVIDIA portions. The limitations on third-party rights,
+scope of copyright ownership and removal above continue to apply.

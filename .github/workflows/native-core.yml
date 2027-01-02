@@ -47,6 +47,9 @@ jobs:
       - name: Build pinned Tailcat C ABI
         shell: bash
         run: bash scripts/build-tailcat.sh
+      - name: Build isolated RTX adapter and pin the optional component
+        shell: pwsh
+        run: ./scripts/build-rtx.ps1 -Destination "$env:RUNNER_TEMP/rtx"
       - name: Verify EvoParseq-only client
         shell: pwsh
         run: |
