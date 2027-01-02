@@ -2223,8 +2223,10 @@ async fn send_monitored(
                 if video.codec==crate::config::VideoCodec::Av1 && !worker.extra.is_empty() {
                     if changed { starts=Av1Starts::default(); }
                     let index=encoded.output_index;
+                    let output=if index==0 { &worker } else if let Some(extra)=worker.extra.get(index-1) {
+                        extra
+                    } else {continue;};
                     if !starts.allow(index,keyframe,|| {
-                        let output=if index==0 { &worker } else { &worker.extra[index-1] };
                         output.force.store(true,Ordering::Release);
                         log::info!(target:crate::diagnostics::TARGET,"av1_startup=awaiting_display_key display={} generation={}",index+1,encoded.generation);
                     }) {continue;}
@@ -2605,7 +2607,9 @@ struct Av1Starts([Option<bool>; 3]);
 #[cfg(any(all(windows, feature = "host-capture"), test))]
 impl Av1Starts {
     fn allow(&mut self, index: usize, key: bool, request: impl FnOnce()) -> bool {
-        let state = &mut self.0[index];
+        let Some(state) = self.0.get_mut(index) else {
+            return false;
+        };
         if key {
             *state = Some(true);
         } else if state.is_none() {
@@ -2621,6 +2625,8 @@ fn av1_each_display_needs_its_own_key_after_rapid_rebuilds() {
     let mut forced = [0; 3];
     for primary in [0, 1, 0, 2] {
         let mut starts = Av1Starts::default();
+        assert!(!starts.allow(3, false, || panic!()));
+        assert!(!starts.allow(usize::MAX, true, || panic!()));
         assert!(starts.allow(primary, true, || panic!()));
         for (index, count) in forced.iter_mut().enumerate() {
             if index != primary {
