@@ -190,7 +190,7 @@ fn configuration_packet(
     if sizes == [0; 2] {
         return Ok((bytes, 24));
     }
-    for (dst, size) in bytes[24..].chunks_exact_mut(4).zip(sizes) {
+    for (dst, size) in bytes[24..].as_chunks_mut::<4>().0.iter_mut().zip(sizes) {
         dst.copy_from_slice(&size.to_be_bytes());
     }
     Ok((bytes, 32))
@@ -205,8 +205,8 @@ fn decode_configuration(
     );
     let primary = crate::control::LiveVideo::decode(&bytes[..24])?;
     let mut children = [primary; 2];
-    for (child, word) in children.iter_mut().zip(bytes[24..].chunks_exact(4)) {
-        *child = primary.companion(u32::from_be_bytes(word.try_into()?))?;
+    for (child, word) in children.iter_mut().zip(bytes[24..].as_chunks::<4>().0) {
+        *child = primary.companion(u32::from_be_bytes(*word))?;
     }
     Ok((primary, children))
 }
@@ -284,12 +284,11 @@ pub async fn controls(conn: &DTLSConn, panel: Option<Arc<Panel>>) -> Result<()> 
                 s.requested == Some(wanted) && (s.applied.is_some() || s.rejected)
             }) && remote.is_none_or(|actual| {
                 sizes[..count - 1].iter().enumerate().all(|(i, &size)| {
-                    actual[i].0
-                        == if size == 0 {
-                            wanted.packed_size()
-                        } else {
-                            size
-                        }
+                    actual[i].settled(if size == 0 {
+                        wanted.packed_size()
+                    } else {
+                        size
+                    })
                 })
             });
             if !acknowledged

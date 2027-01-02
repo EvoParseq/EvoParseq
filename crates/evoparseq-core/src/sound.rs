@@ -385,8 +385,13 @@ fn render_pcm(
                 0 => std::ptr::write_bytes(target, 0, len),
                 gain => {
                     // WASAPI owns this writable PCM16 buffer until ReleaseBuffer.
-                    for (i, pair) in bytes[offset..offset + len].chunks_exact(2).enumerate() {
-                        let sample = i16::from_le_bytes([pair[0], pair[1]]);
+                    for (i, pair) in bytes[offset..offset + len]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .enumerate()
+                    {
+                        let sample = i16::from_le_bytes(*pair);
                         target
                             .cast::<i16>()
                             .add(i)

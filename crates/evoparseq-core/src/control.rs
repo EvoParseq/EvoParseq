@@ -441,6 +441,22 @@ pub struct CaptureHealth {
 /// Requested size, applied size (zero means unavailable), pending, rejected.
 #[derive(Default, Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct CompanionMode(pub u32, pub u32, pub bool, pub bool);
+impl CompanionMode {
+    pub fn settled(self, expected: u32) -> bool {
+        let Self(requested, applied, pending, rejected) = self;
+        requested == expected && !pending && (rejected || applied == expected && applied != 0)
+    }
+}
+#[test]
+fn companion_ack_requires_final_result_for_this_request() {
+    let size = (1280 << 16) | 720;
+    assert!(!CompanionMode(size, size, true, false).settled(size));
+    assert!(!CompanionMode(size, 0, false, false).settled(size));
+    assert!(!CompanionMode(size, size + 2, false, false).settled(size));
+    assert!(!CompanionMode(size + 2, size, false, true).settled(size));
+    assert!(CompanionMode(size, size, false, false).settled(size));
+    assert!(CompanionMode(size, 0, false, true).settled(size));
+}
 impl From<VideoStatus> for CompanionMode {
     fn from(s: VideoStatus) -> Self {
         Self(

@@ -918,20 +918,28 @@ impl App {
                 let current = self.overlay;
                 #[cfg(target_os = "linux")]
                 let current = self.overlay.into_iter().chain(active.ids()).nth(i);
-                if current == Some(id)
-                    && i < active.window.panel.active_display_count()
-                    && self.live_video.follows(i)
-                    && self.live_video.monitors[i] != Some(size)
-                {
-                    self.live_video.monitors[i] = Some(size);
-                    if let Err(e) = self.apply_video() {
-                        self.error(e);
-                    }
+                if current == Some(id) && i < active.window.panel.active_display_count() {
+                    self.live_video.observe_monitor(
+                        i,
+                        size,
+                        &active.window.panel,
+                        self.live_slice_rows,
+                    );
                 }
             }
             Message::LiveResolution(value) => {
                 let count = self.panel().map_or(1, |p| p.active_display_count());
-                let index = self.live_video.selected_display.min(count - 1);
+                let index = if self.panel().is_some_and(|p| {
+                    p.stats
+                        .lock()
+                        .unwrap()
+                        .as_ref()
+                        .is_some_and(|s| s.companion_sizes.is_some())
+                }) {
+                    self.live_video.selected_display.min(count - 1)
+                } else {
+                    0
+                };
                 self.monitor_poll = None;
                 if let Err(error) = self
                     .live_video

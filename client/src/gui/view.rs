@@ -1389,9 +1389,13 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
                 1
             };
             let index = app.live_video.selected_display.min(count - 1);
-            let mode_label = match (index, companions) {
-                (1..=2, Some(modes)) => desktop::companion_label(modes[index - 1]),
-                _ => crate::presentation::mode_label(stats.as_ref(), waiting),
+            let mode_label = if let Some((w, h)) = app.live_video.unsupported[index] {
+                format!("{w} × {h} unavailable · Previous mode retained")
+            } else {
+                match (index, companions) {
+                    (1..=2, Some(modes)) => desktop::companion_label(modes[index - 1]),
+                    _ => crate::presentation::mode_label(stats.as_ref(), waiting),
+                }
             };
             let permissions = stats.as_ref().map_or([false; 3], |s| s.permissions);
             let input = desktop::INPUTS

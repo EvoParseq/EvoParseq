@@ -148,6 +148,14 @@ fn independent_monitor_modes_follow_only_the_selected_output() -> Result<()> {
     draft.configure(&panel, 0)?;
     let (a, [b, c]) = panel.video_group().unwrap();
     assert_eq!(a.video.height, 1200);
+    draft.observe_monitor(0, (1921, 1200), &panel, 0);
+    assert_eq!(draft.monitors[0], Some((1920, 1200)));
+    assert!(draft.unsupported[0].is_some());
+    draft.observe_monitor(0, (1920, 1200), &panel, 0);
+    assert!(draft.unsupported[0].is_none());
+    draft.observe_monitor(2, (1920, 1080), &panel, 0);
+    assert_eq!(panel.video_group().unwrap().1[1], (1920 << 16) | 1080);
+    draft.observe_monitor(2, (1280, 720), &panel, 0);
     assert_eq!(a.companion(b)?.video.width, 2560);
     assert_eq!(a.companion(c)?.video.width, 1280);
     draft.select_size(1, MIRROR)?;
@@ -245,6 +253,7 @@ pub struct VideoDraft {
     pub modes: crate::model::DisplayModes,
     pub selected_display: usize,
     pub monitors: [Option<(u32, u32)>; 3],
+    pub unsupported: [Option<(u32, u32)>; 3],
     pub evohevc: bool,
     pub hdr: bool,
     pub ten_bit: bool,
@@ -368,6 +377,7 @@ impl VideoDraft {
             modes: Default::default(),
             selected_display: 0,
             monitors: Default::default(),
+            unsupported: Default::default(),
             evohevc: video.evohevc,
             codec: video.codec,
             hdr: video.hdr,
@@ -436,8 +446,30 @@ impl VideoDraft {
                 Fixed(w.parse()?, h.parse()?)
             }
         };
+        self.monitors[index] = None;
+        self.unsupported[index] = None;
         self.modes.0[index] = mode;
         Ok(())
+    }
+    pub fn observe_monitor(
+        &mut self,
+        index: usize,
+        size: (u32, u32),
+        panel: &evoparseq_core::control::Panel,
+        rows: u32,
+    ) {
+        if !self.follows(index) || self.unsupported[index] == Some(size) {
+            return;
+        }
+        self.unsupported[index] = None;
+        if self.monitors[index] == Some(size) {
+            return;
+        }
+        let previous = self.monitors[index].replace(size);
+        if self.configure(panel, rows).is_err() {
+            self.monitors[index] = previous;
+            self.unsupported[index] = Some(size);
+        }
     }
     pub fn follows(&self, index: usize) -> bool {
         self.modes.0[index] == crate::model::ResolutionMode::Monitor
