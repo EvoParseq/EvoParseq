@@ -156,6 +156,11 @@ fn independent_monitor_modes_follow_only_the_selected_output() -> Result<()> {
     draft.observe_monitor(2, (1920, 1080), &panel, 0);
     assert_eq!(panel.video_group().unwrap().1[1], (1920 << 16) | 1080);
     draft.observe_monitor(2, (1280, 720), &panel, 0);
+    assert_eq!(panel.video_group().unwrap().1[1], (1280 << 16) | 720);
+    let fps = std::mem::take(&mut draft.fps);
+    draft.observe_monitor(2, (1920, 1080), &panel, 0);
+    assert!(draft.unsupported[2].is_none());
+    draft.fps = fps;
     assert_eq!(a.companion(b)?.video.width, 2560);
     assert_eq!(a.companion(c)?.video.width, 1280);
     draft.select_size(1, MIRROR)?;
@@ -458,17 +463,22 @@ impl VideoDraft {
         panel: &evoparseq_core::control::Panel,
         rows: u32,
     ) {
-        if !self.follows(index) || self.unsupported[index] == Some(size) {
+        if !self.follows(index) {
             return;
         }
         self.unsupported[index] = None;
         if self.monitors[index] == Some(size) {
             return;
         }
+        let Ok(mut video) = self.video() else { return };
+        (video.width, video.height) = size;
+        if video.validate().is_err() {
+            self.unsupported[index] = Some(size);
+            return;
+        }
         let previous = self.monitors[index].replace(size);
         if self.configure(panel, rows).is_err() {
             self.monitors[index] = previous;
-            self.unsupported[index] = Some(size);
         }
     }
     pub fn follows(&self, index: usize) -> bool {

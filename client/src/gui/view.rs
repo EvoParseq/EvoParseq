@@ -53,7 +53,7 @@ fn choice<'a, T: Clone + Eq + std::fmt::Display + 'a>(
     label: &'static str,
     options: Vec<T>,
     selected: T,
-    send: fn(T) -> Message,
+    send: impl Fn(T) -> Message + 'a,
     enabled: bool,
     p: Palette,
 ) -> Element<'a, Message> {
@@ -80,7 +80,8 @@ fn video_settings<'a>(
     draft: &desktop::VideoDraft,
     rows: u32,
     displays: (usize, fn(usize) -> Message),
-    events: [fn(String) -> Message; 4],
+    size_event: fn(usize, String) -> Message,
+    events: [fn(String) -> Message; 3],
     enabled: bool,
     p: Palette,
 ) -> Element<'a, Message> {
@@ -107,7 +108,7 @@ fn video_settings<'a>(
         "Resolution",
         options,
         resolution,
-        events[0],
+        move |size| size_event(index, size),
         enabled,
         p,
     ));
@@ -124,7 +125,7 @@ fn video_settings<'a>(
                 "FPS",
                 desktop::choices(&desktop::FRAME_RATES, &draft.fps),
                 draft.fps.clone(),
-                events[1],
+                events[0],
                 enabled,
                 p
             ),
@@ -132,7 +133,7 @@ fn video_settings<'a>(
                 draft.bitrate_label(),
                 desktop::choices(&desktop::BITRATES, &draft.bitrate),
                 draft.bitrate.clone(),
-                events[2],
+                events[1],
                 enabled,
                 p
             )
@@ -145,7 +146,7 @@ fn video_settings<'a>(
                 "H.264 slice rows · 0 = encoder default",
                 choices,
                 rows.to_string(),
-                events[3],
+                events[2],
                 enabled,
                 p,
             )
@@ -947,12 +948,8 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
             evoparseq_core::control::display_count(app.edit.defaults.display),
             Message::EditDisplay,
         ),
-        [
-            Message::Resolution,
-            Message::Fps,
-            Message::Bitrate,
-            Message::SliceRows,
-        ],
+        Message::Resolution,
+        [Message::Fps, Message::Bitrate, Message::SliceRows],
         enabled,
         p,
     );
@@ -1492,8 +1489,8 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
                                     &app.live_video,
                                     app.live_slice_rows,
                                     (count, Message::LiveDisplay),
+                                    Message::LiveResolution,
                                     [
-                                        Message::LiveResolution,
                                         Message::LiveFps,
                                         Message::LiveBitrate,
                                         Message::LiveSliceRows

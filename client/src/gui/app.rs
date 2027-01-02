@@ -151,7 +151,7 @@ pub enum Message {
     Ttl(String),
     Cache(bool),
     Forget(bool),
-    Resolution(String),
+    Resolution(usize, String),
     ToggleOverlay,
     Fps(String),
     Bitrate(String),
@@ -164,7 +164,7 @@ pub enum Message {
     EditDisplay(usize),
     LiveDisplay(usize),
     MonitorPixels(window::Id, usize, (u32, u32)),
-    LiveResolution(String),
+    LiveResolution(usize, String),
     Volume(u8),
     Mute(bool),
     FixedFps(bool),
@@ -782,7 +782,7 @@ impl App {
                 | Message::Ttl(_)
                 | Message::Cache(_)
                 | Message::Forget(_)
-                | Message::Resolution(_)
+                | Message::Resolution(_, _)
                 | Message::Fps(_)
                 | Message::Bitrate(_)
                 | Message::SliceRows(_)
@@ -927,19 +927,19 @@ impl App {
                     );
                 }
             }
-            Message::LiveResolution(value) => {
-                let count = self.panel().map_or(1, |p| p.active_display_count());
-                let index = if self.panel().is_some_and(|p| {
-                    p.stats
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .is_some_and(|s| s.companion_sizes.is_some())
-                }) {
-                    self.live_video.selected_display.min(count - 1)
-                } else {
-                    0
-                };
+            Message::LiveResolution(index, value) => {
+                if index != 0
+                    && !self.panel().is_some_and(|p| {
+                        index < p.active_display_count()
+                            && p.stats
+                                .lock()
+                                .unwrap()
+                                .as_ref()
+                                .is_some_and(|s| s.companion_sizes.is_some())
+                    })
+                {
+                    return Task::none();
+                }
                 self.monitor_poll = None;
                 if let Err(error) = self
                     .live_video
@@ -1576,10 +1576,12 @@ impl App {
                     active.window.toggle_overlay();
                 }
             }
-            Message::Resolution(value) => {
+            Message::Resolution(index, value) => {
                 if !self.busy() {
                     let count = evoparseq_core::control::display_count(self.edit.defaults.display);
-                    let index = self.edit.video.selected_display.min(count - 1);
+                    if index >= count {
+                        return Task::none();
+                    }
                     if let Err(e) = self.edit.video.select_size(index, &value) {
                         self.error(e)
                     }
@@ -1907,6 +1909,16 @@ mod tests {
         let _ = app.update(Message::Started(Arc::new(std::sync::Mutex::new(Some(Ok(
             platform::Session::fixture(window.clone()),
         ))))));
+        let _ = app.update(Message::Volume(64));
+        let _ = app.update(Message::Mute(true));
+        assert_eq!(window.panel.local_audio.gain(), 0);
+        let _ = app.update(Message::Mute(false));
+        assert_eq!(window.panel.local_audio.gain(), 64);
+        let _ = app.update(Message::LiveResolution(0, desktop::FOLLOW.into()));
+        let _ = app.monitor_tasks();
+        let _ = app.update(Message::MonitorPixels(app.overlay.unwrap(), 0, (1280, 720)));
+        assert_eq!(window.panel.video_group().unwrap().0.video.width, 1280);
+        let _ = app.update(Message::LiveResolution(0, "1920 × 1080".into()));
         *window.panel.gpus.lock().unwrap() = Some(vec![gpu.clone()]);
         app.book.hosts[0].gpus.clear();
         let _ = app.update(Message::Tick);
@@ -1958,7 +1970,7 @@ mod tests {
             window.controls().capture,
             crate::session_controls::Capture::Mouse
         );
-        let _ = app.update(Message::LiveResolution("1280 × 720".into()));
+        let _ = app.update(Message::LiveResolution(0, "1280 × 720".into()));
         let _ = app.update(Message::FixedFps(true));
         assert!(!window
             .panel
