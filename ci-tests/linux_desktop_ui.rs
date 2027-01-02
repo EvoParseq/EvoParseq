@@ -2,6 +2,42 @@
 use super::*;
 
 #[test]
+fn local_playback_and_monitor_events_stay_in_the_active_session() {
+    let mut app = App::fixture(PathBuf::new(), Book::default(), window::Id::unique());
+    app.edit.defaults.display = 5;
+    let _ = app.update(Message::EditDisplay(1));
+    let _ = app.update(Message::Resolution(1, "1280 × 720".into()));
+    assert_eq!(app.edit.video.resolution_options(1).1, "1280 × 720");
+    app.edit.page = Page::Settings;
+    let _ = view::view(&app, app.main);
+    let session = platform::Session::fixture();
+    let panel = session.window.panel.clone();
+    let _ = app.update(Message::Started(Arc::new(std::sync::Mutex::new(Some(Ok(
+        session,
+    ))))));
+    let id = app.overlay.unwrap();
+    let host_audio = panel.state().audio;
+    let _ = app.update(Message::Volume(37));
+    let _ = app.update(Message::Mute(true));
+    assert_eq!(panel.local_audio.gain(), 0);
+    let _ = app.update(Message::Mute(false));
+    assert_eq!(panel.local_audio.gain(), 37);
+    assert_eq!(panel.state().audio, host_audio);
+    let _ = app.update(Message::LiveDisplay(0));
+    let _ = app.update(Message::LiveResolution(1, "1280 × 720".into()));
+    assert_eq!(app.live_video.resolution(), "1920 × 1080");
+    let _ = app.update(Message::LiveResolution(0, desktop::FOLLOW.into()));
+    let _ = app.monitor_tasks();
+    let _ = app.update(Message::MonitorPixels(window::Id::unique(), 0, (1280, 720)));
+    assert_eq!(app.live_video.monitors[0], None);
+    let _ = app.update(Message::MonitorPixels(id, 0, (1920, 1200)));
+    assert_eq!(panel.video_group().unwrap().0.video.height, 1200);
+    let _ = app.update(Message::LiveResolution(0, "1280 × 720".into()));
+    let _ = app.update(Message::MonitorPixels(id, 0, (1920, 1080)));
+    assert_eq!(panel.video_group().unwrap().0.video.width, 1280);
+    assert_eq!(app.book.video.width, 1920);
+}
+#[test]
 fn desktop_pages_use_the_same_model_without_saving_drafts() {
     let mut app = App::fixture(PathBuf::new(), Book::default(), window::Id::unique());
     let saved = serde_json::to_value(&app.book).unwrap();

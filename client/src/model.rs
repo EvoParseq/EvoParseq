@@ -117,6 +117,8 @@ impl Host {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Book {
+    #[serde(default, skip_serializing_if = "DisplayModes::is_default")]
+    pub display_modes: DisplayModes,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub vrr: bool,
     #[serde(default)]
@@ -141,10 +143,42 @@ pub struct Book {
     #[serde(default)]
     pub network: crate::network::Settings,
 }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ResolutionMode {
+    #[default]
+    Shared,
+    Monitor,
+    Fixed(u32, u32),
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisplayModes(pub [ResolutionMode; 3]);
+impl DisplayModes {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+    pub fn validate(self, video: evoparseq_core::config::Video, rows: u32) -> Result<()> {
+        for (i, mode) in self.0.into_iter().enumerate() {
+            if let ResolutionMode::Fixed(width, height) = mode {
+                ensure!(i != 0, "Primary size belongs to video settings");
+                evoparseq_core::control::LiveVideo {
+                    video: evoparseq_core::config::Video {
+                        width,
+                        height,
+                        ..video
+                    },
+                    slice_rows: rows,
+                }
+                .validate()?;
+            }
+        }
+        Ok(())
+    }
+}
 impl Default for Book {
     fn default() -> Self {
         Self {
             zero_copy: false,
+            display_modes: Default::default(),
             vrr: false,
             decoder: None,
             controls: Default::default(),
@@ -176,6 +210,7 @@ impl Book {
             "Unsupported or oversized host list"
         );
         self.video.validate()?;
+        self.display_modes.validate(self.video, self.slice_rows)?;
         evoparseq_core::control::LiveVideo {
             video: self.video,
             slice_rows: self.slice_rows,

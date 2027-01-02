@@ -481,6 +481,29 @@ impl Window {
         });
         self.capture.lock().unwrap().shape(self, cursor);
     }
+    pub fn monitor_pixels(&self, index: usize) -> Option<(u32, u32)> {
+        let hwnd = if index == 0 {
+            self.handle()
+        } else {
+            self.companions.get(index - 1)?.get()?.handle()
+        };
+        if hwnd.is_null() {
+            return None;
+        }
+        // Stream HWNDs use physical desktop coordinates, independent of overlay DPI.
+        unsafe {
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL), &mut info) == 0 {
+                return None;
+            }
+            let r = info.rcMonitor;
+            Some((
+                (r.right - r.left).try_into().ok()?,
+                (r.bottom - r.top).try_into().ok()?,
+            ))
+        }
+    }
     pub fn handle(&self) -> HWND {
         self.handle.load(Ordering::Acquire) as HWND
     }
@@ -1140,6 +1163,11 @@ mod tests {
     fn overlay_resizes_the_group_on_its_ui_thread() {
         let window = Window::create_with_output(None, true, true).unwrap();
         assert_eq!(window.presentation_mode(), PresentationMode::LowLatency);
+        assert_eq!(window.monitor_pixels(3), None);
+        assert_eq!(window.monitor_pixels(1), None);
+        if let Some((w, h)) = window.monitor_pixels(0) {
+            assert!(w > 0 && h > 0);
+        }
         assert_eq!(
             Window::create_with_output(None, false, true)
                 .unwrap()
@@ -1161,6 +1189,7 @@ mod tests {
                     assert!(other.zero_copy());
                     assert!(other.vrr_requested());
                     assert_eq!(other.display_stream.load(Ordering::Acquire), i + 1);
+                    assert_eq!(window.monitor_pixels(i + 1), other.monitor_pixels(0));
                     assert!(Arc::ptr_eq(&window.panel, &other.panel));
                     if i + 1 < n {
                         *other.video_report.lock().unwrap() = Some(Snapshot {

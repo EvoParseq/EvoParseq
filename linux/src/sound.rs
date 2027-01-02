@@ -151,10 +151,13 @@ fn fill(
     if !panel.state().audio {
         while input.pop().is_ok() {}
     }
+    let gain = panel.local_audio.gain();
     for dst in bytes[..frames * 4].chunks_exact_mut(4) {
         let frame = input.pop().ok();
         active |= frame.is_some();
-        let [l, r] = frame.unwrap_or_default();
+        let [l, r] = frame
+            .unwrap_or_default()
+            .map(|sample| evoparseq_core::control::LocalAudio::scale(sample, gain));
         dst[..2].copy_from_slice(&l.to_le_bytes());
         dst[2..].copy_from_slice(&r.to_le_bytes());
     }
@@ -279,6 +282,22 @@ mod tests {
     }
 }
 
+#[test]
+fn local_volume_scales_stereo_and_consumes_muted_frames() {
+    let panel = Panel::default();
+    panel.change(|s| s.audio = true);
+    let (mut output, mut input) = rtrb::RingBuffer::new(4);
+    let mut dst = [0; 4];
+    panel.local_audio.set_level(50);
+    output.push([200, -200]).unwrap();
+    assert_eq!(fill(&panel, &mut input, &mut dst, 1), 4);
+    assert_eq!(dst, [100, 0, 156, 255]);
+    panel.local_audio.mute(true);
+    output.push([200, -200]).unwrap();
+    fill(&panel, &mut input, &mut dst, 1);
+    assert_eq!(dst, [0; 4]);
+    assert_eq!(input.slots(), 0);
+}
 #[test]
 fn stereo_queue_bounds_latency_and_silences_underrun_and_mute() {
     let panel = Panel::default();

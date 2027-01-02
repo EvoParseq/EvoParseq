@@ -379,7 +379,26 @@ fn render_pcm(
                 continue;
             }
             let target = render.GetBuffer(count)?;
-            std::ptr::copy_nonoverlapping(bytes.as_ptr().add(offset), target, count as usize * 4);
+            let len = count as usize * 4;
+            match panel.local_audio.gain() {
+                100 => std::ptr::copy_nonoverlapping(bytes.as_ptr().add(offset), target, len),
+                0 => std::ptr::write_bytes(target, 0, len),
+                gain => {
+                    // WASAPI owns this writable PCM16 buffer until ReleaseBuffer.
+                    for (i, pair) in bytes[offset..offset + len]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .enumerate()
+                    {
+                        let sample = i16::from_le_bytes(*pair);
+                        target
+                            .cast::<i16>()
+                            .add(i)
+                            .write_unaligned(crate::control::LocalAudio::scale(sample, gain));
+                    }
+                }
+            }
             render.ReleaseBuffer(count, 0)?;
             let now = Instant::now();
             let at = now + Duration::from_nanos(u64::from(padding) * 1_000_000_000 / RATE);

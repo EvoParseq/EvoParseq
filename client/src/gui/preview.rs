@@ -366,7 +366,7 @@ mod tests {
             Book::load(&app.path_for_test()).unwrap().appearance,
             Appearance::Light
         );
-        let _ = app.update(Message::Resolution("1280 × 720".into()));
+        let _ = app.update(Message::Resolution(0, "1280 × 720".into()));
         let _ = app.update(Message::Fps("30".into()));
         let _ = app.update(Message::Bitrate("10".into()));
         let _ = app.update(Message::Save);

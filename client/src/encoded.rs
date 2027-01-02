@@ -74,9 +74,10 @@ where
                 .inspect(bytes)
                 .context(evoparseq_core::h264::InvalidAv1)?;
             if self.need_sequence && !(idr && parameters) {
-                return Err(anyhow::anyhow!(
-                    "AV1 startup requires a sequence header and key picture"
-                )
+                return Err(anyhow::Error::new(evoparseq_core::h264::MissingAv1Start {
+                    key: idr,
+                    sequence: parameters,
+                })
                 .context(evoparseq_core::h264::InvalidAv1));
             }
             PacketInfo {
@@ -139,6 +140,53 @@ impl<S, R, B> Video<S, R, B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn av1_resize_does_not_submit_stale_deltas_or_block_other_outputs() {
+        let submitted = std::cell::Cell::new([0; 3]);
+        let counts = &submitted;
+        let mut displays = Displays {
+            index: 0,
+            outputs: std::array::from_fn(|index| Video {
+                submit: move |_: &[u8], _: crate::video_stream::PacketInfo, _: Option<Instant>| {
+                    let mut frames = counts.get();
+                    frames[index] += 1;
+                    counts.set(frames);
+                    true
+                },
+                request: || false,
+                rebuild: || (),
+                inspector: Inspector::default(),
+                av1: Default::default(),
+                codec: evoparseq_core::config::VideoCodec::Av1,
+                need_sequence: true,
+                panel: None,
+            }),
+        };
+        let key = [10, 1, 0, 26, 1, 16, 34, 2, 0x80, 1, 34, 2, 0xe0, 2];
+        let delta = [50, 1, 48];
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(async {
+                for _ in 0..3 {
+                    displays.configuration_changed();
+                    displays.select_display(1).unwrap();
+                    assert!(displays.frame(&key).await.unwrap());
+                    displays.select_display(0).unwrap();
+                    let error = displays.frame(&delta).await.unwrap_err();
+                    let missing = error
+                        .downcast_ref::<evoparseq_core::h264::MissingAv1Start>()
+                        .unwrap();
+                    assert!(!missing.key && !missing.sequence);
+                    displays.select_display(1).unwrap();
+                    assert!(displays.frame(&delta).await.unwrap());
+                    displays.select_display(0).unwrap();
+                    assert!(displays.frame(&key).await.unwrap());
+                    assert!(displays.frame(&delta).await.unwrap());
+                }
+            });
+        assert_eq!(submitted.get(), [6, 6, 0]);
+    }
     #[test]
     fn av1_requires_a_valid_key_picture_after_each_rebuild() {
         let runtime = tokio::runtime::Builder::new_current_thread()

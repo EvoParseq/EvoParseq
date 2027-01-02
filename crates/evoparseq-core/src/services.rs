@@ -181,12 +181,69 @@ async fn pad_activity_preserves_heartbeat_and_releases() {
     );
 }
 
+fn configuration_packet(
+    value: crate::control::LiveVideo,
+    sizes: [u32; 2],
+) -> Result<([u8; 32], usize)> {
+    let mut bytes = [0; 32];
+    bytes[..24].copy_from_slice(&value.encode()?);
+    if sizes == [0; 2] {
+        return Ok((bytes, 24));
+    }
+    for (dst, size) in bytes[24..].as_chunks_mut::<4>().0.iter_mut().zip(sizes) {
+        dst.copy_from_slice(&size.to_be_bytes());
+    }
+    Ok((bytes, 32))
+}
+#[cfg(any(feature = "host-capture", test))]
+fn decode_configuration(
+    bytes: &[u8],
+) -> Result<(crate::control::LiveVideo, [crate::control::LiveVideo; 2])> {
+    ensure!(
+        matches!(bytes.len(), 24 | 32),
+        "Invalid display configuration length"
+    );
+    let primary = crate::control::LiveVideo::decode(&bytes[..24])?;
+    let mut children = [primary; 2];
+    for (child, word) in children.iter_mut().zip(bytes[24..].as_chunks::<4>().0) {
+        *child = primary.companion(u32::from_be_bytes(*word))?;
+    }
+    Ok((primary, children))
+}
+#[test]
+fn independent_resolutions_are_validated_before_changing_workers() -> Result<()> {
+    let panel = Panel::default();
+    let primary = crate::control::LiveVideo {
+        video: Default::default(),
+        slice_rows: 0,
+    };
+    panel.configure_group(primary, [Some((1280, 720)), Some((2560, 1440))])?;
+    let (main, sizes) = panel.video_group().unwrap();
+    let (mut bytes, len) = configuration_packet(main, sizes)?;
+    assert_eq!(len, 32);
+    let (first, [second, third]) = decode_configuration(&bytes)?;
+    assert_eq!(first, primary);
+    assert_eq!((second.video.width, third.video.height), (1280, 1440));
+    assert_eq!(third.video.fps, first.video.fps);
+    assert!(panel
+        .configure_group(primary, [None, Some((1279, 720))])
+        .is_err());
+    assert_eq!(panel.video_group(), Some((main, sizes)));
+    bytes[31] |= 1;
+    assert!(decode_configuration(&bytes).is_err());
+    assert!(decode_configuration(&bytes[..28]).is_err());
+    let (plain, n) = configuration_packet(main, [0; 2])?;
+    assert_eq!(n, 24);
+    assert_eq!(decode_configuration(&plain[..n])?, (main, [main; 2]));
+    Ok(())
+}
+
 pub async fn controls(conn: &DTLSConn, panel: Option<Arc<Panel>>) -> Result<()> {
     let Some(panel) = panel else {
         return std::future::pending().await;
     };
     let mut seq = 0u32;
-    let mut last_configuration: Option<(crate::control::LiveVideo, std::time::Instant)> = None;
+    let mut last_configuration = None;
     let mut pending = std::pin::pin!(panel.next());
     let mut pad_first = false;
     loop {
@@ -210,20 +267,40 @@ pub async fn controls(conn: &DTLSConn, panel: Option<Arc<Panel>>) -> Result<()> 
             send(conn, Channel::Control, seq, &ack).await?;
             seq = seq.wrapping_add(1);
         }
-        let wanted = *panel.video.lock().unwrap();
-        let status = panel.stats.lock().unwrap().as_ref().and_then(|s| s.video);
-        if let Some(wanted) = wanted {
+        if let Some((wanted, mut sizes)) = panel.video_group() {
+            let count = panel.active_display_count();
+            sizes[count - 1..].fill(0);
+            let (status, remote) = panel
+                .stats
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|s| (s.video, s.companion_sizes))
+                .unwrap_or_default();
+            if remote.is_none() {
+                sizes = [0; 2];
+            }
             let acknowledged = status.is_some_and(|s| {
                 s.requested == Some(wanted) && (s.applied.is_some() || s.rejected)
+            }) && remote.is_none_or(|actual| {
+                sizes[..count - 1].iter().enumerate().all(|(i, &size)| {
+                    actual[i].settled(if size == 0 {
+                        wanted.packed_size()
+                    } else {
+                        size
+                    })
+                })
             });
             if !acknowledged
                 && last_configuration.is_none_or(|(last, at)| {
-                    last != wanted || at.elapsed() >= Duration::from_millis(150)
+                    last != (wanted, sizes)
+                        || std::time::Instant::elapsed(&at) >= Duration::from_millis(150)
                 })
             {
-                send(conn, Channel::Control, seq, &wanted.encode()?).await?;
+                let (packet, len) = configuration_packet(wanted, sizes)?;
+                send(conn, Channel::Control, seq, &packet[..len]).await?;
                 seq = seq.wrapping_add(1);
-                last_configuration = Some((wanted, std::time::Instant::now()));
+                last_configuration = Some(((wanted, sizes), std::time::Instant::now()));
             }
         }
     }
@@ -411,10 +488,10 @@ impl Host {
             self.last = Some(seq);
             return Ok(());
         }
-        if bytes.len() == 24 {
-            let request = crate::control::LiveVideo::decode(bytes)?;
-            for other in &worker.extra {
-                other.configuration.request(request)?;
+        if matches!(bytes.len(), 24 | 32) {
+            let (request, children) = decode_configuration(bytes)?;
+            for (other, child) in worker.extra.iter().zip(children) {
+                other.configuration.request(child)?;
             }
             worker.configuration.request(request)?;
             self.requested_rate = Some(request.video.bitrate);
@@ -642,6 +719,15 @@ impl Host {
                     .filter(|a| a.live.load(Ordering::Relaxed))
                     .map(|_| self.audio_codec),
                 video: Some(worker.configuration.status()),
+                companion_sizes: (!worker.extra.is_empty()).then(|| {
+                    std::array::from_fn(|i| {
+                        worker
+                            .extra
+                            .get(i)
+                            .map(|child| child.configuration.status().into())
+                            .unwrap_or_default()
+                    })
+                }),
                 encoder: *worker.meters.active_gpu.lock().unwrap(),
                 input_health,
                 cursor_embedded: match composition {
@@ -1029,6 +1115,39 @@ mod tests {
         assert!(worker.meters.fixed_fps.load(Ordering::Acquire));
         host.apply(&worker, 3, &state.encode(), &tx)?;
         assert!(!worker.meters.fixed_fps.load(Ordering::Acquire));
+        Ok(())
+    }
+    #[test]
+    fn group_updates_preserve_other_outputs_and_reject_malformed_sizes() -> Result<()> {
+        let mut host = Host::default();
+        let open = || Worker::spawn(|| -> Result<NoFrames> { anyhow::bail!("synthetic") });
+        let mut worker = open();
+        worker.extra.extend([open(), open()]);
+        let (tx, _) = tokio::sync::mpsc::channel(1);
+        let first = crate::control::LiveVideo {
+            video: Default::default(),
+            slice_rows: 0,
+        };
+        let size = (1280 << 16) | 720;
+        let (mut packet, _) = configuration_packet(first, [size, 0])?;
+        host.apply(&worker, 1, &packet, &tx)?;
+        assert_eq!(worker.configuration.status().requested, Some(first));
+        let status = worker.extra[0].configuration.status();
+        let ack = crate::control::CompanionMode::from(status);
+        assert_eq!(ack.0, size);
+        assert!(ack.2);
+        assert_eq!(
+            worker.extra[1].configuration.status().requested,
+            Some(first)
+        );
+        packet[31] = 1;
+        assert!(host.apply(&worker, 2, &packet, &tx).is_err());
+        assert_eq!(worker.extra[0].configuration.status(), status);
+        host.apply(&worker, 3, &first.encode()?, &tx)?;
+        assert_eq!(
+            worker.extra[0].configuration.status().requested,
+            Some(first)
+        );
         Ok(())
     }
     #[test]

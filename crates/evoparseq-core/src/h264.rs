@@ -101,6 +101,19 @@ pub(crate) fn sized_obu(mut data: &[u8]) -> Result<(&[u8], &[u8])> {
 
     Ok(data.split_at(size as usize))
 }
+/// A parsed picture that cannot start a new decoder reference chain.
+#[derive(Debug)]
+pub struct MissingAv1Start {
+    pub key: bool,
+    pub sequence: bool,
+}
+impl std::fmt::Display for MissingAv1Start {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AV1 startup requires a sequence header and key picture")
+    }
+}
+impl std::error::Error for MissingAv1Start {}
+
 /// Typed validation context. Device failures must not trigger framing recovery.
 #[derive(Debug)]
 pub struct InvalidAv1;

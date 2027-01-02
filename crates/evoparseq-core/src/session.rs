@@ -2117,6 +2117,7 @@ async fn send_monitored(
     let mut need_idr = false;
     let mut key_requests = KeyRequests::default();
     let mut generation = None;
+    let mut starts = Av1Starts::default();
     let mut first_encoded = true;
     let mut encoder_window = (0u64, 0u64, 0u64, 0u64);
     // Requests can coalesce in the worker. They are not emitted picture counts.
@@ -2202,7 +2203,7 @@ async fn send_monitored(
                         return Err(error);
                     }
                 };
-                if let Some(mut configuration)=encoded.configuration {
+                if let Some(mut configuration)=encoded.configuration.filter(|_| encoded.output_index == 0) {
                     if let Some(policy)=&route_cap {configuration.video.bitrate=policy.cap();}
                     if configuration.video.bitrate!=video.bitrate{controller.set_cap(configuration.video.bitrate)?;worker.set_rate(controller.bitrate());pacer.set_bitrate(controller.wire_budget())?;}
                     video=configuration.video;
@@ -2219,7 +2220,17 @@ async fn send_monitored(
                 let chunk=crate::subframe::flags(&bytes).context(MediaStage("chunk_header"))?;
                 let (keyframe,ends)=if let Some((_,_,key))=chunk{(key,Vec::new())}else{crate::h264::video_layout(&bytes,payload_limit,video.codec).context(MediaStage("picture_layout"))?};
                 if first_encoded{log::info!(target:crate::diagnostics::TARGET,"video_output chunked={} codec={:?}",chunk.is_some(),video.codec);log::info!(target:crate::diagnostics::TARGET,"first_encoded_frame bytes={} keyframe={keyframe} slice_aligned={}",bytes.len(),!ends.is_empty());first_encoded=false;}
-                if changed && video.codec==crate::config::VideoCodec::Av1 && !keyframe {
+                if video.codec==crate::config::VideoCodec::Av1 && !worker.extra.is_empty() {
+                    if changed { starts=Av1Starts::default(); }
+                    let index=encoded.output_index;
+                    let output=if index==0 { &worker } else if let Some(extra)=worker.extra.get(index-1) {
+                        extra
+                    } else {continue;};
+                    if !starts.allow(index,keyframe,|| {
+                        output.force.store(true,Ordering::Release);
+                        log::info!(target:crate::diagnostics::TARGET,"av1_startup=awaiting_display_key display={} generation={}",index+1,encoded.generation);
+                    }) {continue;}
+                } else if changed && video.codec==crate::config::VideoCodec::Av1 && !keyframe {
                     key_requests.abandon(&mut repair,&mut outbox);
                     need_idr=true;
                     worker.refresh_all();
@@ -2588,6 +2599,116 @@ fn av1_recovery_only_handles_split_framing_errors() {
     assert!(!consecutive.accept(invalid(), true, true).unwrap());
     assert!(consecutive.request_full());
 }
+// A generation is shared, but each encoder has its own queue. A key on one
+// output cannot make a queued delta from another output safe to transmit.
+#[cfg(any(all(windows, feature = "host-capture"), test))]
+#[derive(Default)]
+struct Av1Starts([Option<bool>; 3]);
+#[cfg(any(all(windows, feature = "host-capture"), test))]
+impl Av1Starts {
+    fn allow(&mut self, index: usize, key: bool, request: impl FnOnce()) -> bool {
+        let Some(state) = self.0.get_mut(index) else {
+            return false;
+        };
+        if key {
+            *state = Some(true);
+        } else if state.is_none() {
+            *state = Some(false);
+            request();
+        }
+        *state == Some(true)
+    }
+}
+
+#[test]
+fn av1_each_display_needs_its_own_key_after_rapid_rebuilds() {
+    let mut forced = [0; 3];
+    for primary in [0, 1, 0, 2] {
+        let mut starts = Av1Starts::default();
+        assert!(!starts.allow(3, false, || panic!()));
+        assert!(!starts.allow(usize::MAX, true, || panic!()));
+        assert!(starts.allow(primary, true, || panic!()));
+        for (index, count) in forced.iter_mut().enumerate() {
+            if index != primary {
+                assert!(!starts.allow(index, false, || *count += 1));
+                assert!(!starts.allow(index, false, || panic!()));
+                assert!(starts.allow(primary, false, || panic!()));
+                assert!(starts.allow(index, true, || panic!()));
+                // Includes all remaining subframe chunks after a key prefix.
+                assert!(starts.allow(index, false, || panic!()));
+            }
+        }
+    }
+    assert_eq!(forced, [2, 3, 3]);
+}
+
+// Use the existing feedback cadence without resetting the shared reassembly
+// window. Bound retries when an output disappears or stops producing frames.
+#[derive(Default)]
+struct DisplayRefresh([u8; 3]);
+impl DisplayRefresh {
+    fn pending(&self) -> bool {
+        self.0 != [0; 3]
+    }
+    fn sent(&mut self) {
+        for remaining in &mut self.0 {
+            *remaining = remaining.saturating_sub(1);
+        }
+    }
+    fn observe(&mut self, index: usize, generation: u32, result: &Result<bool>) -> bool {
+        let Some(remaining) = self.0.get_mut(index) else {
+            return false;
+        };
+        match result {
+            Err(error) => {
+                let Some(reason) = error.downcast_ref::<crate::h264::MissingAv1Start>() else {
+                    return false;
+                };
+                if *remaining == 0 {
+                    log::warn!(target:crate::diagnostics::TARGET,"av1_recovery=awaiting_start display={} generation={generation} key={} sequence={}",index+1,reason.key,reason.sequence);
+                    *remaining = 3;
+                }
+                true
+            }
+            Ok(accepted) => {
+                if *accepted && *remaining != 0 {
+                    log::info!(target:crate::diagnostics::TARGET,"av1_recovery=display_ready display={} generation={generation}",index+1);
+                    *remaining = 0;
+                }
+                false
+            }
+        }
+    }
+}
+#[test]
+fn missing_reference_feedback_is_independent_and_bounded() {
+    let mut refresh = DisplayRefresh::default();
+    let missing = Err(anyhow::Error::new(crate::h264::MissingAv1Start {
+        key: false,
+        sequence: false,
+    })
+    .context(crate::h264::InvalidAv1));
+    assert!(refresh.observe(1, 7, &missing));
+    assert!(refresh.observe(2, 7, &missing));
+    assert!(!refresh.observe(0, 7, &Ok(true)));
+    assert!(!refresh.observe(1, 7, &Ok(false)));
+    refresh.sent();
+    assert!(refresh.observe(2, 7, &missing));
+    assert!(!refresh.observe(1, 7, &Ok(true)));
+    assert_eq!(refresh.0, [0, 0, 2]);
+    refresh.sent();
+    assert!(refresh.pending());
+    refresh.sent();
+    assert!(!refresh.pending());
+    assert!(!refresh.observe(
+        0,
+        7,
+        &Err(anyhow!("invalid OBU").context(crate::h264::InvalidAv1))
+    ));
+    assert!(!refresh.observe(3, 7, &missing));
+    assert!(!refresh.pending());
+}
+
 #[derive(Default)]
 struct Av1Recovery {
     waiting: bool,
@@ -3343,6 +3464,7 @@ async fn receive_monitored(
     let mut cadence = AckCadence::default();
     let damage_panel = services.panel.clone().filter(|_| av1);
     let mut recovery = Av1Recovery::default();
+    let mut refresh = DisplayRefresh::default();
     let mut want_idr = false;
     let mut last_request = 0u64;
     let mut last_repair_check = 0u64;
@@ -3357,7 +3479,7 @@ async fn receive_monitored(
             .newest
             .and_then(|_| assembly.repair_wake(last_repair_check, || services.repair_path()));
         let assembly_due = assembly.next_deadline_us();
-        let request_due = (want_idr && assembly.needs_keyframe())
+        let request_due = ((want_idr && assembly.needs_keyframe()) || refresh.pending())
             .then(|| timing.retry_at(last_request, newest_at));
         let next = cadence
             .due()
@@ -3391,7 +3513,7 @@ async fn receive_monitored(
                 missing_count=0;
                 missing=[0;8];
             }
-            let request=want_idr && assembly.needs_keyframe() && (last_request==0 || now>=timing.retry_at(last_request,newest_at));
+            let request=((want_idr && assembly.needs_keyframe()) || refresh.pending()) && (last_request==0 || now>=timing.retry_at(last_request,newest_at));
             let eligible=FlightNacks::eligible(&assembly,&picture,request,ack);
             flight_nacks.wifi=link.wifi(now);
             if !eligible {
@@ -3440,7 +3562,7 @@ async fn receive_monitored(
             if sent && eligible && missing_count>0 {
                 flight_nacks.sent(&missing[..usize::from(missing_count)],start.elapsed().as_micros() as u64);
             }
-            cadence.sent();if request {last_request=now;}
+            cadence.sent();if request {last_request=now;refresh.sent();}
         }
         _=async { if let Some(wake) = scan_wake { wake.notified().await; } },if scan_wake.is_some()=>{
             let now=start.elapsed().as_micros() as u64;
@@ -3531,10 +3653,15 @@ async fn receive_monitored(
                     if let Ok(mut clock)=panel.playout.try_lock() { clock.expedite(header.timestamp_us,std::time::Instant::now()); }
                 }
             }
-            if generation.is_some_and(|previous|previous!=header.generation){sink.configuration_changed();}
+            if generation.is_some_and(|previous|previous!=header.generation){refresh=DisplayRefresh::default();sink.configuration_changed();}
             generation=Some(header.generation);
             let accepted=if recovery.skip(split,header.keyframe){false}else{
-                recovery.accept(sink.frame_timed(&complete.bytes,header.timestamp_us).await,split,header.keyframe).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=video_sink"))?
+                let result=sink.frame_timed(&complete.bytes,header.timestamp_us).await;
+                if av1 && refresh.observe(secondary, header.generation, &result) {
+                    cadence.force(now);
+                    continue;
+                }
+                recovery.accept(result,split,header.keyframe).inspect_err(|_|log::warn!(target:crate::diagnostics::TARGET,"session_error=video_sink"))?
             };
             if first_frame{log::info!(target:crate::diagnostics::TARGET,"first_assembled_frame bytes={} keyframe={} sink_accepted={accepted}",complete.bytes.len(),header.keyframe);first_frame=false;}
             if accepted && header.keyframe{want_idr=false;timing.scan.stalled=None;}
