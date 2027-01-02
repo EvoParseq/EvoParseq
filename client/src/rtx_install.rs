@@ -262,12 +262,29 @@ async fn isolated_sidecar_install() {
         return;
     }
     let profile = PathBuf::from(&source).join(evoparseq_core::signaling::session_id().unwrap());
+    struct Fixture<'a> {
+        profile: &'a Path,
+        sidecar: Option<&'a Path>,
+    }
+    impl Drop for Fixture<'_> {
+        fn drop(&mut self) {
+            if let Some(path) = self.sidecar {
+                let _ = fs::remove_file(path);
+            }
+            let _ = fs::remove_dir_all(self.profile);
+        }
+    }
     fs::create_dir(&profile).unwrap();
+    let mut fixture = Fixture {
+        profile: &profile,
+        sidecar: None,
+    };
     let mut dst = OpenOptions::new()
         .create_new(true)
         .write(true)
         .open(&sidecar)
         .unwrap();
+    fixture.sidecar = Some(&sidecar);
     std::io::copy(
         &mut File::open(PathBuf::from(source).join(name)).unwrap(),
         &mut dst,
@@ -284,10 +301,10 @@ async fn isolated_sidecar_install() {
         .env("EVOPARSEQ_RTX_CHILD", "1")
         .status()
         .unwrap();
-    fs::remove_file(sidecar).unwrap();
     assert!(status.success());
     assert!(component(&profile.join("EvoParseq/NVIDIA"), hash)
         .join(NAMES[2])
         .is_file());
-    fs::remove_dir_all(profile).unwrap();
+    drop(fixture);
+    assert!(!sidecar.exists() && !profile.exists());
 }
