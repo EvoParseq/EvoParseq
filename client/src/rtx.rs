@@ -165,18 +165,17 @@ impl Vsr {
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("VSR surfaces missing"))?;
         let (bars, n) = margins(size, target)?;
-        // Validate the actual output after every resize. With no UAV the
+        // GetDesc reads only resource metadata. Even identical viewports
+        // can refer to different buffers. Without UAV support the
         // SDK demo would copy a temporary output. Use ordinary rendering instead.
-        if self.report.target == [0, 0] {
-            let mut desc = D3D11_TEXTURE2D_DESC::default();
-            back.GetDesc(&mut desc);
-            anyhow::ensure!(
-                (desc.Width, desc.Height) == size
-                    && desc.Format == surfaces.key.2
-                    && desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS.0 as u32 != 0,
-                "Invalid RTX direct output"
-            );
-        }
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        back.GetDesc(&mut desc);
+        anyhow::ensure!(
+            (desc.Width, desc.Height) == size
+                && desc.Format == surfaces.key.2
+                && desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS.0 as u32 != 0,
+            "Invalid RTX direct output"
+        );
         if n > 0 && self.bars.as_ref().is_none_or(|v| v.back != *back) {
             self.bars = Some(Bars::new(context, back)?);
         }
@@ -613,6 +612,11 @@ mod sdk {
                 .is_err());
             vsr.evaluate(&context, &back, (128, 96), [0, 0, 128, 96])
                 .unwrap();
+            // Replacement with unchanged dimensions must still be checked.
+            assert!(vsr
+                .evaluate(&context, &ordinary, (128, 96), [0, 0, 128, 96])
+                .is_err());
+            assert_eq!(vsr.report.evaluated, 1);
             vsr.evaluate(&context, &back, (128, 96), [0, 2, 128, 94])
                 .unwrap();
             assert!(vsr.bars.is_some());
