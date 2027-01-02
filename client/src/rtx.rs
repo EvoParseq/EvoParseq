@@ -127,9 +127,6 @@ impl Vsr {
     }
     // No RTV or backbuffer reference may survive ResizeBuffers.
     pub fn release_output(&mut self) {
-        if self.bars.is_none() && self.report.target == [0, 0] {
-            return;
-        }
         self.bars = None;
         self.report = RtxReport {
             quality: self.quality,
@@ -607,6 +604,13 @@ mod sdk {
             assert!(vsr.clock.as_ref().unwrap().discarding_sample());
             assert_eq!(vsr.report.samples, 0);
             assert_eq!(vsr.report.state, "Ready");
+            // Even a second reset without a viewport must retire pending work.
+            let clock = vsr.clock.as_mut().unwrap();
+            *clock = timing::Clock::new(&device).unwrap();
+            assert!(clock.begin(&context, &mut vsr.report));
+            clock.end(&context);
+            vsr.release_output();
+            assert!(vsr.clock.as_ref().unwrap().discarding_sample());
         }
     }
     #[cfg(test)]
