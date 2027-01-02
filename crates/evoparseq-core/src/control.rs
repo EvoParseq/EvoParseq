@@ -437,6 +437,20 @@ pub struct CaptureHealth {
     pub stage: CaptureStage,
     pub timeouts: u32,
 }
+/// Compact acknowledgement inside the existing bounded host report.
+/// Requested size, applied size (zero means unavailable), pending, rejected.
+#[derive(Default, Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct CompanionMode(pub u32, pub u32, pub bool, pub bool);
+impl From<VideoStatus> for CompanionMode {
+    fn from(s: VideoStatus) -> Self {
+        Self(
+            s.requested.map_or(0, LiveVideo::packed_size),
+            s.applied.map_or(0, LiveVideo::packed_size),
+            s.pending,
+            s.rejected,
+        )
+    }
+}
 #[derive(Default, Debug, Clone, Serialize, Deserialize)]
 pub struct Stats {
     #[serde(skip)]
@@ -464,7 +478,7 @@ pub struct Stats {
     pub video: Option<VideoStatus>,
     // Presence advertises support for independently sized companion streams.
     #[serde(default, rename = "sz", skip_serializing_if = "Option::is_none")]
-    pub companion_sizes: Option<[u32; 2]>,
+    pub companion_sizes: Option<[CompanionMode; 2]>,
     #[serde(default)]
     #[serde(rename = "g")]
     pub encoder: Option<u64>,
@@ -1198,6 +1212,7 @@ mod tests {
             slice_rows: 270,
         };
         let report = Stats {
+            companion_sizes: None,
             fixed_fps: Some(true),
             pad_protocol: None,
             motors: None,
@@ -1261,6 +1276,13 @@ mod tests {
         assert_eq!(measured.pad_protocol, Some(true));
         assert_eq!(measured.motors, worst.motors);
         assert_eq!(measured.permissions, worst.permissions);
+        let mut group = worst.clone();
+        group.companion_sizes = Some([CompanionMode::from(report.video.unwrap()); 2]);
+        let packed = status_bytes(&group).unwrap();
+        assert!(packed.len() <= 544);
+        let decoded: Stats = serde_json::from_slice(&packed).unwrap();
+        assert_eq!(decoded.companion_sizes.unwrap()[1].1, live.packed_size());
+        assert_eq!(decoded.motors, group.motors);
         worst.motors = Some([0; 4]);
         let stop: Stats = serde_json::from_slice(&status_bytes(&worst).unwrap()).unwrap();
         assert_eq!(stop.motors, Some([0; 4]));

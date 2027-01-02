@@ -284,7 +284,7 @@ pub async fn controls(conn: &DTLSConn, panel: Option<Arc<Panel>>) -> Result<()> 
                 s.requested == Some(wanted) && (s.applied.is_some() || s.rejected)
             }) && remote.is_none_or(|actual| {
                 sizes[..count - 1].iter().enumerate().all(|(i, &size)| {
-                    actual[i]
+                    actual[i].0
                         == if size == 0 {
                             wanted.packed_size()
                         } else {
@@ -725,8 +725,8 @@ impl Host {
                         worker
                             .extra
                             .get(i)
-                            .and_then(|child| child.configuration.status().requested)
-                            .map_or(0, crate::control::LiveVideo::packed_size)
+                            .map(|child| child.configuration.status().into())
+                            .unwrap_or_default()
                     })
                 }),
                 encoder: *worker.meters.active_gpu.lock().unwrap(),
@@ -1116,6 +1116,39 @@ mod tests {
         assert!(worker.meters.fixed_fps.load(Ordering::Acquire));
         host.apply(&worker, 3, &state.encode(), &tx)?;
         assert!(!worker.meters.fixed_fps.load(Ordering::Acquire));
+        Ok(())
+    }
+    #[test]
+    fn group_updates_preserve_other_outputs_and_reject_malformed_sizes() -> Result<()> {
+        let mut host = Host::default();
+        let open = || Worker::spawn(|| -> Result<NoFrames> { anyhow::bail!("synthetic") });
+        let mut worker = open();
+        worker.extra.extend([open(), open()]);
+        let (tx, _) = tokio::sync::mpsc::channel(1);
+        let first = crate::control::LiveVideo {
+            video: Default::default(),
+            slice_rows: 0,
+        };
+        let size = (1280 << 16) | 720;
+        let (mut packet, _) = configuration_packet(first, [size, 0])?;
+        host.apply(&worker, 1, &packet, &tx)?;
+        assert_eq!(worker.configuration.status().requested, Some(first));
+        let status = worker.extra[0].configuration.status();
+        let ack = crate::control::CompanionMode::from(status);
+        assert_eq!(ack.0, size);
+        assert!(ack.2);
+        assert_eq!(
+            worker.extra[1].configuration.status().requested,
+            Some(first)
+        );
+        packet[31] = 1;
+        assert!(host.apply(&worker, 2, &packet, &tx).is_err());
+        assert_eq!(worker.extra[0].configuration.status(), status);
+        host.apply(&worker, 3, &first.encode()?, &tx)?;
+        assert_eq!(
+            worker.extra[0].configuration.status().requested,
+            Some(first)
+        );
         Ok(())
     }
     #[test]

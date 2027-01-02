@@ -1382,7 +1382,17 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
 
             let waiting =
                 status.is_some_and(|s| s.pending || s.requested != *panel.video.lock().unwrap());
-            let mode_label = crate::presentation::mode_label(stats.as_ref(), waiting);
+            let companions = stats.as_ref().and_then(|s| s.companion_sizes);
+            let count = if companions.is_some() {
+                panel.active_display_count()
+            } else {
+                1
+            };
+            let index = app.live_video.selected_display.min(count - 1);
+            let mode_label = match (index, companions) {
+                (1..=2, Some(modes)) => desktop::companion_label(modes[index - 1]),
+                _ => crate::presentation::mode_label(stats.as_ref(), waiting),
+            };
             let permissions = stats.as_ref().map_or([false; 3], |s| s.permissions);
             let input = desktop::INPUTS
                 .iter()
@@ -1477,17 +1487,7 @@ fn flyout(app: &App, p: Palette) -> Element<'_, Message> {
                                 video_settings(
                                     &app.live_video,
                                     app.live_slice_rows,
-                                    (
-                                        if stats
-                                            .as_ref()
-                                            .is_some_and(|s| s.companion_sizes.is_some())
-                                        {
-                                            panel.active_display_count()
-                                        } else {
-                                            1
-                                        },
-                                        Message::LiveDisplay
-                                    ),
+                                    (count, Message::LiveDisplay),
                                     [
                                         Message::LiveResolution,
                                         Message::LiveFps,

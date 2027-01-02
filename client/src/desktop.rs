@@ -161,6 +161,39 @@ fn independent_monitor_modes_follow_only_the_selected_output() -> Result<()> {
     assert!(book.validate().is_err());
     Ok(())
 }
+pub fn companion_label(mode: evoparseq_core::control::CompanionMode) -> String {
+    let evoparseq_core::control::CompanionMode(_, applied, pending, rejected) = mode;
+    let size = if applied == 0 {
+        "N/A".into()
+    } else {
+        format!("{} × {}", applied >> 16, applied & 65535)
+    };
+    let suffix = if rejected {
+        " · Rejected"
+    } else if pending {
+        " · Switching…"
+    } else {
+        ""
+    };
+    format!("Host mode · {size}{suffix}")
+}
+#[test]
+fn secondary_status_reports_only_confirmed_dimensions() {
+    use evoparseq_core::control::CompanionMode;
+    let applied = (1920 << 16) | 1080;
+    assert_eq!(
+        companion_label(CompanionMode(applied, 0, true, false)),
+        "Host mode · N/A · Switching…"
+    );
+    assert_eq!(
+        companion_label(CompanionMode(0, applied, false, true)),
+        "Host mode · 1920 × 1080 · Rejected"
+    );
+    assert_eq!(
+        companion_label(CompanionMode(applied, applied, false, false)),
+        "Host mode · 1920 × 1080"
+    );
+}
 pub const FOLLOW: &str = "Follow monitor";
 pub const MIRROR: &str = "Match display 1";
 pub const RESOLUTIONS: [&str; 5] = [
