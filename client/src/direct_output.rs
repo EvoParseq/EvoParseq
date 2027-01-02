@@ -401,6 +401,17 @@ pub(crate) fn record_present(s: &mut crate::video_output::Snapshot, shown: bool,
         return;
     }
     s.frames_presented += 1;
+    if s.vrr == crate::video_output::Vrr::SystemManaged {
+        let now = std::time::Instant::now();
+        if let Some(previous) = s.last_direct_submit.replace(now) {
+            let interval = now.duration_since(previous);
+            s.record_present_gap(
+                interval,
+                interval >= std::time::Duration::from_millis(25)
+                    && evoparseq_core::diagnostics::active_relay_refreshes() > 0,
+            );
+        }
+    }
     let label = if ten {
         "Active · P010"
     } else {
@@ -411,6 +422,21 @@ pub(crate) fn record_present(s: &mut crate::video_output::Snapshot, shown: bool,
     if s.zero_copy_status.as_deref() != Some(label) {
         s.zero_copy_status = Some(label.into());
     }
+}
+
+#[test]
+fn original_surfaces_measure_only_successful_submissions() {
+    let mut s = crate::video_output::Snapshot {
+        vrr: crate::video_output::Vrr::SystemManaged,
+        ..Default::default()
+    };
+    record_present(&mut s, true, false);
+    let first = s.last_direct_submit;
+    record_present(&mut s, false, false);
+    assert_eq!(s.last_direct_submit, first);
+    record_present(&mut s, true, true);
+    assert_eq!(s.local_timing.present_interval.count, 1);
+    assert_eq!(s.vrr.label(), "System managed");
 }
 
 #[test]

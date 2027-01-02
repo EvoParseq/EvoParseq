@@ -225,11 +225,45 @@ impl OutputTiming {
         }
     }
 }
+// Offline only. Keep the 60 Hz and throughput benchmarks independent
+// of the more intrusive per-stage timestamps.
+#[derive(Default)]
+struct Probe {
+    window: Option<serde_json::Value>,
+    stages: Option<Vec<Vec<f64>>>,
+}
+impl Probe {
+    fn summary(&self) -> Option<serde_json::Value> {
+        let rows = self.stages.as_ref()?;
+        let mut report = serde_json::json!({});
+        for (index, label) in STAGES.iter().enumerate() {
+            report[*label] =
+                super::movie::distribution(rows.iter().map(|row| row[index]).collect());
+        }
+        Some(report)
+    }
+}
+#[test]
+fn stage_summary_keeps_columns_and_reports_unavailable_samples() {
+    let mut probe = Probe::default();
+    assert!(probe.summary().is_none());
+    probe.stages = Some(vec![]);
+    assert!(probe.summary().unwrap()["motion"].is_null());
+    probe.stages = Some(vec![
+        (0..STAGES.len()).map(|i| i as f64).collect(),
+        vec![20.; STAGES.len()],
+    ]);
+    let report = probe.summary().unwrap();
+    assert_eq!(report["motion"]["p50_us"], 6.0);
+    assert_eq!(report["predict"]["p50_us"], 7.0);
+    assert_eq!(report["inverse"]["p95_us"], 20.0);
+    assert_eq!(report["display"]["samples"], 2);
+}
 struct Timing {
     conversion: Option<OutputTiming>,
     spans: [Span; 2],
     tail: Tail,
-    probe: Option<Option<serde_json::Value>>,
+    probe: Option<Box<Probe>>,
     clock: ID3D11Query,
     stamps: Vec<ID3D11Query>,
     pending: Option<usize>,
@@ -298,7 +332,11 @@ impl Timing {
             return false;
         }
         self.pending = Some(slot);
-        self.next = now + Duration::from_secs(1);
+        self.next = if self.probe.as_ref().is_some_and(|p| p.stages.is_some()) {
+            now
+        } else {
+            now + Duration::from_secs(1)
+        };
         self.key = key;
         self.picture_cleared = picture_cleared;
         self.output = output;
@@ -312,13 +350,13 @@ impl Timing {
     fn observe(&mut self, total: Option<f64>) {
         if let Some(report) = self.tail.push(total) {
             if let Some(latest) = &mut self.probe {
-                *latest = Some(report)
+                latest.window = Some(report)
             } else {
                 crate::event_log::record("INFO", "evohevc_reconstruction_window", report);
             }
         }
     }
-    fn log(&self, ctx: &ID3D11DeviceContext) -> Option<f64> {
+    fn log(&mut self, ctx: &ID3D11DeviceContext) -> Option<f64> {
         let mut clock = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
         let mut ticks = [0u64; STAGES.len() + 1];
         // SAFETY: only timestamp metadata, after the corresponding DXGI
@@ -349,6 +387,12 @@ impl Timing {
         }
         if let Some(us) = intervals(&ticks, clock.Frequency) {
             let us_total = us.iter().sum::<f64>();
+            if let Some(rows) = self.probe.as_mut().and_then(|p| p.stages.as_mut()) {
+                if !self.key && self.output {
+                    rows.push(us);
+                }
+                return Some(us_total);
+            }
             let reconstruction_us = us[..STAGES.len() - 1].iter().sum::<f64>();
             let mut fields = serde_json::json!({"reconstruction_us":reconstruction_us,"idr":self.key,"output":self.output,"total_us":us_total,"queue_waits":self.waits,"picture_cleared":self.picture_cleared});
             for (name, t) in STAGES.iter().zip(&us) {
@@ -536,6 +580,7 @@ fn packed_filter_grid_and_indirect_lists_fit_every_profile() {
             assert!(records <= capacity && records * rows <= 65535);
         }
         assert!(6 * rows * cols <= 65535);
+        let ctus = rows * cols;
         let packed = width + width / 2;
         let mut total = 0;
         for (sx, sy) in [(8, 4), (4, 8)] {
@@ -543,6 +588,7 @@ fn packed_filter_grid_and_indirect_lists_fit_every_profile() {
             let h = rows * 32;
             total += packed / (8 * sx) * h.div_ceil(8 * sy);
             let mut visits = [0u32; 3];
+            let mut covered = vec![0u64; ctus as usize];
             for gy in 0..h.div_ceil(8 * sy) * 8 {
                 for gx in 0..packed / sx {
                     let x = gx * sx;
@@ -558,10 +604,24 @@ fn packed_filter_grid_and_indirect_lists_fit_every_profile() {
                         2
                     };
                     visits[plane] += 1;
+                    // The packed grid places U above V to the right of Y.
+                    // Each CTU must receive 32 Y, 8 U and 8 V edge segments.
+                    let (px, py, side, offset) = match plane {
+                        0 => (x, y, 32, 0),
+                        1 => (x - width, y, 16, 32),
+                        _ => (x - width, y - h / 2, 16, 40),
+                    };
+                    let ctu = (py / side) * cols + px / side;
+                    let segment = offset + (py % side / sy) * (side / sx) + px % side / sx;
+                    let mask = 1u64 << segment;
+                    let seen = &mut covered[ctu as usize];
+                    assert_eq!(*seen & mask, 0);
+                    *seen |= mask;
                 }
             }
             let y = width * h / (sx * sy);
             assert_eq!(visits, [y, y / 4, y / 4]);
+            assert!(covered.iter().all(|&bits| bits == (1u64 << 48) - 1));
         }
         if width == 1920 {
             assert_eq!(total, 3060);
@@ -837,6 +897,13 @@ fn sequence_after(last: Option<u32>, idr: bool) -> Result<u32> {
     Ok(last.context("EvoHEVC needs an IDR")? % 256 + 1)
 }
 
+// Same layout as the original allocation. The WARP regression checks
+// the shader offsets against this exact capacity for every supported size.
+pub(super) fn job_words(columns: u32, rows: u32) -> u32 {
+    let chunks = (96 * columns).div_ceil(64);
+    256 + rows * ((3 + 192 + 32 + 16 + 6) * columns + 4 * chunks)
+}
+
 impl Decoder {
     pub(crate) fn new(
         device: &ID3D11Device,
@@ -1012,11 +1079,10 @@ impl Decoder {
             )?;
         }
         let columns = width / 32;
-        let chunks = (96 * columns).div_ceil(64);
         let view = |n| gpu.view(&gpu.buffer(n, None)?).map(Some);
         let ([picture, prior], reference_bits) = references(device, pixels * 3 / 2, required_bits)?;
         let views = [
-            view(256 + rows * ((3 + 192 + 32 + 16 + 6) * columns + 4 * chunks))?,
+            view(job_words(columns, rows))?,
             Some(picture),
             view(257)?,
             Some(prior),
@@ -1042,21 +1108,30 @@ impl Decoder {
             sequence: None,
         })
     }
-    pub(super) fn measure_probe(&mut self) -> Result<()> {
+    pub(super) fn measure_probe(&mut self, stages: bool) -> Result<()> {
         let mut timer = Timing::new(&self.gpu)?;
-        timer.probe = Some(None);
+        timer.probe = Some(Box::new(Probe {
+            window: None,
+            stages: stages.then(Vec::new),
+        }));
         self.timing = Some(timer);
         Ok(())
     }
     pub(super) fn probe_window(&mut self) -> Option<serde_json::Value> {
-        self.timing.as_mut()?.probe.as_mut()?.take()
+        self.timing.as_mut()?.probe.as_mut()?.window.take()
     }
-    pub(super) fn finish_probe(self) -> Result<()> {
+    pub(super) fn finish_probe(mut self) -> Result<Option<serde_json::Value>> {
         // Consume the decoder so these auto-reset events cannot be reused.
         for slot in &self.done {
             slot.acquire()?;
         }
-        Ok(())
+        if let Some(timer) = &mut self.timing {
+            if timer.pending.is_some() && timer.probe.as_ref().is_some_and(|p| p.stages.is_some()) {
+                timer.log(&self.gpu.ctx);
+            }
+            return Ok(timer.probe.as_ref().and_then(|p| p.summary()));
+        }
+        Ok(None)
     }
     pub(crate) fn enable_timing(&mut self) {
         if cfg!(test) || crate::event_log::enabled() {

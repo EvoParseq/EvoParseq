@@ -260,8 +260,86 @@ pub struct ComputeSkips {
     pub conversion_error: u64,
 }
 
+/// Presentation policy for this output. No backend here proves panel activation.
+#[cfg(evoparseq_product)]
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Vrr {
+    #[default]
+    Off,
+    Dxgi,
+    Unavailable,
+    SystemManaged,
+    CompositorManaged,
+}
+
+#[cfg(evoparseq_product)]
+impl Vrr {
+    pub fn windows(requested: bool, original: bool, tearing: bool) -> Self {
+        match (requested, original, tearing) {
+            (false, _, _) => Self::Off,
+            (true, true, _) => Self::SystemManaged,
+            (true, false, true) => Self::Dxgi,
+            (true, false, false) => Self::Unavailable,
+        }
+    }
+
+    pub fn wayland(requested: bool) -> Self {
+        if requested {
+            Self::CompositorManaged
+        } else {
+            Self::Off
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Dxgi => "Enabled · unverified",
+            Self::Unavailable => "Unavailable",
+            Self::SystemManaged => "System managed",
+            Self::CompositorManaged => "Compositor managed",
+        }
+    }
+}
+
+/// Exact nearest ranks for 120 successful submission intervals. Only the
+/// largest seven durations are needed (ranks 114 and 119 in ascending order).
+#[cfg(evoparseq_product)]
+#[derive(Clone, Default)]
+pub struct SubmissionTail {
+    largest: [u32; 7],
+    count: u8,
+    pub last_us: Option<[u32; 2]>,
+}
+
+#[cfg(evoparseq_product)]
+impl SubmissionTail {
+    fn record(&mut self, interval: Duration) {
+        let us = interval.as_micros().min(u32::MAX as u128) as u32;
+        if us > self.largest[0] {
+            self.largest[0] = us;
+            self.largest.sort_unstable();
+        }
+        self.count += 1;
+        if self.count == 120 {
+            self.last_us = Some([self.largest[0], self.largest[5]]);
+            self.largest.fill(0);
+            self.count = 0;
+        }
+    }
+}
+
 #[derive(Clone, Default, Serialize)]
 pub struct Snapshot {
+    #[cfg(evoparseq_product)]
+    pub vrr: Vrr,
+    #[cfg(evoparseq_product)]
+    #[serde(skip)]
+    pub submission_tail: SubmissionTail,
+    #[cfg(all(windows, evoparseq_product))]
+    #[serde(skip)]
+    pub last_direct_submit: Option<Instant>,
     pub compute_skips: ComputeSkips,
     pub post_cabac_presents: u64,
     pub present_gaps_25ms: u64,
@@ -351,7 +429,20 @@ pub struct GapSample {
     pub audio_wait_total: u64,
 }
 impl Snapshot {
+    #[cfg(evoparseq_product)]
+    pub fn reject_dxgi_tearing(&mut self) {
+        if self.vrr == Vrr::Dxgi {
+            self.vrr = Vrr::Unavailable;
+            // Do not mix samples from two different presentation policies.
+            self.submission_tail = SubmissionTail::default();
+        }
+    }
+
     pub fn record_present_gap(&mut self, interval: Duration, refreshing: bool) {
+        #[cfg(evoparseq_product)]
+        if self.vrr != Vrr::Off {
+            self.submission_tail.record(interval);
+        }
         self.local_timing.present_interval.record(interval);
         if interval >= Duration::from_millis(25) {
             self.present_gaps_25ms += 1;
@@ -387,6 +478,71 @@ impl Snapshot {
             _ => "Not reported",
         }
     }
+}
+#[cfg(evoparseq_product)]
+#[test]
+fn rejected_tearing_only_changes_the_dxgi_path() {
+    for (before, after) in [
+        (Vrr::Off, Vrr::Off),
+        (Vrr::Dxgi, Vrr::Unavailable),
+        (Vrr::Unavailable, Vrr::Unavailable),
+        (Vrr::SystemManaged, Vrr::SystemManaged),
+        (Vrr::CompositorManaged, Vrr::CompositorManaged),
+    ] {
+        let mut s = Snapshot {
+            vrr: before,
+            ..Default::default()
+        };
+        s.record_present_gap(Duration::from_millis(12), false);
+        let count = s.submission_tail.count;
+        s.reject_dxgi_tearing();
+        assert_eq!(s.vrr, after);
+        assert_eq!(
+            s.submission_tail.count,
+            if before == Vrr::Dxgi { 0 } else { count }
+        );
+    }
+}
+
+#[cfg(evoparseq_product)]
+#[test]
+fn vrr_reports_only_the_actual_submission_path() {
+    for original in [true, false] {
+        for tearing in [true, false] {
+            assert_eq!(Vrr::windows(false, original, tearing).label(), "Off");
+        }
+        assert_eq!(Vrr::windows(true, true, original).label(), "System managed");
+    }
+    assert_eq!(
+        Vrr::windows(true, false, true).label(),
+        "Enabled · unverified"
+    );
+    assert_eq!(Vrr::windows(true, false, false).label(), "Unavailable");
+    assert_eq!(Vrr::wayland(false), Vrr::Off);
+    assert_eq!(Vrr::wayland(true).label(), "Compositor managed");
+}
+
+#[cfg(evoparseq_product)]
+#[test]
+fn submission_percentiles_are_per_output_and_per_window() {
+    let mut a = Snapshot::default();
+    let mut b = Snapshot {
+        vrr: Vrr::CompositorManaged,
+        ..Default::default()
+    };
+    for i in 1..=120 {
+        a.record_present_gap(Duration::from_secs(1), false);
+        b.record_present_gap(Duration::from_micros(i * 100), false);
+    }
+    assert_eq!(a.submission_tail.count, 0);
+    assert_eq!(b.submission_tail.last_us, Some([11400, 11900]));
+    for _ in 0..119 {
+        b.record_present_gap(Duration::from_millis(16), false);
+    }
+    assert_eq!(b.submission_tail.last_us, Some([11400, 11900]));
+    b.record_present_gap(Duration::from_millis(90), false);
+    assert_eq!(b.submission_tail.last_us, Some([16000; 2]));
+    assert_eq!(b.present_gaps_25ms, 1);
 }
 
 pub struct Frame {

@@ -19,6 +19,9 @@ use wayland_client::{
 };
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 use wayland_protocols::wp::{
+    content_type::v1::client::{
+        wp_content_type_manager_v1 as content_manager, wp_content_type_v1 as content,
+    },
     idle_inhibit::zv1::client::{
         zwp_idle_inhibit_manager_v1 as idle_manager, zwp_idle_inhibitor_v1 as inhibitor,
     },
@@ -101,6 +104,7 @@ pub struct Native {
     shortcuts: Option<crate::wayland_keys::Shortcuts>,
     queue: EventQueue<State>,
     presentation: Option<wp_presentation::WpPresentation>,
+    game_hint: Option<content::WpContentTypeV1>,
     idle: Option<idle_manager::ZwpIdleInhibitManagerV1>,
     inhibitor: Option<inhibitor::ZwpIdleInhibitorV1>,
     state: State,
@@ -443,6 +447,22 @@ impl Native {
             Some(viewport)
         });
         let presentation = globals.bind(q, 1..=1, ()).ok();
+        // The compositor owns adaptive sync. Mark only our video surface as
+        // latency-sensitive, never the Iced parent or its controls. This also
+        // covers direct DMA-BUF commits without changing the swapchain.
+        let game_hint = if window.vrr {
+            globals
+                .bind::<content_manager::WpContentTypeManagerV1, _, _>(q, 1..=1, ())
+                .ok()
+                .map(|manager| {
+                    let hint = manager.get_surface_content_type(&surface, q, ());
+                    manager.destroy();
+                    hint.set_content_type(content::Type::Game);
+                    hint
+                })
+        } else {
+            None
+        };
         let idle = globals.bind(q, 1..=1, ()).ok();
         let mut state = State {
             cursor: pointer::Cursor::new(
@@ -491,6 +511,7 @@ impl Native {
         Ok(Self {
             original: None,
             presentation,
+            game_hint,
             idle,
             inhibitor: None,
             shortcuts,
@@ -534,6 +555,7 @@ impl Native {
         let window_peak = std::mem::take(&mut self.state.feedback.window_peak_ns);
         let f = &self.state.feedback;
         serde_json::json!({"idle_supported":self.idle.is_some(),"idle_requested":self.inhibitor.is_some(),
+        "game_hint_sent":self.game_hint.is_some(),"fullscreen_requested":self.fullscreen,
         "feedback":self.presentation.as_ref().map(|_|serde_json::json!({
            "slow_trigger_only":{"rendered":f.outcomes[4].report(),"render_pending":f.outcomes[5].report(),"decode_pending":f.outcomes[6].report(),"unmeasured":f.outcomes[7].report()},
            "untraced":f.outcomes[8].report(),
@@ -741,6 +763,9 @@ impl Drop for Native {
         if let Some(p) = self.presentation.take() {
             p.destroy();
         }
+        if let Some(hint) = self.game_hint.take() {
+            hint.destroy();
+        }
         if let Some(child) = self.child.take() {
             self.shortcuts.take();
             if let Some(lock) = self.state.lock.take() {
@@ -803,6 +828,8 @@ macro_rules! events {
 delegate_noop!(State:ignore idle_manager::ZwpIdleInhibitManagerV1);
 delegate_noop!(State:ignore inhibitor::ZwpIdleInhibitorV1);
 delegate_noop!(State:ignore wp_presentation::WpPresentation);
+delegate_noop!(State:ignore content_manager::WpContentTypeManagerV1);
+delegate_noop!(State:ignore content::WpContentTypeV1);
 impl Dispatch<feedback::WpPresentationFeedback, u64> for State {
     fn event(
         s: &mut Self,
@@ -1305,12 +1332,15 @@ mod tests {
 fn isolated_linux_wayland_session() {
     let window = Arc::new(Window::new(Default::default()));
     let mut native = Native::new(window.clone(), (1920, 1080), None).unwrap();
+    assert!(native.game_hint.is_none());
     native.dispatch().unwrap();
     assert!(native.size.0 > 0 && native.size.1 > 0);
     assert!(native.handles.display_handle().is_ok());
     assert!(native.handles.window_handle().is_ok());
     {
-        let session = Arc::new(Window::new(Default::default()));
+        let mut session = Window::new(Default::default());
+        session.vrr = true;
+        let session = Arc::new(session);
         session.layout.lock().unwrap().arrange(false, false, false);
         session.attach(native.handles.as_ref());
         let mut video = Native::new(
@@ -1320,6 +1350,7 @@ fn isolated_linux_wayland_session() {
         )
         .unwrap();
         assert!(video.child.is_some() && video.top.is_none());
+        assert_eq!(video.sample()["game_hint_sent"], video.game_hint.is_some());
         video.dispatch().unwrap();
         assert_eq!(video.size, (1280, 720));
         assert!(video.viewport.is_some());

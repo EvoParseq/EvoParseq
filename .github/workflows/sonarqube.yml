@@ -2,9 +2,8 @@ name: SonarQube Analysis
 
 on:
   push:
-    branches:
-      - '**'
-      - '!legacy'
+    # Keep both PR target baselines current. Feature branches use pull_request only.
+    branches: [main, dev]
 
   pull_request:
     branches:

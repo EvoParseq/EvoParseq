@@ -104,10 +104,12 @@ pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Re
             json!({"error":"expected intel-ref16, intel-ref32, amd-ref16 or amd-ref32 for replay"})
         );
     })?;
+    let stages = matches!(target, "intel-stages" | "amd-stages");
     let v = match target {
         "intel-window" | "intel-max" | "intel-60" | "intel" | "intel-live" | "intel-cpu"
-        | "intel-hybrid" => INTEL,
-        "amd-window" | "amd-max" | "amd-60" | "amd" | "amd-live" | "amd-cpu" | "amd-hybrid" => AMD,
+        | "intel-hybrid" | "intel-stages" => INTEL,
+        "amd-window" | "amd-max" | "amd-60" | "amd" | "amd-live" | "amd-cpu" | "amd-hybrid"
+        | "amd-stages" => AMD,
         _ => anyhow::bail!("choose intel or amd"),
     };
     let adapter = crate::gpu_windows::enumerate()?
@@ -124,8 +126,8 @@ pub(super) fn run(log: &mut dyn Write, target: &str, input: &mut dyn Read) -> Re
     if matches!(target, "amd-cpu" | "intel-cpu") {
         return super::cpu_probe::run(&gpu, input, log);
     }
-    if matches!(target, "amd-60" | "intel-60" | "amd-max" | "intel-max") {
-        return benchmark(&gpu, input, log, target.ends_with("-60"));
+    if stages || matches!(target, "amd-60" | "intel-60" | "amd-max" | "intel-max") {
+        return benchmark(&gpu, input, log, stages || target.ends_with("-60"), stages);
     }
     let mut usage = evoparseq_core::load_windows::Sampler::new();
     replay_output(
@@ -176,13 +178,19 @@ fn output_texture(gpu: &Gpu, w: u32, h: u32) -> Result<ID3D11Texture2D> {
 }
 // Diagnostic playback only. No verification pass, readback, network or Present.
 // Use absolute deadlines, keeping the live decoder's existing two-slot bound.
-fn benchmark(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write, paced: bool) -> Result<()> {
+fn benchmark(
+    gpu: &Gpu,
+    input: &mut dyn Read,
+    log: &mut dyn Write,
+    paced: bool,
+    stages: bool,
+) -> Result<()> {
     use std::time::{Duration, Instant};
     let (w, h, profile) = size(input)?;
     ensure!(profile == b'5', "benchmark needs EVH5");
     let mut decoder = super::Decoder::create(&gpu.device, &gpu.ctx, w, h, None)?;
     let texture = output_texture(gpu, w, h)?;
-    decoder.measure_probe()?;
+    decoder.measure_probe(stages)?;
     let mut buf = vec![0u32; 5 + crate::video_output::MAX_BYTES / 4];
     let mut frames = 0usize;
     let mut load = evoparseq_core::load_windows::Sampler::new();
@@ -206,12 +214,12 @@ fn benchmark(gpu: &Gpu, input: &mut dyn Read, log: &mut dyn Write, paced: bool) 
     }
     ensure!(frames > 0, "empty replay");
     let reference_bits = decoder.reference_bits;
-    decoder.finish_probe()?;
+    let stage_times = decoder.finish_probe()?;
     let elapsed = start.elapsed().as_secs_f64();
     writeln!(
         log,
         "{}",
-        json!({"offline_process_load":load.sample(),"frames":frames,"reference_bits":reference_bits,"target_fps":paced.then_some(60),"completed_fps":frames as f64/elapsed,"elapsed_s":elapsed,"presented":false,"verified":false})
+        json!({"offline_process_load":load.sample(),"frames":frames,"reference_bits":reference_bits,"target_fps":paced.then_some(60),"completed_fps":frames as f64/elapsed,"elapsed_s":elapsed,"presented":false,"verified":false,"p_stage_timings":stage_times})
     )?;
     Ok(())
 }
@@ -454,6 +462,50 @@ mod tests {
     }
 
     #[test]
+    fn sao_matches_scalar_at_frame_and_tile_boundaries() -> Result<()> {
+        let gpu = Gpu::new(
+            None,
+            windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
+        )?;
+        let passes = [
+            gpu.compile(s!("movieClassify"))?,
+            gpu.compile(s!("movieApply"))?,
+        ];
+        let input: [u32; 1024] =
+            std::array::from_fn(|i| ((i * 197 + i / 32 * 23 + i * i) % 256) as u32);
+        let mut jobs = [0u32; 512];
+        // Last six records are the SAO list. Dispatch just the chosen luma tile.
+        let sao = super::super::live::job_words(1, 1) as usize - 6;
+        for (kind, dx) in [(34u32, 0isize), (35, 1), (36, -1)] {
+            for tile in 0..4 {
+                jobs[256] = (kind << 16) | 0xfa31;
+                jobs[sao] = tile;
+                let [out] = run_fixture(&gpu, [&passes], &jobs, &input, 1, [32, 32], None)?;
+                let mut expected = input;
+                for (idx, pixel) in expected.iter_mut().enumerate() {
+                    let (x, y) = (idx % 32, idx / 32);
+                    if (x / 16 + 2 * (y / 16)) as u32 != tile
+                        || y == 0
+                        || y == 31
+                        || (dx != 0 && (x == 0 || x == 31))
+                    {
+                        continue;
+                    }
+                    let step = (32 + dx) as usize;
+                    let value = input[idx] as i32;
+                    let class = (value - input[idx - step] as i32).signum()
+                        + (value - input[idx + step] as i32).signum();
+                    let delta = [1, 3, 0, -2, -7][(class + 2) as usize];
+                    *pixel = (value + delta).clamp(0, 255) as u32;
+                }
+                assert_ne!(expected, input);
+                assert_eq!(out, expected, "mode {kind}, tile {tile}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn horizontal_sao_reuses_sign_across_peaks_flats_and_row_edges() -> Result<()> {
         let gpu = Gpu::new(
             None,
@@ -524,6 +576,79 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn warp_job_layout_matches_allocation_and_each_list_capacity() -> Result<()> {
+        let gpu = Gpu::new(
+            None,
+            windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
+        )?;
+        let shader = gpu.compile(s!("jobLayoutTest"))?;
+        let kernels = [shader];
+        for (w, h) in [
+            (32, 32),
+            (256, 128),
+            (512, 288),
+            (1024, 576),
+            (1280, 720),
+            (1920, 1080),
+        ] {
+            let [out] = run_fixture(&gpu, [&kernels], &[0; 512], &[0; 3], 1, [w, h], None)?;
+            let [fraction, sao, end] = out;
+            let rows = h.div_ceil(32);
+            let ctus = (w / 32) * rows;
+            assert_eq!(fraction + 16 * ctus, sao);
+            assert_eq!(sao + 6 * ctus, end);
+            assert_eq!(end, super::super::live::job_words(w / 32, rows));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fractional_motion_matches_scalar_at_edges_and_inside() -> Result<()> {
+        let gpu = Gpu::new(
+            None,
+            windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP,
+        )?;
+        let kernels = [
+            gpu.compile(s!("scalarHaloTest"))?,
+            gpu.compile(s!("fractionalMotion"))?,
+        ];
+        let prior: [u32; 1536] =
+            std::array::from_fn(|i| ((i * 97 + i / 16 * 37 + i * i) % 256) as u32);
+        let input = [32771; 1536];
+        let mut jobs = [0u32; 512];
+        // One 32x32 CTU. Use both signed motion and chroma-only phases.
+        let vectors = 256 + 3 + 192 + 16;
+        let fraction = vectors + 16 + 4 * 2;
+        for (x, y, mv) in [
+            (0, 0, 0xffff_fffd),
+            (8, 8, 0x0001_0003),
+            (24, 24, 0x0007_0005),
+            (0, 16, 0xfffc_0004),
+            (24, 0, 0xfffd_0002),
+            (0, 24, 0x0003_ffff),
+            (8, 8, 0x0006_0006),
+        ] {
+            jobs[vectors + (y / 8) * 4 + x / 8] = mv;
+            for flags in 0..4 {
+                jobs[80] = flags >> 1;
+                jobs[fraction] = (x as u32) | ((y as u32) << 16) | (flags & 1);
+                let [scalar, optimized] = run_fixture(
+                    &gpu,
+                    kernels.each_ref().map(std::slice::from_ref),
+                    &jobs,
+                    &input,
+                    1,
+                    [32, 32],
+                    Some(&prior),
+                )?;
+                assert_eq!(scalar, optimized, "origin {x},{y}, flags {flags}");
+                assert_eq!(scalar == input, jobs[80] != 0);
+            }
+        }
+        Ok(())
+    }
+
     fn compare_kernels<const N: usize>(
         gpu: &Gpu,
         kernels: &[ID3D11ComputeShader; 2],
@@ -531,13 +656,41 @@ mod tests {
         input: &[u32; N],
         groups: u32,
     ) -> Result<[[u32; N]; 2]> {
+        run_fixture(
+            gpu,
+            kernels.each_ref().map(std::slice::from_ref),
+            jobs,
+            input,
+            groups,
+            [N as u32 / 32, 32],
+            None,
+        )
+    }
+
+    fn run_fixture<const N: usize, const M: usize>(
+        gpu: &Gpu,
+        passes: [&[ID3D11ComputeShader]; M],
+        jobs: &[u32; 512],
+        input: &[u32; N],
+        groups: u32,
+        size: [u32; 2],
+        prior: Option<&[u32; N]>,
+    ) -> Result<[[u32; N]; M]> {
         use super::super::live::picture_view;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
         let ctx = &gpu.ctx;
-        let header = gpu.buffer(5, Some(&[0, 0, 0, N as u32 / 32, 32]))?;
+        let header = gpu.buffer(5, Some(&[0, 0, 0, size[0], size[1]]))?;
         let table = gpu.buffer(jobs.len() as u32, None)?;
         let picture = picture_view(&gpu.device, N as u32, DXGI_FORMAT_R32_UINT)?;
-        let views = [Some(gpu.view(&table)?), Some(picture.clone())];
+        let reference = prior
+            .map(|_| picture_view(&gpu.device, N as u32, DXGI_FORMAT_R32_UINT))
+            .transpose()?;
+        let views = [
+            Some(gpu.view(&table)?),
+            Some(picture.clone()),
+            None,
+            reference,
+        ];
         let mut srv = None;
         let mut staging = None;
         let mut limits = None;
@@ -546,6 +699,10 @@ mod tests {
         // SAFETY: one fixed-size R32 fixture and an equally sized staging buffer.
         // Upload slices exactly span their resources. Unmap before assertions.
         unsafe {
+            if let (Some(data), Some(view)) = (prior, &views[3]) {
+                let resource = view.GetResource()?;
+                ctx.UpdateSubresource(&resource, 0, None, data.as_ptr().cast(), 0, 0);
+            }
             let surface = picture.GetResource()?;
             gpu.device
                 .CreateShaderResourceView(&header, None, Some(&mut srv))?;
@@ -574,14 +731,16 @@ mod tests {
             let bindings = [Some(limit_buffer)];
 
             ctx.UpdateSubresource(&table, 0, None, jobs.as_ptr().cast(), 0, 0);
-            let mut outputs = [[0u32; N]; 2];
-            for (kernel, out) in kernels.iter().zip(&mut outputs) {
+            let mut outputs = [[0u32; N]; M];
+            for (kernels, out) in passes.into_iter().zip(&mut outputs) {
                 ctx.UpdateSubresource(&surface, 0, None, input.as_ptr().cast(), 0, 0);
                 ctx.CSSetShaderResources(0, Some(std::slice::from_ref(&srv)));
-                ctx.CSSetUnorderedAccessViews(0, 2, Some(views.as_ptr()), None);
-                ctx.CSSetShader(kernel, None);
+                ctx.CSSetUnorderedAccessViews(0, 4, Some(views.as_ptr()), None);
                 ctx.CSSetConstantBuffers(0, Some(&bindings));
-                ctx.Dispatch(groups, 1, 1);
+                for kernel in kernels {
+                    ctx.CSSetShader(kernel, None);
+                    ctx.Dispatch(groups, 1, 1);
+                }
                 ctx.ClearState();
                 ctx.CopyResource(&staging, &surface);
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -683,7 +842,7 @@ mod tests {
                     decoder.display_latest(&target, (193, 101))?;
                 }
             }
-            decoder.finish_probe()?;
+            assert!(decoder.finish_probe()?.is_none());
         }
         let mut wide_log = Vec::new();
         replay(
@@ -695,15 +854,17 @@ mod tests {
         let wide: serde_json::Value = serde_json::from_slice(&wide_log)?;
         assert_eq!(wide["reference_bits"], 32);
         assert_eq!(wide["verified"], report["verified"]);
-        for paced in [true, false] {
+        for (paced, stages) in [(true, false), (false, false), (true, true)] {
             let mut paced_log = Vec::new();
             benchmark(
                 &gpu,
                 &mut &include_bytes!("fixtures/motion_qp.evh")[..],
                 &mut paced_log,
                 paced,
+                stages,
             )?;
             let sample: serde_json::Value = serde_json::from_slice(&paced_log)?;
+            assert_eq!(sample["p_stage_timings"].is_object(), stages);
             assert_eq!(sample["frames"], 6);
             assert_eq!(sample["verified"], false);
             assert_eq!(sample["target_fps"], json!(paced.then_some(60)));

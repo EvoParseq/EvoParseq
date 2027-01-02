@@ -92,10 +92,16 @@ fn run(
     stop: mpsc::Receiver<()>,
 ) {
     let mut poll = Poll::default();
+    let mut previous = None;
     loop {
         let now = Instant::now();
         let status = *panel.pad_status.lock().unwrap();
         let active = status.filter(|_| focused()).map(|s| s.feedback(now));
+        let forwarding = (status.is_some(), active.is_some());
+        if previous != Some(forwarding) {
+            log::info!(target:evoparseq_core::diagnostics::TARGET,"gamepad_forward negotiated={} active={}",forwarding.0,forwarding.1);
+            previous = Some(forwarding);
+        }
         if let Some(pads) = poll.tick(devices, now, active) {
             *panel.pads.lock().unwrap() = pads;
             panel.pads_changed.notify_one();

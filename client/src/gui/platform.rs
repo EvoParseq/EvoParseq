@@ -766,6 +766,7 @@ impl Session {
         turn: crate::network::Service,
         decoder: Option<crate::connection_settings::GpuPreference>,
         zero_copy: bool,
+        vrr: bool,
     ) -> anyhow::Result<Self> {
         let (ready, rx) = std::sync::mpsc::sync_channel(1);
         let result = Arc::new(Mutex::new(None));
@@ -775,7 +776,7 @@ impl Session {
             .spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                     || -> anyhow::Result<()> {
-                        let window = Window::create_with_output(decoder, zero_copy)?;
+                        let window = Window::create_with_output(decoder, zero_copy, vrr)?;
                         window.manual_input(settings.defaults.input);
                         window.panel.change(|s| *s = settings.defaults.state());
                         window.panel.configure(evoparseq_core::control::LiveVideo {
@@ -1067,6 +1068,20 @@ mod tests {
             assert_eq!(IsZoomed(video.handle()), 0);
             let references = Arc::strong_count(&video);
             track(&video, Some(bar as usize), Some(panel as usize));
+            let original = video.panel.state().input;
+            video
+                .panel
+                .change(|s| s.input = evoparseq_core::control::ABSOLUTE);
+            assert!(video.controller_active_for(video.handle()));
+            assert!(video.controller_active_for(bar));
+            assert!(!video.controller_active_for(panel));
+            assert!(!video.controller_active_for(null_mut()));
+            video.panel.change(|s| s.input = 0);
+            assert!(!video.controller_active_for(bar));
+            video
+                .panel
+                .change(|s| s.input = evoparseq_core::control::RELATIVE);
+            assert!(video.controller_active_for(bar));
             assert_eq!(Arc::strong_count(&video), references + 1);
             assert_ne!(
                 IsWindowVisible(bar),
@@ -1098,6 +1113,8 @@ mod tests {
                 null(),
             );
             assert!(!other.is_null());
+            assert!(!video.controller_active_for(other));
+            video.panel.change(|s| s.input = original);
             let above = |a: HWND, b: HWND| {
                 let mut next = GetWindow(a, GW_HWNDNEXT);
                 for _ in 0..1024 {

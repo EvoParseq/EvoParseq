@@ -182,6 +182,7 @@ pub fn open_release_url(url: &str) -> Result<()> {
 pub struct Window {
     pub index: usize,
     pub zero_copy: bool,
+    pub vrr: bool,
     children: [Mutex<Option<Arc<Window>>>; 2],
     pub initial_key: AtomicBool,
     pub next_key: Mutex<Option<std::time::Instant>>,
@@ -209,6 +210,7 @@ impl Window {
         Window {
             index: 0,
             zero_copy: false,
+            vrr: false,
             children: Default::default(),
             initial_key: Default::default(),
             next_key: Default::default(),
@@ -373,6 +375,7 @@ impl Session {
         turn: network::Service,
         decoder: Option<GpuPreference>,
         zero_copy: bool,
+        vrr: bool,
     ) -> Result<Self> {
         ensure!(!settings.video.evohevc, "EvoHEVC is unavailable on Linux.");
         let panel = Arc::new(Panel::default());
@@ -383,6 +386,7 @@ impl Session {
         })?;
         let mut primary = Window::new(panel);
         primary.zero_copy = zero_copy;
+        primary.vrr = vrr;
         let window = Arc::new(primary);
         let scan_guard = crate::bgscan::Guard::new(network.wifi_guard_enabled());
         let gpu = decoder.clone();
@@ -473,6 +477,7 @@ impl Session {
                 let mut child = Window::new(self.window.panel.clone());
                 child.index = index;
                 child.zero_copy = self.window.zero_copy;
+                child.vrr = self.window.vrr;
                 *child.controls.get_mut().unwrap() = self.window.controls();
                 let window = Arc::new(child);
                 let primary = self.window.clone();

@@ -34,6 +34,7 @@ pub struct Window {
     primary: std::sync::Weak<Window>,
     decoder: Option<GpuPreference>,
     zero_copy: bool,
+    vrr: bool,
     pub panel: Arc<evoparseq_core::control::Panel>,
     pub local: Mutex<String>,
     pub overlay_collapsed: AtomicBool,
@@ -63,20 +64,26 @@ impl Window {
     }
     #[cfg(any(test, feature = "ui-preview"))]
     pub fn create_for_gpu(decoder: Option<GpuPreference>) -> Result<Arc<Self>> {
-        Self::create_with_output(decoder, false)
+        Self::create_with_output(decoder, false, false)
     }
     pub fn create_with_output(
         decoder: Option<GpuPreference>,
         zero_copy: bool,
+        vrr: bool,
     ) -> Result<Arc<Self>> {
-        Self::create_output(decoder, None, 0, zero_copy)
+        Self::create_output(decoder, None, 0, zero_copy, vrr)
     }
     // Created on the existing UI thread only. Hidden shells have no active decoder.
     pub fn show_group(self: &Arc<Self>, count: usize) -> Result<()> {
         for (i, slot) in self.companions.iter().enumerate() {
             if i + 1 < count && slot.get().is_none() {
-                let other =
-                    Self::create_output(self.decoder.clone(), Some(self), i + 1, self.zero_copy)?;
+                let other = Self::create_output(
+                    self.decoder.clone(),
+                    Some(self),
+                    i + 1,
+                    self.zero_copy,
+                    self.vrr,
+                )?;
                 *other.controls.lock().unwrap() = self.controls();
                 slot.set(other)
                     .map_err(|_| anyhow::anyhow!("duplicate display"))?;
@@ -112,6 +119,7 @@ impl Window {
         owner: Option<&Arc<Self>>,
         index: usize,
         zero_copy: bool,
+        vrr: bool,
     ) -> Result<Arc<Self>> {
         // State::default remains the fail-safe released/off state. Only a new
         // product session requests input; host authorization still gates use.
@@ -125,6 +133,7 @@ impl Window {
         let window = Arc::new(Self {
             decoder,
             zero_copy,
+            vrr,
             companions: Default::default(),
             primary: owner.map(Arc::downgrade).unwrap_or_default(),
             panel,
@@ -223,10 +232,36 @@ impl Window {
         Ok(window)
     }
     pub(crate) fn controller_active(&self) -> bool {
-        !self.closing.load(Ordering::Acquire) && self.panel.state().input!=0 &&
-        self.released_input.lock().unwrap().is_none() &&
-        // SAFETY: only compare the active top-level HWND, without dereferencing it.
-        unsafe{!self.handle().is_null() && (GetForegroundWindow()==self.handle()||self.companions.iter().filter_map(|s|s.get()).any(|w|w.handle()==GetForegroundWindow()))}
+        // SAFETY: sample once so a foreground change cannot mix two windows.
+        self.controller_active_for(unsafe { GetForegroundWindow() })
+    }
+    pub(super) fn controller_active_for(&self, foreground: HWND) -> bool {
+        !foreground.is_null()
+            && !self.handle().is_null()
+            && self.panel.state().input != 0
+            && self.released_input.lock().unwrap().is_none()
+            && (self.controller_target(foreground)
+                || self
+                    .companions
+                    .iter()
+                    .filter_map(|s| s.get())
+                    .any(|w| w.controller_target(foreground)))
+            && !self.closing.load(Ordering::Acquire)
+    }
+    fn controller_target(&self, foreground: HWND) -> bool {
+        let video = self.handle();
+        if video.is_null() || self.closing.load(Ordering::Acquire) {
+            return false;
+        }
+        // Fullscreen is an Iced toolbar button. Activating that owned HWND
+        // must not unplug XInput. Settings and unrelated windows still pause it.
+        if foreground == video {
+            return true;
+        }
+        let bar = self.overlay_tracking.lock().unwrap().bar;
+        bar == Some(foreground as usize)
+            // SAFETY: read-only HWND queries. A detached toolbar fails the owner check.
+            && unsafe { GetWindow(foreground, GW_OWNER) == video && IsWindowVisible(foreground) != 0 }
     }
     pub fn is_fullscreen(&self) -> bool {
         self.fullscreen.load(Ordering::Acquire)
@@ -476,7 +511,14 @@ impl Window {
         }
     }
     pub fn presentation_mode(&self) -> PresentationMode {
-        PresentationMode::LowLatency
+        if self.vrr && !self.zero_copy {
+            PresentationMode::Vrr
+        } else {
+            PresentationMode::LowLatency
+        }
+    }
+    pub fn vrr_requested(&self) -> bool {
+        self.vrr
     }
     pub fn video_gpu(&self) -> Option<GpuPreference> {
         self.decoder.clone()
@@ -584,6 +626,7 @@ impl Window {
             );
         }
         self.fullscreen.store(active, Ordering::Release);
+        log::info!(target:evoparseq_core::diagnostics::TARGET,"video_fullscreen active={active}");
     }
 }
 unsafe fn layout(window: &Window) {
@@ -1095,7 +1138,14 @@ mod tests {
     use super::*;
     #[test]
     fn overlay_resizes_the_group_on_its_ui_thread() {
-        let window = Window::create_with_output(None, true).unwrap();
+        let window = Window::create_with_output(None, true, true).unwrap();
+        assert_eq!(window.presentation_mode(), PresentationMode::LowLatency);
+        assert_eq!(
+            Window::create_with_output(None, false, true)
+                .unwrap()
+                .presentation_mode(),
+            PresentationMode::Vrr
+        );
         window.panel.change(|s| s.display = 5);
         assert_eq!(window.group_size(), 1);
         window
@@ -1109,6 +1159,7 @@ mod tests {
             for (i, slot) in window.companions.iter().enumerate() {
                 if let Some(other) = slot.get() {
                     assert!(other.zero_copy());
+                    assert!(other.vrr_requested());
                     assert_eq!(other.display_stream.load(Ordering::Acquire), i + 1);
                     assert!(Arc::ptr_eq(&window.panel, &other.panel));
                     if i + 1 < n {
@@ -1133,6 +1184,27 @@ mod tests {
         for other in window.companions.iter().filter_map(|s| s.get()) {
             assert!(other.handle().is_null());
         }
+    }
+    #[test]
+    fn fullscreen_controller_follows_display_focus_and_respects_release() {
+        let window = Window::create_native().unwrap();
+        window.show_group(2).unwrap();
+        let secondary = window.companions[0].get().unwrap().handle();
+        window
+            .panel
+            .change(|s| s.input = evoparseq_core::control::RELATIVE);
+        // SAFETY: this test owns both windows and runs on their UI thread.
+        unsafe { window.toggle_fullscreen() };
+        assert!(window.is_fullscreen());
+        assert!(window.controller_active_for(window.handle()));
+        assert!(window.controller_active_for(secondary));
+        *window.released_input.lock().unwrap() = Some(crate::session_controls::Capture::Mouse);
+        assert!(!window.controller_active_for(secondary));
+        window.released_input.lock().unwrap().take();
+        window.request_stop();
+        assert!(!window.controller_active_for(secondary));
+        window.close();
+        assert!(!window.controller_active_for(secondary));
     }
     #[test]
     fn native_video_surface_generation_fullscreen_and_close_keep_ui_ownership() {
