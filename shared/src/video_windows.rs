@@ -4145,7 +4145,7 @@ fn rgb10_input_color(color: u32) -> DXGI_COLOR_SPACE_TYPE {
     }
 }
 
-fn rgb10_output_rejected(error: &Failure) -> bool {
+fn processor_output_rejected(error: &Failure) -> bool {
     matches!(
         error.stage,
         "video-swapchain-resize"
@@ -4784,7 +4784,15 @@ impl Renderer {
                 self.processor = None;
                 update(shared, |s| s.vsr_status = self.vsr_status);
             }
-            self.present_frame(texture, subresource, source, color, shared)
+            let outcome = self.present_frame(texture, subresource, source, color, shared);
+            #[cfg(evoparseq_product)]
+            if matches!(self.vsr, Some(crate::video_upscale::Effect::Sdk(_)))
+                && outcome.as_ref().is_err_and(processor_output_rejected)
+            {
+                api("video-processor-blt", self.device.GetDeviceRemovedReason())?;
+                return Err(unavailable(VSR_RETRY));
+            }
+            outcome
         });
         // Retry only a rejected 10-bit output operation, never a lost device or
         // decoder error. The decoded P010 surface is retained; no re-decode/copy.
@@ -4793,7 +4801,7 @@ impl Renderer {
                 if !self.hdr
                     && self.ten_bit_attempted
                     && self.ten_bit_fallback.is_none()
-                    && rgb10_output_rejected(&error)
+                    && processor_output_rejected(&error)
                     && {
                         let mut input = D3D11_TEXTURE2D_DESC::default();
                         texture.GetDesc(&mut input);
@@ -4996,9 +5004,7 @@ impl Renderer {
             self.vsr_status = Some(status);
             #[cfg(evoparseq_product)]
             if let Some(crate::video_upscale::Effect::Sdk(sdk)) = &mut self.vsr {
-                if sdk.report.evaluated != 0 {
-                    sdk.release_output();
-                }
+                sdk.release_output();
             }
         }
         #[cfg(feature = "vendor-video")]
@@ -5755,20 +5761,22 @@ mod tests {
             Err(windows::Win32::Foundation::E_INVALIDARG.into()),
         )
         .unwrap_err();
-        assert!(rgb10_output_rejected(&rejected));
+        assert!(processor_output_rejected(&rejected));
         for status in [
             DXGI_ERROR_DEVICE_REMOVED,
             DXGI_ERROR_DEVICE_HUNG,
             DXGI_ERROR_DEVICE_RESET,
         ] {
             let error = api::<()>("video-processor-blt", Err(status.into())).unwrap_err();
-            assert!(!rgb10_output_rejected(&error));
+            assert!(!processor_output_rejected(&error));
         }
-        assert!(!rgb10_output_rejected(&unavailable("video-process-output")));
-        assert!(!rgb10_output_rejected(&unavailable(
+        assert!(!processor_output_rejected(&unavailable(
+            "video-process-output"
+        )));
+        assert!(!processor_output_rejected(&unavailable(
             "video-processor-input-view"
         )));
-        assert!(rgb10_output_rejected(&unavailable(
+        assert!(processor_output_rejected(&unavailable(
             "video-output-colorspace"
         )));
     }

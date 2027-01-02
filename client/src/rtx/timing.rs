@@ -54,6 +54,10 @@ impl Clock {
             history: History::default(),
         })
     }
+    #[cfg(test)]
+    pub(super) fn discarding_sample(&self) -> bool {
+        self.pending && self.stale
+    }
     pub(super) fn reset(&mut self) {
         self.stale = self.pending;
         self.history.values.clear();

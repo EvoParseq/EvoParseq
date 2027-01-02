@@ -127,6 +127,9 @@ impl Vsr {
     }
     // No RTV or backbuffer reference may survive ResizeBuffers.
     pub fn release_output(&mut self) {
+        if self.bars.is_none() && self.report.target == [0, 0] {
+            return;
+        }
         self.bars = None;
         self.report = RtxReport {
             quality: self.quality,
@@ -191,7 +194,12 @@ impl Vsr {
         if let Some(clock) = self.clock.as_mut().filter(|_| measure) {
             clock.end(context);
         }
-        result?;
+        // Balance Begin/End even on failure, but invalidate the interval
+        // and drop cached views before returning to the fallback renderer.
+        if let Err(error) = result {
+            self.release_output();
+            return Err(error);
+        }
         // Never black out the area written by NGX. Clear only the bars,
         // after successful evaluation and without a separate output texture.
         if let Some(v) = self.bars.as_ref().filter(|_| n > 0) {
@@ -591,9 +599,14 @@ mod sdk {
             assert!(vsr.bars.is_none());
             assert_eq!(vsr.report.evaluated, 0);
             assert_ne!(vsr.prepare(&device, (32, 24), format).unwrap().input, input);
+            vsr.clock = Some(timing::Clock::new(&device).unwrap());
             assert!(vsr
-                .evaluate(&context, &back, (128, 96), [0, 0, 128, 96])
+                .evaluate(&context, &back, (128, 96), [0, 2, 128, 94])
                 .is_err());
+            assert!(vsr.bars.is_none());
+            assert!(vsr.clock.as_ref().unwrap().discarding_sample());
+            assert_eq!(vsr.report.samples, 0);
+            assert_eq!(vsr.report.state, "Ready");
         }
     }
     #[cfg(test)]
