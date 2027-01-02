@@ -348,7 +348,7 @@ fn stats_groups_at(
             .unwrap_or(&"N/A")
             .to_string()
     };
-    vec![
+    let mut groups = vec![
         MetricGroup {
             title: "Connection",
             process: None,
@@ -705,7 +705,24 @@ fn stats_groups_at(
                 ),
             ],
         },
-    ]
+    ];
+    if let Some(r) = client.and_then(|c| c.rtx) {
+        let size = |[w, h]: [u32; 2]| format!("{w}×{h}");
+        let time = |index: usize| ms(r.gpu_us_p50_p95_p99.map(|t| u64::from(t[index])));
+        groups.push(MetricGroup {
+            title: "RTX Video",
+            process: None,
+            values: vec![
+                metric("RTX VSR", Some(format!("{} · Q{}", r.state, r.quality)), ""),
+                metric("Source", Some(size(r.source)), ""),
+                metric("Target", Some(size(r.target)), ""),
+                metric("VSR GPU P50", time(0), "ms"),
+                metric("VSR GPU P95", time(1), "ms"),
+                metric("VSR GPU P99", time(2), "ms"),
+            ],
+        });
+    }
+    groups
 }
 /// Use the same letterbox as the GPU. Zero is reserved for no pointer.
 pub fn absolute_pointer(
@@ -912,6 +929,35 @@ mod tests {
             metric(stats_groups(&panel, None, Some(&client)), "VRR").value,
             "Off"
         );
+        let mut rtx = client.clone();
+        let mut report = crate::video_output::RtxReport {
+            quality: 2,
+            state: "No upscale",
+            source: [1920, 1080],
+            target: [1920, 1080],
+            ..Default::default()
+        };
+        rtx.rtx = Some(report);
+        assert_eq!(
+            metric(stats_groups(&panel, None, Some(&rtx)), "VSR GPU P50").value,
+            "N/A"
+        );
+        report.state = "Active";
+        report.target = [2560, 1440];
+        report.gpu_us_p50_p95_p99 = Some([1100, 2100, 3100]);
+        rtx.rtx = Some(report);
+        for (name, value) in [
+            ("RTX VSR", "Active · Q2"),
+            ("Target", "2560×1440"),
+            ("VSR GPU P50", "1.10"),
+            ("VSR GPU P95", "2.10"),
+            ("VSR GPU P99", "3.10"),
+        ] {
+            assert_eq!(
+                metric(stats_groups(&panel, None, Some(&rtx)), name).value,
+                value
+            );
+        }
         let mut vrr = client.clone();
         vrr.vrr = crate::video_output::Vrr::CompositorManaged;
         for _ in 0..120 {

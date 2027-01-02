@@ -1,6 +1,61 @@
 //! Optional RTX Video SDK 1.1 D3D11 adapter. No CPU pixel access.
 //! The public C ABI is bound directly; no NVIDIA sample implementation is copied.
-use windows::Win32::Graphics::{Direct3D11::*, Dxgi::Common::*};
+use crate::video_output::RtxReport;
+use windows::{
+    core::Interface,
+    Win32::{
+        Foundation::RECT,
+        Graphics::{Direct3D11::*, Dxgi::Common::*},
+    },
+};
+mod timing;
+
+fn margins((w, h): (u32, u32), [l, t, r, b]: [i32; 4]) -> anyhow::Result<([RECT; 4], usize)> {
+    let (w, h) = (w as i32, h as i32);
+    anyhow::ensure!(
+        l >= 0 && t >= 0 && r > l && b > t && r <= w && b <= h,
+        "Invalid RTX viewport"
+    );
+    let mut rects = [RECT::default(); 4];
+    let mut count = 0;
+    for [left, top, right, bottom] in [[0, 0, w, t], [0, b, w, h], [0, t, l, b], [r, t, w, b]] {
+        if left < right && top < bottom {
+            rects[count] = RECT {
+                left,
+                top,
+                right,
+                bottom,
+            };
+            count += 1;
+        }
+    }
+    Ok((rects, count))
+}
+
+struct Bars {
+    back: ID3D11Texture2D,
+    view: ID3D11RenderTargetView,
+    context: ID3D11DeviceContext1,
+}
+impl Bars {
+    unsafe fn new(ctx: &ID3D11DeviceContext, back: &ID3D11Texture2D) -> anyhow::Result<Self> {
+        let device = ctx.GetDevice()?;
+        let mut opts = D3D11_FEATURE_DATA_D3D11_OPTIONS::default();
+        device.CheckFeatureSupport(
+            D3D11_FEATURE_D3D11_OPTIONS,
+            std::ptr::from_mut(&mut opts).cast(),
+            std::mem::size_of_val(&opts) as u32,
+        )?;
+        anyhow::ensure!(opts.ClearView.as_bool(), "Partial GPU clear unavailable");
+        let mut view = None;
+        device.CreateRenderTargetView(back, None, Some(&mut view))?;
+        Ok(Self {
+            back: back.clone(),
+            view: view.ok_or_else(windows::core::Error::from_thread)?,
+            context: ctx.cast()?,
+        })
+    }
+}
 
 pub struct Surfaces {
     pub input: ID3D11Texture2D,
@@ -48,6 +103,9 @@ impl Surfaces {
 
 pub struct Vsr {
     sdk: sdk::Instance,
+    bars: Option<Bars>,
+    pub report: RtxReport,
+    clock: Option<timing::Clock>,
     surfaces: Option<Surfaces>,
     quality: u8,
 }
@@ -56,9 +114,28 @@ impl Vsr {
         anyhow::ensure!((1..=4).contains(&quality), "Invalid RTX VSR quality");
         Ok(Self {
             sdk: sdk::Instance::new(device)?,
+            bars: None,
+            report: RtxReport {
+                quality,
+                state: "Ready",
+                ..Default::default()
+            },
+            clock: timing::Clock::new(device).ok(),
             surfaces: None,
             quality,
         })
+    }
+    // No RTV or backbuffer reference may survive ResizeBuffers.
+    pub fn release_output(&mut self) {
+        self.bars = None;
+        self.report = RtxReport {
+            quality: self.quality,
+            state: "Ready",
+            ..Default::default()
+        };
+        if let Some(clock) = &mut self.clock {
+            clock.reset();
+        }
     }
     /// One source-sized conversion target reused across frames. The swap chain supplies the output UAV.
     /// The caller skips VSR when the viewport does not upscale in both dimensions.
@@ -70,6 +147,7 @@ impl Vsr {
     ) -> anyhow::Result<&Surfaces> {
         let key = (source.0, source.1, format);
         if self.surfaces.as_ref().is_none_or(|s| s.key != key) {
+            self.release_output();
             self.surfaces = Some(Surfaces::new(device, source, format)?);
         }
         Ok(self.surfaces.as_ref().unwrap())
@@ -86,18 +164,43 @@ impl Vsr {
             .surfaces
             .as_ref()
             .ok_or_else(|| anyhow::anyhow!("VSR surfaces missing"))?;
-        if target != [0, 0, size.0 as i32, size.1 as i32] {
-            let mut view = None;
-            context
-                .GetDevice()?
-                .CreateRenderTargetView(back, None, Some(&mut view))?;
-            context.ClearRenderTargetView(
-                &view.ok_or_else(windows::core::Error::from_thread)?,
-                &[0.0, 0.0, 0.0, 1.0],
-            );
+        let (bars, n) = margins(size, target)?;
+        if n > 0 && self.bars.as_ref().is_none_or(|v| v.back != *back) {
+            self.bars = Some(Bars::new(context, back)?);
         }
-        self.sdk
-            .evaluate(context, surfaces, back, target, self.quality)
+        let [l, t, r, b] = target;
+        let output = [(r - l) as u32, (b - t) as u32];
+        if self.report.target != output {
+            if let Some(clock) = &mut self.clock {
+                clock.reset();
+            }
+            self.report = RtxReport {
+                quality: self.quality,
+                source: [surfaces.key.0, surfaces.key.1],
+                target: output,
+                ..Default::default()
+            };
+        }
+        let measure = self
+            .clock
+            .as_mut()
+            .is_some_and(|clock| clock.begin(context, &mut self.report));
+        let result = self
+            .sdk
+            .evaluate(context, surfaces, back, target, self.quality);
+        if let Some(clock) = self.clock.as_mut().filter(|_| measure) {
+            clock.end(context);
+        }
+        result?;
+        // Never black out the area written by NGX. Clear only the bars,
+        // after successful evaluation and without a separate output texture.
+        if let Some(v) = self.bars.as_ref().filter(|_| n > 0) {
+            v.context
+                .ClearView(&v.view, &[0., 0., 0., 1.], Some(&bars[..n]));
+        }
+        self.report.state = "Active";
+        self.report.evaluated += 1;
+        Ok(())
     }
 }
 
@@ -463,6 +566,9 @@ mod sdk {
                 sdk,
                 surfaces: None,
                 quality: 2,
+                bars: None,
+                report: Default::default(),
+                clock: Some(timing::Clock::new(&device).unwrap()),
             };
             let format = DXGI_FORMAT_R8G8B8A8_UNORM;
             let back = Surfaces::new(&device, (128, 96), format).unwrap().input;
@@ -479,6 +585,11 @@ mod sdk {
                 .unwrap();
             vsr.evaluate(&context, &back, (128, 96), [0, 2, 128, 94])
                 .unwrap();
+            assert!(vsr.bars.is_some());
+            assert_eq!(vsr.report.target, [128, 92]);
+            vsr.release_output();
+            assert!(vsr.bars.is_none());
+            assert_eq!(vsr.report.evaluated, 0);
             assert_ne!(vsr.prepare(&device, (32, 24), format).unwrap().input, input);
             assert!(vsr
                 .evaluate(&context, &back, (128, 96), [0, 0, 128, 96])
@@ -529,5 +640,33 @@ mod sdk {
             assert!(ngx_search_directory(Path::new(r"relative\VSR")).is_err());
             assert!(ngx_search_directory(Path::new(r"\\?\Volume{0000}\VSR")).is_err());
         }
+    }
+}
+
+#[test]
+fn bars_exclude_every_video_pixel() {
+    for [l, t, r, b] in [
+        [0, 0, 8, 6],
+        [1, 0, 7, 6],
+        [0, 1, 8, 5],
+        [1, 1, 6, 5],
+        [0, 0, 7, 5],
+    ] {
+        let (rects, n) = margins((8, 6), [l, t, r, b]).unwrap();
+        for y in 0..6 {
+            for x in 0..8 {
+                let hits = rects[..n]
+                    .iter()
+                    .filter(|a| (a.left..a.right).contains(&x) && (a.top..a.bottom).contains(&y))
+                    .count();
+                assert_eq!(
+                    hits,
+                    usize::from(!(l..r).contains(&x) || !(t..b).contains(&y))
+                );
+            }
+        }
+    }
+    for bad in [[-1, 0, 8, 6], [0, 0, 9, 6], [0, 0, 8, 7], [1, 1, 1, 5]] {
+        assert!(margins((8, 6), bad).is_err());
     }
 }

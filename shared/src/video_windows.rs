@@ -1411,6 +1411,10 @@ fn run(
             native.rotation = frame.rotation;
             if let Some(renderer) = &mut native.renderer {
                 renderer.rotation = frame.rotation;
+                #[cfg(evoparseq_product)]
+                {
+                    renderer.rtx_quality = vsr_quality;
+                }
                 if vsr_disabled {
                     renderer.vsr_status =
                         Some("Disabled for this connection; normal GPU rendering");
@@ -3889,6 +3893,7 @@ fn retry_rejected_vsr<T>(mut present: impl FnMut(Option<Failure>) -> Result<T>) 
 }
 
 struct ProcessorCache {
+    output_size: (u32, u32),
     rotation_set: bool,
     enumeration: ID3D11VideoProcessorEnumerator,
     processor: ID3D11VideoProcessor,
@@ -4081,6 +4086,8 @@ fn compute_never_waits_for_a_busy_target_or_loses_the_last_picture() {
     assert_eq!(compute_output(true, false, false, false), Defer);
 }
 struct Renderer {
+    #[cfg(evoparseq_product)]
+    rtx_quality: u8,
     vsr: Option<crate::video_upscale::Effect>,
     vsr_status: Option<&'static str>,
     rotation: u8,
@@ -4409,6 +4416,8 @@ impl Renderer {
         Ok(Self {
             vsr: None,
             vsr_status: None,
+            #[cfg(evoparseq_product)]
+            rtx_quality: 0,
             rotation: 0,
             rotation_context: None,
             timing_status,
@@ -4769,6 +4778,8 @@ impl Renderer {
         let result = retry_rejected_vsr(|rejection| {
             if let Some(error) = rejection {
                 // The failed frame has released its backbuffer references.
+                self.pending_present = false;
+                self.cleanup.0.ClearState();
                 self.disable_vsr(error.hresult.as_deref().unwrap_or(error.stage));
                 self.processor = None;
                 update(shared, |s| s.vsr_status = self.vsr_status);
@@ -4834,7 +4845,17 @@ impl Renderer {
                 upscale: _,
             key,
         } = frame;
-        if self.processor.as_ref().is_none_or(|p| p.key != key) {
+        #[cfg(evoparseq_product)]
+        let sdk_requested =
+            frame.upscale && matches!(self.vsr, Some(crate::video_upscale::Effect::Sdk(_)));
+        #[cfg(not(evoparseq_product))]
+        let sdk_requested = false;
+        let processor_size = if sdk_requested { source_size } else { size };
+        if self
+            .processor
+            .as_ref()
+            .is_none_or(|p| p.key != key || p.output_size != processor_size)
+        {
             let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                 InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                 InputFrameRate: DXGI_RATIONAL {
@@ -4847,8 +4868,8 @@ impl Renderer {
                     Numerator: 60,
                     Denominator: 1,
                 },
-                OutputWidth: size.0,
-                OutputHeight: size.1,
+                OutputWidth: processor_size.0,
+                OutputHeight: processor_size.1,
                 Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
             };
             let enumeration = api(
@@ -4857,7 +4878,7 @@ impl Renderer {
             )?;
             let mut output_format = DXGI_FORMAT_B8G8R8A8_UNORM;
             #[cfg(evoparseq_product)]
-            if matches!(self.vsr, Some(crate::video_upscale::Effect::Sdk(_))) && frame.upscale {
+            if matches!(self.vsr, Some(crate::video_upscale::Effect::Sdk(_))) {
                 output_format = DXGI_FORMAT_R8G8B8A8_UNORM;
             }
             if self.hdr {
@@ -4894,6 +4915,11 @@ impl Renderer {
                 }
             }
             if size != self.size || output_format != self.output_format {
+                #[cfg(evoparseq_product)]
+                if let Some(crate::video_upscale::Effect::Sdk(sdk)) = &mut self.vsr {
+                    sdk.release_output();
+                    self.pending_present = false;
+                }
                 // Drop every backbuffer view and unbind the GUI render target
                 // before changing size/precision. No intermediate RGB texture.
                 self.processor = None;
@@ -4954,6 +4980,7 @@ impl Renderer {
                     .as_bool();
             });
             self.processor = Some(ProcessorCache {
+                output_size: processor_size,
                 rotation_set: false,
                 nvidia_vsr_requested,
                 enumeration,
@@ -4967,6 +4994,12 @@ impl Renderer {
         let back: ID3D11Texture2D = api("video-backbuffer", self.swap.GetBuffer(0))?;
         if let Some(status) = frame.inactive_vsr(self.vsr.is_some(), nvidia) {
             self.vsr_status = Some(status);
+            #[cfg(evoparseq_product)]
+            if let Some(crate::video_upscale::Effect::Sdk(sdk)) = &mut self.vsr {
+                if sdk.report.evaluated != 0 {
+                    sdk.release_output();
+                }
+            }
         }
         #[cfg(feature = "vendor-video")]
         let mut vsr_output = None;
@@ -5019,9 +5052,9 @@ impl Renderer {
             if let Some(crate::video_upscale::Effect::Sdk(sdk)) = &mut self.vsr {
                 match sdk.prepare(&self.device, source_size, self.output_format) {
                     Ok(resources) => Some(resources.input.clone()),
-                    Err(error) => {
-                        self.disable_vsr(error);
-                        None
+                    Err(_) => {
+                        api("video-processor-blt", self.device.GetDeviceRemovedReason())?;
+                        return Err(unavailable(VSR_RETRY));
                     }
                 }
             } else {
@@ -5198,17 +5231,17 @@ impl Renderer {
         );
         ManuallyDrop::drop(&mut stream.pInputSurface);
         let driver_vsr = cached.nvidia_vsr_requested;
-        vsr_blt_result(result, driver_vsr, || self.device.GetDeviceRemovedReason())?;
+        vsr_blt_result(result, driver_vsr || sdk_active, || {
+            self.device.GetDeviceRemovedReason()
+        })?;
         #[cfg(evoparseq_product)]
         if sdk_active {
             if let Some(crate::video_upscale::Effect::Sdk(sdk)) = &mut self.vsr {
                 let result = sdk.evaluate(&self.cleanup.0, &back, size, frame.rect);
                 self.cleanup.0.ClearState();
-                if let Err(error) = result {
-                    self.disable_vsr(error);
-                    self.processor = None;
-                    update(shared, |s| s.vsr_status = self.vsr_status);
-                    return Ok(Presentation::Busy);
+                if result.is_err() {
+                    api("video-processor-blt", self.device.GetDeviceRemovedReason())?;
+                    return Err(unavailable(VSR_RETRY));
                 }
                 self.vsr_status = Some("Active: NVIDIA RTX Video SDK");
             }
@@ -5266,6 +5299,27 @@ impl Renderer {
         }
         update(shared, |s| {
             s.vsr_status = self.vsr_status;
+            #[cfg(evoparseq_product)]
+            {
+                s.rtx = match &self.vsr {
+                    Some(crate::video_upscale::Effect::Sdk(sdk)) if sdk_active => Some(sdk.report),
+                    _ if self.rtx_quality != 0 => Some(crate::video_output::RtxReport {
+                        quality: self.rtx_quality,
+                        source: [source_size.0, source_size.1],
+                        target: [
+                            (frame.rect[2] - frame.rect[0]) as u32,
+                            (frame.rect[3] - frame.rect[1]) as u32,
+                        ],
+                        state: if self.vsr.is_some() {
+                            "No upscale"
+                        } else {
+                            "Fallback"
+                        },
+                        ..Default::default()
+                    }),
+                    _ => None,
+                };
+            }
             s.display_rgb_bit_depth =
                 Some(if self.output_format == DXGI_FORMAT_R10G10B10A2_UNORM {
                     10

@@ -330,8 +330,22 @@ impl SubmissionTail {
     }
 }
 
+#[cfg(evoparseq_product)]
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
+pub struct RtxReport {
+    pub quality: u8,
+    pub state: &'static str,
+    pub source: [u32; 2],
+    pub target: [u32; 2],
+    pub evaluated: u64,
+    pub samples: u32,
+    pub gpu_us_p50_p95_p99: Option<[u32; 3]>,
+}
+
 #[derive(Clone, Default, Serialize)]
 pub struct Snapshot {
+    #[cfg(evoparseq_product)]
+    pub rtx: Option<RtxReport>,
     #[cfg(evoparseq_product)]
     pub vrr: Vrr,
     #[cfg(evoparseq_product)]
