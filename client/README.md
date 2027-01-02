@@ -309,7 +309,7 @@ the original license, release runtime and bridge, in that order. CI does
 not publish NVIDIA files. For an authorized test place the matching
 EvoParseq-RTX-<sha256>.evortx beside the executable before enabling.
 Otherwise Settings looks for the pinned package under the rtx-video-1.1.0
-release. Installation uses %LOCALAPPDATA%\EvoParseq\NVIDIA. An unavailable
+release. Installation uses a hash-specific folder under %LOCALAPPDATA%\EvoParseq\NVIDIA. An unavailable
 package leaves the setting unchanged. A runtime rejection uses normal
 rendering. Do not distribute standalone NVIDIA files. Before release
 verify the SDK agreement, application terms, notices and corresponding

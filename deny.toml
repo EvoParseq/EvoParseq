@@ -36,6 +36,7 @@ allow = [
 exceptions = [
     # First-party crates only. No global GPL allowance for dependencies.
     { crate = "evoparseq", allow = ["GPL-3.0-only"] },
+    { crate = "evoparseq-ngx-bridge", allow = ["GPL-3.0-only"] },
     { crate = "evoparseq-client", allow = ["GPL-3.0-only"] },
     { crate = "evoparseq-core", allow = ["GPL-3.0-only"] },
     { crate = "evoparseq-desktop-linux", allow = ["GPL-3.0-only"] },

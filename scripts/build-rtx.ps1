@@ -18,9 +18,10 @@ if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $expected) {
 Expand-Archive -LiteralPath $archive -DestinationPath $sdk -Force
 $env:EVOPARSEQ_RTX_VIDEO_SDK = (Resolve-Path -LiteralPath $sdk).Path
 $env:RUSTFLAGS = '-C target-feature=+crt-static'
+$env:CARGO_TARGET_DIR = Join-Path $Destination 'target'
 cargo build --manifest-path client/ngx-bridge/Cargo.toml --release --target x86_64-pc-windows-msvc --offline
 if ($LASTEXITCODE) {throw 'RTX bridge failed'}
-$bridge = 'client/ngx-bridge/target/x86_64-pc-windows-msvc/release/evoparseq_ngx_bridge.dll'
+$bridge = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/release/evoparseq_ngx_bridge.dll'
 $runtime = Join-Path $sdk 'bin/Windows/x64/rel/nvngx_vsr.dll'
 $license = (Get-ChildItem $sdk -Recurse -Filter NVIDIA_RTX_Video_SDK_License.pdf).FullName
 if ((Get-Item $license).Length -ne 136535 -or (Get-Item $runtime).Length -ne 19140144) {throw 'Unexpected RTX package layout'}

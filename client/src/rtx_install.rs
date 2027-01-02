@@ -21,6 +21,13 @@ pub struct Verified {
     pub root: PathBuf,
     _locks: Vec<File>,
 }
+#[cfg(test)]
+pub fn fixture(root: PathBuf) -> Verified {
+    Verified {
+        root,
+        _locks: vec![],
+    }
+}
 fn directory() -> Result<PathBuf> {
     let root =
         PathBuf::from(std::env::var_os("LOCALAPPDATA").context("Local app data unavailable")?);
@@ -28,7 +35,8 @@ fn directory() -> Result<PathBuf> {
     Ok(root.join("EvoParseq").join("NVIDIA"))
 }
 fn pin() -> Result<&'static str> {
-    PIN.context("This build has no approved RTX Video package")
+    PIN.filter(|s| s.len() == 64 && s.bytes().all(|v| v.is_ascii_hexdigit()))
+        .context("This build has no approved RTX Video package")
 }
 fn check(bytes: &[u8], hash: &str) -> Result<()> {
     ensure!(
@@ -79,33 +87,57 @@ fn verify(root: PathBuf, hash: &str) -> Result<Verified> {
         _locks: locks,
     })
 }
-pub fn verified() -> Result<Verified> {
-    verify(directory()?, pin()?)
+fn component(root: &Path, hash: &str) -> PathBuf {
+    root.join(format!("rtx-{}", &hash[..24]))
 }
-
+pub fn verified() -> Result<Verified> {
+    let root = directory()?;
+    regular(&root)?;
+    verify(component(&root, pin()?), pin()?)
+}
 fn install(root: &Path, bytes: &[u8], hash: &str) -> Result<()> {
     check(bytes, hash)?;
     fs::create_dir_all(root)?;
     regular(root)?;
-    for (name, part) in NAMES
-        .iter()
-        .zip([&bytes[..PDF], &bytes[PDF..END], &bytes[END..]])
-    {
-        let temp = root.join(format!("{name}.{}.tmp", std::process::id()));
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .share_mode(0)
-            .open(&temp)?;
-        let wrote = file.write_all(part);
-        drop(file);
-        if let Err(e) = wrote.and_then(|_| fs::rename(&temp, root.join(name))) {
-            let _ = fs::remove_file(temp);
-            return Err(e.into());
+    let target = component(root, hash);
+    let nonce = evoparseq_core::signaling::session_id()?;
+    let staging = root.join(format!(".stage-{nonce}"));
+    fs::create_dir(&staging)?;
+    let result = (|| -> Result<()> {
+        for (name, part) in NAMES
+            .iter()
+            .zip([&bytes[..PDF], &bytes[PDF..END], &bytes[END..]])
+        {
+            OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .share_mode(0)
+                .open(staging.join(name))?
+                .write_all(part)?;
         }
+        verify(staging.clone(), hash)?;
+        if target.exists() {
+            if verify(target.clone(), hash).is_ok() {
+                return Ok(());
+            }
+            regular(&target)?;
+            // Quarantine an invalid cache entry without deleting unknown files.
+            fs::rename(&target, root.join(format!(".invalid-{nonce}")))?;
+        }
+        if let Err(e) = fs::rename(&staging, &target) {
+            if verify(target, hash).is_err() {
+                return Err(e.into());
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() || staging.exists() {
+        for name in NAMES {
+            let _ = fs::remove_file(staging.join(name));
+        }
+        let _ = fs::remove_dir(staging);
     }
-    verify(root.to_owned(), hash)?;
-    Ok(())
+    result
 }
 async fn acquire(hash: &str) -> Result<Vec<u8>> {
     let name = format!("EvoParseq-RTX-{hash}.evortx");
@@ -165,15 +197,17 @@ fn pin_layout_and_locks_protect_both_dlls() {
     assert!(install(&root, &bytes, "bad").is_err());
     assert!(!root.exists());
     install(&root, &bytes, hash).unwrap();
-    let guard = verify(root.clone(), hash).unwrap();
+    let dir = component(&root, hash);
+    let guard = verify(dir.clone(), hash).unwrap();
     for name in NAMES {
-        assert!(fs::write(root.join(name), b"bad").is_err());
+        assert!(fs::write(dir.join(name), b"bad").is_err());
     }
-    drop(guard);
-    fs::write(root.join(NAMES[2]), b"d").unwrap();
-    assert!(verify(root.clone(), hash).is_err());
     install(&root, &bytes, hash).unwrap();
-    fs::write(root.join(NAMES[0]), b"d").unwrap();
-    assert!(verify(root.clone(), hash).is_err());
+    drop(guard);
+    fs::write(dir.join(NAMES[2]), b"d").unwrap();
+    assert!(verify(dir.clone(), hash).is_err());
+    install(&root, &bytes, hash).unwrap();
+    fs::write(dir.join(NAMES[0]), b"d").unwrap();
+    assert!(verify(dir.clone(), hash).is_err());
     fs::remove_dir_all(root).unwrap();
 }

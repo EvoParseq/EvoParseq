@@ -1628,6 +1628,29 @@ mod linux_tests;
 mod tests {
     use super::*;
     #[test]
+    fn rtx_opt_in_waits_for_install_and_retains_the_previous_setting_on_failure() {
+        use crate::desktop::Rtx;
+        let (mut app, dir) = fixture();
+        app.edit.zero_copy = false;
+        app.edit.video.evohevc = false;
+        let _ = app.update(Message::Rtx(Rtx::High));
+        assert_eq!(app.edit.rtx, Rtx::Off);
+        assert_eq!(app.busy(), cfg!(windows));
+        #[cfg(windows)]
+        {
+            let _ = app.update(Message::RtxReady(Ok(Rtx::High)));
+            assert!(!app.busy());
+            assert_eq!(app.edit.rtx, Rtx::High);
+            let _ = app.update(Message::Rtx(Rtx::Low));
+            let _ = app.update(Message::RtxReady(Err("test download failure".into())));
+            assert!(!app.busy());
+            assert_eq!(app.edit.rtx, Rtx::High);
+        }
+        let _ = app.update(Message::Rtx(Rtx::Off));
+        assert_eq!(app.edit.rtx, Rtx::Off);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    #[test]
     fn release_results_update_shared_ui_without_network_or_profile_access() {
         let (mut app, dir) = fixture();
         assert_eq!(

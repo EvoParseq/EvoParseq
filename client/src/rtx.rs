@@ -182,52 +182,6 @@ mod sdk {
         Ok((path, removed_prefix))
     }
 
-    #[cfg(test)]
-    mod search_directory_tests {
-        use super::*;
-
-        fn decode(wide: &[u16]) -> String {
-            assert_eq!(wide.last().copied(), Some(0));
-            String::from_utf16(&wide[..wide.len() - 1]).unwrap()
-        }
-
-        #[test]
-        fn canonical_drive_directory_becomes_normal_windows_path() {
-            let (wide, converted) = ngx_search_directory(Path::new(
-                r"\\?\C:\Users\Test\AppData\Local\EvoParseq\vsr\1.1.0",
-            ))
-            .unwrap();
-            assert!(converted);
-            assert_eq!(
-                decode(&wide),
-                r"C:\Users\Test\AppData\Local\EvoParseq\vsr\1.1.0"
-            );
-        }
-
-        #[test]
-        fn canonical_unc_directory_retains_server_and_share() {
-            let (wide, converted) =
-                ngx_search_directory(Path::new(r"\\?\UNC\server\share\NGX")).unwrap();
-            assert!(converted);
-            assert_eq!(decode(&wide), r"\\server\share\NGX");
-        }
-
-        #[test]
-        fn ordinary_path_is_preserved_and_slashes_are_normalized() {
-            let (wide, converted) = ngx_search_directory(Path::new("C:/Users/Test/VSR")).unwrap();
-            assert!(!converted);
-            assert_eq!(decode(&wide), r"C:\Users\Test\VSR");
-        }
-
-        #[test]
-        fn unicode_path_and_invalid_forms_are_handled_without_lossy_encoding() {
-            let (wide, _) = ngx_search_directory(Path::new(r"\\?\C:\Felhasználó\VSR")).unwrap();
-            assert_eq!(decode(&wide), r"C:\Felhasználó\VSR");
-            assert!(ngx_search_directory(Path::new(r"relative\VSR")).is_err());
-            assert!(ngx_search_directory(Path::new(r"\\?\Volume{0000}\VSR")).is_err());
-        }
-    }
-
     // The private bridge v3 ABI retains an optional callback argument, but
     // production passes None: no vendor SDK messages are collected or logged.
     type SdkLogCallback = unsafe extern "C" fn(*const c_char, u32, u32);
@@ -323,6 +277,17 @@ mod sdk {
             let create: Create = library.symbol(b"evoparseq_ngx_create\0")?;
             let evaluate: Evaluate = library.symbol(b"evoparseq_ngx_evaluate\0")?;
             let destroy: Destroy = library.symbol(b"evoparseq_ngx_destroy\0")?;
+            Self::initialize(device, files, library, create, evaluate, destroy)
+        }
+        unsafe fn initialize(
+            device: &ID3D11Device,
+            files: crate::rtx_install::Verified,
+            library: Library,
+            create: Create,
+            evaluate: Evaluate,
+            destroy: Destroy,
+        ) -> anyhow::Result<Self> {
+            let root = &files.root;
             // Use a normal absolute Win32 path when passing the *verified*
             // runtime directory into the NVIDIA SDK; leave the bridge path and
             // on-disk SHA-256 checks unchanged.
@@ -397,6 +362,143 @@ mod sdk {
                 let _lock = ContextLock::enter(&self.device).ok();
                 (self.destroy)(self.session);
             }
+        }
+    }
+
+    #[test]
+    fn warp_reuses_the_conversion_target_and_passes_the_output_directly() {
+        use windows::Win32::{Foundation::HMODULE, Graphics::Direct3D::D3D_DRIVER_TYPE_WARP};
+        unsafe extern "C" fn create(
+            device: *mut c_void,
+            _: *mut c_void,
+            _: *const u16,
+            out: *mut *mut c_void,
+            _: *mut CreateDiagnostics,
+            _: Option<SdkLogCallback>,
+        ) -> u32 {
+            *out = device;
+            1
+        }
+        unsafe extern "C" fn evaluate(
+            _: *mut c_void,
+            _: *mut c_void,
+            input: *mut c_void,
+            output: *mut c_void,
+            w: u32,
+            h: u32,
+            rect: *const i32,
+            q: u32,
+        ) -> u32 {
+            u32::from(
+                input != output
+                    && !output.is_null()
+                    && (w, h, q) == (64, 48, 2)
+                    && *rect.add(2) == 128,
+            )
+        }
+        unsafe extern "C" fn destroy(_: *mut c_void) {}
+        unsafe {
+            let mut device = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .unwrap();
+            let device = device.unwrap();
+            let context = device.GetImmediateContext().unwrap();
+            assert!(Vsr::new(&device, 5).is_err());
+            let root = std::env::temp_dir();
+            let lib = Library::open(
+                &std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
+                    .join("System32/kernel32.dll"),
+            )
+            .unwrap();
+            assert!(lib.symbol::<Abi>(b"evoparseq_ngx_bridge_abi\0").is_err());
+            let sdk = Instance::initialize(
+                &device,
+                crate::rtx_install::fixture(root),
+                lib,
+                create,
+                evaluate,
+                destroy,
+            )
+            .unwrap();
+            let mut vsr = Vsr {
+                sdk,
+                surfaces: None,
+                quality: 2,
+            };
+            let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            let back = Surfaces::new(&device, (128, 96), format).unwrap().input;
+            assert!(vsr
+                .evaluate(&context, &back, (128, 96), [0, 0, 128, 96])
+                .is_err());
+            let input = vsr
+                .prepare(&device, (64, 48), format)
+                .unwrap()
+                .input
+                .clone();
+            assert_eq!(vsr.prepare(&device, (64, 48), format).unwrap().input, input);
+            vsr.evaluate(&context, &back, (128, 96), [0, 0, 128, 96])
+                .unwrap();
+            vsr.evaluate(&context, &back, (128, 96), [0, 2, 128, 94])
+                .unwrap();
+            assert_ne!(vsr.prepare(&device, (32, 24), format).unwrap().input, input);
+            assert!(vsr
+                .evaluate(&context, &back, (128, 96), [0, 0, 128, 96])
+                .is_err());
+        }
+    }
+    #[cfg(test)]
+    mod search_directory_tests {
+        use super::*;
+
+        fn decode(wide: &[u16]) -> String {
+            assert_eq!(wide.last().copied(), Some(0));
+            String::from_utf16(&wide[..wide.len() - 1]).unwrap()
+        }
+
+        #[test]
+        fn canonical_drive_directory_becomes_normal_windows_path() {
+            let (wide, converted) = ngx_search_directory(Path::new(
+                r"\\?\C:\Users\Test\AppData\Local\EvoParseq\vsr\1.1.0",
+            ))
+            .unwrap();
+            assert!(converted);
+            assert_eq!(
+                decode(&wide),
+                r"C:\Users\Test\AppData\Local\EvoParseq\vsr\1.1.0"
+            );
+        }
+
+        #[test]
+        fn canonical_unc_directory_retains_server_and_share() {
+            let (wide, converted) =
+                ngx_search_directory(Path::new(r"\\?\UNC\server\share\NGX")).unwrap();
+            assert!(converted);
+            assert_eq!(decode(&wide), r"\\server\share\NGX");
+        }
+
+        #[test]
+        fn ordinary_path_is_preserved_and_slashes_are_normalized() {
+            let (wide, converted) = ngx_search_directory(Path::new("C:/Users/Test/VSR")).unwrap();
+            assert!(!converted);
+            assert_eq!(decode(&wide), r"C:\Users\Test\VSR");
+        }
+
+        #[test]
+        fn unicode_path_and_invalid_forms_are_handled_without_lossy_encoding() {
+            let (wide, _) = ngx_search_directory(Path::new(r"\\?\C:\Felhasználó\VSR")).unwrap();
+            assert_eq!(decode(&wide), r"C:\Felhasználó\VSR");
+            assert!(ngx_search_directory(Path::new(r"relative\VSR")).is_err());
+            assert!(ngx_search_directory(Path::new(r"\\?\Volume{0000}\VSR")).is_err());
         }
     }
 }
