@@ -99,7 +99,6 @@ fn install(root: &Path, bytes: &[u8], hash: &str) -> Result<()> {
     check(bytes, hash)?;
     fs::create_dir_all(root)?;
     regular(root)?;
-    let target = component(root, hash);
     let nonce = evoparseq_core::signaling::session_id()?;
     let staging = root.join(format!(".stage-{nonce}"));
     fs::create_dir(&staging)?;
@@ -116,28 +115,48 @@ fn install(root: &Path, bytes: &[u8], hash: &str) -> Result<()> {
                 .write_all(part)?;
         }
         verify(staging.clone(), hash)?;
-        if target.exists() {
-            if verify(target.clone(), hash).is_ok() {
-                return Ok(());
-            }
-            regular(&target)?;
-            // Quarantine an invalid cache entry without deleting unknown files.
-            fs::rename(&target, root.join(format!(".invalid-{nonce}")))?;
-        }
-        if let Err(e) = fs::rename(&staging, &target) {
-            if verify(target, hash).is_err() {
-                return Err(e.into());
-            }
-        }
-        Ok(())
+        promote(root, &staging, hash, &nonce)
     })();
-    if result.is_err() || staging.exists() {
-        for name in NAMES {
-            let _ = fs::remove_file(staging.join(name));
-        }
-        let _ = fs::remove_dir(staging);
-    }
+    cleanup(&staging);
     result
+}
+// Never recurse into an unexpected directory or follow a reparse point.
+fn cleanup(dir: &Path) {
+    if regular(dir).is_ok() {
+        for name in NAMES {
+            let _ = fs::remove_file(dir.join(name));
+        }
+        let _ = fs::remove_dir(dir);
+    }
+}
+fn promote(root: &Path, staging: &Path, hash: &str, nonce: &str) -> Result<()> {
+    let target = component(root, hash);
+    let backup = root.join(format!(".invalid-{nonce}"));
+    let replaced = target.try_exists()?;
+    if replaced {
+        if verify(target.clone(), hash).is_ok() {
+            return Ok(());
+        }
+        regular(&target)?;
+        fs::rename(&target, &backup)?;
+    }
+    let moved = fs::rename(staging, &target);
+    // Windows may require closing the staged handles to rename the directory.
+    // Re-open under the final name even when another installer won the race.
+    if let Err(error) = verify(target.clone(), hash) {
+        if moved.is_ok() {
+            fs::rename(&target, staging)?;
+        }
+        if replaced && !target.try_exists()? {
+            fs::rename(&backup, &target)?;
+        }
+        moved?;
+        return Err(error);
+    }
+    if replaced {
+        cleanup(&backup);
+    }
+    Ok(())
 }
 async fn acquire(hash: &str) -> Result<Vec<u8>> {
     let name = format!("EvoParseq-RTX-{hash}.evortx");
@@ -205,8 +224,16 @@ fn pin_layout_and_locks_protect_both_dlls() {
     install(&root, &bytes, hash).unwrap();
     drop(guard);
     fs::write(dir.join(NAMES[2]), b"d").unwrap();
+    let missing = root.join("missing");
+    assert!(promote(&root, &missing, hash, "retry").is_err());
+    assert_eq!(fs::read(dir.join(NAMES[2])).unwrap(), b"d");
+    fs::create_dir(&missing).unwrap();
+    assert!(promote(&root, &missing, hash, "tampered").is_err());
+    assert_eq!(fs::read(dir.join(NAMES[2])).unwrap(), b"d");
+    cleanup(&missing);
     assert!(verify(dir.clone(), hash).is_err());
     install(&root, &bytes, hash).unwrap();
+    assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
     fs::write(dir.join(NAMES[0]), b"d").unwrap();
     assert!(verify(dir.clone(), hash).is_err());
     fs::remove_dir_all(root).unwrap();
