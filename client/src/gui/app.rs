@@ -175,6 +175,9 @@ pub enum Message {
     Hdr(bool),
     TenBit(bool),
     ZeroCopy(bool),
+    Rtx(crate::desktop::Rtx),
+    #[cfg(windows)]
+    RtxReady(Result<crate::desktop::Rtx, String>),
     Vrr(bool),
     FullChroma(bool),
     VideoCodec(String),
@@ -425,7 +428,7 @@ impl App {
         }
     }
     pub fn busy(&self) -> bool {
-        self.starting || self.active.is_some()
+        self.starting || self.active.is_some() || self.edit.rtx_pending
     }
     pub fn is_active_host(&self, key: &str) -> bool {
         self.busy() && self.peer.as_deref() == Some(key)
@@ -574,14 +577,35 @@ impl App {
         self.throughput = None;
         self.edit.error = None;
         let zero_copy = self.book.zero_copy;
+        #[cfg(windows)]
+        let rtx = self.book.rtx.effective(zero_copy, self.book.video.evohevc) as u8;
         let vrr = self.book.vrr;
         let decoder = self.book.decoder.clone();
         let network = self.book.network.clone();
         let turn = self.turn.clone();
         Ok(Task::perform(
             async move {
+                // Resolve saved opt-in before opening the media session. An
+                // optional component failure must not block ordinary playback.
+                #[cfg(windows)]
+                if crate::rtx_install::prepare_saved(rtx).await.is_err() {
+                    crate::event_log::record(
+                        "WARN",
+                        "video_rtx_component_unavailable",
+                        serde_json::json!({"quality":rtx}),
+                    );
+                }
                 let result = tokio::task::spawn_blocking(move || {
-                    platform::Session::start(settings, network, turn, decoder, zero_copy, vrr)
+                    platform::Session::start(
+                        settings,
+                        network,
+                        turn,
+                        decoder,
+                        zero_copy,
+                        vrr,
+                        #[cfg(windows)]
+                        rtx,
+                    )
                 })
                 .await
                 .map_err(|e| e.to_string())
@@ -740,6 +764,7 @@ impl App {
                 | Message::Hdr(_)
                 | Message::TenBit(_)
                 | Message::ZeroCopy(_)
+                | Message::Rtx(_)
                 | Message::Vrr(_)
                 | Message::FullChroma(_)
                 | Message::VideoCodec(_)
@@ -768,6 +793,37 @@ impl App {
             Message::TenBit(on) => self.edit.video.ten_bit = on,
             Message::Hdr(on) => self.edit.video.hdr = on,
             Message::ZeroCopy(on) => self.edit.zero_copy = on,
+            Message::Rtx(mode) => {
+                if !self.busy() {
+                    if mode == crate::desktop::Rtx::Off {
+                        self.edit.rtx = mode;
+                    }
+                    #[cfg(windows)]
+                    if mode != crate::desktop::Rtx::Off
+                        && !self.edit.zero_copy
+                        && !self.edit.video.evohevc
+                    {
+                        self.edit.rtx_pending = true;
+                        return Task::perform(
+                            async move {
+                                crate::rtx_install::ensure()
+                                    .await
+                                    .map(|()| mode)
+                                    .map_err(|e| e.to_string())
+                            },
+                            Message::RtxReady,
+                        );
+                    }
+                }
+            }
+            #[cfg(windows)]
+            Message::RtxReady(result) => {
+                self.edit.rtx_pending = false;
+                match result {
+                    Ok(mode) => self.edit.rtx = mode,
+                    Err(e) => self.error(e),
+                }
+            }
             Message::Vrr(on) => self.edit.vrr = on,
             Message::FullChroma(on) => self.edit.video.full_chroma = on,
             Message::VideoCodec(value) => self.edit.video.select_codec(&value),
@@ -1581,6 +1637,29 @@ mod linux_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rtx_opt_in_waits_for_install_and_retains_the_previous_setting_on_failure() {
+        use crate::desktop::Rtx;
+        let (mut app, dir) = fixture();
+        app.edit.zero_copy = false;
+        app.edit.video.evohevc = false;
+        let _ = app.update(Message::Rtx(Rtx::High));
+        assert_eq!(app.edit.rtx, Rtx::Off);
+        assert_eq!(app.busy(), cfg!(windows));
+        #[cfg(windows)]
+        {
+            let _ = app.update(Message::RtxReady(Ok(Rtx::High)));
+            assert!(!app.busy());
+            assert_eq!(app.edit.rtx, Rtx::High);
+            let _ = app.update(Message::Rtx(Rtx::Low));
+            let _ = app.update(Message::RtxReady(Err("test download failure".into())));
+            assert!(!app.busy());
+            assert_eq!(app.edit.rtx, Rtx::High);
+        }
+        let _ = app.update(Message::Rtx(Rtx::Off));
+        assert_eq!(app.edit.rtx, Rtx::Off);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     #[test]
     fn release_results_update_shared_ui_without_network_or_profile_access() {
         let (mut app, dir) = fixture();

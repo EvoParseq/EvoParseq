@@ -34,6 +34,7 @@ pub struct Window {
     primary: std::sync::Weak<Window>,
     decoder: Option<GpuPreference>,
     zero_copy: bool,
+    rtx: u8,
     vrr: bool,
     pub panel: Arc<evoparseq_core::control::Panel>,
     pub local: Mutex<String>,
@@ -71,7 +72,15 @@ impl Window {
         zero_copy: bool,
         vrr: bool,
     ) -> Result<Arc<Self>> {
-        Self::create_output(decoder, None, 0, zero_copy, vrr)
+        Self::create_rtx(decoder, zero_copy, vrr, 0)
+    }
+    pub fn create_rtx(
+        decoder: Option<GpuPreference>,
+        zero_copy: bool,
+        vrr: bool,
+        rtx: u8,
+    ) -> Result<Arc<Self>> {
+        Self::create_output(decoder, None, 0, zero_copy, vrr, rtx)
     }
     // Created on the existing UI thread only. Hidden shells have no active decoder.
     pub fn show_group(self: &Arc<Self>, count: usize) -> Result<()> {
@@ -83,6 +92,7 @@ impl Window {
                     i + 1,
                     self.zero_copy,
                     self.vrr,
+                    0,
                 )?;
                 *other.controls.lock().unwrap() = self.controls();
                 slot.set(other)
@@ -120,6 +130,7 @@ impl Window {
         index: usize,
         zero_copy: bool,
         vrr: bool,
+        rtx: u8,
     ) -> Result<Arc<Self>> {
         // State::default remains the fail-safe released/off state. Only a new
         // product session requests input; host authorization still gates use.
@@ -133,6 +144,7 @@ impl Window {
         let window = Arc::new(Self {
             decoder,
             zero_copy,
+            rtx,
             vrr,
             companions: Default::default(),
             primary: owner.map(Arc::downgrade).unwrap_or_default(),
@@ -524,7 +536,11 @@ impl Window {
         self.decoder.clone()
     }
     pub fn ai_upscale_quality(&self) -> u8 {
-        0
+        if self.zero_copy {
+            0
+        } else {
+            self.rtx
+        }
     }
     pub fn uses_reference_recovery_queue(&self) -> bool {
         false

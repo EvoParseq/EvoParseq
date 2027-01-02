@@ -37,6 +37,9 @@ fn decoder_sample(s: &crate::video_output::Snapshot) -> serde_json::Value {
         sample["av1_arrival_gaps_25ms"] = serde_json::json!(s.av1_arrival_gaps);
         sample["last_av1_present_gap"] = serde_json::json!(s.av1_gap_sample);
     }
+    if let Some(report) = s.rtx {
+        sample["rtx_vsr"] = serde_json::json!(report);
+    }
     sample["timing_ms"] = timings;
     sample["vrr"] = serde_json::json!({
         "requested":s.vrr != crate::video_output::Vrr::Off,
@@ -83,6 +86,15 @@ mod tests {
         assert_eq!(sample["post_cabac_presents"], 0);
         assert_eq!(sample["vrr"]["requested"], false);
         assert!(sample["vrr"]["submission_interval_p99_us"].is_null());
+        assert!(sample.get("rtx_vsr").is_none());
+        s.rtx = Some(crate::video_output::RtxReport {
+            state: "Active",
+            evaluated: 1,
+            ..Default::default()
+        });
+        let rtx = decoder_sample(&s);
+        assert_eq!(rtx["rtx_vsr"]["evaluated"], 1);
+        assert!(rtx["rtx_vsr"]["gpu_us_p50_p95_p99"].is_null());
         s.vrr = crate::video_output::Vrr::Dxgi;
         s.submission_tail.last_us = Some([16200, 22100]);
         let vr = decoder_sample(&s);

@@ -6,6 +6,8 @@ use windows::{
 
 pub enum Effect {
     Nvidia,
+    #[cfg(evoparseq_product)]
+    Sdk(Box<crate::rtx::Vsr>),
     #[cfg(feature = "vendor-video")]
     Intel(Box<evoparseq_video::intel_vsr::IntelAiVsr>),
 }
@@ -34,6 +36,8 @@ impl Effect {
     pub fn vendor(&self) -> &'static str {
         match self {
             Self::Nvidia => "NVIDIA",
+            #[cfg(evoparseq_product)]
+            Self::Sdk(_) => "NVIDIA RTX Video SDK",
             #[cfg(feature = "vendor-video")]
             Self::Intel(_) => "Intel",
         }
@@ -41,6 +45,8 @@ impl Effect {
 
     pub fn ready_status(&self) -> &'static str {
         match self {
+            #[cfg(evoparseq_product)]
+            Self::Sdk(_) => "RTX Video ready for upscaling",
             Self::Nvidia => "Waiting for an eligible frame to request NVIDIA driver VSR",
             #[cfg(feature = "vendor-video")]
             Self::Intel(_) => "Waiting for upscaling; Intel AI capability not yet checked",

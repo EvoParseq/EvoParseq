@@ -1097,6 +1097,8 @@ fn settings(app: &App, p: Palette) -> Element<'_, Message> {
                     enabled,
                     p
                 ),
+                choice("NVIDIA RTX Video Super Resolution", crate::desktop::Rtx::ALL.to_vec(), app.edit.rtx.effective(app.edit.zero_copy,app.edit.video.evohevc),Message::Rtx,enabled && cfg!(windows) && !app.edit.zero_copy && !app.edit.video.evohevc,p),
+                subtitle(if app.edit.rtx_pending {"Downloading and verifying NVIDIA RTX Video…"} else {"Windows RTX only · Enabling downloads the optional NVIDIA component under the NVIDIA RTX Video SDK license. GPU processing may increase latency. Requires Zero copy off."},p),
                 toggler(app.edit.zero_copy && app.edit.video.direct_surface_candidate())
                     .label("Require Zero copy · original decoder surfaces")
                     .on_toggle_maybe(

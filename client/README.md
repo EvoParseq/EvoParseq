@@ -292,3 +292,28 @@ The CPU log separates slot waits from parsing and packing. GPU samples distingui
 For offline sample-by-sample comparison, EVH6 adds a tightly packed visible YUV420p8 reference immediately after each compressed access unit. The GPU checks every reconstructed sample before color conversion. Code 96 indicates a sample mismatch even if the checksum matched. Reference uploads are confined to offline diagnostics.
 
 EVH5 files contain the ASCII magic EVH5, little-endian u32 width and height, then up to 300 records with little-endian u32 payload length and reference checksum followed by a complete Annex B access unit. Use locally prepared test input with independent checksums. The host command `evoparseq-host.exe evohevc-live-sample sample.epq` produces length-prefixed synthetic NVENC input with a forced IDR at frame 40. EPQ requires separate reference checksums and EVH5 framing before replay.
+
+### Optional NVIDIA RTX Video (Windows x64)
+
+Choose a quality level in Settings on a supported RTX GPU. The primary
+window uses the effect when upscaling in both dimensions. Zero copy and
+EvoHEVC take precedence. Higher quality can increase GPU time.
+The D3D11 video processor converts to a reusable source-size GPU texture.
+NGX writes to the swap chain. No application frame readback, output copy,
+new frame queue or CPU wait for inference is requested. Actual driver costs
+and latency require hardware measurement. Linux has no D3D11 adapter.
+
+The Windows CI job builds the separate adapter from this repository and
+pins the complete component digest in the client. The package contains
+the original license, release runtime and bridge, in that order. CI does
+not publish NVIDIA files. For an authorized test place the matching
+EvoParseq-RTX-<sha256>.evortx beside the executable before enabling.
+Otherwise Settings looks for the pinned package under the rtx-video-1.1.0
+release. Installation uses a hash-specific folder under %LOCALAPPDATA%\EvoParseq\NVIDIA. An unavailable
+package leaves the setting unchanged. A runtime rejection uses normal
+rendering. Do not distribute standalone NVIDIA files. Before release
+verify the SDK agreement, application terms, notices and corresponding
+source obligations in GPU-EXCEPTION.md.
+
+The separate MAXINE VFX artifact reduction and streaming presets require
+their own licensed runtime. They are unavailable in this NGX component.

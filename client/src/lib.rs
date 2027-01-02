@@ -75,3 +75,8 @@ pub use gui::video_window as window;
 pub mod experimental_log;
 
 pub mod session_controls;
+
+#[cfg(windows)]
+mod rtx;
+#[cfg(windows)]
+mod rtx_install;
